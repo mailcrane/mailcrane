@@ -163,27 +163,45 @@ Test-Refused ([pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log =
 if (Test-Path -LiteralPath $other) { Remove-TrustedSourceTree $other }
 Remove-Item -LiteralPath $plain -Recurse -Force -ErrorAction SilentlyContinue
 # ---- #2740: stop's port wait and the IPv6 listener rule, with the functions read out of emu.ps1 and stubbed inputs.
-# The oracle is each case's own fakes (the port states, the pids and the WMI rows written here) and the result the
-# spec asks for, never emu.ps1's output.
+# The oracle is each case's own fakes (the port states, the pids, the start times and the WMI rows written here) and
+# the result the spec asks for, never emu.ps1's output. It runs in a child scope: the stubs (Get-CimInstance,
+# Test-Keeper, Get-HeavyRunIds, Get-PortState) must not outlive it, Complete-EmuTest's cleanup uses the real ones.
+& {
 $emuAst = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
-foreach ($fn in 'Wait-PortClosed', 'Test-PortListener', 'Test-RecordedOwner') {
+$wanted = 'Wait-PortClosed', 'Test-PortListener', 'Test-RecordedOwner', 'Get-WmiTimeoutSec'
+foreach ($fn in $wanted) {
     $def = $emuAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
     if (-not $def) { Check $false "emu.ps1 defines $fn"; continue }
     Invoke-Expression $def.Extent.Text
 }
+# Every Win32_Process query of the port wait's path carries a timeout (#2740 review).
+foreach ($fn in 'Test-PortListener', 'Test-RecordedOwner', 'Test-Recorded', 'Get-HeavyRunIds', 'Get-DirectRunIds') {
+    $def = $emuAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
+    $calls = @($def.Extent.Text -split "`n" | Where-Object { $_ -match 'Get-CimInstance' })
+    Check ($calls.Count -gt 0 -and @($calls | Where-Object { $_ -notmatch '-OperationTimeoutSec' }).Count -eq 0) "every WMI query in $fn has an -OperationTimeoutSec"
+}
 $portPollMs = 10
 $stopWait = $null
-$fakeState = [pscustomobject]@{ pid = 4001; start = 1; heavyPid = 4002; heavyStart = 1 }
+$t0 = [DateTime]::UtcNow.AddHours(-1).Ticks
+$sec = 10000000L
+$fakeState = [pscustomobject]@{ pid = 4001; start = $t0; heavyPid = 4002; heavyStart = $t0 }
 function Reset-Wait { $script:portClosedByRefusals = $false; $script:portConfirmedClosed = $false; $script:directUnknown = $false }
-# Per-case fakes the stubs below read.
-$fake = @{ ports = @(); keeper = 'no'; run = @(); rows = @(); procs = @{} }
+# Per-case fakes the stubs below read. procs: pid -> @{ Parent; Born (seconds from the record's start) }.
+$fake = @{ ports = @(); keeper = 'no'; run = @(); runUnknown = $false; rows = @(); procs = @{}; timeouts = @(); wmiFails = $false }
 function Get-PortState { param($Port, $TimeoutMs, $State) if ($fake.ports.Count -gt 1) { $v = $fake.ports[0]; $fake.ports = @($fake.ports | Select-Object -Skip 1); return $v } return $fake.ports[0] }
 function Test-Keeper($State) { return $fake.keeper }
-function Get-HeavyRunIds($State) { return @($fake.run) }
+function Get-HeavyRunIds($State) { $script:directUnknown = $fake.runUnknown; if ($fake.runUnknown) { return @() }; return @($fake.run) }
 function Get-CimInstance {
     param($Namespace, $ClassName, $Filter, $OperationTimeoutSec, $ErrorAction)
     if ($ClassName -eq 'MSFT_NetTCPConnection') { return $fake.rows }
-    if ($Filter -match 'ProcessId = (\d+)') { $id = [int]$Matches[1]; if ($fake.procs.ContainsKey($id)) { $p = $fake.procs[$id]; return [pscustomobject]@{ ParentProcessId = $p } } return $null }
+    $fake.timeouts += $OperationTimeoutSec
+    if ($fake.wmiFails) { throw 'WMI timed out' }
+    if ($Filter -match 'ProcessId = (\d+)') {
+        $id = [int]$Matches[1]
+        if (-not $fake.procs.ContainsKey($id)) { return $null }
+        $p = $fake.procs[$id]
+        return [pscustomobject]@{ ParentProcessId = $p.Parent; CreationDate = [DateTime]::new($t0 + [long]($p.Born * $sec), [DateTimeKind]::Utc) }
+    }
 }
 
 # 1. Refusals, WMI unknown, the recorded run alive: three refusals don't close the port.
@@ -198,6 +216,11 @@ Check ((Wait-PortClosed 1 $fakeState) -eq $true -and $script:portClosedByRefusal
 Reset-Wait
 $fake.keeper = 'yes'
 Check ((Wait-PortClosed 1 $fakeState) -eq $false) 'three refusals with the recorded keeper alive are not closed'
+# ... and heavy mode whose WMI failed (the run is not known to be gone) keeps it waiting (#2740 review).
+Reset-Wait
+$fake.keeper = 'no'; $fake.run = @(); $fake.runUnknown = $true
+Check ((Wait-PortClosed 1 $fakeState) -eq $false -and -not $script:portClosedByRefusals) 'three refusals with the heavy run unreadable (WMI) are not closed'
+$fake.runUnknown = $false
 # ... and with no record, as before.
 Reset-Wait
 $fake.keeper = 'yes'; $fake.run = @(4002)
@@ -210,35 +233,66 @@ Reset-Wait
 $fake.ports = @('refused')
 $null = Wait-PortClosed 1 $fakeState
 Check (-not $script:portConfirmedClosed) 'with no closed read the confirmation flag stays off'
+Check ($null -eq $script:wmiDeadline) 'the wait leaves no WMI deadline behind'
 
-# 4. The listener rules. Rows are the fake WMI answer.
+# 4. The listener rules. Rows are the fake WMI answer. A realistic chain: explorer.exe was started at login, long
+# before the record, and its parent userinit.exe is long gone.
 function Row([string] $Addr, [int] $Owner) { [pscustomobject]@{ LocalAddress = $Addr; OwningProcess = $Owner } }
-$fake.keeper = 'yes'; $fake.run = @(4002); $fake.procs = @{ 5000 = 4002; 5001 = 1; 1 = 0 }
+$fake.keeper = 'yes'; $fake.run = @(4002)
+$fake.procs = @{
+    5000 = @{ Parent = 4002; Born = 5 }        # a child of the recorded run
+    5003 = @{ Parent = 5000; Born = 8 }        # its child
+    5001 = @{ Parent = 6001; Born = 10 }       # an app started from Explorer after the record
+    6001 = @{ Parent = 6000; Born = -20000 }   # explorer.exe: older than the record; its parent (userinit) is gone
+    5002 = @{ Parent = 6500; Born = 10 }       # an orphan: its parent is gone, and it is newer than the record
+    5004 = @{ Parent = 4002; Born = -100 }     # older than the record, with a parent pid the recorded run now holds (reused)
+    5005 = @{ Parent = 7000; Born = 10 }       # its parent pid belongs to a process newer than it (reused)
+    7000 = @{ Parent = 1; Born = 50 }
+}
 $fake.rows = @(Row '::' 5001)
-Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'an IPv6-only row owned by an unrelated process does not hold the port'
+Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'an IPv6-only row owned by an app started from Explorer (dead userinit above) does not hold the port'
 $fake.rows = @(Row '::' 4001)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a [::] row owned by the recorded keeper holds the port'
 $fake.rows = @(Row '::' 4002)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a [::] row owned by the recorded run holds the port'
-$fake.rows = @(Row '::ffff:127.0.0.1' 5000)
-Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a row owned by a child of the recorded run holds the port'
+$fake.rows = @(Row '::' 5000)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a [::] row owned by a child of the recorded run holds the port'
+$fake.rows = @(Row '::' 5003)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a [::] row owned by a grandchild of the recorded run holds the port'
+$fake.rows = @(Row '::' 5004)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'a process older than the record is not a child of a pid the run was given later'
+$fake.rows = @(Row '::' 5005)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'a parent pid held by a newer process is a reused one: unknown, not a link'
+$fake.rows = @(Row '::ffff:127.0.0.1' 5001)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a ::ffff:127.0.0.1 row owned by any process holds the port'
 $fake.rows = @(Row '127.0.0.1' 5001)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a 127.0.0.1 row owned by any process holds the port'
 $fake.rows = @(Row '0.0.0.0' 5001)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a 0.0.0.0 row owned by any process holds the port'
 $fake.rows = @(Row '::' 5001)
 Check ((Test-PortListener 1 1) -eq 'yes') 'with no record a [::] row counts, as before'
-$fake.rows = @(Row '::' 5001)
 $fake.keeper = 'unknown'
 Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner WMI cannot place makes it unknown, not no'
-# An orphan: its parent is gone, so it can't be told from the recorded server's: unknown, not no.
-$fake.keeper = 'yes'; $fake.run = @(4002); $fake.procs = @{ 5002 = 6000 }
+$fake.keeper = 'no'; $fake.runUnknown = $true
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'a heavy run WMI cannot read makes the owner unknown, not no'
+$fake.runUnknown = $false
+# An orphan newer than the record, whose parent is gone, can't be told from the recorded server's: unknown, not no.
+$fake.keeper = 'yes'; $fake.run = @(4002)
 $fake.rows = @(Row '::' 5002)
-Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner whose parent is gone is unknown, not someone else'
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner newer than the record whose parent is gone is unknown, not someone else'
+# WMI hanging: each lookup carries a timeout, and a failing one is unknown.
+$fake.timeouts = @(); $fake.rows = @(Row '::' 5001)
+$null = Test-PortListener 1 1 $fakeState
+Check ($fake.timeouts.Count -gt 0 -and @($fake.timeouts | Where-Object { $_ -lt 1 -or $_ -gt 10 }).Count -eq 0) 'the owner walk gives each WMI lookup a timeout of 1 to 10 s'
+$fake.wmiFails = $true
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'a WMI lookup that fails or times out is unknown'
+$fake.wmiFails = $false
 $fake.keeper = 'no'; $fake.run = @()
 $fake.rows = @(Row '::' 4001)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'a [::] row owned by a recorded pid that is gone no longer holds it'
 $fake.rows = @()
 Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'no rows: nothing listens'
+}
+Check ($null -eq (Get-Command Get-HeavyRunIds -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Function' -and $_.ScriptBlock.ToString() -match 'fake' })) 'the #2740 stubs do not outlive their scope (Complete-EmuTest needs the real ones)'
 
 Complete-EmuTest
