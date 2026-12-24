@@ -17,6 +17,8 @@
     <string name="outbox_failed_missing_password">Not sent: this account’s password isn’t saved on this device. Update the password, then retry.</string>
     <!-- Outbox row: not sent because the account is kept on this device only ("Load test mail") and has no server; the row offers Edit and Delete, not Retry (#1493). -->
     <string name="outbox_failed_no_server">Not sent: this account is kept on this device only and can’t send. Edit it to send from one of your mail accounts, or delete it.</string>
+    <!-- #1875: the secure store is locked until the device is unlocked; the send failed and the draft is still open. -->
+    <string name="compose_error_secrets_locked">Your device is locked, so Mailcrane can’t read this account’s sign-in yet. Unlock your device, then send again.</string>
     <!-- Compose: From is an account kept on this device only ("Load test mail"), so Send is off; also the error if sending from it was tried (#1493). -->
     <string name="compose_error_no_server">This account is kept on this device only and has no mail server, so it can’t send. Send from one of your mail accounts instead.</string>
     <!-- Compose: From is the only account, kept on this device only ("Load test mail"), so Send is off and there is no other account to pick (#1493). -->

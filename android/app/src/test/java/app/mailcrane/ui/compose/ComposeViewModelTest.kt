@@ -2779,6 +2779,28 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aLockedSecretStoreHasItsOwnTextAndSendWorksAgain() {
+        // #1875: a store locked for now isn't the general "couldn't read this account's settings" error. The send
+        // fails with the draft still open (nothing is queued), so the user sends again once unlocked.
+        val core = FakeCore()
+        core.outcome = { throw SendFailure.SecretsUnavailable() }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        val failed = vm.state.value
+        assertEquals(ComposeError.SECRETS_LOCKED, failed.error)
+        assertEquals(R.string.compose_error_secrets_locked, errorText(ComposeError.SECRETS_LOCKED))
+        assertFalse(failed.sending)
+        assertTrue(failed.sendFailed)
+
+        // A storage error right after shows the old text, not the new one.
+        core.outcome = { throw SendFailure.Storage() }
+        vm.send()
+        assertEquals(ComposeError.STORAGE, vm.state.value.error)
+        assertEquals(R.string.compose_error_storage, errorText(ComposeError.STORAGE))
+    }
+
+    @Test
     fun replyIsPrefilledOnceAndSendsTheThreadHeaders() {
         val accounts = listOf(AccountSummary(1, "a@example.org", "A"), AccountSummary(2, "b@example.org", "B"))
         val core = FakeCore(accounts = accounts)

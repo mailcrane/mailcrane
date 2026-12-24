@@ -130,6 +130,9 @@ enum class ComposeError {
     /** The server wants an app password for sending (#766). */
     APP_PASSWORD_REQUIRED,
     STORAGE,
+
+    /** Secure storage locked for now (#1601, #1875): unlock the device, then send again. */
+    SECRETS_LOCKED,
     CANNOT_CONNECT,
     TLS,
     STARTTLS_NOT_OFFERED,
@@ -2557,9 +2560,10 @@ internal fun SendFailure.toComposeError(): ComposeError =
         is SendFailure.NoServer -> ComposeError.NO_SERVER
         is SendFailure.SignInAgain -> ComposeError.SIGN_IN_AGAIN
         is SendFailure.AppPasswordRequired -> ComposeError.APP_PASSWORD_REQUIRED
-        // Secure storage locked for now (#1601): a send from compose can't meet it while the device is locked, and
-        // the outbox keeps a queued one; the storage words are the closest.
-        is SendFailure.Storage, is SendFailure.SecretsUnavailable -> ComposeError.STORAGE
+        is SendFailure.Storage -> ComposeError.STORAGE
+        // Secure storage locked for now (#1601): the send fails with the draft still open and nothing queued, so
+        // its own words say to unlock and send again (#1875), not the general storage error.
+        is SendFailure.SecretsUnavailable -> ComposeError.SECRETS_LOCKED
         is SendFailure.CannotConnect -> ComposeError.CANNOT_CONNECT
         is SendFailure.TlsFailure -> ComposeError.TLS
         is SendFailure.StartTlsNotOffered -> ComposeError.STARTTLS_NOT_OFFERED

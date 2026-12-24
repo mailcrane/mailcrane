@@ -784,6 +784,7 @@ internal fun errorText(error: ComposeError): Int =
         ComposeError.SIGN_IN_AGAIN -> R.string.compose_error_sign_in_again
         ComposeError.APP_PASSWORD_REQUIRED -> R.string.compose_error_app_password
         ComposeError.STORAGE -> R.string.compose_error_storage
+        ComposeError.SECRETS_LOCKED -> R.string.compose_error_secrets_locked
         ComposeError.CANNOT_CONNECT -> R.string.compose_error_cannot_connect
         ComposeError.TLS -> R.string.compose_error_tls
         ComposeError.STARTTLS_NOT_OFFERED -> R.string.compose_error_starttls
