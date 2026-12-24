@@ -81,7 +81,8 @@ pub(super) struct Work {
     /// [`ATTR_PAIRS_PER_STEP`] pairs (#1533).
     pub(super) attr_pairs: usize,
     /// The tags the scan reads as markup, or may: what any tag costs, a
-    /// stack walk or not (#2162).
+    /// stack walk or not (#2162), in units of a `<br>`: a `<table>` start
+    /// tag and any tag in an open link count two (#2166).
     pub(super) tags: usize,
 }
 
@@ -1208,7 +1209,12 @@ impl Depth {
     /// #2162). Stops the scan once any class is over its cap, or the escape
     /// work is (#1534): what text added since the last tag cost.
     fn count_work(&mut self, name: &str, closing: bool) -> Flow {
-        self.work.tags = self.work.tags.saturating_add(1);
+        // A `<table>` start tag costs twice a `<br>` (610 ms for 400,000
+        // against 325), and so does any tag while a link is open (the link
+        // pass walks its frames), so each is charged two units (#2166).
+        let heavy = !closing && name == "table"
+            || self.at.get("a").is_some_and(|at| !at.is_empty());
+        self.work.tags = self.work.tags.saturating_add(if heavy { 2 } else { 1 });
         if self.walks(name, closing) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
         }

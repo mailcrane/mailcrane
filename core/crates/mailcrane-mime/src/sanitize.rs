@@ -78,13 +78,23 @@ const MAX_ATTR_PAIR_WORK: usize = 6_000_000;
 /// every start and end tag, those in CDATA or raw text in SVG included.
 /// ammonia and the passes after it do a little at each tag however shallow
 /// it is, 0.2 to 1.3 us depending on the tag, so this bounds the time of
-/// the cheap tags the walk doesn't charge. At the cap, `<br>` takes 0.26 s
-/// in a release build on a desktop and `</b>` 0.1 s, at any depth; 400,000
-/// `<table>`s at the top level 0.52 s. That is over the 50 ms the other
-/// caps keep to, but under a flat 4 MB of `<br>` before #2162 (0.64 s),
-/// and the cap can't go lower: the layout fixtures repeated to 1 MB have
-/// 37,000 tags, and the fixtures keep ten times that in hand.
-const MAX_NESTING_TAGS: usize = 400_000;
+/// the cheap tags the walk doesn't charge. Before #2166 the cap was 400,000
+/// tags, where `<br>` took 0.33 s, `</b>` 0.09 s and `<table>` 0.61 s in a
+/// release build on a desktop, at any depth: over the 50 ms the other caps
+/// keep to, but under a flat 4 MB of `<br>` before #2162 (0.64 s). The
+/// layout fixtures repeated to 1 MB have 37,000 tags, and the fixtures keep
+/// ten times that in hand.
+///
+/// #2166: the cap is in units of a `<br>`, about 0.8 us in a release build
+/// on a desktop, and is 600,000, so the flat table of 70,000 rows (3 MB,
+/// 560,000 tags) stays HTML (about 0.4 s) as it did before #2162. A
+/// `<table>` start tag and any tag in an open link are charged two units
+/// (1.5 and 1.2 us), so the dearest shape at the cap, 300,000 `<table>`s,
+/// takes about 0.45 s, and 600,000 `<br>` about 0.5 s, `</b>` 0.13 s. That is
+/// over the 50 ms the other caps keep to: the time of a tag is ammonia's, so
+/// 50 ms would allow 60,000 tags and send a 35,000-row table (1.5 MB, 0.2 s,
+/// HTML today) to plain text.
+const MAX_NESTING_TAGS: usize = 600_000;
 
 /// Most attributes on one tag that is sanitised as HTML (#1533).
 /// html5ever's tokenizer compares each new attribute's name with every
@@ -3841,6 +3851,70 @@ mod tests {
         stays_html("20 attributes", &twenty_attributes(3_000));
     }
 
+    /// #2166: a flat table of 70,000 rows (3 MB, 560,000 tags) is under the
+    /// tag cap, so it stays HTML (the scan decides it; the whole sanitiser at
+    /// that size is [`flat_table_in_release`]); the same with `colspan` and
+    /// `style` on each cell is under the attribute-pair class too. A table of
+    /// rows past the cap, and one of 300,000 `<table>`s at two units each, fall back.
+    #[test]
+    fn a_large_flat_table_is_under_the_cap() {
+        let row = "<tr><td>cell one</td><td>cell two</td></tr>";
+        let table = |rows: usize| format!("<table>{}</table>", row.repeat(rows));
+        let work = nesting::work_classes(&table(70_000));
+        assert_eq!(work.tags, 2 + 70_000 * 6 + 1, "one `<table>` is two units");
+        assert!(!nesting::over_budget(&table(70_000), &LIMITS.budget));
+        let styled = "<tr><td colspan=2 style=\"color:red\">a</td><td style=\"x:y\">b</td></tr>";
+        let html = format!("<table>{}</table>", styled.repeat(70_000));
+        assert!(!nesting::over_budget(&html, &LIMITS.budget));
+        // 600,000 units: 99,999 rows are 599,994 + 3, 100,000 are over.
+        assert!(!nesting::over_budget(&table(99_999), &LIMITS.budget));
+        assert!(nesting::over_budget(&table(100_000), &LIMITS.budget));
+        // The `<table>` start tags cost two: 300,000 are at the cap.
+        assert!(!nesting::over_budget(&"<table>".repeat(300_000), &LIMITS.budget));
+        assert!(nesting::over_budget(&"<table>".repeat(300_001), &LIMITS.budget));
+    }
+
+    /// #2166: the tag cap's boundary with the charge by weight, through the
+    /// whole sanitiser at a small cap: `<br>` is one unit, a `<table>` start
+    /// tag two, a tag in an open link two; n stays HTML, n + 1 falls back.
+    #[test]
+    fn the_tag_charge_by_weight_is_the_boundary() {
+        let small = 2_000;
+        let limits = limits_with(nesting::Work {
+            tags: small,
+            ..LIMITS.budget.work
+        });
+        let cases: [(&str, String, String, usize); 3] = [
+            ("<br>", String::new(), "<br>".into(), 1),
+            ("<table>", String::new(), "<table>".into(), 2),
+            (
+                "tags in an open link",
+                "<a href=\"https://example.org/\">".into(),
+                "<span>t</span>".into(),
+                4,
+            ),
+        ];
+        for (label, head, tag, units) in cases {
+            let head_units = nesting::work_classes(&head).tags;
+            let n = (small - head_units) / units;
+            let html = |n: usize| format!("{head}{}", tag.repeat(n));
+            stays_html_within(label, &html(n), &limits);
+            falls_back_within(label, &html(n + 1), &limits);
+        }
+    }
+
+    /// #2166: a table of 70,000 rows through the whole sanitiser, and the
+    /// shapes at the real cap, in release: `cargo test -p mailcrane-mime
+    /// --release --lib flat_table_in_release -- --ignored`.
+    #[test]
+    #[ignore = "release only: cap-sized inputs"]
+    fn flat_table_in_release() {
+        let row = "<tr><td>cell one</td><td>cell two</td></tr>";
+        stays_html("70,000 rows", &format!("<table>{}</table>", row.repeat(70_000)));
+        falls_back("100,000 rows", &format!("<table>{}</table>", row.repeat(100_000)));
+        falls_back("300,001 tables", &"<table>".repeat(300_001));
+    }
+
     /// #2162: the link pass's `Visibility::close` looks for the closer's
     /// element from the top of its stack (`rposition`), which costs a
     /// walk only when the closer isn't the top. ammonia's output is a
@@ -3882,6 +3956,49 @@ mod tests {
                 pos = lt + 1;
             }
             assert!(stack.is_empty(), "{html}: {out}");
+        }
+    }
+
+    /// #2166: `sanitize_html`'s wall time (best of 3) for the shapes of the issue
+    /// at the current caps, and a flat table of 70,000 rows. Run by hand in a
+    /// release build: `cargo test -p mailcrane-mime --release -- --ignored
+    /// profile_2166 --nocapture`.
+    #[test]
+    #[ignore = "timing table for #2166, run by hand in a release build"]
+    fn profile_2166() {
+        use std::time::Instant;
+        let row = "<tr><td>cell one</td><td>cell two</td></tr>";
+        let shapes: Vec<(&str, String)> = vec![
+            ("<br> x400000", "<br>".repeat(400_000)),
+            ("</b> x400000", "</b>".repeat(400_000)),
+            ("<table> x400000", "<table>".repeat(400_000)),
+            (
+                "<p>x</p> x200000 after <font>",
+                format!("<font>{}", "<p>x</p>".repeat(200_000)),
+            ),
+            (
+                "open <a> text x200000",
+                format!("<a href=\"https://example.org/\">{}", "<span>t</span>".repeat(200_000)),
+            ),
+            ("flat table 70000 rows", format!("<table>{}</table>", row.repeat(70_000))),
+            ("flat table 35000 rows", format!("<table>{}</table>", row.repeat(35_000))),
+            ("flat table 10000 rows", format!("<table>{}</table>", row.repeat(10_000))),
+            ("<br> x80000", "<br>".repeat(80_000)),
+        ];
+        println!("| shape | bytes | ms | plain text |");
+        println!("|---|---|---|---|");
+        for (label, html) in &shapes {
+            let u = UnsanitisedHtml::new(html.clone());
+            let mut out = None;
+            let ms = (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    out = Some(sanitize_html(&u, &opts(true)));
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::MAX, f64::min);
+            let fell = out.is_some_and(|o| o.html.starts_with("<pre>"));
+            println!("| {label} | {} | {ms:.0} | {fell} |", html.len());
         }
     }
 
