@@ -22,9 +22,11 @@ mod role_names {
     //! shipped language (the `folder_*` strings `roleName()` uses), read
     //! from `android/app/src/main/res/values*/strings*.xml` by `build.rs`
     //! when the core builds (#1408). Sorted and without duplicates.
+    //! `UNNAMED_NAMES` likewise: every language's name for a folder with no
+    //! name (`folder_unnamed`, #2871).
     include!(concat!(env!("OUT_DIR"), "/role_names.rs"));
 }
-use role_names::ROLE_NAMES;
+use role_names::{ROLE_NAMES, UNNAMED_NAMES};
 
 /// A folder name as the apps show it (#1397). Modified UTF-7 (RFC 3501
 /// §5.1.3) can encode any character, so a server can name a folder to look
@@ -383,6 +385,10 @@ fn cleaned_away(c: char) -> bool {
 /// any of `role_names` (every shipped language's, [`ROLE_NAMES`]) is
 /// encoded too, whether or not the account has that standard folder:
 /// `Tr&IAs-ash` must not read "Trash" next to a Trash named `Deleted Items`.
+/// The name the apps show a folder with no name by ([`UNNAMED_NAMES`],
+/// #2871) is reserved the same way in every sibling group, since a blank
+/// folder can sit at any level: `Unnamed&IAs- folder` must not read like
+/// one.
 /// A row changed only by look-alike letters counts when it's spelled
 /// differently from that role name: `Trаsh` does, a translation's own
 /// `Корзина` doesn't.
@@ -409,11 +415,19 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
         .map(|n| look_key(&folder_name_line(n)))
         .filter(|k| !k.is_empty())
         .collect();
+    let unnamed: HashSet<String> = UNNAMED_NAMES
+        .iter()
+        .map(|n| look_key(&folder_name_line(n)))
+        .filter(|k| !k.is_empty())
+        .collect();
     let role_spellings: HashSet<String> = role_names
         .iter()
+        .chain(UNNAMED_NAMES)
         .map(|n| spelling_key(&folder_name_line(n)))
         .collect();
-    let is_role = |parent: &[String], key: &str| parent.is_empty() && roles.contains(key);
+    let is_role = |parent: &[String], key: &str| {
+        (parent.is_empty() && roles.contains(key)) || unnamed.contains(key)
+    };
     let mut seen: HashMap<(&[String], &str), usize> = HashMap::new();
     // How each key is spelled in each sibling group: the first spelling,
     // and whether any other differs.
@@ -2118,6 +2132,41 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_reads_unnamed_folder_is_encoded_at_any_level() {
+        // #2871 review: the apps show a folder with no name as "Unnamed
+        // folder"; a server name that only cleans into it mustn't pass for
+        // one, at the top level or under a parent, with or without a plain
+        // sibling of that name. The plain name stays.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Archive", "Archive", None),
+            (
+                "Archive/Unnamed\u{200B} folder",
+                "Archive/Unnamed&IAs- folder",
+                None,
+            ),
+            ("Unnamed\u{200B} folder", "Unnamed&IAs- folder", None),
+            ("Work", "Work", None),
+            (
+                "Work/Unnamed\u{200B} folder",
+                "Work/Unnamed&IAs- folder",
+                None,
+            ),
+            ("Work/Unnamed folder", "Work/Unnamed folder", None),
+        ]);
+        assert_eq!(
+            shown_names(&path, account),
+            [
+                "Archive",
+                "Unnamed&IAs- folder",
+                "Unnamed&IAs- folder",
+                "Work",
+                "Unnamed folder",
+                "Unnamed&IAs- folder"
+            ]
+        );
+    }
+
+    #[test]
     fn role_names_in_any_shipped_language_count() {
         // A German UI shows the Inbox as "Posteingang".
         let (_dir, path, account, _) = setup_remote(&[
@@ -2289,6 +2338,7 @@ mod tests {
         }
         // Sorted and without duplicates, whatever the directory order.
         assert!(ROLE_NAMES.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+        assert!(UNNAMED_NAMES.contains(&"Unnamed folder"));
     }
 
     #[test]
