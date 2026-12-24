@@ -151,13 +151,15 @@ internal fun printMessage(
             }
             try {
                 startJob(loaded, jobName)
-                started = true
-                onStarted()
             } catch (_: RuntimeException) {
                 // The activity went (a rotation) or printing isn't available: nothing to print with.
                 release(loaded)
                 onNotStarted()
+                return@PrintWebViewClient
             }
+            // Outside the try: a failing callback must not tear down a job that is already running.
+            started = true
+            onStarted()
         }.also { it.allowRemote = allowRemote }
     printing += view
     owner?.lifecycle?.addObserver(dropIfLoading)
