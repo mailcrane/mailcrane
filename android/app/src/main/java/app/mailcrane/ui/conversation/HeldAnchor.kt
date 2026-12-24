@@ -92,6 +92,20 @@ internal class HeldAnchor {
         return target
     }
 
+    /**
+     * Forgets the holds that ended while no screen watched them (during a rotation, or before a process death that
+     * emptied the held set), moving nothing: a stale place must not be given back when the same card is held again
+     * (self-review of #2914). A place taken while one of them was away is stale too.
+     */
+    fun forgetAllBut(heldKeys: Set<Any>) {
+        val ended = known.filter { it !in heldKeys }.toSet()
+        if (ended.isEmpty()) return
+        for (key in ended) kept.remove(key)
+        kept.values.removeAll { place -> place.under.any { it in ended } }
+        known.removeAll(ended)
+        freeHeld = freeHeld.filterTo(LinkedHashSet()) { it in heldKeys }
+    }
+
     /** [release] of every hold: nothing is held any more. */
     fun restoreOnRelease(
         rows: List<Any>,

@@ -147,10 +147,13 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -1024,6 +1027,8 @@ fun ConversationContent(
         LaunchedEffect(listState) {
             // The list's own scroll back to a held card's place, which is no user scroll (#2914). Main thread only.
             var restoring = false
+            // Holds that ended while no screen watched them leave no place behind (self-review of #2914).
+            heldAnchor.forgetAllBut(currentHeldKeys)
             launch {
                 snapshotFlow {
                     listState.layoutInfo.visibleItemsInfo
@@ -1053,8 +1058,8 @@ fun ConversationContent(
                         listState.layoutInfo.visibleItemsInfo
                             .firstOrNull()
                             ?.let { it.key to listState.firstVisibleItemScrollOffset }
-                    val held = currentHeldKeys
-                    val at = heldAnchor.release(left - held, held, currentRows.map { it.key }, first)
+                    val stillHeld = currentHeldKeys
+                    val at = heldAnchor.release(left - stillHeld, stillHeld, currentRows.map { it.key }, first)
                     if (at != null) {
                         restoring = true
                         try {
@@ -1064,9 +1069,15 @@ fun ConversationContent(
                             // top (#2914).
                             if (listState.firstVisibleItemIndex != at.first) listState.scrollToItem(at.first, 0)
                             withFrameNanos {}
+                        } catch (e: CancellationException) {
+                            // The user's own scroll took the list over: the effect goes on, and that scroll is theirs.
+                            currentCoroutineContext().ensureActive()
                         } finally {
                             restoring = false
                         }
+                        // A scroll the user started while the list was being put back was skipped above: count it now
+                        // (self-review of #2914).
+                        if (listState.isScrollInProgress) heldAnchor.userScrolled(currentHeldKeys)
                     }
                 }
             }

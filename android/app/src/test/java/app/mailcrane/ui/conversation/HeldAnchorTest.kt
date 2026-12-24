@@ -203,6 +203,33 @@ class HeldAnchorTest {
         }
     }
 
+    /** Self-review of #2914: a hold that ended during a rotation leaves no stale place for the card's next hold. */
+    @Test
+    fun aHoldThatEndedDuringARotationLeavesNoPlaceBehind() {
+        val before = HeldAnchor()
+        before.seen(7L, 40, emptySet())
+        before.seen(8L, 0, setOf(7L))
+        // The refusal came while the screen was rebuilt: the new one starts with nothing held.
+        val after = rotate(before)
+        after.forgetAllBut(emptySet())
+        after.seen(9L, 0, emptySet())
+        // Held again while 9 is first: no place, so its end moves nothing.
+        after.seen(9L, 0, setOf(7L))
+        assertNull(after.restoreOnRelease(listOf(7L, 8L, 9L), 9L to 0))
+    }
+
+    /** Self-review of #2914: a hold still running across the rotation keeps its place. */
+    @Test
+    fun aHoldStillRunningKeepsItsPlaceAfterForgetting() {
+        val before = HeldAnchor()
+        before.seen(7L, 40, emptySet())
+        before.seen(8L, 0, setOf(7L))
+        val after = rotate(before)
+        after.forgetAllBut(setOf(7L))
+        after.seen(8L, 0, setOf(7L))
+        assertEquals(0 to 40, after.restoreOnRelease(listOf(7L, 8L), 8L to 0))
+    }
+
     private fun rotate(anchor: HeldAnchor): HeldAnchor {
         val saved = with(HeldAnchor.saver) { SaverScope { true }.save(anchor) }!!
         return HeldAnchor.saver.restore(saved)!!
