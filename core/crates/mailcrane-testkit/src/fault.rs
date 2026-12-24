@@ -192,7 +192,7 @@ pub enum Quirk {
     /// IMAP: `PERMANENTFLAGS` without `\*`, so custom keywords don't stick.
     NoCustomKeywords,
     /// IMAP: the `SELECT` and `EXAMINE` answer sends a `* FLAGS` line of
-    /// about 96 KiB (8,000 keywords), over the 64 KiB line cap (#1795).
+    /// about 94 KiB (8,000 keywords of 12 bytes), over the 64 KiB line cap (#1795).
     HugeFlagsLine,
     /// IMAP: `PERMANENTFLAGS` without `\*`, but a new keyword is kept and
     /// read back for the rest of the session (RFC 9051 §7.1). A test drops it

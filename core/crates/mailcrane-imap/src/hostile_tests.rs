@@ -3493,7 +3493,7 @@ async fn selected_ok(script: Script) -> crate::fetch::SelectInfo {
 
 #[tokio::test]
 async fn a_flags_line_over_the_line_cap_is_cut_and_the_select_succeeds() {
-    // 8,000 keywords, about 104 KiB against a 64 KiB cap.
+    // 8,000 keywords, about 94 KiB against a 64 KiB cap.
     let line = format!("* FLAGS ({}\\Seen)\r\n", keywords(8_000));
     assert!(line.len() > 64 * 1024);
     let info = selected_ok(select_with(&line)).await;
@@ -3717,4 +3717,27 @@ async fn other_untagged_lines_over_the_line_cap_still_fail_and_poison() {
         );
         assert!(conn.is_poisoned(), "{start}");
     }
+}
+
+#[tokio::test]
+async fn a_keyword_ending_exactly_where_the_cut_falls_is_kept() {
+    let limits = Limits {
+        max_line: 1024,
+        ..Limits::default()
+    };
+    // `$label2` ends at byte `max_line - 4`, the end of the kept head.
+    let head = "* OK [PERMANENTFLAGS (\\* ";
+    let want = 1024 - 4 - "$label2".len();
+    let gap = want - head.len();
+    let filler = if gap % 2 == 1 {
+        format!("bbb {}", "a ".repeat((gap - 4) / 2))
+    } else {
+        "a ".repeat(gap / 2)
+    };
+    let text = format!("{head}{filler}$label2 {})]\r\n", "z ".repeat(2000));
+    assert_eq!(text.find("$label2").map(|at| at + 7), Some(1024 - 4));
+    let (mut session, _) = select_with(&text).session_with(limits);
+    let info = session.select("INBOX").await.expect("selected");
+    assert!(info.custom_keywords);
+    assert_eq!(info.permanent_labels, [false, true, false, false, false]);
 }

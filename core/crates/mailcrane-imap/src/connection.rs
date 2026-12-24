@@ -302,6 +302,8 @@ impl Connection {
             .ok_or(ImapError::Protocol)?;
         let cut = match head.iter().skip(from).position(|&b| b == b')') {
             Some(close) => from.saturating_add(close),
+            // The cap falls at the end of a word: all of it is kept.
+            None if matches!(line.get(head.len()), Some(b' ' | b')')) => head.len(),
             None => head
                 .iter()
                 .rposition(|&b| b == b' ')
