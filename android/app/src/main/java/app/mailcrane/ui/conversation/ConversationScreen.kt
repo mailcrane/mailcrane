@@ -1,5 +1,6 @@
 package app.mailcrane.ui.conversation
 
+import androidx.compose.animation.AnimatedVisibility
 import android.content.Context
 import android.content.res.Resources
 import android.net.Uri
@@ -1090,11 +1091,15 @@ fun ConversationContent(
                             }
                             // Collapsed or scrolled away, it no longer holds the cards below (#2225 QA).
                             DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
-                            ExpandedCardScope(
-                                shown = item.key in onScreen,
-                                visible = item.key in partlyVisible,
-                                onLaidOut = { if (laidOut[item.key] != it) laidOut[item.key] = it },
-                            ).expandedBody(item.message)
+                            // A held message (a swipe or a delete question in flight) shows nothing of itself: the
+                            // body goes with its header, and its buttons leave the TalkBack tree (#1870).
+                            AnimatedVisibility(visible = item.message.id !in holding) {
+                                ExpandedCardScope(
+                                    shown = item.key in onScreen,
+                                    visible = item.key in partlyVisible,
+                                    onLaidOut = { if (laidOut[item.key] != it) laidOut[item.key] = it },
+                                ).expandedBody(item.message)
+                            }
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }

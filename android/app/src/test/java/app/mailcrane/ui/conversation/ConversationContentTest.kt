@@ -119,6 +119,56 @@ class ConversationContentTest {
         compose.onNodeWithText("Body 1").assertDoesNotExist()
     }
 
+    /** #1870: a held expanded message shows nothing of itself, and comes back whole when it is let go. */
+    @Test
+    fun aHeldExpandedMessageHidesItsBodyUntilItIsLetGo() {
+        var held by mutableStateOf(emptySet<Long>())
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    held = held,
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        held = setOf(1L)
+        compose.waitForIdle()
+        // Gone from the semantics tree, so TalkBack can't reach its buttons either.
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+        compose.onAllNodesWithTag(EXPANDED_HEADER).assertCountEquals(1)
+        // The collapsed row is unaffected.
+        compose.onNodeWithContentDescription("Bob", substring = true).assertIsDisplayed()
+        held = emptySet()
+        compose.waitForIdle()
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.onNodeWithText("Body 1").assertIsDisplayed()
+    }
+
+    /** #1870: holding a collapsed message leaves an expanded one's body alone. */
+    @Test
+    fun aHeldCollapsedMessageLeavesAnotherBodyAlone() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    held = setOf(2L),
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+    }
+
     /** #1383: a fold says how many messages it holds, and a tap shows them as collapsed rows, loading no body. */
     @Test
     fun aFoldRowShowsItsMessagesAsRowsOnATap() {
