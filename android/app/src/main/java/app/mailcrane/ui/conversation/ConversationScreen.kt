@@ -309,6 +309,10 @@ class ConversationViewModel
         // the original's id, so a swipe on its header acts on the copy, as the card's buttons do (#1383 review).
         private val follows = HashMap<Long, Pair<Long, Long>>()
 
+        // Main thread only: the copies cards followed that no read has listed yet (#2905 self-review). Kept first in
+        // a read at the cap until one lists them: a follow goes once the original's row leaves, which may be before.
+        private val unlistedCopies = HashSet<Long>()
+
         // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
         // it to, the original's row the swipe was on. Each hold has its own number: a second action on the same message
         // while the first one's row waits to drop is never let go by the first (#1612 self-review).
@@ -525,6 +529,7 @@ class ConversationViewModel
             _expanded.update { it + to }
             seen += to
             follows[from] = to to folder
+            unlistedCopies += to
         }
 
         /** Archive on an expanded message (#1383): the swipe's path, so the Undo is this conversation's. */
@@ -750,8 +755,8 @@ class ConversationViewModel
                 // What it shows stays in a read at the cap once read (#2905): older ones come in unread only. With
                 // the copies its cards followed after a move, which the last read hasn't listed yet.
                 val before = _messages.value.orEmpty()
-                // The shown ones first: the core takes at most 750, and expanded may hold ids long gone.
-                val keep = (before.map { it.id } + follows.values.map { it.first } + _expanded.value).distinct()
+                val followed = follows.values.map { it.first } + unlistedCopies
+                val keep = conversationKeep(before.map { it.id }, followed, _expanded.value)
                 val read = core.listThreadMessages(threadId, originFolderId, keep)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
@@ -777,7 +782,9 @@ class ConversationViewModel
                 arrivalFloor = arrivalFloor(read)
                 read.forEach { seen += it.id }
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
-                follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
+                val listed = read.mapTo(HashSet()) { it.id }
+                follows.keys.retainAll(listed)
+                unlistedCopies.removeAll(listed)
                 _messages.value = read
                 // After the messages, so a frame never sees this visit's flag with the last visit's list.
                 if (at == closes && !closed) _readThisVisit.value = true
@@ -1870,6 +1877,21 @@ internal fun unreadCut(read: List<MessageSummary>): Boolean =
     read.size >= CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD &&
         read.sortedWith(BY_ARRIVAL.reversed()).drop(CONVERSATION_READ_CAP).count { !it.isSeen } >=
         CONVERSATION_OLDER_UNREAD
+
+/**
+ * The ids a read at the cap keeps (#2905 review), most needed first, since the core takes at most the first
+ * [CONVERSATION_READ_CAP] + [CONVERSATION_OLDER_UNREAD]: the copies cards [followed] after a move, which no read
+ * may have listed yet, then the [expanded] cards [shown], then the rest of [shown]. An expanded id no longer shown
+ * is left out: it may be long gone, and would take a shown one's place.
+ */
+internal fun conversationKeep(
+    shown: List<Long>,
+    followed: Collection<Long>,
+    expanded: Set<Long>,
+): List<Long> {
+    val listed = shown.toHashSet()
+    return (followed + expanded.filter { it in listed } + shown).distinct()
+}
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the

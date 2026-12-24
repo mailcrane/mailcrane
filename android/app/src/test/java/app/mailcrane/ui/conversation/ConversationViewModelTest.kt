@@ -612,6 +612,52 @@ class ConversationViewModelTest {
         assertEquals(1L, arrivalFloor(tied)?.id)
     }
 
+    /**
+     * #2905 review: with 750 shown, a followed copy and an expanded card still come within the core's first 750,
+     * and an expanded id no longer shown takes no shown one's place.
+     */
+    @Test
+    fun theKeepListPutsFollowedAndExpandedFirst() {
+        val cap = CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD
+        val shown = (1L..cap.toLong()).toList()
+        val keep = conversationKeep(shown, followed = listOf(9_000L), expanded = setOf(700L, 8_000L))
+        assertEquals(listOf(9_000L, 700L), keep.take(2))
+        assertFalse(8_000L in keep)
+        assertEquals(cap + 1, keep.size)
+        assertEquals(setOf(9_000L) + shown, keep.toSet())
+        // What the core keeps: the first 750.
+        assertTrue(keep.take(cap).containsAll(listOf(9_000L, 700L)))
+        // A followed copy that is also shown and expanded comes once.
+        assertEquals(listOf(5L, 1L, 2L), conversationKeep(listOf(1L, 2L, 5L), listOf(5L), setOf(5L)))
+    }
+
+    /**
+     * #2905 self-review: a read that drops the original's row before listing the copy its card followed still asks
+     * to keep the copy, first, until a read lists it.
+     */
+    @Test
+    fun aFollowedCopyIsKeptFirstUntilAReadListsIt() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.toggle(1)
+            vm.followed(1, 9, INBOX)
+            // The original left; the copy hasn't synced yet.
+            core.thread = listOf(threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(9L, core.keepsAsked.last().first())
+            // Listed now: kept as a shown one from then on.
+            core.thread = listOf(threadMessage(9), threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertTrue(9L in core.keepsAsked.last())
+            core.thread = listOf(threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertFalse(9L in core.keepsAsked.last())
+        }
+
     @Test
     fun aRevealedFoldAndACollapsedMessageStayRevealed() =
         runTest {
