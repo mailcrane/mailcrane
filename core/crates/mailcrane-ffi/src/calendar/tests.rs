@@ -676,3 +676,283 @@ fn the_organiser_same_provider_fixture() {
     );
     assert!(c.can_reply);
 }
+
+/// Where the answer to `m`, the database's only one, goes: Accept, then
+/// the outbox's envelope recipients.
+fn answered_to(path: &str, m: i64) -> Vec<String> {
+    reply_to_invite(
+        path.to_owned(),
+        m,
+        InviteAnswer::Accepted,
+        "Accepted".into(),
+        0,
+    )
+    .expect("reply");
+    let store = Store::open(path).expect("store");
+    let account = store.list_accounts().expect("accounts")[0].id;
+    let outbox = store.list_outbox(account).expect("outbox");
+    assert_eq!(outbox.len(), 1);
+    outbox[0].envelope_to.clone()
+}
+
+/// #2675, criterion 1: the From is the organiser's `SENT-BY`, of another
+/// organisation: the neutral "for the organiser" line, the buttons, and the
+/// answer to the organiser, never to the `SENT-BY` (criterion 6).
+#[test]
+fn a_from_the_organiser_says_sends_for_it_is_named_neutrally() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "invite-organiser-sent-by.eml"),
+    );
+    let c = card(&path, m);
+    assert_eq!(
+        c.organiser_sender,
+        Some(OrganiserSender::OnBehalf {
+            from: "assistant@corp.example".into()
+        })
+    );
+    assert!(c.can_reply);
+    assert_eq!(answered_to(&path, m), ["boss@company.example"]);
+    // Bare, in another case, or with its domain in capitals, the same.
+    for (uid, from, organizer) in [
+        (
+            2,
+            "assistant@corp.example",
+            "ORGANIZER;SENT-BY=mailto:assistant@corp.example:mailto:boss@company.example",
+        ),
+        (
+            3,
+            "assistant@CORP.example",
+            "ORGANIZER;sent-by=\"MAILTO:assistant@corp.EXAMPLE\":mailto:boss@company.example",
+        ),
+    ] {
+        let m = deliver(&path, folder, uid, &invite_from("REQUEST", from, organizer));
+        assert!(
+            matches!(
+                card(&path, m).organiser_sender,
+                Some(OrganiserSender::OnBehalf { .. })
+            ),
+            "{organizer}"
+        );
+    }
+}
+
+/// #2675, criterion 2: a `SENT-BY` that isn't the From changes nothing: the
+/// sender writes it, so it can't take #2667's warning away. Nor can one of
+/// the From's organisation but another address.
+#[test]
+fn a_sent_by_that_isnt_the_from_keeps_the_warning() {
+    let (_dir, path, folder) = setup("test@example.org");
+    for (uid, from, sent_by) in [
+        (1, "mallory@attacker.example", "other@corp.example"),
+        (2, "mallory@attacker.example", "mallory2@attacker.example"),
+        (
+            3,
+            "mallory@attacker.example",
+            "http://attacker.example/mallory",
+        ),
+    ] {
+        let raw = invite_from(
+            "REQUEST",
+            from,
+            &format!("ORGANIZER;SENT-BY=\"{}\":mailto:boss@company.example", {
+                if sent_by.contains('@') {
+                    format!("mailto:{sent_by}")
+                } else {
+                    sent_by.to_owned()
+                }
+            }),
+        );
+        let m = deliver(&path, folder, uid, &raw);
+        let c = card(&path, m);
+        assert_eq!(warned(&c), Some(from), "{sent_by}");
+        assert!(c.can_reply);
+    }
+}
+
+/// #2675, criterion 3: an organiser that is a shared Google calendar is
+/// named neutrally, from a colleague or anyone else, at either of its
+/// domains; one that only looks like one isn't.
+#[test]
+fn a_shared_calendar_organiser_is_named_neutrally() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "invite-organiser-calendar-id.eml"),
+    );
+    let c = card(&path, m);
+    assert_eq!(
+        c.organiser_sender,
+        Some(OrganiserSender::SharedCalendar {
+            from: "colleague@company.example".into()
+        })
+    );
+    assert!(c.can_reply);
+    assert_eq!(answered_to(&path, m), ["abc123@group.calendar.google.com"]);
+    for (uid, organizer, shared) in [
+        (2, "abc123@group.calendar.google.com", true),
+        (3, "room1@resource.calendar.google.com", true),
+        (4, "abc@GROUP.Calendar.Google.com.", true),
+        (5, "abc@eu.group.calendar.google.com", true),
+        (6, "x@group.calendar.google.com.evil.example", false),
+        (7, "x@evilgroup.calendar.google.com", false),
+        (8, "x@calendar.google.com", false),
+    ] {
+        let raw = invite_from(
+            "REQUEST",
+            "mallory@attacker.example",
+            &format!("ORGANIZER;CN=Team calendar:mailto:{organizer}"),
+        );
+        let m = deliver(&path, folder, uid, &raw);
+        let c = card(&path, m);
+        if shared {
+            assert_eq!(
+                c.organiser_sender,
+                Some(OrganiserSender::SharedCalendar {
+                    from: "mallory@attacker.example".into()
+                }),
+                "{organizer}"
+            );
+        } else {
+            assert_eq!(warned(&c), Some("mallory@attacker.example"), "{organizer}");
+        }
+    }
+}
+
+/// The same-organisation fixture with its provider's header made to say
+/// `results` instead (`None`: no header).
+fn same_org_with(results: Option<&str>) -> Vec<u8> {
+    let raw =
+        String::from_utf8(fixture("mime", "invite-organiser-same-org-failed.eml")).expect("text");
+    let start = raw.find("Authentication-Results:").expect("header");
+    let end = raw.find("Received:").expect("received");
+    let header = results
+        .map(|r| format!("Authentication-Results: mx1.example.org; {r}\r\n"))
+        .unwrap_or_default();
+    format!("{}{header}{}", &raw[..start], &raw[end..]).into_bytes()
+}
+
+/// #2675, criterion 4: the organiser's own address in the From, which the
+/// sender check failed: the warning "the sender check failed" line; passed,
+/// not verified, or not checked: no line, as before.
+#[test]
+fn a_failed_sender_check_on_the_organisers_own_address_is_named() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "invite-organiser-same-org-failed.eml"),
+    );
+    let detail = get_message(path.clone(), m, false).expect("message");
+    assert_eq!(
+        detail.sender_check.and_then(|c| c.verdict),
+        Some(crate::messages::AuthVerdict::Failed)
+    );
+    let c = detail.invite.expect("an invite card");
+    assert_eq!(
+        c.organiser_sender,
+        Some(OrganiserSender::CheckFailed {
+            from: "ceo@company.example".into()
+        })
+    );
+    assert!(c.can_reply);
+    for (uid, results, verdict) in [
+        (
+            2,
+            Some(
+                "spf=pass smtp.mailfrom=company.example; \
+                 dkim=pass header.d=company.example; dmarc=pass header.from=company.example",
+            ),
+            Some(crate::messages::AuthVerdict::Verified),
+        ),
+        (
+            3,
+            Some("spf=none; dkim=none; dmarc=none"),
+            Some(crate::messages::AuthVerdict::NotVerified),
+        ),
+        (4, None, None),
+    ] {
+        let m = deliver(&path, folder, uid, &same_org_with(results));
+        let detail = get_message(path.clone(), m, false).expect("message");
+        assert_eq!(
+            detail.sender_check.and_then(|c| c.verdict),
+            verdict,
+            "{results:?}"
+        );
+        assert_eq!(
+            detail.invite.expect("card").organiser_sender,
+            None,
+            "{results:?}"
+        );
+    }
+    // Another address of the organiser's organisation, failed: the same.
+    let raw = String::from_utf8(fixture("mime", "invite-organiser-same-org-failed.eml"))
+        .expect("text")
+        .replace(
+            "From: CEO <ceo@company.example>",
+            "From: <cfo@company.example>",
+        );
+    let m = deliver(&path, folder, 5, raw.as_bytes());
+    assert_eq!(
+        card(&path, m).organiser_sender,
+        Some(OrganiserSender::CheckFailed {
+            from: "cfo@company.example".into()
+        })
+    );
+}
+
+/// #2675, criteria 5 and 6: another organisation with nothing declared keeps
+/// #2667's warning whatever the sender check said, a scheduling service's
+/// too; an answer (REPLY, COUNTER) still has no line, even failed.
+#[test]
+fn another_organisation_keeps_the_warning_whatever_the_check() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let with = |results: &str, from: &str, method: &str| {
+        let raw = String::from_utf8(invite_from(
+            method,
+            from,
+            "ORGANIZER;CN=Host:mailto:host@company.example",
+        ))
+        .expect("text");
+        format!(
+            "Authentication-Results: mx1.example.org; {results}\r\n\
+             Received: from out.scheduler.example by mx2.example.org with ESMTPS; \
+             Mon, 21 Dec 2026 09:00:01 +0000\r\n{raw}"
+        )
+        .into_bytes()
+    };
+    let pass = "spf=pass smtp.mailfrom=scheduler.example; \
+                dkim=pass header.d=scheduler.example; dmarc=pass header.from=scheduler.example";
+    let fail = "spf=fail smtp.mailfrom=scheduler.example; dkim=none; \
+                dmarc=fail header.from=scheduler.example";
+    for (uid, results) in [(1, pass), (2, fail), (3, "spf=none; dkim=none; dmarc=none")] {
+        let m = deliver(
+            &path,
+            folder,
+            uid,
+            &with(results, "notifications@scheduler.example", "REQUEST"),
+        );
+        let c = card(&path, m);
+        assert_eq!(
+            warned(&c),
+            Some("notifications@scheduler.example"),
+            "{results}"
+        );
+        assert!(c.can_reply);
+    }
+    for (uid, method) in [(4, "REPLY"), (5, "COUNTER")] {
+        let m = deliver(
+            &path,
+            folder,
+            uid,
+            &with(fail, "host@company.example", method),
+        );
+        assert_eq!(card(&path, m).organiser_sender, None, "{method}");
+    }
+}

@@ -84,6 +84,12 @@
     <string name="invite_unknown_sender">an unknown sender</string>
     <!-- Under the organiser when the message's From is another address of the organiser's organisation (#2670), such as another account at one free-mail provider: the From address. -->
     <string name="invite_sent_by">Sent by %1$s</string>
+    <!-- Under the organiser when the From is another organisation's address that the invite itself names as sending for the organiser (its SENT-BY, #2675): the From address. Only the sender says so. -->
+    <string name="invite_sent_for_organiser">Sent by %1$s for the organiser (the sender says so)</string>
+    <!-- Under the organiser when the organiser is a shared calendar's address, not a person's (#2675): the From address. -->
+    <string name="invite_sent_for_shared_calendar">Sent by %1$s; the organiser is a shared calendar</string>
+    <!-- Under the organiser, as a warning, when the From is the organiser's own organisation or address but the provider's sender check failed for it (#2675): the From address. -->
+    <string name="invite_sender_check_failed">Sent by %1$s. The sender check failed for this address</string>
     <!-- The event's time as the invite gave it, when the phone's time zone differs: "9:00 AM New York". -->
     <string name="invite_original_time">%1$s (%2$s)</string>
     <string name="invite_all_day">%1$s, all day</string>
