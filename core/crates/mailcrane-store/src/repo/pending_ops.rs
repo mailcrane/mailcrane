@@ -1717,6 +1717,10 @@ pub struct DroppedOp {
     /// How far a multi-command action had got on the server (see
     /// [`PendingOp::step`]); 0 if it hadn't started.
     pub step: u8,
+    /// For a move into a folder: the destination is still there, only not
+    /// selectable (#2513), so the move failed rather than its folder
+    /// being removed (#1430).
+    pub dest_kept: bool,
 }
 
 /// A queued move or expunge partly carried out on the server (#541), with
@@ -1793,6 +1797,7 @@ pub(crate) fn take_folder_ops(
             folder_id: folder,
             message_ids,
             step: narrow(step, "step")?,
+            dest_kept: false,
         });
     }
     Ok(dropped)
@@ -1818,9 +1823,16 @@ const STEP_COPIED: u8 = 1;
 /// harm. Accepted cost: at step 1 it also clears a `\Deleted` another
 /// client set and didn't expunge; bringing that message back beats losing
 /// the only copy. A move that hadn't copied yet needs nothing.
+///
+/// With `kept` the folder stays on the server, only marked not selectable
+/// (#2513): a move that had already copied is left queued, since its copy
+/// is in the folder still and undoing it would leave the message in both
+/// places; the replay finishes it, as it needs only the source from there
+/// on. Only the moves that hadn't copied are undone and dropped.
 pub(crate) fn take_ops_into(
     tx: &Transaction<'_>,
     folder: FolderId,
+    kept: bool,
 ) -> Result<Vec<DroppedOp>, StoreError> {
     let now = unix_now();
     let ops: Vec<(i64, i64, String, i64, i64)> = {
@@ -1838,6 +1850,9 @@ pub(crate) fn take_ops_into(
         let kind = OpKind::parse(&kind)?;
         let source = FolderId(source);
         let step: u8 = narrow(step, "step")?;
+        if kept && kind == OpKind::Move && step >= STEP_COPIED {
+            continue;
+        }
         let mut shown = Vec::new();
         for m in load_messages(tx, OpId(id))? {
             if revert_local(tx, id, kind, source, m)? {
@@ -1862,6 +1877,7 @@ pub(crate) fn take_ops_into(
             folder_id: source,
             message_ids: shown.iter().map(|m| m.message_id).collect(),
             step,
+            dest_kept: kept,
         });
     }
     Ok(dropped)
