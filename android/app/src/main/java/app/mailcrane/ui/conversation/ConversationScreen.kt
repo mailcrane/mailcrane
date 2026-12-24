@@ -479,6 +479,7 @@ class ConversationViewModel
         /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
         fun cardOff(id: Long) {
             cardsOn -= id
+            keptOver -= id
         }
 
         /** Holds [id]'s rows away; returns this hold's number, for [letGo]. */
@@ -901,9 +902,14 @@ fun ConversationScreen(
     }
     // The cards of the new composition are up after its first frame; the ones left over from before a rotation are
     // not on screen, so they read again when they come back (#1869).
-    LaunchedEffect(viewModel) {
-        withFrameNanos { }
-        viewModel.rotationSettled()
+    LaunchedEffect(viewModel, list != null) {
+        // Not before the messages are there: cards composed after the first frame of a screen still loading are the
+        // same cards (#1869 self-review). Two frames, for the lazy list that lays its cards out in the first.
+        if (list != null) {
+            withFrameNanos { }
+            withFrameNanos { }
+            viewModel.rotationSettled()
+        }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->

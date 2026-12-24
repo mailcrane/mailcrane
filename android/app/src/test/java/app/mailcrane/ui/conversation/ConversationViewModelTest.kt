@@ -909,6 +909,17 @@ class ConversationViewModelTest {
             assertTrue(vm.cardOn(2))
         }
 
+    /** #1869 self-review: a card collapsed before the new composition settles is back when expanded again. */
+    @Test
+    fun aCardCollapsedBeforeTheRotationSettlesIsBackWhenExpanded() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            vm.cardOff(2)
+            assertTrue(vm.cardOn(2))
+        }
+
     /** #1869: a close empties the bookkeeping, as on any close. */
     @Test
     fun aCloseWhileRotatedForgetsTheCards() =
