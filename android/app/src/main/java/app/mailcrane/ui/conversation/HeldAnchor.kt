@@ -42,16 +42,18 @@ internal class HeldAnchor {
 
     /**
      * Where to put the list once nothing is held: the index and offset of the card it was anchored on, or null to leave
-     * it ([rows] are the list's keys now, [firstKey] its first visible item).
+     * it ([rows] are the list's keys now, [first] its first visible item and offset, which the next hold starts from).
      */
     fun restoreOnRelease(
         rows: List<Any>,
-        firstKey: Any?,
+        first: Pair<Any, Int>?,
     ): Pair<Int, Int>? {
+        val firstKey = first?.first
         val anchor = kept
         kept = null
-        // The next hold remembers what the list shows then, not where it was before this one.
-        free = null
+        // The next hold starts from what the list shows now, not from where it was before this one. No layout may
+        // come in between to say it again, so it is taken here (review of #2909).
+        free = first
         val wasScrolled = scrolled
         scrolled = false
         if (anchor == null || wasScrolled || firstKey == anchor.first) return null

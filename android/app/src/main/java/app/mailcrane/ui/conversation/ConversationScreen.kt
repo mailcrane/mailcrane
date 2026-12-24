@@ -156,6 +156,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -1013,11 +1014,10 @@ fun ConversationContent(
             rememberSaveable(saver = LazyListState.Saver) {
                 LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
             }
-        // A held card has no height: the list goes back to where it was when the card does (#2870).
-        val heldKeys =
-            remember(rows, held) {
-                rows.filter { it is ConversationItem.Expanded && it.message.id in held }.mapTo(HashSet()) { it.key }
-            }
+        // A held card has no height: the list goes back to where it was when the card does (#2870). By the held ids, a
+        // message's key, not by the rows: a read may drop a held row for a while, and its anchor stays until the hold
+        // ends (review of #2909).
+        val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
         val currentHeldKeys by rememberUpdatedState(heldKeys)
         val currentRows by rememberUpdatedState(rows)
         val heldAnchor = remember(listState) { HeldAnchor() }
@@ -1038,17 +1038,16 @@ fun ConversationContent(
                     if (it) heldAnchor.userScrolled(currentHeldKeys)
                 }
             }
-            snapshotFlow { currentHeldKeys.isEmpty() }.collect { none ->
+            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
                 if (none) {
-                    // After the card has its height again, so the first visible item is the one that settled.
+                    // After the card has its height again, so the first visible item is the one that settled. A new
+                    // hold in that frame cancels this (review of #2909).
                     withFrameNanos {}
-                    val at =
-                        heldAnchor.restoreOnRelease(
-                            currentRows.map { it.key },
-                            listState.layoutInfo.visibleItemsInfo
-                                .firstOrNull()
-                                ?.key,
-                        )
+                    val first =
+                        listState.layoutInfo.visibleItemsInfo
+                            .firstOrNull()
+                            ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
                     if (at != null) listState.scrollToItem(at.first, at.second)
                 }
             }
