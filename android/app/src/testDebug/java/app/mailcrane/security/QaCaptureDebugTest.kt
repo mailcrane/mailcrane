@@ -14,6 +14,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBuild
 import java.io.File
+import java.nio.file.Files
 
 /**
  * The debug build's QA capture switch (#2886): the flag file lifts FLAG_SECURE for the screens' requests on an
@@ -96,7 +97,7 @@ class QaCaptureDebugTest {
 
     @Test
     fun aMissingOrUnreadableFlagIsOff() {
-        val dir = java.nio.file.Files.createTempDirectory("qa-capture").toFile()
+        val dir = Files.createTempDirectory("qa-capture").toFile()
         try {
             assertFalse(QaCapture.allowed(File(dir, "qa-capture"), emulator, "ranchu"))
             // A folder where the file should be is not a flag.
