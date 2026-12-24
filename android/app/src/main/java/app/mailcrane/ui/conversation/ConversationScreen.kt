@@ -155,7 +155,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -1020,8 +1019,11 @@ fun ConversationContent(
         val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
         val currentHeldKeys by rememberUpdatedState(heldKeys)
         val currentRows by rememberUpdatedState(rows)
-        val heldAnchor = remember(listState) { HeldAnchor() }
+        // Saved, so a rotation while a card is held keeps the place taken before it (#2914).
+        val heldAnchor = rememberSaveable(saver = HeldAnchor.saver) { HeldAnchor() }
         LaunchedEffect(listState) {
+            // The list's own scroll back to a held card's place, which is no user scroll (#2914). Main thread only.
+            var restoring = false
             launch {
                 snapshotFlow {
                     listState.layoutInfo.visibleItemsInfo
@@ -1035,20 +1037,37 @@ fun ConversationContent(
             }
             launch {
                 snapshotFlow { listState.isScrollInProgress }.collect {
-                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                    if (it && !restoring) heldAnchor.userScrolled(currentHeldKeys)
                 }
             }
-            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
-                if (none) {
-                    // After the card has its height again, so the first visible item is the one that settled. A new
-                    // hold in that frame cancels this (review of #2909).
+            // Each hold gives its place back as it ends, not once every hold has (#2914).
+            var before = currentHeldKeys
+            snapshotFlow { currentHeldKeys }.collect { now ->
+                val left = before - now
+                before = now
+                if (left.isNotEmpty()) {
+                    // After the card has its height again, so the first visible item is the one that settled. A card
+                    // held again in that frame keeps its hold (review of #2909).
                     withFrameNanos {}
                     val first =
                         listState.layoutInfo.visibleItemsInfo
                             .firstOrNull()
                             ?.let { it.key to listState.firstVisibleItemScrollOffset }
-                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
-                    if (at != null) listState.scrollToItem(at.first, at.second)
+                    val held = currentHeldKeys
+                    val at = heldAnchor.release(left - held, held, currentRows.map { it.key }, first)
+                    if (at != null) {
+                        restoring = true
+                        try {
+                            listState.scrollToItem(at.first, at.second)
+                            // The offset is in pixels of the layout it was taken in: after a rotation or a font change
+                            // the card may be shorter, which would leave it above the screen; then its top goes to the
+                            // top (#2914).
+                            if (listState.firstVisibleItemIndex != at.first) listState.scrollToItem(at.first, 0)
+                            withFrameNanos {}
+                        } finally {
+                            restoring = false
+                        }
+                    }
                 }
             }
         }

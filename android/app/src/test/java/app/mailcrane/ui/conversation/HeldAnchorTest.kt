@@ -1,5 +1,6 @@
 package app.mailcrane.ui.conversation
 
+import androidx.compose.runtime.saveable.SaverScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -94,5 +95,116 @@ class HeldAnchorTest {
         anchor.seen("b", 0, emptySet())
         anchor.seen("c", 0, setOf("b"))
         assertEquals(1 to 0, anchor.restoreOnRelease(rows, "c" to 0))
+    }
+
+    /** #2914: with A then B held, A's hold ending gives A's place back at once, while B is still held. */
+    @Test
+    fun theFirstHoldEndingRestoresAtOnceWhileTheSecondIsHeld() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        // A is held: it has no height, b is first.
+        anchor.seen("b", 0, setOf("a"))
+        // B is held too: c is first.
+        anchor.seen("c", 0, setOf("a", "b"))
+        assertEquals(0 to 40, anchor.release(setOf("a"), setOf("b"), rows, "c" to 0))
+        // B's place was taken while A was away: A is back above it, so B's end moves nothing (no jump seconds later).
+        anchor.seen("a", 40, setOf("b"))
+        assertNull(anchor.release(setOf("b"), emptySet(), rows, "a" to 40))
+    }
+
+    /** #2914: with A then B held, B ending first gives B's place back, and A's end then gives A's. */
+    @Test
+    fun eachHoldRestoresItsOwnPlaceAsItEnds() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"))
+        anchor.seen("c", 0, setOf("a", "b"))
+        assertEquals(1 to 0, anchor.release(setOf("b"), setOf("a"), rows, "c" to 0))
+        anchor.seen("b", 0, setOf("a"))
+        assertEquals(0 to 40, anchor.release(setOf("a"), emptySet(), rows, "b" to 0))
+    }
+
+    /** #2914: both holds ending in the same frame give back the place from before the first. */
+    @Test
+    fun twoHoldsEndingTogetherRestoreTheFirstPlace() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"))
+        anchor.seen("c", 0, setOf("a", "b"))
+        assertEquals(0 to 40, anchor.release(setOf("a", "b"), emptySet(), rows, "c" to 0))
+    }
+
+    /** #2914: a scroll during the first hold cancels that hold's place; the second, held after it, keeps its own. */
+    @Test
+    fun aScrollCancelsOnlyTheHoldsItHappenedDuring() {
+        val rows = listOf<Any>("a", "b", "c", "d")
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"))
+        anchor.userScrolled(setOf("a"))
+        // The user left c first, then holds it too: d is first.
+        anchor.seen("c", 10, setOf("a"))
+        anchor.seen("d", 0, setOf("a", "c"))
+        // A's place went with the scroll; C's, taken after it, stays.
+        assertNull(anchor.release(setOf("a"), setOf("c"), rows, "d" to 0))
+        assertEquals(2 to 10, anchor.release(setOf("c"), emptySet(), rows, "d" to 0))
+    }
+
+    /** #2914: a held card that left the list (deleted) restores nothing, and the other hold keeps its place. */
+    @Test
+    fun aHoldOnACardThatLeftTheListRestoresNothing() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"))
+        anchor.seen("c", 0, setOf("a", "b"))
+        assertNull(anchor.release(setOf("a"), setOf("b"), listOf("b", "c"), "c" to 0))
+        assertEquals(0 to 0, anchor.release(setOf("b"), emptySet(), listOf("b", "c"), "c" to 0))
+    }
+
+    /** #2914: a rotation during "Delete for good?" keeps the place taken before it. */
+    @Test
+    fun theKeptPlaceSurvivesARotation() {
+        val before = HeldAnchor()
+        before.seen(7L, 40, emptySet())
+        before.seen(8L, 0, setOf(7L))
+        val after = rotate(before)
+        // The new screen's first layout, still under the hold: the hold isn't taken as new.
+        after.seen(8L, 0, setOf(7L))
+        assertEquals(0 to 40, after.restoreOnRelease(listOf(7L, 8L, 9L), 8L to 0))
+    }
+
+    /** #2914: two rotations in a row, and one with nothing held, keep what there is and add nothing. */
+    @Test
+    fun rotationsTwiceAndWithNothingHeld() {
+        val idle = rotate(HeldAnchor().apply { seen(7L, 40, emptySet()) })
+        assertNull(idle.restoreOnRelease(listOf(7L, 8L), 7L to 40))
+        val before = HeldAnchor()
+        before.seen(7L, 40, emptySet())
+        before.seen(8L, 0, setOf(7L))
+        val after = rotate(rotate(before))
+        after.seen(8L, 0, setOf(7L))
+        assertEquals(0 to 40, after.restoreOnRelease(listOf(7L, 8L), 8L to 0))
+    }
+
+    /** #2914: a saved state that doesn't read back (process death, another version) starts afresh, never throws. */
+    @Test
+    fun aSavedStateThatDoesNotReadBackIsDropped() {
+        val broken =
+            listOf<Any>(
+                "junk",
+                listOf(1, 2),
+                // A kept place cut short.
+                arrayListOf(7L, 40, arrayListOf<Any>(), arrayListOf(7L), arrayListOf(7L, 40)),
+            )
+        for (saved in broken) {
+            val anchor = HeldAnchor.saver.restore(saved)!!
+            anchor.seen(8L, 0, setOf(7L))
+            assertNull(anchor.restoreOnRelease(listOf(7L, 8L), 8L to 0))
+        }
+    }
+
+    private fun rotate(anchor: HeldAnchor): HeldAnchor {
+        val saved = with(HeldAnchor.saver) { SaverScope { true }.save(anchor) }!!
+        return HeldAnchor.saver.restore(saved)!!
     }
 }
