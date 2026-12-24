@@ -376,7 +376,8 @@ class SharePrintTest {
     }
 
     private fun target(): ParcelFileDescriptor {
-        val file = java.io.File.createTempFile("print", ".pdf").also { it.deleteOnExit() }
+        val file = java.io.File.createTempFile("print", ".pdf")
+        file.deleteOnExit()
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE)
     }
 
