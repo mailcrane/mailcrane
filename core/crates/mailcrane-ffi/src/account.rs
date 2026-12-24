@@ -551,8 +551,9 @@ async fn add_oauth_using(
         let known = (how.provider)(provider);
         let checking = known.as_ref().map(mailcrane_core::oauth::Revoking::start);
         let shared = in_use() || known.as_ref().is_some_and(crate::oauth::sign_in_waiting);
-        let quiet = Revocation::none();
-        let how = if shared { &quiet } else { how };
+        // The real `how`, whatever `shared` says: the removal quiets it itself
+        // and, when only a sign-in shares the grant, keeps what it found for
+        // a later sweep (#2525).
         let removed = remove_account_hinted(db_path, secrets, id.0, how, shared);
         drop(checking);
         match removed {
@@ -1835,9 +1836,9 @@ pub(crate) fn remove_account_revoking(
 }
 
 /// [`remove_account_revoking`], told by `shared_hint` that the grant is
-/// shared when the caller found it so: a failed add passes a quiet `how`
-/// then, which finds no provider to check, and the access token in memory
-/// must still be removed as shared (#2482 review).
+/// shared when the caller found it so, and the access token in memory must
+/// still be removed as shared (#2482 review). The removal quiets `how`
+/// itself when the grant is shared.
 fn remove_account_hinted(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -1880,7 +1881,7 @@ fn remove_account_hinted(
     // Shared only by a sign-in under way (#2525): nothing is revoked now,
     // but the token is kept in memory for a later sweep to revoke once
     // that sign-in is gone. Never when an account may hold the grant.
-    let defer = shared && !shared_hint && !stored_shared;
+    let defer = shared && !stored_shared;
     let quiet = Revocation::none();
     let real_how = how;
     let how = if shared {
@@ -1921,6 +1922,11 @@ fn remove_account_hinted(
     // in memory and revokes it (#1881 review). The tombstone stays.
     let row_gone = |read: Option<Secret>| {
         let tokens = cache.removal_found_row_gone(&scope, account_id, read);
+        // What a refresh left, for a later sweep when only a sign-in kept
+        // this removal from revoking it (#2525).
+        if let (true, Some(known), Some(provider_id)) = (defer, &known, &provider_id) {
+            crate::oauth::defer_revoke(known, provider_id, &tokens);
+        }
         if let Some(provider) = provider.clone() {
             // Not waited for: this removal reports `NotFound` or a failure.
             drop(revoke_later(

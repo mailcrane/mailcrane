@@ -407,6 +407,25 @@ pub(crate) async fn attach_with(
             &in_use,
         )
         .await;
+    // A write that failed drops the sign-in's token, live when another
+    // sign-in at the provider waits (the cache can't tell the sweep): kept
+    // for a later one to revoke, as a removal's is (#2525). Not when a
+    // stored account may hold the grant: nothing would revoke it then.
+    if let (Err(e), Some(refresh), Some(provider)) = (&saved, &refresh, &provider) {
+        if !matches!(e, core::OAuthError::Network)
+            && provider.revocation_endpoint.is_some()
+            && sign_ins_waiting_at(&finished.server)
+            && !stored_in_use()
+        {
+            defer_revoke(
+                provider,
+                provider_id,
+                &[mailcrane_core::secrets::Secret::from_string(
+                    refresh.to_string(),
+                )],
+            );
+        }
+    }
     if let Err(core::OAuthError::Network) = saved {
         // The refresh it waited for never ended: the sign-in can be used
         // again, rather than done again in the browser.
@@ -453,7 +472,7 @@ fn unattached(finished: &Finished, how: &crate::account::Revocation) -> Unattach
 /// check. What is skipped is put back with the expired sign-ins when
 /// `keep_skipped`, for a later sweep once the grant is free (or the
 /// database reads again), within the cap `sessions` keeps; otherwise it is
-/// dropped unrevoked. The sessions are never locked across a revoke.
+/// dropped unrevoked (no caller passes false now, #2525). The sessions are never locked across a revoke.
 /// Returns the revoking threads: only tests wait for them.
 fn revoke_unattached(
     entries: Vec<Finished>,
@@ -530,7 +549,9 @@ pub(crate) fn discard_finished(
         tracing::info!("refused sign-in's token not revoked: grant may be in use");
         return Vec::new();
     }
-    revoke_unattached(vec![finished], how, stored_in_use, false)
+    // A skipped token is kept for a later sweep, as an expired one is: a
+    // sign-in at the same provider may be waiting now and be gone then (#2525).
+    revoke_unattached(vec![finished], how, stored_in_use, true)
 }
 
 /// Revokes the refresh tokens of finished sign-ins no account kept within
@@ -594,9 +615,11 @@ pub(crate) fn defer_revoke(
         let Ok(refresh) = std::str::from_utf8(token.expose()) else {
             continue;
         };
+        // At this provider only: a token string is unique per provider.
+        let server = provider.token_endpoint.as_str();
         if s.expired
             .iter()
-            .any(|f| f.tokens.refresh_token.as_deref() == Some(refresh))
+            .any(|f| f.server == server && f.tokens.refresh_token.as_deref() == Some(refresh))
         {
             continue;
         }
@@ -607,7 +630,7 @@ pub(crate) fn defer_revoke(
                 refresh_token: Some(refresh.to_owned()),
             },
             at: Instant::now(),
-            server: provider.token_endpoint.as_str().to_owned(),
+            server: server.to_owned(),
             provider: provider_id.to_owned(),
         });
     }

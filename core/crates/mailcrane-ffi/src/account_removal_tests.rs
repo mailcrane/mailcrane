@@ -3106,3 +3106,74 @@ async fn a_removal_beside_a_stored_account_keeps_no_token_for_a_sweep() {
         server.revoked()
     );
 }
+
+/// #2525: a failed add, its token dropped by a keychain write that fails (or
+/// kept by one that reports a failure), while another sign-in at the
+/// provider waits: nothing is revoked then, but the token is kept and
+/// revoked at the first sweep after nothing waits there, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_add_beside_a_waiting_sign_in_revokes_at_a_later_sweep() {
+    for writes_then_fails in [false, true] {
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _) = new_database(&dir);
+        let (waiting, _) = finished_sign_in(&server).await;
+        let how = revocation(&server, true);
+        let added = if writes_then_fails {
+            let secrets = PutWritesThenFails {
+                inner: MemorySecretStore::new(),
+                fail_next: AtomicBool::new(true),
+            };
+            add_signed_in(&server, &path, &secrets, &how).await
+        } else {
+            let secrets = PutFailsOnce {
+                inner: MemorySecretStore::new(),
+                fail_next: AtomicBool::new(true),
+            };
+            add_signed_in(&server, &path, &secrets, &how).await
+        };
+        assert_eq!(added, Err(AddAccountError::SaveFailed));
+        settled(&server).await;
+        assert_eq!(server.revoked(), Vec::<String>::new(), "nothing now");
+        // The waiting sign-in ages out: the sweep revokes both, once each.
+        crate::oauth::backdate_finished(&waiting);
+        all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+        none_live(&server).await;
+        let mut revoked = server.revoked();
+        revoked.sort();
+        let mut issued = server.issued_refresh_tokens();
+        issued.sort();
+        assert_eq!(
+            revoked, issued,
+            "once each (writes then fails: {writes_then_fails})"
+        );
+    }
+}
+
+/// #2525: an add refused for good while another sign-in at the provider
+/// waits: its token is kept for a later sweep, not dropped live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_add_beside_a_waiting_sign_in_revokes_at_a_later_sweep() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (waiting, _) = finished_sign_in(&server).await;
+    let (sign_in_id, token) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = new_database(&dir);
+    let secrets = MemorySecretStore::new();
+    let how = revocation(&server, true);
+    assert!(matches!(
+        add_finished(&sign_in_id, &token, &path, &secrets, &how, Imap::Refuses).await,
+        Err(AddAccountError::AuthFailed { .. })
+    ));
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing now");
+    assert!(crate::oauth::finished_access_token(&sign_in_id).is_none());
+    crate::oauth::backdate_finished(&waiting);
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    none_live(&server).await;
+    let mut revoked = server.revoked();
+    revoked.sort();
+    let mut issued = server.issued_refresh_tokens();
+    issued.sort();
+    assert_eq!(revoked, issued, "once each");
+}
