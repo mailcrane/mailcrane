@@ -164,8 +164,33 @@ exit 0
     $r429 = "> Task :app:mergeDebugUnitTestManifest FAILED`nFAILURE: Build failed with an exception.`n* What went wrong:`nExecution failed for task ':app:mergeDebugUnitTestManifest'.`n> Could not resolve all files for configuration ':app:debugUnitTestRuntimeClasspath'.`n   > Could not download roborazzi-1.79.0.aar (io.github.takahirom.roborazzi:roborazzi:1.79.0)`n      > Could not get resource 'https://repo.maven.apache.org/maven2/io/github/takahirom/roborazzi/roborazzi/1.79.0/roborazzi-1.79.0.aar'.`n         > Could not GET 'https://repo.maven.apache.org/maven2/io/github/takahirom/roborazzi/roborazzi/1.79.0/roborazzi-1.79.0.aar'. Received status code 429 from server: Too Many Requests`n"
     $r = Run-Retry 'status429' @($r429, "BUILD SUCCESSFUL`n") @(1, 0)
     Check ($r.Code -eq 0 -and $r.Count -eq 2) "a 429 while resolving roborazzi is retried once (got $($r.Code), $($r.Count))"
-    $r = Run-Retry 'status429-twice' @($r429, $r429) @(1, 1)
-    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a second 429 after the wait fails: two runs, no loop'
+    $r = Run-Retry 'status429-twice' @($r429, $r429, $r429, $r429) @(1, 1, 1, 7)
+    Check ($r.Code -eq 1 -and $r.Count -eq 3) "a 429 every time: three runs, no fourth, the third run's exit code (got $($r.Code), $($r.Count))"
+    $r = Run-Retry 'status429-waits' @($r429, $r429, $r429) @(1, 1, 5) '10'
+    $slept = @((Get-Content "$tmp/status429-waits/slept") | ForEach-Object { $_.Trim() })
+    Check ($r.Code -eq 5 -and $slept.Count -eq 2 -and $slept[0] -eq '10' -and $slept[1] -eq '20') "the waits are N then 2N, passed in (got $($slept -join ','))"
+    $r = Run-Retry 'status429-third-ok' @($r429, $r429, "BUILD SUCCESSFUL`
+") @(1, 1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a 429 on attempt 2 followed by success on attempt 3: exit 0, three runs'
+    $r = Run-Retry 'status429-then-kotlin' @($r429, $kotlin) @(1, 1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a 429, then a real compile error on attempt 2: no third attempt'
+    $r = Run-Retry 'status429-hard' @($r429 + $kotlin) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a 429 beside a hard marker: not retried'
+    $r = Run-Retry 'status429-crlf' @($r429.Replace("`
+", "``
+"), $r429.Replace("`
+", "``
+"), "ok``
+") @(1, 1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a CRLF 429 log gets three attempts'
+    $toomany = "Could not GET 'https://repo.example/x'. Too Many Requests`
+"
+    $r = Run-Retry 'toomany' @($toomany, $toomany, "ok`
+") @(1, 1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 3) 'the words Too Many Requests alone also count as a rate limit'
+    $r = Run-Retry 'non429-twice' @($plugin, $plugin, "ok`
+") @(1, 1, 0)
+    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a non-429 resolution error keeps exactly one retry'
     $shot = "Could not GET 'https://repo.example/x'`n> Task :app:verifyRoborazziDebug FAILED`nThere were failing tests. See the report`n"
     $r = Run-Retry 'screenshot-diff' @($shot) @(1)
     Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a screenshot-diff failure is never retried'
