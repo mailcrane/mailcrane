@@ -99,9 +99,11 @@ fn opening_drops_credentials_from_saved_session_urls_once() -> R {
         urls(&path)?[0],
         Some("https://h/session?access_token=again".to_owned())
     );
-    let marks: i64 =
-        Connection::open(&path)?
-            .query_row("SELECT count(*) FROM one_time_fixups", [], |r| r.get(0))?;
+    let marks: i64 = Connection::open(&path)?.query_row(
+        "SELECT count(*) FROM one_time_fixups WHERE name = 'jmap_session_url_credentials'",
+        [],
+        |r| r.get(0),
+    )?;
     assert_eq!(marks, 1);
     Ok(())
 }
@@ -125,5 +127,88 @@ fn a_database_with_many_accounts_is_cleaned_in_one_open() -> R {
     assert_eq!(all.len(), 2_000);
     assert_eq!(all[7], Some("https://h7.example/session?x=1".to_owned()));
     assert!(all.iter().flatten().all(|u| !u.contains("token")));
+    Ok(())
+}
+
+// #2569: a stripped secret leaves the file.
+
+const NEEDLE: &[u8] = b"s3cr3t-pw";
+
+/// Whether the main file or the write-ahead log still holds the needle.
+fn holds_needle(path: &std::path::Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    for file in [path.to_path_buf(), std::path::PathBuf::from(wal)] {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        if bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A database that has run every step, then had an account with a password
+/// in its address saved and removed, which `SQLite` does not overwrite: the
+/// state of one whose password an older build stripped.
+fn database_with_a_freed_password(path: &std::path::Path) -> R {
+    let store = Store::open(path)?;
+    account(&store, 1, "https://jmap.example/session")?;
+    account(&store, 2, "https://alice:s3cr3t-pw@jmap.example/session")?;
+    drop(store);
+    let conn = Connection::open(path)?;
+    conn.execute("DELETE FROM accounts WHERE email = 'a2@example.org'", [])?;
+    conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
+    drop(conn);
+    Ok(())
+}
+
+fn accounts_checksum(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+    let conn = Connection::open(path)?;
+    Ok(conn.query_row(
+        "SELECT count(*) || ':' || coalesce(group_concat(display_name || email || jmap_session_url, '|'), '') \
+         FROM (SELECT * FROM accounts ORDER BY id)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[test]
+fn opening_rewrites_the_pages_that_held_a_stripped_password_once() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    database_with_a_freed_password(&path)?;
+    // The oracle only means something while the bytes are there.
+    assert!(holds_needle(&path)?, "the setup left no password to find");
+    let before = accounts_checksum(&path)?;
+    Connection::open(&path)?.execute(
+        "DELETE FROM one_time_fixups WHERE name = 'vacuum_after_v72'",
+        [],
+    )?;
+
+    drop(Store::open(&path)?);
+
+    assert!(!holds_needle(&path)?);
+    assert_eq!(accounts_checksum(&path)?, before);
+    let marks: i64 = Connection::open(&path)?.query_row(
+        "SELECT count(*) FROM one_time_fixups WHERE name = 'vacuum_after_v72'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(marks, 1);
+
+    // A second open does not rewrite again: bytes freed after the first stay.
+    let store = Store::open(&path)?;
+    account(&store, 3, "https://alice:s3cr3t-pw@jmap.example/session")?;
+    drop(store);
+    let conn = Connection::open(&path)?;
+    conn.execute("DELETE FROM accounts WHERE email = 'a3@example.org'", [])?;
+    conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
+    drop(conn);
+    assert!(holds_needle(&path)?, "the control did not leave the bytes");
+    drop(Store::open(&path)?);
+    assert!(
+        holds_needle(&path)?,
+        "the second open rewrote the file again"
+    );
     Ok(())
 }
