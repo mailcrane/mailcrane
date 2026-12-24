@@ -1,20 +1,20 @@
 <#
 .SYNOPSIS
-Cancels the branch's newest CI run when it is still queued, waits for it to leave the queue, then lets the
+Cancels the branch's newest pull_request CI run when it is still queued, waits for it to leave the queue, then lets the
 push through (#1051, rule 130; cancel instead of refuse, #2826).
 
 .DESCRIPTION
 During the 29 Nov runner starvation, seats re-pushed while their previous CI run was still waiting for a
 runner (seven times between 18:09 and 19:49). Each re-push cancels that run and queues a new one of 7 to
-9 jobs. So prepush.ps1 runs this first: one read of the branch's newest CI run (`gh run list --workflow
-ci.yml --branch <b> --limit 1`; with --workflow, as without it gh returns the newest run of any workflow),
+9 jobs. So prepush.ps1 runs this last, after every other check has passed (a failed lint or test must leave the queued run alone), as the step before the push: one read of the branch's newest CI run (`gh run list --workflow
+ci.yml --branch <b> --event pull_request --limit 1`, which must be for origin's tip of the branch; with --workflow, as without it gh returns the newest run of any workflow),
 and when
 that run is queued, pending, waiting or requested, the push would cancel it anyway and queue a new one of 7
 to 9 jobs. Refusing the push (the check's first form) cost five stalls in one runner backlog (#2826), so
 now this script cancels that run itself (`gh run cancel <id>`; if it still sits in the queue a third of the
 way through the wait, a force-cancel: POST /actions/runs/<id>/force-cancel), polls `gh run view <id>` until
-it is no longer queued, and lets the push through. The wait is bounded: 180 s
-($env:MAILCRANE_PREPUSH_CANCEL_WAIT, polled every $env:MAILCRANE_PREPUSH_CANCEL_POLL = 5 s). It exits 1 only
+it is no longer queued, and lets the push through. The wait is bounded: 90 s
+($env:MAILCRANE_PREPUSH_CANCEL_WAIT, polled every $env:MAILCRANE_PREPUSH_CANCEL_POLL = 45 s: two reads, rule 128, under the 120 s shell timeout). It exits 1 only
 when the run is still queued after that wait. When the run can't be read while waiting, the push goes
 through. Each auto-cancel appends a line "<UTC time> <seat> <branch> <run id>" to
 .worktrees/prepush-cancel.log (like the force log; retro.ps1 counts them). A run in progress or finished
@@ -102,13 +102,19 @@ if (-not $env:PREPUSH_GH -and -not (Get-Command gh -ErrorAction SilentlyContinue
 }
 
 $ErrorActionPreference = 'Continue'
-$raw = (& $gh run list --repo $Repo --workflow ci.yml --branch $Branch --limit 1 --json status,url,databaseId 2>$null) -join "`n"
+# Only the run this push would replace (#2826 review): ci.yml's concurrency group is ci-<event>-<ref>, so a push to a PR
+# branch supersedes that PR's pull_request run, never a workflow_dispatch run, a merge_group run or a fork's run of a branch
+# with the same name. The run must be for the branch's tip on origin (a fork's run, or one for another commit, is not it).
+$remoteSha = "$(& git rev-parse --verify --quiet "refs/remotes/origin/$Branch^{commit}" 2>$null)".Trim()
+if ($remoteSha -notmatch '^[0-9a-f]{40}$') { Write-Host "prepush: origin/$Branch isn't known here, so there is no CI run of it to replace: the queued-run check is skipped."; exit 0 }
+$raw = (& $gh run list --repo $Repo --workflow ci.yml --branch $Branch --event pull_request --limit 1 --json status,url,databaseId,headSha,event 2>$null) -join "`n"
 if ($LASTEXITCODE -ne 0 -or -not $raw) { Write-Host "prepush: couldn't read $Branch's CI runs: the queued-run check is skipped."; exit 0 }
 $run = @($raw | ConvertFrom-Json) | ForEach-Object { $_ } | Select-Object -First 1
+if ($run -and ("$($run.event)" -ne 'pull_request' -or "$($run.headSha)" -ne $remoteSha)) { $run = $null }
 $queued = 'queued', 'pending', 'waiting', 'requested'
 if ($run -and "$($run.status)" -in $queued) {
     $id = "$($run.databaseId)"
-    $wait = 180; $poll = 5
+    $wait = 90; $poll = 45
     if ($env:MAILCRANE_PREPUSH_CANCEL_WAIT -match '^\d+$') { $wait = [int]$env:MAILCRANE_PREPUSH_CANCEL_WAIT }
     if ($env:MAILCRANE_PREPUSH_CANCEL_POLL -match '^\d+$') { $poll = [Math]::Max(1, [int]$env:MAILCRANE_PREPUSH_CANCEL_POLL) }
     if ($id -notmatch '^\d+$') {
@@ -117,7 +123,11 @@ if ($run -and "$($run.status)" -in $queued) {
     }
     Write-Host "prepush: $Branch's last CI run is still $($run.status) ($($run.url)): cancelling it, the push would anyway (rule 130)."
     & $gh run cancel $id --repo $Repo 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Host "prepush: gh run cancel $id failed (exit $LASTEXITCODE): waiting anyway, the run may start meanwhile." }
+    if ($LASTEXITCODE -ne 0) {
+        # No wait on a run that wasn't cancelled: it would only sit there; the push goes through and replaces it as before.
+        Write-Host "prepush: gh run cancel $id failed (exit $LASTEXITCODE): not waiting, the push goes through; retry the push if CI stays queued."
+        exit 0
+    }
     Add-CancelLog $id
     $start = [datetime]::UtcNow
     $forced = $false

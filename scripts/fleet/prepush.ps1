@@ -7,8 +7,8 @@ Runs ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when
 on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908; heavy.ps1 busy fails the push unless
 MAILCRANE_PREPUSH_SKIP_CLIPPY=1, which records the skip on the PR, #2130), and actionlint when a workflow file changed
 and it's on PATH (prepush-actionlint.ps1, #1201). No Gradle and no cargo build, so it
-runs in seconds and isn't a heavy job. First, though, when the branch's newest CI run is still queued it cancels
-it, waits for it to leave the queue and lets the push go (refusing only if it stays queued; prepush-queue.ps1, #2826, #1051, rule 130; -Force overrides here, and MAILCRANE_PREPUSH_FORCE=1
+runs in seconds and isn't a heavy job. At the end, though, when the branch's newest CI run is still queued it cancels
+it, waits for it to leave the queue and lets the push go, as the last step after every other check (refusing only if it stays queued; prepush-queue.ps1, #2826, #1051, rule 130; -Force overrides here, and MAILCRANE_PREPUSH_FORCE=1
 for the git hook). scripts/fleet/prepush.sh is the
 POSIX twin.
 
@@ -39,10 +39,6 @@ function Invoke-Native([scriptblock] $Body) {
     $ErrorActionPreference = 'Continue'
     try { & $Body } finally { $ErrorActionPreference = $before }
 }
-
-# Rule 130 (#1051, #2826): a queued last CI run is cancelled and waited for (at most 180 s) before the push; a re-push would cancel it anyway.
-Invoke-Native { & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-queue.ps1') @(if ($Force) { '-Force' }) }
-if ($LASTEXITCODE -ne 0) { exit 1 }
 
 $KtlintVersion = '1.5.0'
 $KtlintSha256 = 'a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d'
@@ -173,4 +169,8 @@ if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {
     Write-Host "prepush: no Kotlin or Rust changes against $Base"
 }
 if ($failed) { exit 1 }
+# Rule 130 (#1051, #2826), last: only now that every check has passed, a queued pull_request CI run of this branch is
+# cancelled and waited for (at most 90 s), because the push would cancel it anyway. A failed check above leaves it alone.
+Invoke-Native { & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-queue.ps1') @(if ($Force) { '-Force' }) }
+if ($LASTEXITCODE -ne 0) { exit 1 }
 exit 0

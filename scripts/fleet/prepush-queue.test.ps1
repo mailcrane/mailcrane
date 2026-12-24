@@ -19,12 +19,16 @@ $url = 'https://github.com/mailcrane/mailcrane/actions/runs/42'
 # PowerShell's fake gh: the CI run's status from FAKE_STATUS ('fail': gh fails). Asked without
 # --workflow ci.yml, it answers like GitHub does then: the newest run of any workflow, a completed QA gate
 # run, so a guard that leaves the filter out would wrongly let a queued CI run's push through.
+# #2826 review: the check cancels only the run this push replaces: a pull_request run for origin's tip of the branch. The
+# test gives the branch a remote-tracking ref (removed at the end), and the fake's runs carry that sha unless FAKE_HEADSHA says other.
+$tip = "$(& git rev-parse HEAD)".Trim()
+& git update-ref refs/remotes/origin/some-branch $tip
 $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @"
 if (`$env:FAKE_STATUS -eq 'fail') { Write-Error -Message 'HTTP 404: Not Found'; exit 1 }
 `$a = `$args -join ' '
 if (`$env:FAKE_CALLS) { Add-Content -LiteralPath `$env:FAKE_CALLS -Value `$a }
-if (`$a -match '^run cancel ') { exit 0 }
+if (`$a -match '^run cancel ') { if (`$env:FAKE_CANCEL_FAIL) { Write-Error -Message 'HTTP 403'; exit 1 }; exit 0 }
 if (`$a -match '^api ') { exit 0 }
 if (`$a -match '^run view ') {
     if (`$env:FAKE_STATUS -eq 'viewfail') { Write-Error -Message 'HTTP 502'; exit 1 }
@@ -35,26 +39,28 @@ if (`$a -match '^run view ') {
     exit 0
 }
 if (`$a -notmatch '--workflow ci\.yml') { '[{"status":"completed","url":"https://example.invalid/qa-gate","databaseId":7}]'; exit 0 }
+`$sha = if (`$env:FAKE_HEADSHA) { `$env:FAKE_HEADSHA } else { '$tip' }
+if (`$a -notmatch '--event pull_request') { '[{"status":"queued","url":"https://example.invalid/dispatch","databaseId":43,"headSha":"' + `$sha + '","event":"workflow_dispatch"}]'; exit 0 }
 `$s = if (`$env:FAKE_STATUS -eq 'viewfail') { 'queued' } else { `$env:FAKE_STATUS }
-'[{"status":"' + `$s + '","url":"$url","databaseId":42}]'
+'[{"status":"' + `$s + '","url":"$url","databaseId":42,"headSha":"' + `$sha + '","event":"pull_request"}]'
 exit 0
 "@
 $script = Join-Path $PSScriptRoot 'prepush-queue.ps1'
 $cancelLog = Join-Path $dir 'cancel\prepush-cancel.log'
 $calls = Join-Path $dir 'calls.txt'
-function Invoke-Queue([string] $Status, [string[]] $Extra = @(), [string] $ForceEnv = '') {
+function Invoke-Queue([string] $Status, [string[]] $Extra = @(), [string] $ForceEnv = '', [string] $Branch = 'some-branch') {
     $env:PREPUSH_GH = $fake
     $env:FAKE_STATUS = $Status
     # A queued run leaves the queue at the first poll unless a case says otherwise; bounded 6 s wait, 1 s poll.
     if (-not $env:FAKE_LEAVES_AFTER) { $env:FAKE_LEAVES_AFTER = '1' }
     $env:MAILCRANE_PREPUSH_CANCEL_WAIT = '6'
-    $env:MAILCRANE_PREPUSH_CANCEL_POLL = '1'
+    $env:MAILCRANE_PREPUSH_CANCEL_POLL = if ($script:PollSec) { $script:PollSec } else { '1' }
     $env:MAILCRANE_PREPUSH_CANCEL_LOG = $cancelLog
     $env:FAKE_CALLS = $calls
     $env:FAKE_VIEWS = Join-Path $dir 'views.txt'
     Remove-Item -LiteralPath $env:FAKE_VIEWS, $calls -ErrorAction SilentlyContinue
     if ($ForceEnv) { $env:MAILCRANE_PREPUSH_FORCE = $ForceEnv } else { Remove-Item Env:MAILCRANE_PREPUSH_FORCE -ErrorAction SilentlyContinue }
-    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Branch 'some-branch' @Extra 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Branch $Branch @Extra 2>&1 | ForEach-Object { "$_" }) -join "`n"
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
 }
 
@@ -81,6 +87,41 @@ try {
     # The run can't be read while waiting: never blocks on GitHub.
     $r = Invoke-Queue 'viewfail'
     Check ($r.Code -eq 0 -and $r.Out -match "couldn't read run 42") "an unreadable run while waiting doesn't block (exit $($r.Code)): $($r.Out)"
+    # #2826 review: only the run the push replaces. A run for another commit (a fork's, or an older head) is left alone, and
+    # so is a branch origin doesn't know; the run asked for is the pull_request one (the fake answers a queued workflow_dispatch
+    # run, id 43, to a list without --event pull_request).
+    $env:FAKE_HEADSHA = 'd' * 40
+    $r = Invoke-Queue 'queued'
+    Remove-Item Env:FAKE_HEADSHA
+    Check ($r.Code -eq 0 -and (-not (Test-Path $calls) -or -not (@(Get-Content $calls) -match '^(run cancel|run view|api) '))) "a queued run of another commit isn't cancelled (exit $($r.Code)): $($r.Out)"
+    $r = Invoke-Queue 'queued' @() '' 'no-such-branch'
+    Check ($r.Code -eq 0 -and $r.Out -match "isn't known" -and (-not (Test-Path $calls) -or -not (@(Get-Content $calls) -match '^(run cancel|run view|api) '))) "a branch origin doesn't have is skipped (exit $($r.Code)): $($r.Out)"
+    $r = Invoke-Queue 'queued'
+    $c = @(Get-Content $calls)
+    Check (($c -match '--event pull_request').Count -ge 1 -and -not ($c -match '^run cancel 43')) 'the run list asks for pull_request runs, and a workflow_dispatch run is never cancelled'
+    # A cancel that fails doesn't wait: no view, no force-cancel, the push goes through at once.
+    $env:FAKE_CANCEL_FAIL = '1'
+    $env:FAKE_LEAVES_AFTER = '999'
+    $r = Invoke-Queue 'queued'
+    Remove-Item Env:FAKE_CANCEL_FAIL, Env:FAKE_LEAVES_AFTER
+    $c = @(if (Test-Path $calls) { Get-Content $calls })
+    Check ($r.Code -eq 0 -and $r.Out -match 'not waiting' -and -not ($c -match '^(run view|api) ')) "a failed cancel doesn't wait (exit $($r.Code)): $($r.Out)"
+    # Polls: wait 6 s at 3 s makes two reads, no more (rule 128), and the defaults are 90 s and 45 s.
+    $env:FAKE_LEAVES_AFTER = '999'
+    $script:PollSec = '3'
+    $r = Invoke-Queue 'queued'
+    $c = @(Get-Content $calls)
+    Remove-Item Env:FAKE_LEAVES_AFTER
+    Check ($r.Code -eq 1 -and ($c -match '^run view ').Count -eq 2) "a 6 s wait polled every 3 s reads the run twice (got $(($c -match '^run view ').Count))"
+    $qsrc = Get-Content -Raw -LiteralPath $script
+    Check ($qsrc -match '\$wait = 90; \$poll = 45') 'the default wait is 90 s and the poll 45 s (two reads, under the 120 s shell timeout)'
+    # The cancel is the last step of prepush: after every check (a failed check leaves the queued run alone).
+    $psrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'prepush.ps1')
+    Check ($psrc.IndexOf("'prepush-queue.ps1'") -gt $psrc.IndexOf('if ($failed) { exit 1 }') -and $psrc.IndexOf('if ($failed) { exit 1 }') -ge 0) "prepush.ps1 runs prepush-queue.ps1 after its checks and after the failed-checks exit"
+    $ssrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'prepush.sh')
+    Check ($ssrc.LastIndexOf('|| failed=1') -ge 0 -and $ssrc.IndexOf('run cancel') -gt $ssrc.LastIndexOf('|| failed=1')) 'prepush.sh cancels after its last check'
+    Check ($ssrc -match 'if \[ "\$\{failed:-0\}" = 0 \]') 'prepush.sh cancels only when no check failed'
+    $script:PollSec = $null
     # In progress and completed runs are never touched.
     foreach ($s in 'in_progress', 'completed') {
         $null = Invoke-Queue $s
@@ -141,18 +182,21 @@ try {
         $sh = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'prepush.sh')) -replace "`r", ''
         $start = $sh.IndexOf('if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then')
         $end = $sh.IndexOf("`nfi`n", $start) + 4
-        $found = $start -ge 0 -and $end -gt $start
+        $lastStart = $sh.IndexOf('# Rule 130 (#1051, #2826), last:')
+        $lastEnd = $sh.LastIndexOf('exit $failed')
+        $found = $start -ge 0 -and $end -gt $start -and $lastStart -gt $end -and $lastEnd -gt $lastStart
         Check $found "prepush.sh has the queued-run check"
 
     }
     if ($bash -and $found) {
-        $check = $sh.Substring($start, $end - $start)
+        $checkFirst = $sh.Substring($start, $end - $start)
+        $check = $checkFirst + $sh.Substring($lastStart, $lastEnd - $lastStart)
         $unix = $dir -replace '\\', '/'
         $shghText = @'
 #!/bin/bash
 case "$FAKE_STATUS" in fail) exit 1 ;; esac
 [ -z "${FAKE_CALLS:-}" ] || echo "$*" >> "$FAKE_CALLS"
-case " $* " in *' run cancel '* | *' api '*) exit 0 ;; esac
+case " $* " in *' run cancel '*) [ -z "${FAKE_CANCEL_FAIL:-}" ] || exit 1; exit 0 ;; *' api '*) exit 0 ;; esac
 case " $* " in
     *' run view '*)
         case "$FAKE_STATUS" in viewfail) exit 1 ;; esac
@@ -162,10 +206,12 @@ case " $* " in
 esac
 case " $* " in *' --workflow ci.yml '*) ;; *) echo 'completed https://example.invalid/qa-gate 7'; exit 0 ;; esac
 st=$FAKE_STATUS; [ "$st" != viewfail ] || st=queued
-echo "$st URL 42"
+sha=${FAKE_HEADSHA:-cccccccccccccccccccccccccccccccccccccccc}
+case " $* " in *' --event pull_request '*) ;; *) echo "queued https://example.invalid/dispatch 43 $sha"; exit 0 ;; esac
+echo "$st URL 42 $sha"
 '@
         [IO.File]::WriteAllText("$dir\shgh", ($shghText -replace "`r", '').Replace('URL', $url), (New-Object Text.UTF8Encoding $false))
-        [IO.File]::WriteAllText("$dir\check.sh", "git() { echo some-branch; }`n" + $check + "echo PASSED`n", (New-Object Text.UTF8Encoding $false))
+        [IO.File]::WriteAllText("$dir\check.sh", "git() { case `"`$*`" in *refs/remotes/origin/*) echo cccccccccccccccccccccccccccccccccccccccc ;; *) echo some-branch ;; esac; }`n" + $check + "echo PASSED`n", (New-Object Text.UTF8Encoding $false))
         $env:MAILCRANE_PREPUSH_CANCEL_WAIT = '3'
         $env:MAILCRANE_PREPUSH_CANCEL_POLL = '1'
         $env:MAILCRANE_PREPUSH_CANCEL_LOG = "$dir\sh-cancel.log"
@@ -315,6 +361,7 @@ start=$(date +%s)
         Write-Host 'prepush.sh check not run: no Git bash here.'
     }
 } finally {
+    & git update-ref -d refs/remotes/origin/some-branch
     Remove-Item Env:PREPUSH_GH, Env:FAKE_STATUS, Env:FAKE_CALLS, Env:FAKE_VIEWS, Env:FAKE_LEAVES_AFTER, Env:MAILCRANE_PREPUSH_CANCEL_WAIT, Env:MAILCRANE_PREPUSH_CANCEL_POLL, Env:MAILCRANE_PREPUSH_CANCEL_LOG, Env:MAILCRANE_PREPUSH_FORCE -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
 }
