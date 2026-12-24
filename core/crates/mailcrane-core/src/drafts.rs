@@ -676,6 +676,10 @@ async fn remove_leftovers(
             let first_uidnext = own.as_ref().map_or(leftover.first_uidnext, |f| {
                 f.first_uidnext.min(leftover.first_uidnext)
             });
+            let field_hashes = own
+                .as_ref()
+                .map(|f| f.field_hashes.clone())
+                .unwrap_or_default();
             let hashes = own
                 .map(|f| f.hashes)
                 .unwrap_or_default()
@@ -692,6 +696,7 @@ async fn remove_leftovers(
                         uidnext: u32::MAX,
                         version: i64::MIN,
                         hashes,
+                        field_hashes,
                     }),
                 )
                 .map_err(store_error)?;
@@ -971,6 +976,69 @@ fn without_boundary(value: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A digest of what `fields` say, for telling a copy the server rewrote
+/// from another client's (#2515): the recipients, subject, body with line
+/// ends as `\n` and trailing white space trimmed, the reply headers, and
+/// each file by name and size. Not the Date, Message-ID, boundaries or
+/// transfer encoding, which a rewrite changes. Each part is length-prefixed,
+/// so no two field lists share a digest by how they split.
+fn fields_digest(fields: &DraftFields) -> [u8; 32] {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut part = |bytes: &[u8]| {
+        ctx.update(&(bytes.len() as u64).to_be_bytes());
+        ctx.update(bytes);
+    };
+    for list in [&fields.to, &fields.cc, &fields.bcc, &fields.references] {
+        part(&(list.len() as u64).to_be_bytes());
+        for entry in list {
+            part(entry.trim().to_lowercase().as_bytes());
+        }
+    }
+    part(fields.subject.trim().as_bytes());
+    let body = fields.body.replace("\r\n", "\n").replace('\r', "\n");
+    let body: Vec<&str> = body.split('\n').map(str::trim_end).collect();
+    part(body.join("\n").trim_end().as_bytes());
+    part(
+        fields
+            .in_reply_to
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .as_bytes(),
+    );
+    part(&(fields.attachments.len() as u64).to_be_bytes());
+    for file in &fields.attachments {
+        part(file.filename.as_bytes());
+        part(&(file.bytes.len() as u64).to_be_bytes());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
+}
+
+/// [`fields_digest`] of the message an upload sends, as a copy of it decodes
+/// with [`fields_of`]; `None` for an encrypted one, whose copy can't be read
+/// without a key (it stays on the server as a conflict).
+fn sent_fields_digest(message: &[u8]) -> Option<[u8; 32]> {
+    if crate::sync::is_encrypted(message) {
+        return None;
+    }
+    let fields = fields_of(message);
+    // A copy that doesn't decode reads as empty fields: an empty draft's
+    // digest would match it, so nothing is recorded for one.
+    (!fields_blank(&fields)).then(|| fields_digest(&fields))
+}
+
+/// Whether `fields` say nothing a copy could be told apart by.
+fn fields_blank(fields: &DraftFields) -> bool {
+    fields.to.is_empty()
+        && fields.cc.is_empty()
+        && fields.bcc.is_empty()
+        && fields.subject.trim().is_empty()
+        && fields.body.trim().is_empty()
+        && fields.attachments.is_empty()
+}
+
 /// The UIDs among `uids` whose content is a message one of `hashes` sent
 /// (#2205 review): another client's copy under the same Message-ID with
 /// other content never matches, so it isn't taken as this install's and
@@ -1143,15 +1211,10 @@ async fn upload_one(
     } else {
         Vec::new()
     };
-    if copy_unknown && !foreign.is_empty() {
-        // A server that rewrites a stored draft (re-encoding, rewrapping)
-        // makes our own copy miss its hash: it is kept as a conflict, never
-        // deleted on a guess. Logged so such servers show up (#2514 review).
-        tracing::info!(
-            copies = foreign.len(),
-            "draft upload: copies with the draft's id that match none of its uploads, kept as conflicts"
-        );
-    }
+    // Copies the server rewrote after an upload whose copy UID it never told
+    // us (#2515): at or above the floor, and decoding to the fields of one of
+    // this draft's uploads, so they are ours, not another client's.
+    let mut rewritten: BTreeSet<u32> = BTreeSet::new();
     let mut kept = 0;
     for uid in &foreign {
         // Gone meanwhile, or answered without its body (#2466): the copy
@@ -1171,6 +1234,15 @@ async fn upload_one(
         else {
             continue;
         };
+        if let (true, Some(f)) = (copy_unknown, &floor) {
+            if *uid >= f.first_uidnext
+                && !fields_blank(&fields)
+                && f.field_hashes.contains(&fields_digest(&fields))
+            {
+                rewritten.insert(*uid);
+                continue;
+            }
+        }
         let id = new_message_id(
             draft
                 .message_id_header
@@ -1191,6 +1263,24 @@ async fn upload_one(
             .map_err(store_error)?;
         kept += 1;
     }
+    if copy_unknown {
+        if !rewritten.is_empty() {
+            tracing::info!(
+                copies = rewritten.len(),
+                "draft upload: copy the server rewrote taken as ours"
+            );
+        }
+        // A server that rewrites a stored draft in a way decoding doesn't
+        // undo, or another client's copy: kept as a conflict, never deleted
+        // on a guess. Logged so such servers show up (#2514 review).
+        let unmatched = foreign.len() - rewritten.len();
+        if unmatched > 0 {
+            tracing::info!(
+                copies = unmatched,
+                "draft upload: copies with the draft's id that match none of its uploads, kept as conflicts"
+            );
+        }
+    }
 
     let new_uid = match adopted {
         Some(uid) => Some(uid),
@@ -1209,6 +1299,16 @@ async fn upload_one(
                     .into_iter()
                     .chain(upload_hash(message))
                     .collect();
+                // A retry of the same version moves its digest last instead
+                // of adding it again, so retries don't push older ones out.
+                let mut field_hashes: Vec<[u8; 32]> = floor
+                    .as_ref()
+                    .map(|f| f.field_hashes.clone())
+                    .unwrap_or_default();
+                if let Some(digest) = sent_fields_digest(message) {
+                    field_hashes.retain(|h| *h != digest);
+                    field_hashes.push(digest);
+                }
                 store
                     .set_draft_upload_floor(
                         draft.id,
@@ -1219,6 +1319,7 @@ async fn upload_one(
                             uidnext: info.uidnext,
                             version: draft.version,
                             hashes,
+                            field_hashes,
                         }),
                     )
                     .map_err(store_error)?;
@@ -1267,6 +1368,7 @@ async fn upload_one(
         let ours_now: Vec<u32> = new_uid
             .into_iter()
             .chain(leftovers.iter().copied())
+            .chain(rewritten.iter().copied())
             .filter(|uid| Some(*uid) != ours)
             .collect::<BTreeSet<u32>>()
             .into_iter()
@@ -1301,7 +1403,7 @@ async fn upload_one(
         .chain(ours)
         .filter(|uid| {
             Some(*uid) != new_uid
-                && !foreign.contains(uid)
+                && (!foreign.contains(uid) || rewritten.contains(uid))
                 && !others.contains(uid)
                 && !unread.contains(uid)
         })
