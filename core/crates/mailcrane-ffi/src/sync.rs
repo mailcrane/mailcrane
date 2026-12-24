@@ -540,8 +540,15 @@ impl SyncEngine {
     /// First, a batch of snippets synced before #1244 that still hold HTML
     /// tags is repaired (#1246); its failure never stops the sync.
     pub fn sync_folder(&self, folder_id: i64) -> Result<u32, SyncFailure> {
+        self.sync_folder_with(folder_id, true)
+    }
+
+    /// [`Self::sync_folder`]; `user` says whether a person waits for it, so
+    /// its wait for the write lock is bounded (#2386). The background check
+    /// passes false: nobody is told of a wait that runs long.
+    fn sync_folder_with(&self, folder_id: i64, user: bool) -> Result<u32, SyncFailure> {
         self.repair_snippets();
-        let result = self.sync_folder_as(folder_id, true);
+        let result = self.sync_folder_as(folder_id, user);
         if result.is_ok() {
             self.prefetch_after_sync(FolderId(folder_id));
         }
@@ -746,6 +753,17 @@ impl SyncEngine {
     /// each folder's sync state. Returns the inbox's folder id, or `None` if
     /// the server has no inbox. On failure the saved folders are unchanged.
     pub fn refresh_folders(&self, account_id: i64) -> Result<Option<i64>, SyncFailure> {
+        self.refresh_folders_with(account_id, true)
+    }
+}
+
+impl SyncEngine {
+    /// [`Self::refresh_folders`]; `user` as for [`Self::sync_folder_with`].
+    fn refresh_folders_with(
+        &self,
+        account_id: i64,
+        user: bool,
+    ) -> Result<Option<i64>, SyncFailure> {
         // A local-only account never connects (#289): answered here, before
         // any job thread, so it can't get a `Network` error either.
         let account = AccountId(account_id);
@@ -754,25 +772,36 @@ impl SyncEngine {
             return Ok(inbox_of(&store, account)?.map(|f| f.0));
         }
         // Never on the caller's stack (#462).
-        self.account_job(account, || self.refresh_folders_here(account_id))
+        self.account_job(account, || self.refresh_folders_here(account_id, user))
     }
 }
 
 impl SyncEngine {
     /// [`Self::refresh_folders`], on the current thread. Its only caller has
     /// already answered a local-only account (#289), so this never sees one.
-    fn refresh_folders_here(&self, account_id: i64) -> Result<Option<i64>, SyncFailure> {
+    fn refresh_folders_here(
+        &self,
+        account_id: i64,
+        user: bool,
+    ) -> Result<Option<i64>, SyncFailure> {
         let account = AccountId(account_id);
-        if let Some(r) = self.run_jmap_user(account, |s| {
-            Box::pin(async move { s.refresh_mailboxes().await })
-        }) {
+        let jmap = if user {
+            self.run_jmap_user(account, |s| {
+                Box::pin(async move { s.refresh_mailboxes().await })
+            })
+        } else {
+            self.run_jmap(account, |s| {
+                Box::pin(async move { s.refresh_mailboxes().await })
+            })
+        };
+        if let Some(r) = jmap {
             return r.map(|inbox| inbox.map(|f| f.0));
         }
         let lock = self.account_lock(account);
         let report = |kind| self.report(account, kind);
         let runtime = runtime().map_err(report)?;
         // The drawer's refresh and a sign-in wait on it (#2386).
-        let Some(_guard) = self.lock_for_user(account, &lock, &runtime, true) else {
+        let Some(_guard) = self.lock_for_user(account, &lock, &runtime, user) else {
             return Err(report(events::SyncErrorKind::Timeout));
         };
         let store = self.open_store()?;
@@ -1069,11 +1098,14 @@ impl SyncEngine {
             }
             let inbox = match inbox_of(&store, account.id) {
                 Ok(Some(folder)) => Some(folder.0),
-                _ => self.refresh_folders(account.id.0).ok().flatten(),
+                _ => self
+                    .refresh_folders_with(account.id.0, false)
+                    .ok()
+                    .flatten(),
             };
             if let Some(folder) = inbox {
                 // Errors are reported to the listener; carry on with the others.
-                let _ = self.sync_folder(folder);
+                let _ = self.sync_folder_with(folder, false);
             }
         }
         drop(store);

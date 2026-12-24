@@ -1343,6 +1343,27 @@ fn sync_folder_gives_up_behind_a_holder_that_hears_nothing() {
 }
 
 #[test]
+fn the_background_check_still_waits_for_the_lock_past_the_limit() {
+    // Nobody waits on screen for it: it waits as before (#2386 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(LIMIT * 2);
+        drop(release);
+    });
+    let engine = s.engine.clone();
+    let (checked, _) = guarded(move || engine.background_sync(60));
+    assert_eq!(checked, Ok(()));
+    assert!(started.elapsed() >= LIMIT * 2, "{:?}", started.elapsed());
+    releaser.join().expect("releaser");
+    holder.join().expect("holder");
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
 fn refresh_folders_gives_up_behind_a_holder_that_hears_nothing() {
     let runtime = runtime_for_fakes();
     let s = synced(&runtime, 2);
