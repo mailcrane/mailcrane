@@ -476,22 +476,18 @@ fn new_mail_is_notified_until_acknowledged_through_background_sync() {
     assert_eq!(got[0].account_id, account.0);
     assert_eq!(got[0].account_email, "me@example.org");
 
-    // #2843: only the first MAX_BULK entries are looked at. The real one is
-    // entry MAX_BULK + 1 behind unknown mail, so it stays un-acknowledged: the plain take
-    // below still returns it (a notice is delivered at most 3 times, so this
-    // runs first).
-    let mut unknown = got[0].clone();
-    unknown.key = "<unknown@example.net>".into();
-    let mut padded = vec![unknown.clone(); MAX_BULK];
-    padded.push(got[0].clone());
-    assert_eq!(engine.ack_new_mail(padded), Ok(()));
-    assert_eq!(engine.take_new_mail().as_ref(), Ok(&got));
     // Not acknowledged (the app died before posting it): the next sync
     // returns it again, as does a plain take (#1350).
     assert_eq!(sync_and_take(&engine).as_ref(), Ok(&got));
+    assert_eq!(engine.take_new_mail().as_ref(), Ok(&got));
     // Acknowledged: never again, even after another sync. Unknown mail is
-    // ignored.
-    assert_eq!(engine.ack_new_mail(vec![got[0].clone(), unknown]), Ok(()));
+    // ignored. A list past MAX_BULK is acknowledged all the same, in batches:
+    // the real one is the last of MAX_BULK + 1 (#2843).
+    let mut unknown = got[0].clone();
+    unknown.key = "<unknown@example.net>".into();
+    let mut padded = vec![unknown; MAX_BULK];
+    padded.push(got[0].clone());
+    assert_eq!(engine.ack_new_mail(padded), Ok(()));
     assert_eq!(sync_and_take(&engine), Ok(vec![]));
     assert_eq!(engine.take_new_mail(), Ok(vec![]));
 
@@ -505,13 +501,6 @@ fn new_mail_is_notified_until_acknowledged_through_background_sync() {
     let got = sync_and_take(&engine).expect("sync");
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].subject, "Pay fdp.exe now");
-    // #2843: exactly MAX_BULK entries are all acknowledged.
-    let mut unknown = got[0].clone();
-    unknown.key = "<unknown@example.net>".into();
-    let mut padded = vec![unknown; MAX_BULK - 1];
-    padded.push(got[0].clone());
-    assert_eq!(engine.ack_new_mail(padded), Ok(()));
-    assert_eq!(engine.take_new_mail(), Ok(vec![]));
     let _ = std::fs::remove_file(&path);
 }
 
