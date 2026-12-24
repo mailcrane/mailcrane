@@ -46,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -1011,6 +1012,38 @@ fun ConversationContent(
             rememberSaveable(saver = LazyListState.Saver) {
                 LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
             }
+        // A held card has no height: the list goes back to where it was when the card does (#2870).
+        val heldKeys =
+            remember(rows, held) {
+                rows.filter { it is ConversationItem.Expanded && it.message.id in held }.mapTo(HashSet()) { it.key }
+            }
+        val currentHeldKeys by rememberUpdatedState(heldKeys)
+        val currentRows by rememberUpdatedState(rows)
+        val heldAnchor = remember(listState) { HeldAnchor() }
+        LaunchedEffect(listState) {
+            launch {
+                snapshotFlow {
+                    listState.layoutInfo.visibleItemsInfo
+                        .firstOrNull()
+                        ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                }.collect { first -> if (first != null) heldAnchor.seen(first.first, first.second, currentHeldKeys) }
+            }
+            launch {
+                snapshotFlow { listState.isScrollInProgress }.collect {
+                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                }
+            }
+            snapshotFlow { currentHeldKeys.isEmpty() }.collect { none ->
+                if (none) {
+                    val at =
+                        heldAnchor.restoreOnRelease(
+                            currentRows.map { it.key },
+                            listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key,
+                        )
+                    if (at != null) listState.scrollToItem(at.first, at.second)
+                }
+            }
+        }
         // How far each expanded card on screen has its body's own height (#2225 QA, #2272), by key: pending while it
         // loads or its page isn't drawn, timed out once that took too long. A card that never says counts as laid out.
         val laidOut = remember { mutableStateMapOf<Any, LaidOut>() }
