@@ -54,8 +54,6 @@ import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.ThreadRow
 import app.mailcrane.ui.theme.MailcraneTheme
-import java.time.ZonedDateTime
-import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -64,6 +62,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.time.ZonedDateTime
+import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.

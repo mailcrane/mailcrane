@@ -1051,9 +1051,9 @@ fun ConversationContent(
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
         val swipeRow = @Composable {
-                message: MessageSummary,
-                onLeaving: (Boolean) -> Unit,
-                content: @Composable (Modifier) -> Unit,
+            message: MessageSummary,
+            onLeaving: (Boolean) -> Unit,
+            content: @Composable (Modifier) -> Unit,
             ->
             SwipeableRow(
                 right = swipe.right,
