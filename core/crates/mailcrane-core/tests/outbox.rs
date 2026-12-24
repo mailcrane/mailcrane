@@ -1153,6 +1153,98 @@ async fn a_rejected_login_keeps_the_message_queued_and_stops_trying_to_send() {
     assert!(s.smtp.sent().await.is_empty());
 }
 
+/// #1873: the user signed in again after the pass read the password, so the
+/// 535 isn't recorded and the message waits for the ordinary retry.
+#[tokio::test]
+async fn a_rejection_after_signing_in_again_retries_like_a_temporary_failure() {
+    let s = setup(&[Fault::RejectLogin]).await;
+    let id = enqueue(&s.store, &draft(&s, "Hello"), 0, NOW).expect("queued");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW)
+        .expect("prepare")
+        .expect("claimed");
+    s.store.clear_sign_in_needed(s.account).expect("signed in");
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
+    let outcome = record_attempt(&s.store, id, attempt, NOW, &|_| ())
+        .await
+        .expect("recorded");
+    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
+    assert!(!s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued, "not failed");
+    assert_ne!(m.last_error.as_deref(), Some("sign_in_again"));
+}
+
+/// Reads from `inner`, and the user signs in again as the password is read:
+/// after the pass took its sign-in count, before the server's answer.
+struct SignsInOnRead {
+    inner: MemorySecretStore,
+    db: std::path::PathBuf,
+    account: AccountId,
+}
+
+impl SecretStore for SignsInOnRead {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        let got = self.inner.get(key);
+        Store::open(&self.db)
+            .expect("store")
+            .clear_sign_in_needed(self.account)
+            .expect("signed in");
+        got
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+}
+
+/// #1873: a scheduled message's hold, rejected with a password the user
+/// replaced as it was read, signs nothing out and stays undecided.
+#[tokio::test]
+async fn a_scheduled_rejection_after_signing_in_again_is_not_recorded() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_full(
+        &[Fault::RejectLogin],
+        &[Quirk::FutureRelease],
+        file_store(&dir),
+    )
+    .await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    let racing = SignsInOnRead {
+        inner: MemorySecretStore::new(),
+        db: dir.path().join("m.db"),
+        account: s.account,
+    };
+    racing
+        .put(
+            &SecretKey::account_password(s.account.0),
+            &Secret::from_string(PASSWORD.into()),
+        )
+        .expect("password");
+    decide_scheduled(&s.store, &racing, s.account, &options(&s), NOW)
+        .await
+        .expect("decide");
+    assert!(!s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued);
+    assert_eq!(m.schedule_mode, ScheduleMode::Pending);
+    assert_eq!(m.attempts, 0);
+}
+
 #[tokio::test]
 async fn undo_keeps_the_chosen_priority() {
     // #949: a message sent as High, undone, comes back as High, and its queued copy is marked.

@@ -362,6 +362,8 @@ pub fn prepare(
     if !store.claim_due_outbox(id, now).map_err(storage)? {
         return Ok(None);
     }
+    // Before the credential is read, even if it is refreshed (#1873).
+    let epoch = store.sign_in_epoch(message.account_id);
     match send_settings(store, secrets, message.account_id, options) {
         Ok(transport) => Ok(Some(
             prepared(
@@ -371,6 +373,7 @@ pub fn prepare(
                     to: message.envelope_to,
                 },
                 message.raw,
+                epoch,
             )
             .with_bcc(bcc, before)
             .with_identity(message.fields.identity_id)
@@ -380,7 +383,7 @@ pub fn prepare(
         // queued with the reason, not as an attempt; a temporary error (no
         // OAuth token while offline) queues it with back-off rather than
         // failing it for good (#1493); the rest fail it.
-        Err(error) => Err(match record(store, id, Err(error), now) {
+        Err(error) => Err(match record(store, id, Err(error), now, epoch) {
             Ok(outcome) => NotPrepared::Recorded(outcome),
             Err(e) => NotPrepared::Unrecorded(e),
         }),
@@ -418,11 +421,12 @@ pub async fn record_attempt(
     unrecorded: &dyn Fn(&AcceptedSend),
 ) -> Result<SendOutcome, StoreError> {
     let marked = mark_bcc(store, id, &attempt);
+    let epoch = attempt.epoch;
     let report = match attempt.result {
         Ok(report) => report,
         Err(error) => {
             marked?;
-            return record(store, id, Err(error), now);
+            return record(store, id, Err(error), now, epoch);
         }
     };
     if marked.is_err() {
@@ -529,11 +533,15 @@ pub fn partly_sent(store: &Store, id: OutboxId) -> Result<bool, StoreError> {
 }
 
 /// Records how sending message `id` went and decides what happens next.
+/// `epoch` is the account's sign-in the send read its credential under: a
+/// rejection of one the user has replaced since isn't recorded as a
+/// sign-out, and the message is retried like any temporary failure (#1873).
 pub fn record(
     store: &Store,
     id: OutboxId,
     result: Result<crate::compose::SendReport, SendError>,
     now: i64,
+    epoch: mailcrane_store::SignInEpoch,
 ) -> Result<SendOutcome, StoreError> {
     let Some(message) = store.get_outbox(id)? else {
         // Deleted meanwhile; nothing to record.
@@ -545,6 +553,8 @@ pub fn record(
         });
     };
     let attempts = message.attempts.saturating_add(1);
+    let result =
+        result.map_err(|e| crate::compose::settle_sign_out(store, message.account_id, epoch, e));
     Ok(match result {
         Ok(report) => {
             let sent = AcceptedSend {
@@ -562,7 +572,6 @@ pub fn record(
         // (not failed, not counted as an attempt) until the user signs in
         // again; the outbox shows why. No login is tried meanwhile.
         Err(SendError::SignInAgain) => {
-            crate::account::stored::record_send_sign_out(store, message.account_id);
             let retry_at = now.saturating_add(SIGNED_OUT_RECHECK_SECS);
             store.outbox_retry_at(
                 id,
