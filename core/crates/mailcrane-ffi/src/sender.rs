@@ -125,6 +125,23 @@ pub(crate) fn rule_addr(addr: &str) -> String {
     address_line(addr)
 }
 
+/// The address the crypto banner names as the signer's (#2702): the whole
+/// stored address, which the signature check compares with a key's user id
+/// (a key is on file for an address, not a domain). `""`, so the banner names
+/// no one, wherever showing it would differ from what was checked or show
+/// what the reader hides: an address the reader drops as a claim of another
+/// organisation ([`rule_addr`] is `""`), and one [`address_line`] would cut
+/// or mark a hidden character in, which could drop the real domain at the
+/// end.
+pub(crate) fn crypto_addr(addr: &str) -> String {
+    let shown = rule_addr(addr);
+    if shown == addr {
+        shown
+    } else {
+        String::new()
+    }
+}
+
 /// Whether [`rule_addr`] keeps `addr`.
 pub(crate) fn rule_addr_usable(addr: &str) -> bool {
     phishing::self_claim(addr).is_none() || phishing::real_domain(addr).is_some()

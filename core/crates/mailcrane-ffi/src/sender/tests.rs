@@ -568,6 +568,18 @@ fn an_address_claiming_a_domain_by_itself_is_no_sender() {
         })
         .collect();
     assert_eq!(rule_senders, ["", "", REAL]);
+    // The crypto banner names no address the reader hides (#2702 review): a
+    // key stored for one (Autocrypt) would otherwise show it in a trusted,
+    // maybe positive, banner.
+    let crypto_senders: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .crypto_sender
+        })
+        .collect();
+    assert_eq!(crypto_senders, ["", "", REAL]);
 }
 
 /// #2672 review: a hidden character after the last `@` makes the domain
@@ -675,6 +687,8 @@ fn the_reader_shows_the_real_domain_of_an_address_claim() {
         let m = crate::messages::get_message(path.clone(), id.0, false).expect("message");
         assert_eq!(m.from.email, "attacker.example");
         assert_eq!(m.rule_sender, CLAIM);
+        // The key check reads the whole address, not its domain (#2702).
+        assert_eq!(m.crypto_sender, CLAIM);
         let w = m
             .sender_check
             .and_then(|c| c.display_name_warning)
@@ -1020,4 +1034,22 @@ fn the_readers_recipients_drop_a_look_alike_name() {
             "{real} in {addressed:?}"
         );
     }
+}
+
+/// #2702 review: the banner names the address the key was checked against
+/// exactly, or no one; never one cut short (which could drop the real domain
+/// at its end) or with a hidden character shown as U+FFFD.
+#[test]
+fn the_crypto_banner_names_the_checked_address_or_no_one() {
+    assert_eq!(crypto_addr("ana@example.org"), "ana@example.org");
+    let claim = "security@yourbank.example@attacker.example";
+    assert_eq!(crypto_addr(claim), claim);
+    assert_eq!(crypto_addr("security@yourbank.example@"), "");
+    assert_eq!(crypto_addr(""), "");
+    let padded = format!(
+        "security@yourbank.example{}@attacker.example",
+        "x".repeat(mailcrane_mime::limits::MAX_SHOWN_CHARS)
+    );
+    assert_eq!(crypto_addr(&padded), "");
+    assert_eq!(crypto_addr("ceo@compa\u{1b}ny.example.com"), "");
 }
