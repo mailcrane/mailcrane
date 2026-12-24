@@ -231,8 +231,8 @@ pub struct OutboxMessage {
     pub rejected: Vec<String>,
     pub created_at: i64,
     /// When its give-up day starts (#2804): when it was last due, which is
-    /// its queueing or scheduled time, a move to a new time, or the last
-    /// time it was held back for a sign-in. Never before `created_at`.
+    /// its queueing or scheduled time, a move to a new time, a Retry, or
+    /// the last time it was held back for a sign-in. Never before `created_at`.
     pub give_up_from: i64,
     pub sent_at: Option<i64>,
     /// Its copy in the Sent folder, once sent.
@@ -799,7 +799,7 @@ impl Store {
     /// server already holds it.
     pub fn reschedule_outbox(&self, id: OutboxId, send_at: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET not_before = ?2, next_attempt_at = ?2, give_up_from = ?2, \
+            "UPDATE outbox SET not_before = ?2, next_attempt_at = ?2, give_up_from = max(created_at, ?2), \
              schedule_mode = 'pending', last_error = NULL WHERE id = ?1 AND state = 'queued' AND schedule_mode != 'none'",
             params![id.0, send_at],
         )?;
@@ -1205,8 +1205,8 @@ impl Store {
     /// it was failed.
     pub fn requeue_outbox(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2 \
-             WHERE id = ?1 AND state = 'failed'",
+            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2, \
+             give_up_from = max(give_up_from, ?2) WHERE id = ?1 AND state = 'failed'",
             params![id.0, now],
         )?;
         Ok(n > 0)

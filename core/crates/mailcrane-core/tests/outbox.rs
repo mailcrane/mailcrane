@@ -237,6 +237,11 @@ async fn a_message_held_for_two_days_gets_its_day_of_retries_when_due() {
     let report = send_due_at(&s, due + GIVE_UP_AFTER_SECS).await;
     assert_eq!(report.failed, 1);
     assert_eq!(state(&s, id).state, OutboxState::Failed);
+
+    // Retry gives it a new day.
+    let again = due + GIVE_UP_AFTER_SECS + 60;
+    retry(&s.store, id, again).expect("retried");
+    assert_eq!(state(&s, id).give_up_from, again);
 }
 
 /// #2804: a message moved to a later time, or held back for a sign-in, gets

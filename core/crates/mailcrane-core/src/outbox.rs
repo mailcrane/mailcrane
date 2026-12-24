@@ -576,6 +576,8 @@ pub fn record(
         // again; the outbox shows why. No login is tried meanwhile.
         Err(SendError::SignInAgain) => {
             let retry_at = now.saturating_add(SIGNED_OUT_RECHECK_SECS);
+            // Two writes, not one: a stop between them leaves the message
+            // `sending`, which start-up recovery queues again.
             store.outbox_held_for_sign_in(id, now)?;
             store.outbox_retry_at(
                 id,
