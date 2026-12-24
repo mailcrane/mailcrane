@@ -319,6 +319,11 @@ switch ($a[0]) {
     'for-each-ref' { "$($w.track)"; exit 0 }
     'branch' { foreach ($l in @($w.contains)) { if ($l) { $l } }; exit 0 }
     'worktree' {
+        if ($a[1] -eq 'list') {
+            if ($env:DISK_SWEEP_FAKE_LIST_FAIL) { 'fatal: not a git repository'; exit 128 }
+            foreach ($l in @($world.listed)) { $l }
+            exit 0
+        }
         if ($a[1] -eq 'remove') {
             if ($a -contains '--force' -or $a -contains '-f') { 'fatal: --force is never expected'; exit 3 }
             Remove-Item -LiteralPath $a[-1] -Recurse -Force
@@ -366,6 +371,12 @@ exit 0
     New-AgentWorktree 'agent-remote' 3
     New-Item -ItemType Directory -Force (Join-Path $r3.cw 'agent-stale') | Out-Null
     Set-Content -LiteralPath (Join-Path $r3.cw 'agent-stale\.git') -Value "gitdir: $($r3.admin)\agent-missing" -Encoding ascii
+    # (#2067) A half-removed worktree has lost its .git file; git still lists it. One is listed, one is a stray folder.
+    foreach ($n in 'agent-nogit-listed', 'agent-nogit-stray') {
+        New-Item -ItemType Directory -Force (Join-Path $r3.cw $n) | Out-Null
+        Set-Content -LiteralPath (Join-Path $r3.cw "$n\file.txt") -Value 'x' -Encoding ascii
+    }
+    $listedPath = ((Join-Path $r3.cw 'agent-nogit-listed') -replace '\\', '/').ToUpperInvariant()
     $merged = "feat/merged-$([char]0xFC)"
     $worldData = [ordered]@{
         wt = [ordered]@{
@@ -390,6 +401,7 @@ exit 0
             'after-br' = '[{"number":14,"state":"MERGED","headRefOid":"a6-old"}]'
         }
         ancestors = @('a7 origin/main')
+        listed = @('worktree C:/main/checkout', 'HEAD abc', 'branch refs/heads/main', '', "worktree $listedPath", 'HEAD def', 'detached', 'prunable gitdir file points to non-existent location', '')
     }
     $worldData | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $world -Encoding utf8
     $env:DISK_SWEEP_GIT = $fakeGit
@@ -398,7 +410,7 @@ exit 0
     $env:DISK_SWEEP_FAKE_LOG = $gitLog
     $p3 = Join-Path $r3.base 'procs.json'
     Save-Procs $p3 @()
-    $all = 'agent-locked', 'agent-dirty', 'agent-half', 'agent-deldirty', 'agent-deluntracked', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-remote', 'agent-stale'
+    $all = 'agent-locked', 'agent-dirty', 'agent-half', 'agent-deldirty', 'agent-deluntracked', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-remote', 'agent-stale', 'agent-nogit-listed', 'agent-nogit-stray'
 
     # gh failing: every agent worktree kept, "PR state unknown"; the targets are still swept.
     $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
@@ -504,16 +516,26 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
         'agent-remote' = 'unreachable commits'
         'agent-after' = "commits after PR #14's head"
         'agent-stale' = 'stale: its admin dir is missing'
+        'agent-nogit-listed' = 'half-removed \(no \.git left; a git worktree remove stopped part-way; finish with git worktree remove --force after checking\)'
+        'agent-nogit-stray' = 'not a linked worktree \(no \.git file\)'
     }
     foreach ($n in $reasons.Keys) {
         Assert-Equal $true ($o.text -match ("kept \.claude/worktrees/$n`: " + $reasons[$n])) "case 3: $n's reason"
     }
+    Assert-Equal 1 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|worktree\|list\|--porcelain' }).Count 'case 3: git worktree list runs once per sweep, not once per folder'
     $removes = @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|worktree\|remove\|' })
     Assert-Equal 3 $removes.Count "case 3: three git worktree remove calls (log: $($removes -join ' / '))"
     Assert-Equal 0 @($removes | Where-Object { $_ -match '\|--force|\|-f(\||$)' }).Count 'case 3: never --force'
     Assert-Equal 1 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|worktree\|prune\|--dry-run' }).Count 'case 3: the stale worktree gets a prune --dry-run report, never a prune'
     Assert-Equal 0 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|branch\|-[dD]\|' }).Count 'case 3: no branch is deleted'
     Assert-Equal 0 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -eq 'optional locks on' }).Count "case 3: git runs without optional locks, so the sweep's own git status never reads as activity"
+    # (#2067) The list failing: both no-.git folders read as before, and nothing is removed.
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+    $env:DISK_SWEEP_FAKE_LIST_FAIL = '1'
+    $ol = Invoke-Reach $r3 $p3 -Dry
+    Remove-Item Env:DISK_SWEEP_FAKE_LIST_FAIL
+    Assert-Equal $true ($ol.text -match 'kept \.claude/worktrees/agent-nogit-listed: not a linked worktree \(no \.git file\)') "case 3, list failing: the old reason (got: $($ol.text))"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-nogit-listed')) 'case 3, list failing: the folder is kept'
     Remove-Item Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG
 
     # 4. A junction inside a target pointing outside the roots: not followed, not deleted.
