@@ -79,11 +79,11 @@ function Invoke-ImapCreate([IO.Stream] $Stream, [string] $UserName, [string] $Pa
     $writer.AutoFlush = $true
     $greeting = $reader.ReadLine()
     if ($greeting -notmatch '^\* (OK|PREAUTH)') { return @{ Ok = $false; Existed = $false; Message = "unexpected greeting: $greeting" } }
-    $tag = 0
+    $state = @{ Tag = 0 }
     $send = {
         param([string] $Line)
-        $script:tag++
-        $t = "a$($script:tag)"
+        $state.Tag++
+        $t = "a$($state.Tag)"
         $writer.WriteLine("$t $Line")
         while ($true) {
             $l = $reader.ReadLine()
@@ -91,13 +91,12 @@ function Invoke-ImapCreate([IO.Stream] $Stream, [string] $UserName, [string] $Pa
             if ($l.StartsWith("$t ")) { return $l }
         }
     }
-    $script:tag = 0
     $login = & $send "LOGIN `"$UserName`" `"$Password`""
     if ($login -notmatch '^a\d+ OK') { return @{ Ok = $false; Existed = $false; Message = "login refused: $login" } }
     $create = & $send "CREATE `"$Wire`""
     $null = & $send 'LOGOUT'
     if ($create -match '^a\d+ OK') { return @{ Ok = $true; Existed = $false; Message = $create } }
-    if ($create -match 'ALREADYEXISTS|exists') { return @{ Ok = $true; Existed = $true; Message = $create } }
+    if ($create -match '\[ALREADYEXISTS\]') { return @{ Ok = $true; Existed = $true; Message = $create } }
     return @{ Ok = $false; Existed = $false; Message = $create }
 }
 
@@ -119,7 +118,8 @@ try {
         $client.EndConnect($iar)
         $client.ReceiveTimeout = 15000
         $client.SendTimeout = 15000
-        # dev-mail's certificate is its own CA's, for 127.0.0.1 only, and the host here is fixed: nothing else can be reached.
+        # dev-mail's certificate is its own CA's, for 127.0.0.1 only. Nothing checks it: the host is fixed, so the only thing a wrong certificate could
+        # show is the dev password to a local process on that port.
         $ssl = [Net.Security.SslStream]::new($client.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $true }))
         $ssl.AuthenticateAsClient('127.0.0.1')
         $r = Invoke-ImapCreate $ssl $User 'password' $wire

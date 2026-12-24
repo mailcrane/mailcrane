@@ -23,9 +23,10 @@ $Serial = Resolve-QaDevice $Serial $Config
 $Pin = '1234'
 if ($Set) {
     $r = Invoke-Adb $Serial @('shell', 'locksettings', 'set-pin', $Pin)
+    $first = $r
     if ($r.Code -ne 0) { $r = Invoke-Adb $Serial @('shell', 'locksettings', 'set-pin', '--old', $Pin, $Pin) }
     if ($r.Code -eq 0) { Write-Output "qa/lock: screen-lock PIN set to $Pin on $Serial"; exit 0 }
-    Write-Output "qa/lock: set-pin failed on $Serial (adb exit $($r.Code)): $("$($r.Out)".Trim())"
+    Write-Output "qa/lock: set-pin failed on $Serial (adb exit $($r.Code)): $("$($r.Out)".Trim()); the first try said: $("$($first.Out)".Trim())"
     exit 1
 }
 $r = Invoke-Adb $Serial @('shell', 'locksettings', 'clear', '--old', $Pin)
