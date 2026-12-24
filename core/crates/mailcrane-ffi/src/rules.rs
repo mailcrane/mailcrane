@@ -1086,11 +1086,16 @@ mod tests {
         // #2871 review: a deleted folder whose name only cleans into
         // "Unnamed folder", or spells it with a look-alike letter, can't
         // pass for one that had no name; one really named so keeps it.
+        // Nor can one that cleaning leaves blank, while only spaces stay so.
         for (name, shown) in [
             ("Unnamed\u{200B} folder", "Unnamed&IAs- folder"),
             ("Unn\u{0430}med folder", "Unn&BDA-med folder"),
             ("Unnamed folder", "Unnamed folder"),
             ("Old\u{200B}", "Old"),
+            // Blank once cleaned: not the deleted folder with no name.
+            ("\u{200B}", "&IAs-"),
+            ("\t", "&AAk-"),
+            ("  ", "  "),
         ] {
             assert_eq!(missing_line(name), shown, "{name:?}");
         }
