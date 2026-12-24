@@ -61,7 +61,9 @@ pub(super) fn keep_held(scope: &str, message: &OutboxMessage, rejected: &[String
 /// Keeps a send the server accepted whose record failed on every try. Core
 /// does it for each record it tries ([`record_attempt`](super::record_attempt));
 /// the app's sender calls it for one it couldn't try at all (no store could
-/// be opened, #1996).
+/// be opened, #1996). What is kept stays, with its message's raw MIME, until
+/// a [`send_pass`](super::send_pass) of that database records it: every
+/// caller that keeps one leaves the next pass to record it.
 pub fn keep_sent(scope: &str, sent: AcceptedSend) {
     set().insert((scope.to_owned(), sent.id.0), Unrecorded::Sent(sent));
 }
@@ -90,7 +92,9 @@ pub fn has_unrecorded(scope: &str) -> bool {
 
 /// Forgets what is kept for the database `store` has open, as a new process
 /// would find it (the set is lost with the process): for tests of the
-/// restart window.
+/// restart window only; nothing else may clear what keeps recovery from
+/// sending a message twice.
+#[doc(hidden)]
 pub fn forget_unrecorded(store: &Store) {
     let scope = store.cache_scope();
     set().retain(|(s, _), _| s != scope);

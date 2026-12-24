@@ -108,9 +108,10 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   returned and the message stays `sending` and undecided, which the next
 ///   recovery takes for a cut-off hand-over and gives to the device: a
 ///   process killed between the server's accept and the write still gives
-///   at most one extra copy, never a lost one. Core keeps it ([`super::is_unrecorded`], #2001) for
-///   every caller: recovery run later in the process leaves it alone, and
-///   the next [`super::send_pass`] (or [`super::send_due`]) records it.
+///   at most one extra copy, never a lost one. Core keeps it
+///   ([`super::is_unrecorded`], #2001) for every caller: recovery run later
+///   in the process leaves it alone, and the next [`super::send_pass`] (or
+///   [`super::send_due`]) records it.
 /// - A recovery run beside the pass that `mark` didn't keep out (core's own
 ///   callers pass none) may give a message to the device mid-hand-over:
 ///   the record takes it back while nothing has tried it since, so only a

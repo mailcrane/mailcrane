@@ -940,8 +940,9 @@ pub(crate) fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
 /// A hold the server accepted but whose record failed on every try
 /// (#1978) looks the same. Core keeps those for the life of the process
 /// ([`is_unrecorded`], #2001) and records them on a later pass, so they are
-/// left alone here, as are those `in_flight` says are being sent; a process killed between the server's accept and the write leaves
-/// one this gives to the device: at most one extra copy, never a lost one.
+/// left alone here, as are those `in_flight` says are being sent; a process
+/// killed between the server's accept and the write leaves one this gives to
+/// the device: at most one extra copy, never a lost one.
 pub fn recover_interrupted_holds(
     store: &Store,
     account: AccountId,
