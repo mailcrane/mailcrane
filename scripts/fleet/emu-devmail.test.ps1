@@ -153,6 +153,19 @@ Set-DevMailEnv
 Invoke-TestGit update-ref -d refs/remotes/origin/main
 Test-Refused (Run @('dev-mail', 'start')) 'has no origin/main' 'a checkout with no origin/main: refused'
 Invoke-TestGit update-ref refs/remotes/origin/main $mainSha
+# #2842: a local branch named origin/main (any seat can make one) on the hostile commit doesn't take main's place: the check
+# compares with refs/remotes/origin/main, so the tree of main's commit still starts, and the hostile commit's tree is still refused.
+Set-DevMailEnv
+Invoke-TestGit branch origin/main $hostileSha
+try {
+    $shadow = "$(& git -C $dir rev-parse origin/main 2>$null)" -split "\s+" | Select-Object -Last 1
+    Check ($shadow -eq $hostileSha) 'shadow control: the short name origin/main is the planted branch'
+    $r = Run @('dev-mail', 'start')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match "at origin/main $mainSha") 'a planted local branch origin/main: the tree is still checked against the remote-tracking commit'
+    Stop-DevMailRun
+    Set-DevMailEnv; New-OtherTree 'hostile'
+    Test-Refused (Run @('dev-mail', 'start')) "stamped $hostileSha, which isn't origin/main" 'a planted local branch origin/main: a tree of its commit is still refused'
+} finally { Invoke-TestGit branch -D origin/main }
 $plain = "$dir-plain"
 New-Item -ItemType Directory -Force $plain | Out-Null
 $env:FAKE_LOG = Join-Path $dir 'log-plain.txt'

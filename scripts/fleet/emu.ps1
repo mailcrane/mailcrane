@@ -655,7 +655,7 @@ function Assert-TrustedSource {
             $gitBad = $null
             try { $git = Get-TrustedGitExe $repo } catch { $gitBad = $_.Exception.Message }
             if ($gitBad) { Exit-Refused "$gitBad. Nothing was started." }
-            $main = "$(& $git -C $repo rev-parse --verify --quiet 'origin/main^{commit}' 2>$null)".Trim()
+            $main = "$(& $git -C $repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
             $mainOk = $LASTEXITCODE -eq 0 -and $main
             $gitDir = "$(& $git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
             if ($LASTEXITCODE -ne 0) { $gitDir = '' }
