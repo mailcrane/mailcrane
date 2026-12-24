@@ -159,7 +159,7 @@ struct State {
     /// When set, this method answers this method error (#1912 self-review).
     fail_method: Option<(String, String)>,
     /// The method error an `Identity/get` asking for `htmlSignature`
-    /// answers ([`JmapServer::fail_html_signature_get`]).
+    /// answers ([`FakeJmap::fail_html_signature_get`]).
     fail_html_signature_get: Option<String>,
     /// The body of every API request failed by `fail_email_get` or
     /// `fail_email_query_with`, oldest first (#1912).

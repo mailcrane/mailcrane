@@ -306,13 +306,15 @@ pub fn parse_identity_list(args: &Value) -> Result<IdentityList, JmapError> {
 /// `Identity/get` for `ids` (all when `None`), with its state: every
 /// property but `htmlSignature` ([`IDENTITY_PROPERTIES`]), then the HTML
 /// signature of those with no text signature, the only ones compose uses
-/// it for, from [`identity_html_signatures`] (#2455). One with a text
-/// signature has an empty HTML one, unless the server sent it anyway.
+/// it for, from [`identity_html_signatures`] (#2455), unless `html` is
+/// false (a send, which needs none). One with a text signature has an
+/// empty HTML one, unless the server sent it anyway.
 async fn identity_get(
     session: &Session,
     auth: &Auth,
     config: &ClientConfig,
     ids: Option<&[String]>,
+    html: bool,
 ) -> Result<IdentityList, JmapError> {
     let calls = [MethodCall {
         name: "Identity/get".into(),
@@ -325,6 +327,9 @@ async fn identity_get(
     }];
     let responses = call_using(session, auth, config, &using(), &calls).await?;
     let mut got = parse_identity_list(&find(responses, "Identity/get", "i0")?)?;
+    if !html {
+        return Ok(got);
+    }
     let wanted: Vec<String> = got
         .list
         .iter()
@@ -347,11 +352,10 @@ async fn identity_get(
 /// whose answer passes it anyway is asked for again one identity at a
 /// time, and an identity whose signature alone passes it is left out: it
 /// keeps an empty signature, with no error, and is asked for once per
-/// sync. One the server no longer has is left out too, and so is every
-/// one of a call the server answers with a method error (RFC 8620
-/// §3.6.2): the list is kept with their signatures empty rather than lost
-/// over them. Other errors, such as a dropped connection, are the
-/// caller's.
+/// sync. One the server no longer has is left out too. Other errors,
+/// such as a method error (RFC 8620 §3.6.2), are the caller's: the read
+/// fails and its state isn't kept, so a one-off `serverFail` never stores
+/// an empty signature over a good one (#2455 self-review).
 async fn identity_html_signatures(
     session: &Session,
     auth: &Auth,
@@ -371,12 +375,11 @@ async fn identity_html_signatures(
                     match html_signature_get(session, auth, config, std::slice::from_ref(id)).await
                     {
                         Ok(got) => found.extend(got),
-                        Err(JmapError::TooLarge | JmapError::Method(_)) => {}
+                        Err(JmapError::TooLarge) => {}
                         Err(e) => return Err(e),
                     }
                 }
             }
-            Err(JmapError::Method(_)) => {}
             Err(e) => return Err(e),
         }
     }
@@ -417,13 +420,15 @@ async fn html_signature_get(
         .collect())
 }
 
-/// The identities the user can send as.
+/// The identities the user can send as, without the HTML signatures of
+/// those with no text signature (#2455: a send uses none; the sync reads
+/// them, [`get_identity_list`]).
 pub async fn get_identities(
     session: &Session,
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<Vec<Identity>, JmapError> {
-    Ok(identity_get(session, auth, config, None).await?.list)
+    Ok(identity_get(session, auth, config, None, false).await?.list)
 }
 
 /// Every identity, with the state they are at (RFC 8620 §5.1).
@@ -432,7 +437,7 @@ pub async fn get_identity_list(
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<IdentityList, JmapError> {
-    identity_get(session, auth, config, None).await
+    identity_get(session, auth, config, None, true).await
 }
 
 /// What changed since `since_state` (`Identity/changes`, RFC 8620 §5.2),
@@ -455,7 +460,7 @@ pub async fn identity_changes(
         Ok(args) => args,
         Err(JmapError::Method(kind)) if kind == "cannotCalculateChanges" => {
             return Ok(IdentityUpdate::Full(
-                identity_get(session, auth, config, None).await?,
+                identity_get(session, auth, config, None, true).await?,
             ));
         }
         Err(e) => return Err(e),
@@ -480,7 +485,7 @@ pub async fn identity_changes(
         .unwrap_or(false);
     if state.is_empty() || more {
         return Ok(IdentityUpdate::Full(
-            identity_get(session, auth, config, None).await?,
+            identity_get(session, auth, config, None, true).await?,
         ));
     }
     let mut wanted = ids("created");
@@ -499,7 +504,11 @@ pub async fn identity_changes(
         .unwrap_or(MAX_IDENTITIES);
     let mut changed = Vec::new();
     for chunk in wanted.chunks(per_get) {
-        changed.extend(identity_get(session, auth, config, Some(chunk)).await?.list);
+        changed.extend(
+            identity_get(session, auth, config, Some(chunk), true)
+                .await?
+                .list,
+        );
     }
     // One the get didn't return (destroyed since /changes, in `notFound`)
     // or that this client refuses (a bad address) mustn't stay stored as
@@ -527,7 +536,7 @@ pub async fn refresh_identities(
     match since_state.filter(|s| !s.is_empty()) {
         Some(since) => identity_changes(session, auth, config, since).await,
         None => Ok(IdentityUpdate::Full(
-            identity_get(session, auth, config, None).await?,
+            identity_get(session, auth, config, None, true).await?,
         )),
     }
 }

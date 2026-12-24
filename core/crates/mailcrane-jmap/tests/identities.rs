@@ -5,9 +5,9 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    discover, get_identity_list, identity_changes, parse_identity_list, refresh_identities,
-    send_message, Auth, ClientConfig, IdentityUpdate, JmapError, Outgoing, Session,
-    MAX_CALL_RESPONSE_BYTES, MAX_SIGNATURE_CHARS,
+    discover, get_identities, get_identity_list, identity_changes, parse_identity_list,
+    refresh_identities, send_message, Auth, ClientConfig, IdentityUpdate, JmapError, Outgoing,
+    Session, MAX_CALL_RESPONSE_BYTES, MAX_SIGNATURE_CHARS,
 };
 use mailcrane_testkit::FakeJmap;
 use serde_json::json;
@@ -470,39 +470,37 @@ async fn changed_identities_get_their_signatures_in_one_more_call() {
     assert_eq!(server.method_calls("Identity/get").len() - before, 2);
 }
 
-/// #2455 self-review: a server that answers the `htmlSignature` call with
-/// a method error still gives the identity list, with those signatures
-/// empty, instead of failing the whole read.
+/// #2455 self-review: a method error on the `htmlSignature` call fails
+/// the read, so its state isn't kept and no empty signature is stored over
+/// a good one; the next sync asks again.
 #[tokio::test]
-async fn a_refused_signature_call_keeps_the_list() {
+async fn a_refused_signature_call_fails_the_read() {
     let (server, cfg, auth, session) = setup().await;
     server.remove_identity("id-1");
     for n in 0..3 {
         server.put_identity(signed(n, if n == 1 { "Text 1" } else { "" }, 1024));
     }
     server.fail_html_signature_get("serverFail");
+    let got = get_identity_list(&session, &auth, &cfg).await;
+    assert!(matches!(got, Err(JmapError::Method(_))), "{got:?}");
+
+    server.accept_api();
     let got = get_identity_list(&session, &auth, &cfg)
         .await
         .expect("list");
-    let mut seen: Vec<(String, String, String)> = got
-        .list
-        .iter()
-        .map(|i| {
-            (
-                i.id.clone(),
-                i.text_signature.clone(),
-                i.html_signature.clone(),
-            )
-        })
-        .collect();
-    seen.sort();
-    assert_eq!(
-        seen,
-        [
-            ("id-00".into(), String::new(), String::new()),
-            ("id-01".into(), "Text 1".into(), String::new()),
-            ("id-02".into(), String::new(), String::new()),
-        ]
-    );
-    assert_eq!(server.method_calls("Identity/get").len(), 2);
+    let zero = got.list.iter().find(|i| i.id == "id-00").expect("id-00");
+    assert_eq!(zero.html_signature, kept_html(&signed(0, "", 1024)));
+}
+
+/// #2455 self-review: the identities read for a send skip the HTML
+/// signatures, which a send never uses: one `Identity/get`.
+#[tokio::test]
+async fn the_identities_for_a_send_need_one_call() {
+    let (server, cfg, auth, session) = setup().await;
+    server.put_identity(signed(0, "", 1024));
+    let got = get_identities(&session, &auth, &cfg)
+        .await
+        .expect("identities");
+    assert!(got.iter().all(|i| i.html_signature.is_empty()));
+    assert_eq!(server.method_calls("Identity/get").len(), 1);
 }
