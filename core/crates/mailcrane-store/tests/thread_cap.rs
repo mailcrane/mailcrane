@@ -258,7 +258,11 @@ fn a_new_message_shows_in_a_capped_read() -> R {
 }
 
 /// 20,000 messages in one conversation: the read takes under a second and
-/// returns the newest 500.
+/// returns the newest 500. Read again by a screen showing 750, the most the
+/// app passes (#2905 review), each of the 750 oldest is kept with the newest
+/// 500: the keep list is resolved once, not once per row (about 15M
+/// lookups), so that read stays well under its loose bound. One test, so the
+/// 20,000 rows are inserted once and no second fill runs beside the timing.
 #[test]
 fn a_20000_message_conversation_reads_500_quickly() -> R {
     let m = Mailbox::new()?;
@@ -270,6 +274,18 @@ fn a_20000_message_conversation_reads_500_quickly() -> R {
     assert!(
         took < std::time::Duration::from_secs(1),
         "read took {took:?}"
+    );
+
+    let keep = &ids[..750];
+    let started = std::time::Instant::now();
+    let got = m.read_keeping(None, keep)?;
+    let took = started.elapsed();
+    let mut expected = keep.to_vec();
+    expected.extend(newest(&ids));
+    assert_eq!(got, expected, "the 750 kept, then the newest 500");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "read keeping 750 took {took:?}"
     );
     Ok(())
 }

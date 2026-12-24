@@ -448,18 +448,27 @@ impl Store {
         // and `u` numbers them newest first; `kept` marks a message in `keep`,
         // by any of its copies (same Message-ID, date and size, as
         // `one_copy_each` folds them). Then oldest first by date. The extra
-        // columns come last, after the ones `from_row` reads.
+        // columns come last, after the ones `from_row` reads. `keep_set`
+        // resolves `keep` once, not per row (#2905 review): the `IN`s over it
+        // aren't correlated, so each is built once and looked up by index. No
+        // NULL header on either side of the copies' `IN`, which would make
+        // SQLite scan the whole set to tell NULL from false.
         let (newest_at, older_at, keep_at) = match origin {
             Some(_) => ("?3", "?4", "?5"),
             None => ("?2", "?3", "?4"),
         };
         let sql = format!(
-            "SELECT * FROM (\
+            "WITH keep_set AS (\
+               SELECT k.id, k.message_id_header, k.date, k.size \
+               FROM json_each({keep_at}) j JOIN messages k ON k.id = j.value) \
+             SELECT * FROM (\
                SELECT r.*, ROW_NUMBER() OVER (\
                  PARTITION BY r.unread AND r.n > {newest_at} ORDER BY r.n) AS u, \
-                 EXISTS (SELECT 1 FROM json_each({keep_at}) j JOIN messages k ON k.id = j.value \
-                   WHERE k.id = r.id OR (k.message_id_header = r.message_id_header \
-                     AND k.date = r.date AND k.size = r.size)) AS kept \
+                 IFNULL(r.id IN (SELECT id FROM keep_set) \
+                   OR (r.message_id_header IS NOT NULL \
+                     AND (r.message_id_header, r.date, r.size) IN \
+                       (SELECT message_id_header, date, size FROM keep_set \
+                        WHERE message_id_header IS NOT NULL)), 0) AS kept \
                FROM (SELECT c.*, \
                        ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n, \
                        (c.seen = 0 OR c.id IN (SELECT id FROM ({woken}) WHERE seen = 0)) \
