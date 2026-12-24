@@ -278,7 +278,7 @@ Check ($rows.Count -eq 1 -and $rows[0].cls -eq 'cargo-test' -and $rows[0].outcom
 # A job record is written whole or not at all (#2848): a run killed while it rewrites its record (-Cancel does that
 # to a holder that has just taken its slot) used to leave it empty, and the run got no log row, so a count of rows
 # came up one short. A child rewrites a record in a loop and is killed at random moments: the record always reads.
-$recFile = Join-Path $tmp 'kill-write.lock.job-1.json'
+$recFile = Join-Path $tmp "kill-write-$PID.lock.job-1.json"
 $jobsScript = Join-Path $PSScriptRoot 'heavy-jobs.ps1'
 $jobsQ = $jobsScript.Replace("'", "''")
 $recQ = $recFile.Replace("'", "''")
@@ -317,6 +317,33 @@ Check ((Test-Path $rotated) -and $rows.Count -eq 1 -and (Get-Content $logFile -T
 Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_LOG_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_JAVA_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_SAMPLE_SECONDS, Env:\DEV_SYNC_SEAT -ErrorAction SilentlyContinue
 Remove-Item -Force $logFile, $rotated, $plenty, $javaFile -ErrorAction SilentlyContinue
 Remove-Item -Force "${tmp}heavy-log-test-$PID.lock*" -ErrorAction SilentlyContinue
+# (#2919 review) The record write copes with what 5.1 readers do and with a missing type.
+$wfile = Join-Path $tmp "write-$PID.lock.job-1.json"
+$wlock = Join-Path $tmp "write-$PID.lock"
+$odd = "C:\work\$([char]0xE9)t$([char]0xE9)\wt"
+$json = [pscustomobject]@{ pid = 1; pidStart = 5; dir = $odd } | ConvertTo-Json -Compress
+Write-HeavyRecordFile $wfile $json
+$back = @(Get-HeavyJobRecords $wlock)
+Check ($back.Count -eq 1 -and $back[0].dir -eq $odd) "a non-ASCII path in a record reads back through Get-Content on this PowerShell ($($back | ConvertTo-Json -Compress))"
+# A reader that holds the record open without FILE_SHARE_DELETE (what 5.1's Get-Content does): the update still lands.
+$json2 = [pscustomobject]@{ pid = 1; pidStart = 6; dir = $odd } | ConvertTo-Json -Compress
+$reader = [IO.File]::Open($wfile, 'Open', 'Read', 'ReadWrite')
+try { Write-HeavyRecordFile $wfile $json2 } finally { $reader.Dispose() }
+$back = @(Get-HeavyJobRecords $wlock)
+Check ($back.Count -eq 1 -and $back[0].pidStart -eq 6) "a record write is not lost while a reader holds the record open ($($back | ConvertTo-Json -Compress))"
+Check (@(Get-ChildItem -LiteralPath $tmp -Filter "write-$PID.lock.job-1.json.tmp-*" -ErrorAction SilentlyContinue).Count -eq 0) 'the temp file is gone after a write that fell back'
+# No FleetFile type (csc blocked): the record is written in place, and the failure is cached.
+$saved = $script:FleetFileFailed
+$script:FleetFileFailed = $true
+if ($true) {
+    $json3 = [pscustomobject]@{ pid = 1; pidStart = 7; dir = $odd } | ConvertTo-Json -Compress
+    Write-HeavyRecordFile $wfile $json3
+    $back = @(Get-HeavyJobRecords $wlock)
+    Check ($back.Count -eq 1 -and $back[0].pidStart -eq 7) 'without the FleetFile type the record is written in place'
+}
+$script:FleetFileFailed = $saved
+Remove-Item -Force "$wfile*" -ErrorAction SilentlyContinue
+
 if ($failed) { exit 1 }
 Write-Host 'all heavy-log tests passed'
 exit 0
