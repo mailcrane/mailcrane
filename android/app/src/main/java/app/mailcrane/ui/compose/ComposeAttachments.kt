@@ -184,7 +184,8 @@ private fun AttachNotice(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            if (dropped > 0) {
+            // With no refused file the first line already counts them: "and N more" would add the same ones twice.
+            if (dropped > 0 && refused.isNotEmpty()) {
                 Text(
                     text = pluralStringResource(R.plurals.compose_attach_dropped, dropped, dropped),
                     style = MaterialTheme.typography.bodySmall,
