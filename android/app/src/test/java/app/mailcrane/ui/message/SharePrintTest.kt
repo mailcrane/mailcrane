@@ -252,6 +252,9 @@ class SharePrintTest {
         assertEquals(0, cancelled)
         assertTrue(view.webViewClient.onRenderProcessGone(view, null))
         assertEquals(1, cancelled)
+        // A second report cancels nothing more.
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        assertEquals(1, cancelled)
         assertEquals(0, notStarted)
         assertEquals(1, started.size)
     }
@@ -372,8 +375,10 @@ class SharePrintTest {
         assertEquals(0, notStarted)
     }
 
-    private fun target(): ParcelFileDescriptor =
-        ParcelFileDescriptor.open(java.io.File.createTempFile("print", ".pdf"), ParcelFileDescriptor.MODE_READ_WRITE)
+    private fun target(): ParcelFileDescriptor {
+        val file = java.io.File.createTempFile("print", ".pdf").also { it.deleteOnExit() }
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE)
+    }
 
     private fun releasing(
         adapter: CountingAdapter,
@@ -412,7 +417,7 @@ class SharePrintTest {
         assertEquals(1, write.failed)
         // The job still ends the usual way: the view is released once.
         adapter.onFinish()
-        assertEquals(1, inner.finishes)
+        assertEquals("a dead renderer's adapter isn't told", 0, inner.finishes)
         assertEquals(1, done)
     }
 }

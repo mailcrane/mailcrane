@@ -109,7 +109,8 @@ private val printing = mutableSetOf<WebView>()
  * (#2904: Android says a web view whose renderer is gone is not to be used again, and the print adapter would go on
  * calling it, for a paper-size change say); the adapter then fails layout and write, and its `onFinish` releases the
  * view, as when the job ends.
- * The guard isn't freed under the print dialog. Returns the web view, for tests.
+ * The guard is freed only when the job ends, never under a print dialog that is still up. Returns the web view, for
+ * tests.
  */
 internal fun printMessage(
     context: Context,
@@ -169,7 +170,9 @@ internal fun printMessage(
                     // Cancelling ends the job (the adapter's onFinish releases the view); a failure to cancel is
                     // no worse than leaving it.
                     try {
-                        cancelJob?.invoke()
+                        val cancel = cancelJob
+                        cancelJob = null
+                        cancel?.invoke()
                     } catch (_: RuntimeException) {
                     }
                 }
@@ -280,7 +283,11 @@ internal class ReleasingAdapter(
         extras: Bundle?,
     ) {
         if (rendererGone) {
-            callback.onLayoutFailed(null)
+            if (cancellationSignal?.isCanceled == true) {
+                callback.onLayoutCancelled()
+            } else {
+                callback.onLayoutFailed("renderer gone")
+            }
         } else {
             delegate.onLayout(oldAttributes, newAttributes, cancellationSignal, callback, extras)
         }
@@ -293,7 +300,11 @@ internal class ReleasingAdapter(
         callback: PrintDocumentAdapter.WriteResultCallback,
     ) {
         if (rendererGone) {
-            callback.onWriteFailed(null)
+            if (cancellationSignal?.isCanceled == true) {
+                callback.onWriteCancelled()
+            } else {
+                callback.onWriteFailed("renderer gone")
+            }
         } else {
             delegate.onWrite(pages, destination, cancellationSignal, callback)
         }
@@ -301,7 +312,8 @@ internal class ReleasingAdapter(
 
     override fun onFinish() {
         try {
-            delegate.onFinish()
+            // A dead renderer's adapter is not called again; a failure of the call must not keep the view either.
+            if (!rendererGone) delegate.onFinish()
         } finally {
             onDone()
         }
