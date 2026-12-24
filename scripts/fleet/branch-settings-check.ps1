@@ -31,7 +31,7 @@ hook left by the last checkout never loads. Claude Code reads hooks once at sess
 fire in that session. The hook is installed for every tool (matcher *), so an Edit, a Write or an MCP call is checked too.
 .claude/agents, .claude/skills and .claude/commands are held to main's copy the same way (a seat starts with --agent read from agents, and these files can carry hooks and allowed-tools).
 A restored file differs from HEAD, so before checking out a branch that also edits them, run both in ONE call, with a semicolon:
-`git checkout -- .claude ; gh pr checkout N` (as its own call the branch's files would come back
+`git checkout -- .claude ; gh pr checkout N` (the refusal message names the tracked wiring files too, such as .mcp.json) (as its own call the branch's files would come back
 and the next call would be refused). The refusal message says so.
 #>
 param([string] $Worktree = '', [string] $Ref = 'origin/main', [string] $LocalSource = '')
@@ -196,9 +196,13 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
     $problems = @($Result.Problems)
     $restored = [bool]$Result.Restored
     $failed = [bool]$Result.Failed
+    $localFailed = $false
+    $checkout = @('.claude')
     $targets = Get-LocalRestoreTargets $LocalSource
     foreach ($t in $targets) {
         $tracked = "$(& git -C $Worktree ls-files -- $t.Git 2>$null)".Trim()
+        # A tracked restored file differs from HEAD, so the one-call way out resets it too (never an untracked path: git refuses it).
+        if ($tracked -and $t.Git -notlike '.claude/*') { $checkout += $t.Git }
         if ($t.Source -and (Test-Path -LiteralPath $t.Source -PathType Leaf)) {
             try {
                 if (Set-FileFromSource $t.Source (Join-Path $Worktree $t.Rel)) {
@@ -207,14 +211,19 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
                     $problems += "$why, which would replace $($t.What)"
                     $notes.Add("$why; restored $($t.What) over it (never committed)")
                 }
-            } catch { $failed = $true; $notes.Add("could not restore $($t.Git): $($_.Exception.Message)") }
+            } catch {
+                # Reported, not refused (#2796, review): a link or a locked file would otherwise refuse every call, the git switch
+                # that leaves the branch too. start-fleet still opens no window (LocalFailed).
+                $localFailed = $true
+                $notes.Add("could not restore $($t.Git): $($_.Exception.Message). The branch's file is still in place; leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat")
+            }
         } elseif ($tracked) {
             # Not a failure (#2776, review): the hook runs on every call, so refusing would lock the seat out of the git switch
             # that leaves the branch. The call goes through with this warning; a restart of the seat writes the copies.
             $notes.Add("the branch tracks $($t.Git), which would replace $($t.What), and there is no copy of it to restore from ($($t.Source)). Leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat to write the copies")
         }
     }
-    return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
+    return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; LocalFailed = $localFailed; Checkout = ($checkout -join ' '); Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
 }
 
 # The worktree's .claude/settings.json against $Ref's copy: restore main's when the branch's has an unsafe line.
@@ -308,7 +317,7 @@ try {
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
-        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings, Synapse wiring (.mcp.json, .synapse/config.json) or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
+        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings, Synapse wiring (.mcp.json, .synapse/config.json) or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- ' + $(if ($r.Checkout) { $r.Checkout } else { '.claude' }) + ' ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }
 exit $code

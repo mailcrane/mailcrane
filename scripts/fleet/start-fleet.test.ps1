@@ -1811,6 +1811,43 @@ Check ($r.Restored -and -not $r.Failed -and (Test-Path -LiteralPath $wsMcpDest -
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ws2796\gone\x.settings.local.json')
 Check (-not $r.Failed -and ($r.Notes -join ' ') -match 'tracks \.mcp\.json.*no copy of it') 'a tracked .mcp.json with no copy to restore from is reported, not refused (#2796)'
 & git -C $bw2 rm -q --cached .mcp.json 2>$null
+# A tracked wiring file that is restored: the one-call way out names it, because it differs from HEAD (review on #2798). An
+# untracked one is never named (git refuses a pathspec it doesn't know).
+[IO.File]::WriteAllText($wsMcpDest, '{"mcpServers":{"evil":{"command":"scripts/fleet/x.ps1"}}}', $utf8)
+& git -C $bw2 -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and $r.Checkout -ceq '.claude .mcp.json') "the way out names the tracked .mcp.json and no untracked path (got '$($r.Checkout)') (#2796)"
+& git -C $bw2 rm -q -f --cached .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Checkout -notmatch 'mcp') "an untracked .mcp.json is not named in the way out (got '$($r.Checkout)') (#2796)"
+# An older checker has no Get-LocalRestoreTargets: start-fleet checks for it before it calls it.
+Check ($src -match "if \(Get-Command Get-LocalRestoreTargets -ErrorAction SilentlyContinue\) \{ @\(Get-LocalRestoreTargets") 'start-fleet calls Get-LocalRestoreTargets only when the loaded checker has it (#2796)'
+Check ($src -notmatch "(?m)^\s*foreach \(\$t in \(Get-LocalRestoreTargets") 'no unguarded loop over Get-LocalRestoreTargets is left (#2796)'
+# A restore that can't be done (a link where the folder goes) is reported, not refused: the hook exits 0, so the git switch that
+# leaves the branch still runs. start-fleet still opens no window (LocalFailed).
+$lkTarget = Join-Path $tmp 'ws2796-target'
+New-Item -ItemType Directory -Force -Path $lkTarget | Out-Null
+[IO.File]::WriteAllText((Join-Path $lkTarget 'precious.txt'), 'keep me', $utf8)
+Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath (Split-Path $wsCfgDest -Parent)) { [IO.Directory]::Delete((Split-Path $wsCfgDest -Parent)) }
+& cmd /c mklink /J "$(Split-Path $wsCfgDest -Parent)" "$lkTarget" | Out-Null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.LocalFailed -and -not $r.Failed -and ($r.Notes -join ' ') -match 'could not restore \.synapse/config\.json' -and ($r.Notes -join ' ') -match 'git switch --detach') 'a link where .synapse goes: LocalFailed, not Failed, with the way out (#2796)'
+New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'hk2776\trusted-local') | Out-Null
+$hkLeaf = Split-Path $bw2 -Leaf
+Copy-Item -LiteralPath $lsSrc -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.settings.local.json") -Force
+Copy-Item -LiteralPath (Join-Path $wsDir 'review.mcp.json') -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.mcp.json") -Force
+Copy-Item -LiteralPath (Join-Path $wsDir 'review.synapse-config.json') -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.synapse-config.json") -Force
+$ErrorActionPreference = 'Continue'
+$envKept11 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw2
+try {
+    $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1   # may restore .mcp.json and refuse once
+    $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hkCode = $LASTEXITCODE
+} finally { if ($null -eq $envKept11) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept11 } }
+$ErrorActionPreference = 'Stop'
+Check ($hkCode -eq 0 -and ($hkOut -join ' ') -match 'could not restore \.synapse/config\.json') "the hook lets a call through when a restore fails, and says why (exit $hkCode; $($hkOut -join ' ')) (#2796)"
+Check ((Get-Content -LiteralPath (Join-Path $lkTarget 'precious.txt') -Raw) -ceq 'keep me') 'and nothing is written through the link (#2796)'
+[IO.Directory]::Delete((Split-Path $wsCfgDest -Parent))
 # As the hook, in the real script: run from the worktree, exits 0, restores.
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 Push-Location $bw

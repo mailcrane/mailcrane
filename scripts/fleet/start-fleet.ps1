@@ -1714,7 +1714,9 @@ function Initialize-Worktree([string] $Seat) {
         New-Item -ItemType Directory -Force -Path (Split-Path $localSource -Parent) | Out-Null
         # And the Synapse wiring (#2796): the same bytes Copy-Item put in the worktree, from the main checkout.
         $keep = @(@{ Dest = $localSource; Bytes = (New-Object Text.UTF8Encoding $false).GetBytes($worktreeSettings[$Seat]) })
-        foreach ($t in (Get-LocalRestoreTargets $localSource | Where-Object { $_.Rel -ne '.claude\settings.local.json' })) {
+        # An older checker (a -Restart whose trusted refresh failed) has no Get-LocalRestoreTargets: only the filtered copy then.
+        $wiringTargets = if (Get-Command Get-LocalRestoreTargets -ErrorAction SilentlyContinue) { @(Get-LocalRestoreTargets $localSource | Where-Object { $_.Rel -ne '.claude\settings.local.json' }) } else { @() }
+        foreach ($t in $wiringTargets) {
             $keep += @{ Dest = $t.Source; Bytes = [IO.File]::ReadAllBytes((Join-Path $root $t.Rel)) }
         }
         foreach ($k in $keep) {
@@ -1730,7 +1732,7 @@ function Initialize-Worktree([string] $Seat) {
              else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt 'origin/main' }
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
-        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
+        if ($r.Failed -or $r.LocalFailed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
     }
     return $wt
 }
