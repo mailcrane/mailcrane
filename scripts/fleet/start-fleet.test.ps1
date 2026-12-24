@@ -1745,9 +1745,10 @@ Check (@(Get-ChildItem -LiteralPath (Split-Path $lsDest -Parent) -Filter 'settin
 [IO.File]::WriteAllText($lsDest, '{"a":1}', $utf8)
 $r = Invoke-BranchSettingsCheck $bw2 'no-such-ref' $lsSrc
 Check ($r.Unreadable -and $r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'an unreadable ref does not skip the settings.local.json restore (#2776)'
-# A tracked file with no copy to restore from fails the check (fail closed).
+# A tracked file with no copy to restore from is reported, not refused: the hook runs on every call, so a failure would lock
+# the seat out of the git switch that leaves the branch (review on #2795). The note says how to recover.
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ls2776\none.json')
-Check ($r.Failed -and ($r.Notes -join ' ') -match 'no copy of it to restore from') 'a tracked file with no filtered copy to restore from fails the check (#2776)'
+Check (-not $r.Failed -and ($r.Notes -join ' ') -match 'no copy of it to restore from' -and ($r.Notes -join ' ') -match 'start-fleet -Restart') 'a tracked file with no filtered copy is reported with the way out, and does not fail the check (#2776)'
 # The real hook, run from a trusted-shaped folder: it finds the copy beside it, named for the worktree's folder.
 $hkTr = Join-Path $tmp 'hk2776\trusted'
 New-Item -ItemType Directory -Force -Path (Join-Path $hkTr 'scripts\fleet') | Out-Null
@@ -1760,7 +1761,24 @@ $ErrorActionPreference = 'Continue'
 $envKept9 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw2
 try { $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hkCode = $LASTEXITCODE } finally { if ($null -eq $envKept9) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept9 } }
 Check ($hkCode -eq 2 -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null) -and ($hkOut -join ' ') -match 'restored start-fleet') 'the hook finds the filtered copy beside its trusted folder, restores it and refuses that call (#2776)'
- 'with no filtered copy to restore from the branch''s file is reported, not touched (#2776)'
+# The real hook with no copy beside it lets the call through (exit 0) and says what to do.
+Remove-Item -LiteralPath $hkSrc -Force
+$envKept10 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw2
+try { $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hkCode = $LASTEXITCODE } finally { if ($null -eq $envKept10) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept10 } }
+Check ($hkCode -eq 0 -and ($hkOut -join ' ') -match 'start-fleet -Restart') 'the hook with no filtered copy lets the call through and names the fix (#2776, review)'
+# A folder at settings.local.json that holds a junction: the restore removes the link only, never what it points to.
+$jOut = Join-Path $tmp 'junction-target'
+New-Item -ItemType Directory -Force -Path $jOut | Out-Null
+[IO.File]::WriteAllText((Join-Path $jOut 'precious.txt'), 'keep me', $utf8)
+if (Test-Path -LiteralPath $lsDest) { Remove-Item -LiteralPath $lsDest -Force }
+New-Item -ItemType Directory -Force -Path $lsDest | Out-Null
+& cmd /c mklink /J (Join-Path $lsDest 'x') $jOut | Out-Null
+Check (Test-Path -LiteralPath (Join-Path $lsDest 'x')) 'the junction fixture was made'
+$null = Set-FileFromSource $lsSrc $lsDest
+Check ((Test-Path -LiteralPath (Join-Path $jOut 'precious.txt')) -and [IO.File]::ReadAllText((Join-Path $jOut 'precious.txt')) -ceq 'keep me') 'a junction inside a folder at settings.local.json is removed as a link: its target keeps its files (#2776, review)'
+Check ((Test-Path -LiteralPath $lsDest -PathType Leaf) -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'and the file is put in the folder''s place (#2776)'
+# A restart whose trusted refresh failed keeps an older checker without Get-SeatLocalSourcePath or the LocalSource parameter.
+Check ($src -match 'function Get-SeatLocalCopyPath' -and $src -notmatch 'Get-SeatLocalSourcePath \(Get-TrustedFleetRoot' -and $src -match "ContainsKey\('LocalSource'\)") 'start-fleet defines the local-copy path itself and passes LocalSource only to a checker that has it (#2776, review)'
 Check ((Get-SeatLocalSourcePath 'C:\a\fleet-trusted' 'review') -ceq 'C:\a\fleet-trusted-local\review.settings.local.json') 'the filtered copy sits beside the trusted folder, named for the seat (#2776)'
 # #2796: the Synapse wiring (.mcp.json, .synapse/config.json) is put back the same way.
 $wsDir = Join-Path $tmp 'ws2796'
@@ -1788,10 +1806,10 @@ Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force
 [IO.File]::WriteAllText((Split-Path $wsCfgDest -Parent), 'a file where the folder goes', $utf8)
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
 Check ($r.Restored -and -not $r.Failed -and (Test-Path -LiteralPath $wsMcpDest -PathType Leaf) -and (Test-Path -LiteralPath $wsCfgDest -PathType Leaf)) 'a deleted .mcp.json and a file in place of .synapse come back as start-fleet''s (#2796)'
-# A tracked file with no copy to restore from fails the check.
+# A tracked file with no copy to restore from is reported, not refused.
 & git -C $bw2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ws2796\gone\x.settings.local.json')
-Check ($r.Failed -and ($r.Notes -join ' ') -match 'tracks \.mcp\.json.*no copy of it') 'a tracked .mcp.json with no copy to restore from fails the check (#2796)'
+Check (-not $r.Failed -and ($r.Notes -join ' ') -match 'tracks \.mcp\.json.*no copy of it') 'a tracked .mcp.json with no copy to restore from is reported, not refused (#2796)'
 & git -C $bw2 rm -q --cached .mcp.json 2>$null
 # As the hook, in the real script: run from the worktree, exits 0, restores.
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
