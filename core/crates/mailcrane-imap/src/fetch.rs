@@ -251,8 +251,7 @@ pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError
     let highestmodseq = if has_code(untagged, "NOMODSEQ") {
         None
     } else {
-        code_number::<u64>(untagged, "HIGHESTMODSEQ")
-            .filter(|m| *m > 0 && i64::try_from(*m).is_ok())
+        code_number::<u64>(untagged, "HIGHESTMODSEQ").and_then(crate::parser::valid_modseq)
     };
     let permanent = code_args(untagged, "PERMANENTFLAGS");
     let listed = || {
