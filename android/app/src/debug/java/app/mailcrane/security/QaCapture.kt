@@ -12,7 +12,7 @@ import java.io.File
  *
  * It lifts only [SecureWindowRequests]'s window flag. The password dialogs (SignInAgain, PgpKeys, SmimeImport) set
  * their own `SecureFlagPolicy.SecureOn` window and stay secure with the switch on, by design. The password
- * fields of the setup and server-settings screens are in the activity window, so the switch does lift them.
+ * fields of the setup and server-settings screens are in the activity window, so the switch does lift them, by decision of the lead (emulator, dev-mail test accounts, masked text).
  */
 object QaCapture {
     /** The flag file's name; also what the release dex scan looks for. */
