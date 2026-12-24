@@ -847,6 +847,37 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
     return $sha
 }
 
+# Main's commit, from the real remote and not from the shared .git (#2809). refs/remotes/origin/main, remote.origin.url and
+# remote.origin.fetch sit in the .git every worktree shares, so a seat that can run git update-ref, git config or a fetch with
+# its own refspec could plant a commit the trusted copy then takes as main. This fetches from one fixed URL (the repo the gh
+# calls below use) into refs/fleet/main, a namespace only start-fleet writes, resolves that, and moves refs/remotes/origin/main
+# to it, so the seats see the same main. The URL is never read from git config; a url.<base>.insteadOf that would rewrite it
+# is refused (git ls-remote --get-url shows what git would use). MAILCRANE_FLEET_MAIN_URL replaces the URL for tests: the
+# lead's own environment, never a seat's. No credential goes in the URL (one with a user or password is refused), and
+# nothing is logged beyond the URL. Returns the 40-hex commit, or $null with the reason printed and everything left as it was.
+$script:FleetMainUrl = 'https://github.com/mailcrane/mailcrane.git'
+function Get-FleetMainUrl {
+    if ($env:MAILCRANE_FLEET_MAIN_URL) { return $env:MAILCRANE_FLEET_MAIN_URL }
+    return $script:FleetMainUrl
+}
+function Sync-FleetMain([string] $Repo) {
+    $url = Get-FleetMainUrl
+    if ($url -match '^[a-z][a-z0-9+.-]*://[^/]*@') { Write-Host "start-fleet: the main URL carries a user or password, so it is refused; nothing was fetched." -ForegroundColor Red; return $null }
+    $used = "$(& git -C $Repo ls-remote --get-url $url 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0 -or ($used -replace '\\', '/') -cne ($url -replace '\\', '/')) {
+        Write-Host "start-fleet: git would fetch main from '$used' instead of $url (a url.<base>.insteadOf rewrite in the shared config), so nothing was fetched." -ForegroundColor Red
+        return $null
+    }
+    $keep = $env:GIT_TERMINAL_PROMPT; $env:GIT_TERMINAL_PROMPT = '0'
+    try { & git -C $Repo fetch --quiet --no-tags $url '+refs/heads/main:refs/fleet/main' } finally { $env:GIT_TERMINAL_PROMPT = $keep }
+    if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: git fetch of main from $url failed, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
+    $sha = "$(& git -C $Repo rev-parse --verify --quiet 'refs/fleet/main^{commit}' 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { Write-Host "start-fleet: $url has no main to copy from, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
+    & git -C $Repo update-ref refs/remotes/origin/main $sha
+    if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: couldn't move refs/remotes/origin/main to $sha, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
+    return $sha
+}
+
 # -RefreshTrusted (#2787): the trusted copy and the dev-mail source tree brought to $Ref, with no seat started or closed. Returns
 # the exit code: 0 when both are at the commit, 1 when the ref isn't origin/main, the fetch failed or a swap failed.
 # A swap that fails leaves the old folder whole (Update-TrustedFleet and Update-TrustedSource rename it aside only
@@ -861,9 +892,10 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
 # origin/main would win a plain "origin/main" lookup (#2788 review).
 function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main', [bool] $Fetch = $true) {
     if ($Ref -cne 'origin/main') { Write-Host "start-fleet: -RefreshTrusted copies origin/main only, not '$Ref'." -ForegroundColor Red; return 1 }
+    # With a fetch, main comes from the fixed URL (Sync-FleetMain, #2809) and refs/remotes/origin/main is reset to it.
     if ($Fetch) {
-        & git -C $Repo fetch --quiet origin
-        if ($LASTEXITCODE -ne 0) { Write-Host 'start-fleet: git fetch origin failed, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
+        $synced = Sync-FleetMain $Repo
+        if (-not $synced) { return 1 }
     }
     $want = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
     if ($LASTEXITCODE -ne 0 -or $want -cnotmatch '^[0-9a-f]{40}$') { Write-Host 'start-fleet: no refs/remotes/origin/main to copy from, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
@@ -1719,15 +1751,16 @@ switch ($hookState) {
 
 # --- Worktrees ---------------------------------------------------------------
 
-& git -C $root fetch origin --quiet
-if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
+# Main comes from the fixed URL, not from the shared config or ref (#2809); refs/remotes/origin/main is reset to it.
+$mainSha = Sync-FleetMain $root
+if (-not $mainSha) { Stop-Fleet 'fetching main failed.' }
 
 # After the dry run and every -Restart refusal, so those never fetch or swap the folder the running seats' guards read
 # (#2710 review). The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
 # (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
 $trustedRoot = Get-TrustedFleetRoot
 try {
-    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
+    $trustedSha = Update-TrustedFleet $root $trustedRoot $mainSha
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
 } catch {
     $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
@@ -1740,7 +1773,7 @@ if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
 # a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
 $trustedSrc = Get-TrustedSourceRoot $trustedRoot
 try {
-    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
+    $srcSha = Update-TrustedSource $root $trustedSrc $mainSha
     Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
 } catch {
     Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
@@ -1775,7 +1808,7 @@ foreach ($s in $roles.Keys) {
 function Initialize-Worktree([string] $Seat) {
     $wt = Join-Path $root ".worktrees\$Seat"
     if (-not (Test-Path $wt)) {
-        & git -C $root worktree add --detach $wt origin/main --quiet
+        & git -C $root worktree add --detach $wt refs/remotes/origin/main --quiet
         if ($LASTEXITCODE -ne 0) { Stop-Fleet "could not create the worktree for $Seat." }
         Write-Host "  created worktree .worktrees\$Seat"
     }
