@@ -672,7 +672,11 @@ class RulesViewModel
                         return@launch
                     }
                 val note =
-                    if (applyNow && inboxId != null) applyQuick(id, input, inboxId) else R.string.rules_quick_saved to -1
+                    if (applyNow && inboxId != null) {
+                        applyQuick(id, input, inboxId)
+                    } else {
+                        R.string.rules_quick_saved to -1
+                    }
                 _quick.value = QuickSave.Done(note)
                 reload()
             }
