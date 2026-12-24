@@ -14,8 +14,10 @@ start-fleet's own settings.local.json). Two checks, both treating the file as ho
     that call (stderr says why), so the call doesn't run under the branch's file; the next call finds a clean one. The
     choice of restoring over refusing a checkout: no script owns the checkout (the seats run `gh pr checkout`), so a
     refusal would have to be a hook anyway, and a restore keeps the seat working on a branch that touches the file; the
-    reviewer still sees the PR's own change to it in `gh pr diff`. A tracked .claude/settings.local.json is reported, not
-    fixed (it would replace start-fleet's filtered file; follow-up).
+    reviewer still sees the PR's own change to it in `gh pr diff`. A branch's own .claude/settings.local.json would replace
+    start-fleet's filtered file (#2776): the hook (and the start) write the filtered text back over it, byte for byte, from
+    a copy start-fleet keeps outside every worktree (<trusted folder>-local\<seat>.settings.local.json), and say so. Nothing of
+    the branch's version is read, only replaced; it counts as a restore, so that call is refused like the settings.json one.
   - Dot-sourced by start-fleet.ps1 for Get-UserSettingsProblems: a review or QA start is refused (exit 1) when the user's
     settings file has such a line or a hook that runs a relative or fleet path. Nothing writes the user file.
 
@@ -32,7 +34,7 @@ A restored file differs from HEAD, so before checking out a branch that also edi
 `git checkout -- .claude ; gh pr checkout N` (as its own call the branch's files would come back
 and the next call would be refused). The refusal message says so.
 #>
-param([string] $Worktree = '', [string] $Ref = 'origin/main')
+param([string] $Worktree = '', [string] $Ref = 'origin/main', [string] $LocalSource = '')
 $ErrorActionPreference = 'Stop'
 
 $script:InterpreterPattern = '(?i)^(powershell|pwsh|bash|sh|zsh|cmd|python3?|py|node|deno|bun|perl|ruby|php|env|xargs|wsl|cscript|wscript|mshta|pwsh-preview)$'
@@ -119,12 +121,90 @@ function Get-UserSettingsProblems([string] $Path) {
     return @(Get-UnsafeSettingsLines $text | ForEach-Object { "$Path`: $_" })
 }
 
+# Where start-fleet keeps a review or QA seat's filtered settings.local.json (#2776): beside the trusted folder, outside every
+# worktree, so a branch can't write it. $TrustedRoot is the folder holding scripts\fleet; $Seat the worktree folder's name.
+function Get-SeatLocalSourcePath([string] $TrustedRoot, [string] $Seat) {
+    return ([IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\') + "-local\$Seat.settings.local.json")
+}
+
+# Removes a folder and what is in it without ever following a link (#2776): Windows PowerShell 5.1's Remove-Item -Recurse
+# goes through a junction or directory symlink and deletes what it points to, so a branch could aim one at the user's files.
+# A link (any reparse point) is deleted as the link only; a real folder is emptied child by child, then removed.
+function Remove-TreeNoFollow([string] $Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $item.Delete(); return }
+    if (-not $item.PSIsContainer) { $item.IsReadOnly = $false; $item.Delete(); return }
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) { Remove-TreeNoFollow $child.FullName }
+    $item.Delete()
+}
+
+# Puts $Source's bytes at $Dest, whatever is there now (a branch's file, a symlink, a directory, a read-only file, nothing):
+# written to a temp file in the same folder and moved into place, so a reader never sees half a file. UTF-8 bytes are copied
+# as they are (no BOM added). Returns $true when it changed something; throws when it could not.
+function Set-FileFromSource([string] $Source, [string] $Dest) {
+    # The copy is start-fleet's: a link at it, or in its folder, is refused (a seat or a branch can't be allowed to steer it).
+    $srcItem = Get-Item -LiteralPath $Source -Force -ErrorAction Stop
+    $srcDir = Get-Item -LiteralPath (Split-Path $Source -Parent) -Force -ErrorAction Stop
+    if (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($srcDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$Source is, or sits in, a link" }
+    $want = [IO.File]::ReadAllBytes($Source)
+    # A link as .claude would send the write to wherever it points, and leave the worktree's own path unreplaced.
+    $destDir = Get-Item -LiteralPath (Split-Path $Dest -Parent) -Force -ErrorAction SilentlyContinue
+    if ($destDir -and ($destDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$($destDir.FullName) is a link" }
+    $item = Get-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
+    if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $have = $null
+        # Only a file of the same size is read at all: a huge file of the branch's is replaced unread.
+        if ($item.Length -eq $want.Length) { try { $have = [IO.File]::ReadAllBytes($Dest) } catch { $have = $null } }
+        if ($null -ne $have -and $have.Length -eq $want.Length -and [System.Linq.Enumerable]::SequenceEqual([byte[]]$have, [byte[]]$want)) { return $false }
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path $Dest -Parent) | Out-Null
+    $tmp = "$Dest.tmp-$([guid]::NewGuid().ToString('N'))"
+    try {
+        [IO.File]::WriteAllBytes($tmp, $want)
+        if ($item) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $item.Delete() }   # the link only, never its target
+            elseif ($item.PSIsContainer) { Remove-TreeNoFollow $Dest }
+            else { $item.IsReadOnly = $false }
+        }
+        Move-Item -LiteralPath $tmp -Destination $Dest -Force -ErrorAction Stop
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+    return $true
+}
+
+# #2776: start-fleet's filtered settings.local.json (guards, allow list) is the only one a review or QA seat may run under.
+# Done whatever Core found, even when $Ref can't be read (the restore needs only the local copy). Compared by bytes, not by
+# git status (assume-unchanged and skip-worktree hide a change). A tracked file with no copy to restore from fails the check.
+function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSource) {
+    $notes = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in @($Result.Notes)) { $notes.Add($n) }
+    $problems = @($Result.Problems)
+    $restored = [bool]$Result.Restored
+    $failed = [bool]$Result.Failed
+    $tracked = "$(& git -C $Worktree ls-files -- .claude/settings.local.json 2>$null)".Trim()
+    if ($LocalSource -and (Test-Path -LiteralPath $LocalSource -PathType Leaf)) {
+        $localFile = Join-Path $Worktree '.claude\settings.local.json'
+        try {
+            if (Set-FileFromSource $LocalSource $localFile) {
+                $restored = $true
+                $why = if ($tracked) { "the branch tracks .claude/settings.local.json" } else { ".claude/settings.local.json differed from start-fleet's" }
+                $problems += "$why, which would replace start-fleet's filtered file"
+                $notes.Add("$why; restored start-fleet's filtered settings.local.json over it (never committed)")
+            }
+        } catch { $failed = $true; $notes.Add("could not restore .claude/settings.local.json: $($_.Exception.Message)") }
+    } elseif ($tracked) {
+        # Not a failure (#2776, review): the hook runs on every call, so refusing here would lock the seat out of the git switch
+        # that leaves the branch. The call goes through with this warning; a restart of the seat writes the copy.
+        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource). Leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat to write the copy")
+    }
+    return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
+}
+
 # The worktree's .claude/settings.json against $Ref's copy: restore main's when the branch's has an unsafe line.
 # git's output is read as UTF-8 (the console's OEM page would garble a non-ASCII file name or a character in main's file).
-function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/main') {
+function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/main', [string] $LocalSource = '') {
     $kept = $null
     try { $kept = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $kept = $null }
-    try { return (Invoke-BranchSettingsCheckCore $Worktree $Ref) }
+    try { return (Add-LocalSettingsRestore (Invoke-BranchSettingsCheckCore $Worktree $Ref) $Worktree $LocalSource) }
     finally { if ($kept) { try { [Console]::OutputEncoding = $kept } catch { } } }
 }
 
@@ -191,7 +271,6 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ori
         }
     }
     $tracked = "$(& git -C $Worktree ls-files -- .claude/settings.local.json)".Trim()
-    if ($tracked) { $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file; not fixed here (#2776)") }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $false; Notes = $notes.ToArray() }
 }
 
@@ -205,11 +284,13 @@ try {
     if (-not $Worktree) { $Worktree = $env:CLAUDE_PROJECT_DIR }
     if (-not $Worktree) { $Worktree = "$(& git rev-parse --show-toplevel 2>$null)".Trim() }
     if ($Worktree) {
-        $r = Invoke-BranchSettingsCheck $Worktree $Ref
+        # Where start-fleet keeps this seat's filtered file: beside the trusted folder this script runs from, named for the worktree.
+        if (-not $LocalSource) { $LocalSource = Get-SeatLocalSourcePath (Join-Path $PSScriptRoot '..\..') (Split-Path $Worktree -Leaf) }
+        $r = Invoke-BranchSettingsCheck $Worktree $Ref $LocalSource
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
-        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings or agent files, and main''s copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
+        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }
 exit $code
