@@ -1923,13 +1923,13 @@ try {
     Check $stoppedRo 'a start-time restore that fails stops the start before any window opens'
 } finally { $script:root = $rootKept8; Set-Item function:Stop-Fleet $stopKept8 }
 # #2778: the user-settings gaps (command wrappers, hook arguments), a link the branch made, and non-ASCII text in main's file.
-foreach ($l in 'Bash(timeout *)', 'Bash(nohup *)', 'Bash(nice *)', 'Bash(exec *)', 'Bash(source x)', 'Bash(. x)', 'Bash(command *)', 'Bash(start *)', 'Bash(call *)', 'Bash(stdbuf *)', 'Bash(time *)', 'Bash(FOO=1 ./build.sh)', 'Bash(FOO=1 timeout 5 x)', 'Bash(sh build)') {
+foreach ($l in 'Bash(timeout *)', 'Bash(nohup *)', 'Bash(nice *)', 'Bash(exec *)', 'Bash(source x)', 'Bash(. x)', 'Bash(command *)', 'Bash(start *)', 'Bash(call *)', 'Bash(stdbuf *)', 'Bash(time *)', 'Bash(FOO=1 ./build.sh)', 'Bash(FOO=1 timeout 5 x)', 'Bash(sh build)', 'Bash(FOO="a b" ./x.sh)', 'Bash(eval *)', 'Bash(flock x y)') {
     Check ([bool](Get-UnsafeAllowReason $l)) "an allow line is refused: $l (#2778)"
 }
 foreach ($l in 'Bash(git status)', 'Bash(python -V)', 'Bash(ls *)', 'PowerShell(Get-ChildItem *)') {
     Check (-not (Get-UnsafeAllowReason $l)) "an allow line stays fine: $l (#2778)"
 }
-foreach ($c in 'python hooks/check.py', 'node tools/h.js', 'sh hook.sh', 'powershell -File hook.ps1', 'bash "hooks/a b.sh"') {
+foreach ($c in 'python hooks/check.py', 'node tools/h.js', 'sh hook.sh', 'powershell -File hook.ps1', 'bash "hooks/a b.sh"', 'bash hook', 'sh $PWD/hook.sh', 'python -m hookmod', 'echo %CD%\\x.bat') {
     Check ([bool](Get-UnsafeHookReason $c $false)) "a user hook is refused: $c (#2778)"
 }
 foreach ($c in 'echo hi', 'node C:/Users/x/h.js', 'powershell -NoProfile -File C:\Users\x\h.ps1') {

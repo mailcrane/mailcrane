@@ -39,7 +39,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:InterpreterPattern = '(?i)^(powershell|pwsh|bash|sh|zsh|cmd|python3?|py|node|deno|bun|perl|ruby|php|env|xargs|wsl|cscript|wscript|mshta|pwsh-preview)$'
 # Wrappers: they run whatever command follows, so an allow line for one allows any command (#2778).
-$script:WrapperPattern = '(?i)^(timeout|nohup|nice|ionice|exec|source|\.|command|builtin|start|call|stdbuf|time|setsid|sudo|runas|chroot|unbuffer|watch|script|busybox|env|xargs)$'
+$script:WrapperPattern = '(?i)^(timeout|nohup|nice|ionice|exec|eval|source|\.|command|builtin|start|call|stdbuf|time|setsid|sudo|doas|runas|chroot|unbuffer|watch|script|busybox|env|xargs|flock|parallel|taskset|numactl|strace|ltrace|setarch|iex|invoke-expression|ssh)$'
 # Build tools: whatever the arguments, they run the branch's package.json, Makefile, build.gradle or build.rs.
 $script:BuildRunnerPattern = '(?i)^(npm|npx|pnpm|yarn|make|gmake|cmake|dotnet|cargo|gradle|gradlew|mvn|flutter|dart|pip|pipx|uv|just|xtask)$'
 $script:ScriptArgPattern = '(?i)\*|(^|\s)-(File|Command|EncodedCommand|c|e|ExecutionPolicy)\b|\.(ps1|sh|py|js|bat|cmd|rb|pl)\b|[/\\]'
@@ -57,7 +57,7 @@ function Get-UnsafeAllowReason([string] $Line) {
     if ($norm -match '(?i)scripts/+(fleet|\*)|(^|[/\s])fleet/|\*+/fleet') { return 'names scripts/fleet' }
     if ($norm -match '(^|[/\s])\.\.([/\s]|$)') { return 'has a .. path' }
     # Leading VAR=value words are skipped (#2778): `FOO=1 ./build.sh` runs ./build.sh.
-    while ($body -match '^[A-Za-z_][A-Za-z0-9_]*=\S*\s+(?=\S)') { $body = $body.Substring($Matches[0].Length) }
+    while ($body -match '^[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|''[^'']*''|\S*)\s+(?=\S)') { $body = $body.Substring($Matches[0].Length) }
     $first = ($body -split '\s+')[0]
     if ($first.Contains('*')) { return 'has a wildcard in the command word' }
     $firstNorm = $first -replace '\\', '/'
@@ -82,10 +82,14 @@ function Get-UnsafeHookReason([string] $Command, [bool] $Branch) {
     if ($norm -match '(?i)scripts/+(fleet|\*)|[/\s]fleet/|CLAUDE_PROJECT_DIR|(^|\s)\.{1,2}/|(^|\s|")scripts/') { return "runs a relative or fleet path ($Command)" }
     # Any argument that resolves against the cwd (#2778): a relative path (a slash, not rooted) or a script file name, such as
     # `python hooks/check.py`, `node tools/h.js`, `sh hook.sh` or `powershell -File hook.ps1`. A rooted path is the user's own.
+    $hw = @($norm -split '\s+' | Where-Object { $_ })
+    if ($hw.Count -gt 1 -and ($hw[0] -replace '(?i)\.exe$', '') -match $script:InterpreterPattern -and @($hw[1..($hw.Count - 1)] | Where-Object { $_ -notmatch '^-' -and $_ -notmatch '(?i)^(/|~|[A-Za-z]:)' }).Count -gt 0 -and $hw[0] -notmatch '(?i)^(powershell|pwsh|cmd)') {
+        return "runs a file or command word from the cwd ($Command)"
+    }
     foreach ($w in ($norm -split '\s+')) {
         $w = $w.Trim('"', "'")
-        if ($w -eq '' -or $w -match '^(/|~|[A-Za-z]:|\$|%)') { continue }
-        if ($w.Contains('/') -or $w -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl|js|mjs|cjs|ts|php)$') { return "runs a relative path or script file ($Command)" }
+        if ($w -eq '' -or $w -match '(?i)^(/|~|[A-Za-z]:|\$\{?(HOME|USERPROFILE|APPDATA|LOCALAPPDATA)\b|%(USERPROFILE|APPDATA|LOCALAPPDATA|HOMEPATH)%)') { continue }
+        if ($w.Contains('/') -or $w -match '^[\$%]' -or $w -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl|js|mjs|cjs|ts|php)$') { return "runs a relative path or script file ($Command)" }
     }
     return $null
 }
@@ -245,9 +249,12 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
     $isLink = { param($p) $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; [bool]($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
     $claudeDir = Join-Path $Worktree '.claude'
     $linksCut = [System.Collections.Generic.List[string]]::new()
+    & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
+    $refReadable = ($LASTEXITCODE -eq 0)   # an unreadable ref touches nothing, links included
     try {
-        if (& $isLink $claudeDir) { (Get-Item -LiteralPath $claudeDir -Force).Delete(); New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null; $linksCut.Add('.claude') }
-        if (Test-Path -LiteralPath $claudeDir -PathType Container) {
+        if (-not $refReadable) { }
+        elseif (& $isLink $claudeDir) { (Get-Item -LiteralPath $claudeDir -Force).Delete(); New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null; $linksCut.Add('.claude') }
+        if ($refReadable -and (Test-Path -LiteralPath $claudeDir -PathType Container)) {
             foreach ($rel in '.claude\settings.json', '.claude\agents', '.claude\skills', '.claude\commands') {
                 $pp = Join-Path $Worktree $rel
                 if (& $isLink $pp) { (Get-Item -LiteralPath $pp -Force).Delete(); $linksCut.Add(($rel -replace '\\', '/')) }
@@ -276,7 +283,10 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
     if (-not (Test-Path -LiteralPath $file) -and ($linksCut -contains '.claude' -or $linksCut -contains '.claude/settings.json')) {
         # What the link stood for: main's copy when main has one (the check below then finds it equal).
         & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { & git -C $Worktree -c core.autocrlf=false restore --source=$Ref --worktree -- .claude/settings.json 2>$null }
+        if ($LASTEXITCODE -eq 0) {
+            & git -C $Worktree -c core.autocrlf=false restore --source=$Ref --worktree -- .claude/settings.json 2>$null
+            if ($LASTEXITCODE -ne 0) { & git -C $Worktree cat-file -e "${Ref}:.claude/settings.json" 2>$null; if ($LASTEXITCODE -eq 0) { $failed = $true; $notes.Add("could not put main's .claude/settings.json back after cutting a link") } }
+        }
     }
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         try { $text = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) } catch { $text = '' }
