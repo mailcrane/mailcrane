@@ -147,8 +147,7 @@ impl SyncEngine {
     /// are ignored. Only the first [`MAX_BULK`] ids are acknowledged, in one
     /// write transaction, so no list holds the database's one writer for
     /// long; the notices past it are returned again by the next wake, and the
-    /// app acknowledges them then (#2843). (Batches back to back would not
-    /// let another writer in: SQLite's busy handler sleeps through the gap.)
+    /// app acknowledges them then (#2843).
     pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
         let cut = notice_ids.len().min(MAX_BULK);
