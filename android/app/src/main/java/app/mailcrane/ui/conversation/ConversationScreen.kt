@@ -750,7 +750,8 @@ class ConversationViewModel
                 // What it shows stays in a read at the cap once read (#2905): older ones come in unread only. With
                 // the copies its cards followed after a move, which the last read hasn't listed yet.
                 val before = _messages.value.orEmpty()
-                val keep = (follows.values.map { it.first } + _expanded.value + before.map { it.id }).distinct()
+                // The shown ones first: the core takes at most 750, and expanded may hold ids long gone.
+                val keep = (before.map { it.id } + follows.values.map { it.first } + _expanded.value).distinct()
                 val read = core.listThreadMessages(threadId, originFolderId, keep)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
@@ -1844,7 +1845,7 @@ internal const val CAPPED_NOTICE = "conversation-capped-notice"
 internal const val CONVERSATION_READ_CAP = 500
 
 /**
- * Most unread messages older than the newest [CONVERSATION_READ_CAP] the core also reads (`MAX_OLDER_UNREAD` in
+ * Most unread messages older than the newest [CONVERSATION_READ_CAP] the core also reads (`MAX_OLDER` in
  * `mailcrane-ffi`, #2905 review). A read that holds this many may have left older unread ones out.
  */
 internal const val CONVERSATION_OLDER_UNREAD = 250
