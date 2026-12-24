@@ -36,6 +36,7 @@ import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
+import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.withoutBidiControls
@@ -206,6 +207,9 @@ class ComposeViewModelTest {
             return draftSummaries
         }
 
+        /** When set, queueing or scheduling a message waits for it, as a slow outbox would (#1997). */
+        var queueGate: CompletableDeferred<Unit>? = null
+
         val delayed = mutableListOf<Pair<ComposeDraft, Int>>()
         val delayedFrom = mutableListOf<Long?>()
 
@@ -214,6 +218,7 @@ class ComposeViewModelTest {
             delaySeconds: Int,
             draftId: Long?,
         ): Long {
+            queueGate?.await()
             onEnqueue()
             delayed += draft to delaySeconds
             delayedFrom += draftId
@@ -224,6 +229,7 @@ class ComposeViewModelTest {
             draft: ComposeDraft,
             sendAt: Long,
         ): Long {
+            queueGate?.await()
             onSchedule(draft)
             scheduled += draft to sendAt
             return 88
@@ -2286,6 +2292,152 @@ class ComposeViewModelTest {
         assertEquals("Next", s.body)
         assertEquals(1L, core.sent?.accountId)
         assertTrue("a sent message is not kept as a draft", core.saves.isEmpty())
+    }
+
+    /** A view model of [core] that hands the outcomes of left messages to [left] (#1997). */
+    private fun leftViewModel(
+        core: ComposeCore,
+        left: ComposeLeftResults,
+        clock: UndoClock = UndoClock { 0 },
+        undoSendSeconds: Int = 0,
+    ) = make {
+        ComposeViewModel(core, FakeAppSettings(undoSendSeconds = undoSendSeconds), clock = clock, leftResults = left)
+    }
+
+    private fun ComposeLeftResults.results() = pending.value.map { it.result }
+
+    @Test
+    fun aSendEndingAfterTheSwitchIsHandedToTheHost() {
+        // #1997: the Sent of a message whose screen left was dropped, so a rejected recipient was never named.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(listOf("x@example.net"))
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("x@example.net"))), left.results())
+        assertNull("the next message's result stays empty", vm.state.value.result)
+    }
+
+    @Test
+    fun aQueuedSendAfterTheSwitchIsHandedToTheHost() {
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList(), queued = true)
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Queued), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun anUndoableSendAfterTheSwitchOffersItsUndoWithTheTimeTakenBeforeTheCall() {
+        // #1997: sentAt is read before the call, as for a message still on screen.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.queueGate = gate
+        val clock = TestUndoClock(1_000)
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left, clock, undoSendSeconds = 10)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        clock.now = 3_000
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Undoable(77, 10, sentAt = 1_000)), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aScheduleEndingAfterTheSwitchIsHandedToTheHost() {
+        // #1997 rule 72: schedule() had the same drop.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.queueGate = gate
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.schedule(1_900_000_000)
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Scheduled(1_900_000_000)), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aResultLeftOnTheScreenAtTheSwitchIsHandedToTheHost() {
+        // #1997: finishLeft() reset a result the screen never handled.
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(twoAccounts(), left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)
+        vm.start(2, session = 2)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(emptyList())), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aFailedSendAfterTheSwitchHandsNothingToTheHost() {
+        // #1997: its draft is kept (#1989); no snackbar, and the next message is untouched.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            throw SendFailure.CannotConnect()
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertTrue(left.results().isEmpty())
+        assertEquals(1, core.saves.size)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun twoLeftMessagesInARowAreHandedOverInOrder() {
+        val left = ComposeLeftResults()
+        left.post(ComposeResult.Queued)
+        left.post(ComposeResult.Sent(listOf("y@example.net")))
+        assertEquals(listOf(ComposeResult.Queued, ComposeResult.Sent(listOf("y@example.net"))), left.results())
+        left.shown(left.pending.value.first())
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("y@example.net"))), left.results())
+    }
+
+    @Test
+    fun theHostSaysAnOutcomeOnlyOnceTheOneBeforeItIsGone() {
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Undoable(1, 10, 0), 1),
+                LeftOutcome(ComposeResult.Queued, 2),
+            )
+        assertEquals(queue[0], nextLeftOutcome(queue, noticeShowing = true, undoOffered = false))
+        assertNull(nextLeftOutcome(queue, noticeShowing = false, undoOffered = true))
+        assertEquals(queue[1], nextLeftOutcome(queue.drop(1), noticeShowing = false, undoOffered = true))
+        assertNull(nextLeftOutcome(queue.drop(1), noticeShowing = true, undoOffered = false))
+        assertNull(nextLeftOutcome(emptyList(), noticeShowing = false, undoOffered = false))
     }
 
     @Test

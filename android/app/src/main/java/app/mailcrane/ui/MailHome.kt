@@ -45,10 +45,12 @@ import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ComposeScreen
 import app.mailcrane.ui.compose.DraftRequest
+import app.mailcrane.ui.compose.LeftSendsViewModel
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
+import app.mailcrane.ui.compose.nextLeftOutcome
 import app.mailcrane.ui.compose.shareTextCutNote
 import app.mailcrane.ui.compose.shareToOpen
 import app.mailcrane.ui.folders.MailboxScreen
@@ -199,6 +201,21 @@ fun MailHome(
         val result = outcome.result
         if (result != null) showResult(result) else notice = resources.getString(R.string.unsubscribe_send_failed)
         unsubscribes.results.shown(outcome)
+    }
+    // The outcome of a message whose Compose screen left without closing it (#1997): an account switch or the app
+    // lock ended it, so its Undo or its rejected recipients are said here, one at a time and once each.
+    val leftSends: LeftSendsViewModel = hiltViewModel()
+    val leftPending by leftSends.results.pending.collectAsStateWithLifecycle()
+    val undoOffered = undoable.value != null
+    LaunchedEffect(leftPending, notice, undoOffered) {
+        val outcome = nextLeftOutcome(leftPending, notice != null, undoOffered) ?: return@LaunchedEffect
+        // Its Undo window may have closed while it waited behind another: then it is only said as sent (#1997).
+        val result = outcome.result
+        val over =
+            result is ComposeResult.Undoable &&
+                PendingSend(result.outboxId, result.seconds, result.sentAt).timeLeft(SystemClock.elapsedRealtime()) <= 0
+        showResult(if (over) ComposeResult.Sent(emptyList()) else result)
+        leftSends.results.shown(outcome)
     }
     // A calendar invite's answer (#263): offered for Undo with the sends' own snackbar, which outlives the message
     // screen, so leaving the message or moving to the next one keeps the Undo, and a tap is never lost (#1135).
