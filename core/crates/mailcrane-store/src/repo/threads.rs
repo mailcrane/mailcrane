@@ -390,13 +390,15 @@ impl Store {
     ///
     /// At most `read.newest` of those messages, the newest by arrival
     /// ([`ARRIVAL`], then id), so a conversation of thousands never reads in
-    /// whole (#2905); with them, the newest `read.older` of the older ones
-    /// that are unread or in `read.keep` (#2905 review), unread ones first: an
-    /// unread message is never left out while fewer than that many are, and
-    /// one the caller shows doesn't leave when it is read while there is
-    /// room. Unread as listed: a woken message to be marked unread counts as
-    /// unread. Still oldest first by date. Copies are folded into one before
-    /// the bounds count, so they count messages, not rows.
+    /// whole (#2905); with them, the newest `read.older` of the older unread
+    /// ones (#2905 review), so an unread message is never left out while fewer
+    /// than that many are, and every older one in `read.keep`, so one the
+    /// caller shows never leaves when it is read (the caller bounds how many
+    /// it passes). Kept by message: a kept row's copy, shown in its place
+    /// once its body is downloaded, is kept too. Unread as listed: a woken
+    /// message to be marked unread counts as unread. Still oldest first by
+    /// date. Copies are folded into one before the bounds count, so they count
+    /// messages, not rows.
     pub fn thread_messages(
         &self,
         thread: ThreadId,
@@ -441,13 +443,12 @@ impl Store {
             ),
         };
         // `n` numbers the messages newest first by arrival, `id` breaking a
-        // tie so two reads pick the same ones. `older` marks the ones past the
-        // newest that may still come: unread (a woken row by the `seen` its
-        // listing shows, not its hidden row's) or kept. `u` numbers those
-        // among themselves, the unread ones first, so a kept read one never
-        // takes an unread one's place; newest first within each. Then oldest
-        // first by date. The extra columns come last, after the ones
-        // `from_row` reads.
+        // tie so two reads pick the same ones. `unread` marks the unread ones
+        // (a woken row by the `seen` its listing shows, not its hidden row's)
+        // and `u` numbers them newest first; `kept` marks a message in `keep`,
+        // by any of its copies (same Message-ID, date and size, as
+        // `one_copy_each` folds them). Then oldest first by date. The extra
+        // columns come last, after the ones `from_row` reads.
         let (newest_at, older_at, keep_at) = match origin {
             Some(_) => ("?3", "?4", "?5"),
             None => ("?2", "?3", "?4"),
@@ -455,16 +456,16 @@ impl Store {
         let sql = format!(
             "SELECT * FROM (\
                SELECT r.*, ROW_NUMBER() OVER (\
-                 PARTITION BY r.older AND r.n > {newest_at} \
-                 ORDER BY r.unread DESC, r.n) AS u \
-               FROM (SELECT q.*, (q.unread OR q.id IN (SELECT value FROM json_each({keep_at}))) \
-                       AS older \
-                     FROM (SELECT c.*, \
-                             ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n, \
-                             (c.seen = 0 OR c.id IN (SELECT id FROM ({woken}) WHERE seen = 0)) \
-                               AS unread \
-                           FROM ({sql}) c) q) r) \
-             WHERE n <= {newest_at} OR (older AND n > {newest_at} AND u <= {older_at}) \
+                 PARTITION BY r.unread AND r.n > {newest_at} ORDER BY r.n) AS u, \
+                 EXISTS (SELECT 1 FROM json_each({keep_at}) j JOIN messages k ON k.id = j.value \
+                   WHERE k.id = r.id OR (k.message_id_header = r.message_id_header \
+                     AND k.date = r.date AND k.size = r.size)) AS kept \
+               FROM (SELECT c.*, \
+                       ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n, \
+                       (c.seen = 0 OR c.id IN (SELECT id FROM ({woken}) WHERE seen = 0)) \
+                         AS unread \
+                     FROM ({sql}) c) r) \
+             WHERE n <= {newest_at} OR kept OR (unread AND u <= {older_at}) \
              ORDER BY date, id"
         );
         let newest = i64::from(read.newest);

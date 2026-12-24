@@ -358,11 +358,12 @@ pub struct MessageHeader {
 pub struct ThreadRead<'a> {
     /// Most messages read, the newest by [`MessageHeader::arrival`].
     pub newest: u32,
-    /// Most messages older than those also read: the newest of the ones
-    /// unread or in `keep` (#2905 review).
+    /// Most unread messages older than those also read, the newest of them
+    /// (#2905 review).
     pub older: u32,
-    /// Messages the caller already shows, kept in the read while they are in
-    /// the conversation, so one read meanwhile never leaves (#2905 review).
+    /// Messages the caller already shows, all kept in the read while they are
+    /// in the conversation, so one read meanwhile never leaves (#2905
+    /// review). The caller bounds how many.
     pub keep: &'a [MessageId],
 }
 

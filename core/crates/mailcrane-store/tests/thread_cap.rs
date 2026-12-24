@@ -41,6 +41,7 @@ fn new_folder(
 
 struct Mailbox {
     store: Store,
+    account: AccountId,
     thread: ThreadId,
     inbox: FolderId,
     trash: FolderId,
@@ -70,6 +71,7 @@ impl Mailbox {
         let thread = store.create_thread(account, "Flood", 1)?;
         Ok(Self {
             store,
+            account,
             thread,
             inbox,
             trash,
@@ -452,10 +454,11 @@ fn a_shown_older_message_stays_once_read() -> R {
     Ok(())
 }
 
-/// #2905 self-review: kept read messages pushed out of the newest by new mail
-/// never take the place of older unread ones: those are read first.
+/// #2905 self-review: kept messages have their own allowance. Read ones the
+/// screen shows, pushed out of the newest by new mail, all stay, and never
+/// take the place of older unread ones, which are all read too.
 #[test]
-fn kept_read_ones_come_after_older_unread_ones() -> R {
+fn kept_ones_never_take_older_unread_ones_place() -> R {
     let m = Mailbox::new()?;
     let rows = |from: i64, n: i64| {
         m.store.in_transaction(|_| {
@@ -465,21 +468,44 @@ fn kept_read_ones_come_after_older_unread_ones() -> R {
         })
     };
     m.seen.set(false);
-    let unread = rows(1, 10)?;
+    let unread = rows(1, 300)?;
     m.seen.set(true);
-    let shown = rows(100, 500)?;
-    let mut keep = unread.clone();
-    keep.extend(&shown);
-    // 250 new ones push 250 of the shown out of the newest 500; kept, they
-    // would fill the older bound on their own.
-    let new = rows(1_000, 250)?;
-    let read = m.read_keeping(None, &keep)?;
-    let mut expected = unread.clone();
-    expected.extend(&shown[10..]);
+    let shown = rows(1_000, 500)?;
+    // 250 new ones push 250 of the shown out of the newest 500.
+    let new = rows(2_000, 250)?;
+    let read = m.read_keeping(None, &shown)?;
+    let mut expected = unread[300 - 250..].to_vec();
+    expected.extend(&shown);
     expected.extend(&new);
     assert_eq!(
         read, expected,
-        "10 unread, then the newest 240 kept, then 500"
+        "the newest 250 unread, the 500 shown, the 250 new"
     );
+    Ok(())
+}
+
+/// #2905 self-review: a kept message is kept by any of its copies, so the
+/// copy shown in its place once its body is downloaded doesn't leave.
+#[test]
+fn a_kept_message_is_kept_by_its_copy() -> R {
+    let m = Mailbox::new()?;
+    let label = new_folder(&m.store, m.account, "Label", None)?;
+    let old = m.row(m.inbox, Some("<old@example.org>"), 1)?;
+    let copy = m.row(label, Some("<old@example.org>"), 1)?;
+    m.store.in_transaction(|_| {
+        (10..510)
+            .map(|date| m.row(m.inbox, None, date))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    assert_eq!(m.read(None)?.len(), 500, "read: left out unless kept");
+    assert!(m.read_keeping(None, &[old])?.contains(&old));
+    m.store
+        .store_body(copy, b"Subject: Re: Flood\r\n\r\nHi\r\n", 1)?;
+    let read = m.read_keeping(None, &[old])?;
+    assert!(
+        read.contains(&copy),
+        "the copy shown now, kept by the row shown before"
+    );
+    assert_eq!(read.len(), 501);
     Ok(())
 }

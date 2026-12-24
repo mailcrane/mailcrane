@@ -95,27 +95,28 @@ pub fn list_threads(
 /// thread with the same `References`, so it is never read in whole.
 const MAX_THREAD_MESSAGES: u32 = 500;
 
-/// Most messages older than the newest [`MAX_THREAD_MESSAGES`] a
-/// conversation read also returns (#2905 review): the unread ones, which the
-/// row counts, so they must be reachable, and the ones the screen already
-/// shows (`keep_ids`), so one read there doesn't leave. A flood of unread
-/// ones still has a bound; older ones past it are left out until older
-/// messages page in (#2931).
+/// Most unread messages older than the newest [`MAX_THREAD_MESSAGES`] a
+/// conversation read also returns (#2905 review): the row counts them, so
+/// they must be reachable, but a flood of unread ones still has a bound.
+/// Older unread ones past it are left out until older messages page in
+/// (#2931).
 const MAX_OLDER: u32 = 250;
 
-/// Most ids `keep_ids` is read with: what one read returns.
+/// Most ids `keep_ids` is read with (#2905 review): as many as a read returns
+/// with no kept ones, so a read is never more than twice that.
 const MAX_KEEP: usize = (MAX_THREAD_MESSAGES + MAX_OLDER) as usize;
 
 /// The newest [`MAX_THREAD_MESSAGES`] (500) messages of a conversation across
 /// folders (Sent included, Trash and Spam left out), with the newest
-/// [`MAX_OLDER`] (250) older ones that are unread or in `keep_ids` (the
-/// messages the screen shows), oldest first. Newest by arrival
+/// [`MAX_OLDER`] (250) older unread ones, and the older ones in `keep_ids`
+/// (the messages the screen shows, at most [`MAX_KEEP`]), oldest first. Newest by arrival
 /// ([`MessageSummary::arrival`]), not by the `Date:` its sender wrote. Opened
 /// from a conversation row of a Trash or Spam folder (`origin_folder_id`,
 /// #2150), that folder's messages of it instead, as the row counted them. No
 /// origin (the Unified Inbox, search), or one that isn't the thread account's
 /// Trash or Spam, reads as before. A list of 500 or more may have left older
-/// read ones out, and one of 750 older unread ones too: the app says so.
+/// read ones out, and one holding 250 older unread ones older unread ones
+/// too: the app says so.
 /// Actions on the conversation row still act on all of its messages
 /// (`apply_bulk_action`).
 #[uniffi::export]

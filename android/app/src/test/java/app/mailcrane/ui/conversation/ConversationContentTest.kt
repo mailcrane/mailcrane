@@ -930,11 +930,13 @@ class ConversationContentTest {
     @Test
     fun aConversationReadAtTheCapSaysOlderOnesArentShown() {
         var count by mutableStateOf(500)
+        // How many of the oldest are unread: the read holds them past its newest 500 (#2905 review).
+        var unread by mutableStateOf(0)
         compose.setContent {
             MailcraneTheme {
                 ConversationContent(
                     title = "Flood",
-                    messages = (1L..count.toLong()).map { message(it, "Ana", "Re: Flood") },
+                    messages = (1L..count.toLong()).map { message(it, "Ana", "Re: Flood").copy(isSeen = it > unread) },
                     onBack = {},
                     expanded = setOf(count.toLong()),
                     expandedBody = { Text("Body ${it.id}") },
@@ -948,10 +950,17 @@ class ConversationContentTest {
         compose.onNodeWithText("Body 500").assertIsDisplayed()
 
         count = 749
+        unread = 249
         compose.waitForIdle()
         compose.onNodeWithText(text).assertIsDisplayed()
 
+        // 750 with read ones the screen kept: no unread one was left out (#2905 self-review).
         count = 750
+        unread = 249
+        compose.waitForIdle()
+        compose.onNodeWithText(text).assertIsDisplayed()
+
+        unread = 250
         compose.waitForIdle()
         compose
             .onNodeWithText(

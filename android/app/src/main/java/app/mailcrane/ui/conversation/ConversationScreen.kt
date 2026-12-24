@@ -764,7 +764,7 @@ class ConversationViewModel
                     // it counts too, unless the last read was full: it would have been read with the older unread
                     // ones, so it came back (moved back by another client, which keeps its arrival time).
                     val floor = arrivalFloor
-                    val full = before.size >= CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD
+                    val full = unreadCut(before)
                     val arrived =
                         read.filter {
                             it.id !in seen &&
@@ -1013,7 +1013,7 @@ fun ConversationContent(
                 )
                 // The core reads at most the newest [CONVERSATION_READ_CAP] messages (#2905): a read that long may
                 // have left older ones out. Said once, under the title, so it shows wherever the list is scrolled.
-                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice(messages.size)
+                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice(unreadCut(messages))
             }
         },
     ) { padding ->
@@ -1168,15 +1168,14 @@ fun ConversationContent(
 }
 
 /**
- * "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. A read of [count]
- * messages holds the newest [CONVERSATION_READ_CAP] and up to [CONVERSATION_OLDER_UNREAD] unread ones older than
- * those (#2905 review): with fewer, every older unread one is there; with that many, more may have been left out,
- * and the notice says so.
+ * "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. The read holds the
+ * newest [CONVERSATION_READ_CAP] and up to [CONVERSATION_OLDER_UNREAD] unread ones older than those (#2905 review):
+ * unless [unreadCut], every older unread one is there; if so, more may have been left out, and the notice says so.
  */
 @Composable
-private fun CappedNotice(count: Int) {
+private fun CappedNotice(unreadCut: Boolean) {
     Text(
-        if (count < CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD) {
+        if (!unreadCut) {
             pluralStringResource(R.plurals.conversation_newest_only, CONVERSATION_READ_CAP, CONVERSATION_READ_CAP)
         } else {
             pluralStringResource(
@@ -1860,6 +1859,16 @@ private val BY_ARRIVAL = compareBy<MessageSummary>({ it.arrival }, { it.id })
  */
 internal fun arrivalFloor(read: List<MessageSummary>): MessageSummary? =
     if (read.size < CONVERSATION_READ_CAP) null else read.sortedWith(BY_ARRIVAL.reversed())[CONVERSATION_READ_CAP - 1]
+
+/**
+ * Whether [read] may have left older unread messages out (#2905 self-review): it holds [CONVERSATION_OLDER_UNREAD]
+ * unread ones older than its newest [CONVERSATION_READ_CAP] by arrival, the most the core reads. Not by its size:
+ * the messages the screen keeps (read ones pushed out of the newest, mostly) add to it.
+ */
+internal fun unreadCut(read: List<MessageSummary>): Boolean =
+    read.size >= CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD &&
+        read.sortedWith(BY_ARRIVAL.reversed()).drop(CONVERSATION_READ_CAP).count { !it.isSeen } >=
+        CONVERSATION_OLDER_UNREAD
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the
