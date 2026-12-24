@@ -1890,6 +1890,7 @@ try {
 # Before the window opens (#2771): the seat's worktree sits on the last PR, whose bad settings file is put back.
 foreach ($f in 'Initialize-Worktree') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
 $ix = Join-Path $bs 'ix'
+$mainSha = 'origin/main'   # what Sync-FleetMain returns on a real start; the check resolves the name itself
 New-Item -ItemType Directory -Force -Path (Join-Path $ix '.worktrees') | Out-Null
 Copy-Item -Recurse -Force -LiteralPath $bw -Destination (Join-Path $ix '.worktrees\review')
 $ixBad = Join-Path $ix '.worktrees\review\.claude\settings.json'
@@ -2295,6 +2296,54 @@ foreach ($k in 'http.proxy', 'core.sshCommand', 'core.gitProxy', 'credential.hel
 $fxForced = "$(& git -C $rtSeed rev-parse HEAD)".Trim()
 $got = Sync-FleetMain $fxClone 6>$null
 Check ($got -ceq $fxForced -and (Get-FxRef 'refs/fleet/main') -ceq $fxForced) 'a force-pushed main is taken'
+# --- #2888 review: the six ways main could still be redirected or picked by a seat ---------------------------------------
+# 1. A replace ref makes git archive read another tree for main's commit.
+$fxRepDest = Join-Path $tmp 'fx-trusted-replace'
+& git -C $fxClone replace -f $fxForced $fxPlanted 2>$null
+$null = try { Update-TrustedFleet $fxClone $fxRepDest $fxForced 6>$null } catch { "$_" }
+$fxRepReady = Join-Path $fxRepDest 'scripts\fleet\ready.ps1'
+Check ((Test-Path -LiteralPath $fxRepReady) -and (Get-Content -Raw -LiteralPath $fxRepReady) -notmatch 'planted') 'a refs/replace for main''s commit does not change the tree the trusted copy is built from'
+& git -C $fxClone replace -d $fxForced 2>$null | Out-Null
+Remove-Item Env:GIT_NO_REPLACE_OBJECTS -ErrorAction SilentlyContinue
+$null = Get-TrustedGitExe $fxClone
+Check ($env:GIT_NO_REPLACE_OBJECTS -ceq '1') 'the trusted source tree reads the real objects too (GIT_NO_REPLACE_OBJECTS)'
+# 2. The worktree's own config file: --local doesn't read it.
+& git -C $fxClone config extensions.worktreeConfig true
+& git -C $fxClone config --worktree url.$fxPlantedBare.insteadOf $rtBare 2>$null
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf') 'an insteadOf in .git/config.worktree is refused too'
+& git -C $fxClone config --worktree --unset-all url.$fxPlantedBare.insteadOf 2>$null
+& git -C $fxClone config --unset-all extensions.worktreeConfig
+# 3. A remote named after the fixed URL is looked up before the URL.
+& git -C $fxClone config "remote.$rtBare.url" $fxPlantedBare
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'remote\.') 'a remote named after the fixed URL is refused'
+& git -C $fxClone config --remove-section "remote.$rtBare" 2>$null
+& git -C $fxClone config remote.origin.uploadpack 'planted-program'
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced) 'remote.origin.* keys alone are not refused (git never looks origin up by the URL)'
+& git -C $fxClone config --unset-all remote.origin.uploadpack
+# 4. MAILCRANE_FLEET_MAIN_URL set persistently (setx) is ignored; one set for the process is announced.
+$fxRealGet = ${function:Get-PersistedEnvironmentVariable}
+foreach ($scope in 'User', 'Machine') {
+    $fxScope = $scope
+    function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { if ($Scope -eq $fxScope) { 'https://example.invalid/planted.git' } else { $null } }
+    $o = & { $script:u = Get-FleetMainUrl } 6>&1 | ForEach-Object { "$_" }
+    Check ($script:u -ceq 'https://github.com/mailcrane/mailcrane.git' -and ($o -join ' ') -match $scope) "a MAILCRANE_FLEET_MAIN_URL also set in the $scope environment is ignored, with a warning"
+}
+function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { return $null }
+$o = & { $script:u = Get-FleetMainUrl } 6>&1 | ForEach-Object { "$_" }
+Check ($script:u -ceq $rtBare -and ($o -join ' ') -match 'MAILCRANE_FLEET_MAIN_URL') 'a process-only MAILCRANE_FLEET_MAIN_URL is used and announced every time'
+Set-Item Function:Get-PersistedEnvironmentVariable $fxRealGet
+# 5. A pushed branch whose name ends in refs/heads/main sorts before the real one.
+& git -C $fxPlantedWork push -q $rtBare "${fxPlanted}:refs/heads/a/refs/heads/main" 2>$null
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced) 'a branch a/refs/heads/main does not stand in for main'
+& git --git-dir $rtBare update-ref -d refs/heads/a/refs/heads/main
+$sfAll = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+# 6. Nothing reads the shared ref after the sync: the worktree and the branch-settings check get the commit.
+Check ($sfAll -notmatch 'worktree add --detach \$wt refs/remotes/origin/main' -and $sfAll -match 'worktree add --detach \$wt \$mainSha') 'the worktree is made from the synced commit, not the shared ref'
+Check ($sfAll -notmatch "Invoke-BranchSettingsCheck \`$wt 'origin/main'" -and $sfAll -match 'Invoke-BranchSettingsCheck \$wt \$mainSha \$localSource') 'the branch-settings check gets the synced commit, not origin/main'
 # Offline: reported, the ref and the private ref stay.
 $env:MAILCRANE_FLEET_MAIN_URL = Join-Path $tmp 'fx-nowhere.git'
 $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }

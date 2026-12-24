@@ -806,6 +806,7 @@ function Move-DirectoryRetry([string] $From, [string] $To, [int] $Tries = 20, [i
 function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
     $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
     Assert-TrustedFolder $full $Repo 'trusted copy'
+    $env:GIT_NO_REPLACE_OBJECTS = '1'   # a refs/replace/<sha> would make git archive read another tree for the commit (#2888 review)
     $sha = "$(& git -C $Repo rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim()
     if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "no $Ref to copy from" }
     $stage = "$full.new-$PID"
@@ -858,14 +859,36 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
 # lead's own environment, never a seat's. No credential goes in the URL (one with a user or password is refused), and
 # nothing is logged beyond the URL. Returns the 40-hex commit, or $null with the reason printed and everything left as it was.
 $script:FleetMainUrl = 'https://github.com/mailcrane/mailcrane.git'
+# MAILCRANE_FLEET_MAIN_URL is for tests: it counts only when it is set for this process alone. One that is also in the User or
+# Machine environment (setx, the system settings) reaches the lead's next shell from a seat's shell, so it is ignored with a
+# warning; one that is used is announced every time (#2888 review).
+# The value of a User or Machine environment variable ($null when unset); a function of its own so the test can answer without writing the registry.
+function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { return [Environment]::GetEnvironmentVariable($Name, $Scope) }
 function Get-FleetMainUrl {
-    if ($env:MAILCRANE_FLEET_MAIN_URL) { return $env:MAILCRANE_FLEET_MAIN_URL }
-    return $script:FleetMainUrl
+    $o = $env:MAILCRANE_FLEET_MAIN_URL
+    if (-not $o) { return $script:FleetMainUrl }
+    foreach ($scope in 'User', 'Machine') {
+        $persisted = $null
+        try { $persisted = Get-PersistedEnvironmentVariable 'MAILCRANE_FLEET_MAIN_URL' $scope } catch { $persisted = $null }
+        if ($persisted) {
+            Write-Host "start-fleet: MAILCRANE_FLEET_MAIN_URL is also set in the $scope environment, so it is ignored and main comes from $($script:FleetMainUrl)." -ForegroundColor Yellow
+            return $script:FleetMainUrl
+        }
+    }
+    Write-Host 'start-fleet: MAILCRANE_FLEET_MAIN_URL (a test setting) replaces the main URL for this run.' -ForegroundColor Yellow
+    return $o
 }
 function Sync-FleetMain([string] $Repo) {
     $url = Get-FleetMainUrl
     if ($url -match '^[a-z][a-z0-9+.-]*://[^/]*@') { Write-Host "start-fleet: the main URL carries a user or password, so it is refused; nothing was fetched." -ForegroundColor Red; return $null }
-    $bad = @(& git -C $Repo config --local --name-only --get-regexp '^(url\..*\.insteadof|http\..*|core\.(sshcommand|gitproxy)|credential\..*|include.*)$' 2>$null | ForEach-Object { "$_" })
+    $env:GIT_NO_REPLACE_OBJECTS = '1'
+    # Every scope but the lead's own global and system files: local, worktree (.git/config.worktree, which --local doesn't read)
+    # and command. A remote named after the URL is looked up before the URL (git ls-remote and fetch), so any remote.<name>.*
+    # but remote.origin.* is refused too (#2888 review).
+    $bad = @(& git -C $Repo config --show-scope --name-only --get-regexp '^(url\..*\.insteadof|http\..*|core\.(sshcommand|gitproxy)|credential\..*|include.*|remote\..+\..+)$' 2>$null | ForEach-Object {
+        $p = "$_" -split "\s+", 2
+        if ($p.Count -eq 2 -and $p[0] -cnotin 'global', 'system' -and $p[1] -inotmatch '^remote\.origin\.') { $p[1] }
+    })
     if ($bad.Count -gt 0) {
         Write-Host "start-fleet: the repository's own config sets $($bad -join ', '), which could redirect the fetch of $url, so nothing was fetched. Remove it (git config --local --unset-all <key>)." -ForegroundColor Red
         return $null
@@ -873,9 +896,13 @@ function Sync-FleetMain([string] $Repo) {
     $keep = $env:GIT_TERMINAL_PROMPT; $env:GIT_TERMINAL_PROMPT = '0'
     $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # git's stderr is not an error here, its exit code is
     try {
-        $line = "$(@(& git -C $Repo ls-remote $url 'refs/heads/main' 2>$null)[0])"
-        $want = ($line -split "\s+")[0]
-        if ($LASTEXITCODE -ne 0 -or $want -cnotmatch '^[0-9a-f]{40}$') { Write-Host "start-fleet: git ls-remote of main from $url failed, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
+        # The pattern matches the tail of a ref name, so a pushed branch a/refs/heads/main is listed too: take the one line whose
+        # ref is exactly refs/heads/main (#2888 review).
+        $lines = @(& git -C $Repo ls-remote $url 'refs/heads/main' 2>$null | ForEach-Object { "$_" })
+        $lsCode = $LASTEXITCODE
+        $exact = @($lines | Where-Object { ($_ -split "\s+")[1] -ceq 'refs/heads/main' })
+        $want = if ($exact.Count -eq 1) { ($exact[0] -split "\s+")[0] } else { '' }
+        if ($lsCode -ne 0 -or $want -cnotmatch '^[0-9a-f]{40}$') { Write-Host "start-fleet: git ls-remote of main from $url failed, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
         & git -C $Repo fetch --quiet --no-tags $url '+refs/heads/main:refs/fleet/main'
     } finally { $env:GIT_TERMINAL_PROMPT = $keep; $ErrorActionPreference = $eapKept }
     if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: git fetch of main from $url failed, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
@@ -1818,7 +1845,7 @@ foreach ($s in $roles.Keys) {
 function Initialize-Worktree([string] $Seat) {
     $wt = Join-Path $root ".worktrees\$Seat"
     if (-not (Test-Path $wt)) {
-        & git -C $root worktree add --detach $wt refs/remotes/origin/main --quiet
+        & git -C $root worktree add --detach $wt $mainSha --quiet   # the commit Sync-FleetMain returned, not the shared ref other seats can move (#2888 review)
         if ($LASTEXITCODE -ne 0) { Stop-Fleet "could not create the worktree for $Seat." }
         Write-Host "  created worktree .worktrees\$Seat"
     }
@@ -1846,8 +1873,8 @@ function Initialize-Worktree([string] $Seat) {
         } catch { Stop-Fleet "could not write mailbot.${Seat}'s filtered settings copy $localSource ($($_.Exception.Message)); no window was opened." }
         finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
         # A -Restart whose trusted refresh failed keeps the older checker, which has no LocalSource parameter (#2776).
-        $r = if ((Get-Command Invoke-BranchSettingsCheck).Parameters.ContainsKey('LocalSource')) { Invoke-BranchSettingsCheck $wt 'origin/main' $localSource }
-             else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt 'origin/main' }
+        $r = if ((Get-Command Invoke-BranchSettingsCheck).Parameters.ContainsKey('LocalSource')) { Invoke-BranchSettingsCheck $wt $mainSha $localSource }
+             else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt $mainSha }
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
         if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
