@@ -273,10 +273,7 @@ fn plan(
     // `\Noselect` folder) would fail at every replay and keep the messages
     // hidden in their folder: refused here, whichever action chose it (#2513).
     if let (OpKind::Move, Some(to)) = (&kind, dest) {
-        if !store
-            .get_folder(to)?
-            .is_some_and(|f| f.details.selectable)
-        {
+        if !store.get_folder(to)?.is_some_and(|f| f.details.selectable) {
             return Err(ActionError::NotADestination);
         }
     }
