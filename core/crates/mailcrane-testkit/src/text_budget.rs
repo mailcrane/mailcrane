@@ -188,6 +188,17 @@ pub struct Synthetic {
     _dir: ScratchDir,
 }
 
+/// One message a fill made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Made {
+    /// Its row.
+    pub id: MessageId,
+    /// Its `internal_date`.
+    pub date: i64,
+    /// The bytes of its text, as the generator made it.
+    pub text_bytes: usize,
+}
+
 /// What a fill produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizes {
@@ -260,15 +271,15 @@ impl Synthetic {
     /// the text of a size from [`MAIL_MIX`]. The text of each is indexed
     /// as a downloaded one would be. With `budget`, the oldest text is
     /// dropped after every batch of 500, as the prefetch job does; with
-    /// `shuffle`, the order of the dates is mixed. Returns the dates
-    /// by message, in the order the mail was made.
+    /// `shuffle`, the order of the dates is mixed. Returns each
+    /// message made, in the order it was made.
     pub fn fill(
         &mut self,
         count: usize,
         start_date: i64,
         budget: Option<u64>,
         shuffle: bool,
-    ) -> Result<Vec<(MessageId, i64)>, StoreError> {
+    ) -> Result<Vec<Made>, StoreError> {
         const BATCH: usize = 500;
         let mut dates: Vec<i64> = (0..count)
             .map(|i| start_date + i64::try_from(i).unwrap_or(0))
@@ -319,7 +330,11 @@ impl Synthetic {
                 let text = self.vocabulary.text(&mut self.rng, size);
                 self.store
                     .index_text_part(*id, &text, TextState::TextPart)?;
-                made.push((*id, *date));
+                made.push(Made {
+                    id: *id,
+                    date: *date,
+                    text_bytes: text.len(),
+                });
             }
             if let Some(budget) = budget {
                 self.store.enforce_text_budget(self.account, budget)?;

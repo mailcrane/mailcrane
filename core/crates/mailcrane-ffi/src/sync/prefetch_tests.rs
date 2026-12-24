@@ -634,6 +634,136 @@ fn mail_too_big_to_download_is_text_indexed_under_the_same_conditions() {
     assert_eq!(runtime.block_on(imap.received_fetch_items()).len(), asked);
 }
 
+/// How many part fetches the fake server has seen.
+fn part_fetches(runtime: &tokio::runtime::Runtime, imap: &FakeImap) -> usize {
+    runtime
+        .block_on(imap.received_fetch_items())
+        .iter()
+        .filter(|items| items.contains("BODY.PEEK[1"))
+        .count()
+}
+
+/// Sets the dates and state of the messages by UID (#2124 tests).
+fn set_message(path: &str, uid: u32, internal_date: i64, reopen_text: bool) {
+    let db = rusqlite::Connection::open(path).expect("db");
+    db.execute(
+        "UPDATE messages SET internal_date = ?1 WHERE uid = ?2",
+        rusqlite::params![internal_date, uid],
+    )
+    .expect("date");
+    if reopen_text {
+        db.execute(
+            "UPDATE messages SET text_state = 0, text_dropped = 0 WHERE uid = ?1",
+            rusqlite::params![uid],
+        )
+        .expect("state");
+    }
+}
+
+/// #2124: while the account's text is full, a candidate older than all of it
+/// is not fetched (the server sees no fetch for it) and is marked dropped,
+/// and a newer one is fetched and pushes the oldest text out, so the newest
+/// mail stays searchable.
+#[test]
+fn a_full_text_budget_skips_older_mail_without_a_fetch_and_a_newer_one_evicts() {
+    const BUDGET: u64 = 30;
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder(
+                "INBOX",
+                vec![
+                    too_big_with_text("aardwolf"),
+                    too_big_with_text("okapi"),
+                    too_big_with_text("quokka"),
+                ],
+            )
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
+    assert_eq!(engine.sync_folder(folder.0), Ok(3));
+    for (uid, date) in [(1, 1000), (2, 2000), (3, 3000)] {
+        set_message(&path, uid, date, false);
+    }
+    // One message a batch: the newest (uid 3) is fetched first and fills the
+    // budget as far as the gate can tell (a text part may be 256 KiB).
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        batch: 1,
+        text_budget: BUDGET,
+        ..PrefetchLimits::default()
+    });
+    engine.set_device_conditions(on_wifi());
+    let idle = |engine: &SyncEngine| {
+        wait_while_progressing(
+            "text index",
+            Duration::from_millis(50),
+            || 0,
+            || engine.prefetch.wait(Duration::ZERO),
+        );
+    };
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(part_fetches(&runtime, &imap), 1, "only the newest is asked");
+    assert_eq!(found(&path, folder, "quokka"), [3]);
+    assert!(found(&path, folder, "okapi").is_empty());
+    assert!(found(&path, folder, "aardwolf").is_empty());
+    let store = Store::open(&path).expect("store");
+    let dropped = |uid: u32| -> (i64, i64) {
+        rusqlite::Connection::open(&path)
+            .expect("db")
+            .query_row(
+                "SELECT text_state, text_dropped FROM messages WHERE uid = ?1",
+                rusqlite::params![uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row")
+    };
+    assert_eq!(dropped(1), (3, 1));
+    assert_eq!(dropped(2), (3, 1));
+    assert_eq!(dropped(3).1, 0);
+    // A later run has nothing left to try.
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(part_fetches(&runtime, &imap), 1);
+
+    // A message newer than the indexed one is fetched, and the oldest text
+    // goes to keep the account within the budget.
+    set_message(&path, 1, 4000, true);
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(part_fetches(&runtime, &imap), 2);
+    assert_eq!(found(&path, folder, "aardwolf"), [1]);
+    assert!(found(&path, folder, "quokka").is_empty(), "evicted");
+    let account = store
+        .get_folder(folder)
+        .expect("f")
+        .expect("f")
+        .details
+        .account_id;
+    assert!(store.indexed_text_bytes(account).expect("sum") <= BUDGET);
+    assert_eq!(dropped(3), (3, 1));
+
+    // A run that finds nothing to fetch still brings an account that is
+    // over its budget (a run killed between a batch and its enforcement)
+    // back within it.
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        batch: 1,
+        text_budget: 0,
+        ..PrefetchLimits::default()
+    });
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(store.indexed_text_bytes(account).expect("sum"), 0);
+    assert!(found(&path, folder, "aardwolf").is_empty());
+    assert_eq!(part_fetches(&runtime, &imap), 2);
+}
+
 #[test]
 fn search_may_ask_the_server_unasked_only_on_a_network_the_setting_allows() {
     // #2052 part D: the conditions last reported decide; none reported
