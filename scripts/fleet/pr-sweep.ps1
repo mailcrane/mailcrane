@@ -295,7 +295,43 @@ query($o: String!, $n: String!, $sq: String!) {
     nodes { ... on Issue { number title labels(first: 30) { nodes { name } } comments(last: 20) { nodes { createdAt body author { login } } } } }
   }
   repository(owner: $o, name: $n) {
-    pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
+    mergedPrs: pullRequests(states: MERGED, first: 60, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number baseRefName body mergedAt }
+    }
+    closedIssues: issues(states: CLOSED, first: 60, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number title stateReason closedAt
+        timelineItems(last: 30, itemTypes: [CLOSED_EVENT, CROSS_REFERENCED_EVENT]) {
+          nodes {
+            __typename
+            ... on ClosedEvent { closer { __typename ... on PullRequest { number merged } ... on Commit { oid } } }
+            ... on CrossReferencedEvent { willCloseTarget source { __typename ... on PullRequest { number merged } } }
+          }
+        }
+      }
+    }
+    # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
+    mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
+    readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
+__READY__
+    }
+    leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
+      nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
+    }
+    leadPrs: pullRequests(states: OPEN, labels: ["needs-lead"], first: 50) {
+      nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
+    }
+  }
+__BOARD__
+}
+'@
+
+# The open PRs, a page at a time (#2859): one query for all 100 was over GitHub's resource limit (the estimated node count
+# comes from the nested first:/last: sizes), so pr-sweep exited 2. $PrPageSize PRs a page keeps each request's estimate far
+# under it; Merge-PrPages follows endCursor up to 100 PRs.
+$prPageSize = 20
+$prFields = @'
+      pageInfo { hasNextPage endCursor }
       nodes {
         number title body isDraft isCrossRepository headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
         author { login } editor { login }
@@ -332,37 +368,8 @@ query($o: String!, $n: String!, $sq: String!) {
           }
         }
       }
-    }
-    mergedPrs: pullRequests(states: MERGED, first: 60, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { number baseRefName body mergedAt }
-    }
-    closedIssues: issues(states: CLOSED, first: 60, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title stateReason closedAt
-        timelineItems(last: 30, itemTypes: [CLOSED_EVENT, CROSS_REFERENCED_EVENT]) {
-          nodes {
-            __typename
-            ... on ClosedEvent { closer { __typename ... on PullRequest { number merged } ... on Commit { oid } } }
-            ... on CrossReferencedEvent { willCloseTarget source { __typename ... on PullRequest { number merged } } }
-          }
-        }
-      }
-    }
-    # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
-    mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
-    readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
-__READY__
-    }
-    leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
-      nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
-    }
-    leadPrs: pullRequests(states: OPEN, labels: ["needs-lead"], first: 50) {
-      nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
-    }
-  }
-__BOARD__
-}
 '@
+$prPageQuery = "query(`$o: String!, `$n: String!, `$after: String) {`n  repository(owner: `$o, name: `$n) {`n    pullRequests(states: OPEN, first: $prPageSize, after: `$after, orderBy: {field: CREATED_AT, direction: ASC}) {`n$prFields`n    }`n  }`n}"
 
 # The agent-ready issues, a page at a time (#1844): ordering is by sev, so a newer sev 1-3 issue must not
 # be cut off past the first 100. Merge-ReadyPages follows endCursor.
@@ -452,6 +459,27 @@ function Merge-ReadyPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 9) 
     }
     $ready.nodes = $all
     if ($ready.PSObject.Properties['pageInfo']) { $ready.pageInfo = $page }
+}
+
+# The open PRs (#2859): `$FetchPage` takes a cursor ('' for the first page) and returns that page's `pullRequests`
+# object (pageInfo and nodes), or $null. The result is set on the repository as `pullRequests`, as the single
+# query used to give it; $null for the first page means no PRs could be read, and the caller stops. Up to
+# $MaxPages pages (100 PRs at 20 a page, #1844's limit for PRs): a list cut off there keeps the last pageInfo.
+function Merge-PrPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 5) {
+    if (-not $Data.data -or -not $Data.data.repository) { return $false }
+    $first = & $FetchPage ''
+    if (-not $first) { return $false }
+    $all = @($first.nodes)
+    $page = $first.pageInfo
+    for ($i = 1; $i -lt $MaxPages -and $page -and $page.hasNextPage -and $page.endCursor; $i++) {
+        $next = & $FetchPage "$($page.endCursor)"
+        if (-not $next) { return $false }
+        $all += @($next.nodes)
+        $page = $next.pageInfo
+    }
+    $prs = [pscustomobject]@{ pageInfo = $page; nodes = $all }
+    $Data.data.repository | Add-Member -NotePropertyName pullRequests -NotePropertyValue $prs -Force
+    return $true
 }
 
 # The severity of an issue from its labels (#1844): 1-5 from exactly `sev:1`..`sev:5` (case-insensitive;
@@ -1337,6 +1365,20 @@ if ($Json) {
     }
     if (-not $raw) { Write-Output "pr-sweep: can't read $Repo's pull requests."; exit 2 }
     $data = $raw | ConvertFrom-Json
+    # A page of PRs that can't be read stops the sweep, as the single query failing did.
+    $prsRead = Merge-PrPages $data {
+        param($After)
+        $pageFile = [IO.Path]::GetTempFileName()
+        [IO.File]::WriteAllText($pageFile, $prPageQuery)
+        $vars = @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-f', "n=$name")
+        if ($After) { $vars += @('-f', "after=$After") }
+        # A page is tried twice: the sweep makes up to six requests now, and one flaky answer shouldn't lose the run.
+        try { $pageRaw = Invoke-Gh $vars; if (-not $pageRaw) { $pageRaw = Invoke-Gh $vars } }
+        finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
+        if (-not $pageRaw) { return $null }
+        ($pageRaw | ConvertFrom-Json).data.repository.pullRequests
+    }
+    if (-not $prsRead) { Write-Output "pr-sweep: can't read $Repo's pull requests."; exit 2 }
     Merge-ReadyPages $data {
         param($After)
         $pageFile = [IO.Path]::GetTempFileName()

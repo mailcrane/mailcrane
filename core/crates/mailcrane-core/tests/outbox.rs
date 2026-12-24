@@ -1661,6 +1661,73 @@ async fn a_sent_message_whose_copy_failed_comes_back_sent_and_is_not_sent_again(
     assert_eq!(s.smtp.sent().await.len(), 1, "sent once, before the delete");
 }
 
+// ---- One send pass (#1943) ------------------------------------------------
+
+/// #1943: the pass reads its clock at each write, not once: a pass with
+/// many slow messages runs for minutes, and each is recorded sent when it
+/// went.
+#[tokio::test]
+async fn the_send_pass_reads_its_clock_at_each_write() {
+    let s = setup(&[]).await;
+    let first = enqueue(&s.store, &draft(&s, "First"), 0, NOW).expect("queued");
+    let second = enqueue(&s.store, &draft(&s, "Second"), 0, NOW).expect("queued");
+    let readings = std::cell::RefCell::new(Vec::new());
+    // Moves on a minute each time it is read.
+    let clock = || {
+        let mut r = readings.borrow_mut();
+        let at = NOW + 60 * i64::try_from(r.len()).expect("small");
+        r.push(at);
+        at
+    };
+    let pass = send_pass(
+        &s.store,
+        &s.secrets,
+        s.account,
+        &options(&s),
+        &clock,
+        &PassHooks::NONE,
+    )
+    .await
+    .expect("pass");
+    assert_eq!((pass.sent, pass.failed), (2, 0));
+    assert!(pass.undecided.is_none());
+    let readings = readings.into_inner();
+    let at_first = state(&s, first).sent_at.expect("sent");
+    let at_second = state(&s, second).sent_at.expect("sent");
+    assert!(at_first > NOW, "not the pass's start: {readings:?}");
+    assert!(at_second > at_first, "each at its own record");
+    assert!(readings.contains(&at_first) && readings.contains(&at_second));
+}
+
+/// #1943 (#1938 review): a store error deciding who sends the scheduled
+/// messages never stops the account's due mail. `send_due` returns it once
+/// they went.
+#[tokio::test]
+async fn a_failed_decide_is_returned_after_the_due_mail_went() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open(dir.path().join("m.db").to_str().expect("utf-8")).expect("store");
+    let s = setup_with(&[], store).await;
+    let due = enqueue(&s.store, &draft(&s, "Due"), 0, NOW).expect("queued");
+    let scheduled = schedule(&s.store, &draft(&s, "Scheduled"), NOW + 60, NOW).expect("scheduled");
+    // Deciding, which changes only who sends a queued message, fails; a
+    // claim (queued to sending) doesn't.
+    rusqlite::Connection::open(dir.path().join("m.db"))
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER fail_decide BEFORE UPDATE ON outbox
+             WHEN OLD.state = 'queued' AND NEW.state = 'queued'
+               AND NEW.schedule_mode <> OLD.schedule_mode
+             BEGIN SELECT RAISE(FAIL, 'test'); END;",
+        )
+        .expect("trigger");
+    let result = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW + 120).await;
+    assert!(result.is_err(), "the decide error is returned");
+    assert_eq!(state(&s, due).state, OutboxState::Sent, "due mail went");
+    // Its time has come: the claim gives it to the device and it goes too.
+    assert_eq!(state(&s, scheduled).state, OutboxState::Sent);
+    assert_eq!(s.smtp.sent().await.len(), 2);
+}
+
 // ---- Scheduled send: decide_scheduled's edge cases (#1940)
 
 /// A [`setup_full`] with a fake that offers `FUTURERELEASE` (up to a week).

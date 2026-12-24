@@ -369,6 +369,8 @@ pub struct FakeJmap {
     requests: Arc<RwLock<Vec<JmapSentRequest>>>,
     state: Arc<Mutex<State>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
+    /// How many TCP connections the server has accepted.
+    connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What the request handler needs to know.
@@ -576,9 +578,12 @@ impl FakeJmapBuilder {
             held: std::sync::Mutex::new(Vec::new()),
         });
         let _quirks = self.quirks;
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await;
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let requests = requests_for_server.clone();
                 let tls_config = tls.config.clone();
                 let config = config.clone();
@@ -603,11 +608,18 @@ impl FakeJmapBuilder {
             requests,
             state,
             shutdown: Arc::new(RwLock::new(Some(handle))),
+            connections,
         })
     }
 }
 
 impl FakeJmap {
+    /// How many TCP connections the server has accepted so far, each
+    /// request's own or a kept one (#2458).
+    pub fn connections_accepted(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The mailboxes as they are now, after any `Mailbox/set`.
     pub fn mailboxes(&self) -> Vec<FakeMailbox> {
         lock(&self.state).mailboxes.clone()
