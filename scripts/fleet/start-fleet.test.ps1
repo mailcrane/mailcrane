@@ -1947,6 +1947,7 @@ $wkSettings = '{"permissions":{"allow":["Bash(git status)"]},"note":"caf' + [cha
 $wkOut = Join-Path $wk 'outside'
 function Get-WkState { (Get-ChildItem -LiteralPath $wkOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
 function Reset-WkOutside { if (Test-Path $wkOut) { Remove-Item -Recurse -Force $wkOut }; New-Item -ItemType Directory -Force -Path (Join-Path $wkOut 'dir') | Out-Null; [IO.File]::WriteAllText((Join-Path $wkOut 'dir\sentinel.txt'), 'keep', $utf8); [IO.File]::WriteAllText((Join-Path $wkOut 'file.txt'), 'keep2', $utf8) }
+$ckKept9 = $script:checkFile; $wiKept9 = $wiring; $wsKept9 = $worktreeSettings
 $rootKept9 = $script:root; $stopKept9 = ${function:Stop-Fleet}; $envTd9 = $env:MAILCRANE_TRUSTED_DIR
 try {
     $script:root = $wkMain
@@ -2000,7 +2001,7 @@ try {
     $src2 = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
     Check ($src2 -match 'could not put \$f in mailbot\.\$\{Seat\}.*no window was opened') '#2812: a link that can''t be replaced stops the start naming the file, before any window'
 } catch { Check $false "the #2812 wiring tests failed: $_" } finally {
-    $script:root = $rootKept9; Set-Item function:Stop-Fleet $stopKept9
+    $script:root = $rootKept9; Set-Item function:Stop-Fleet $stopKept9; $script:checkFile = $ckKept9; $wiring = $wiKept9; $worktreeSettings = $wsKept9
     if ($null -eq $envTd9) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envTd9 }
 }
 # #2771 review: an unreadable ref touches nothing (it isn't "main has no file"), and the hook uses the project dir, not the cwd.

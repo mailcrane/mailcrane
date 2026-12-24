@@ -1766,7 +1766,9 @@ if ($checkSeat) {
 # The wiring writes below go through Set-FileFromSource and Remove-TreeNoFollow (#2812), which live in the checker: every seat
 # needs them, not only review and QA. When the trusted checker wasn't read above, this folder's own copy is (it is the same
 # repository's script that start-fleet itself runs from).
-if (-not $checkFile) { . (Join-Path $PSScriptRoot 'branch-settings-check.ps1') }
+if (-not $checkFile -or -not (Get-Command Set-FileFromSource -ErrorAction SilentlyContinue) -or -not (Get-Command Remove-TreeNoFollow -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'branch-settings-check.ps1')   # only the two helpers are used from it
+}
 $worktreeSettings = @{}
 $warned = $false
 foreach ($s in $roles.Keys) {
@@ -1799,15 +1801,14 @@ function Initialize-Worktree([string] $Seat) {
             New-Item -ItemType Directory -Force $parent | Out-Null
             $di = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
             if ($di -and ($di.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Write-Host "  mailbot.${Seat}: replaced a link at $dest (its target is untouched)" }
-            if ($f -eq '.claude\settings.local.json') {
-                # Without Synapse's hooks (see Get-WorktreeSettings). The text is staged outside every worktree.
-                $stage = Split-Path (Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat) -Parent
-                New-Item -ItemType Directory -Force -Path $stage | Out-Null
-                $tmpSrc = Join-Path $stage "$Seat.wiring-$PID.tmp"
-                [IO.File]::WriteAllText($tmpSrc, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
-                $wireSrc = $tmpSrc
-            } else { $wireSrc = Join-Path $root $f }
-            $null = Set-FileFromSource $wireSrc $dest
+            # Every file is staged outside every worktree first: the settings text without Synapse's hooks (see
+            # Get-WorktreeSettings), the other two read from the main checkout (through a link there, as Copy-Item did).
+            $stage = Split-Path (Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat) -Parent
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $tmpSrc = Join-Path $stage "$Seat.wiring-$PID.tmp"
+            if ($f -eq '.claude\settings.local.json') { [IO.File]::WriteAllText($tmpSrc, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false)) }
+            else { [IO.File]::WriteAllBytes($tmpSrc, [IO.File]::ReadAllBytes((Join-Path $root $f))) }
+            $null = Set-FileFromSource $tmpSrc $dest
         } catch { Stop-Fleet "could not put $f in mailbot.${Seat}'s worktree ($($_.Exception.Message)); no window was opened." }
         finally { if ($tmpSrc -and (Test-Path -LiteralPath $tmpSrc)) { Remove-Item -LiteralPath $tmpSrc -Force -ErrorAction SilentlyContinue } }
     }
