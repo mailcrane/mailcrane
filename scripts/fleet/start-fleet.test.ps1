@@ -1959,6 +1959,15 @@ foreach ($bad in 'git fetch origin && gh pr checkout 5', 'git fetch origin; ls',
     $hk = Invoke-SettingsHook $bw3 (@{ tool_input = @{ command = $bad } } | ConvertTo-Json -Compress)
     Check ($hk.Code -eq 2) "hook, ref missing: '$bad' is not the repair and is refused"
 }
+# Review round 1 (#2887): a failed fetch must not lock the seat out of the bus or of read-only tools; an edit tool stays refused.
+foreach ($t in 'mcp__synapse__dev_msg_send', 'mcp__synapse__dev_task_list', 'Read', 'Grep', 'Glob') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_name = $t; tool_input = @{} } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 0) "hook, ref missing: $t can't run branch code and goes through"
+}
+foreach ($t in 'Edit', 'Write', 'Bash', 'mcp__other__x', 'NotRead') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_name = $t; tool_input = @{ command = 'ls' } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 2) "hook, ref missing: $t is refused"
+}
 foreach ($stdin in '', 'not json', '{}', '{"tool_input":{}}') {
     Check ((Invoke-SettingsHook $bw3 $stdin).Code -eq 2) "hook, ref missing: stdin '$stdin' names no command and is refused"
 }
@@ -1981,6 +1990,17 @@ Check ($LASTEXITCODE -eq 0) 'hook fixture: the ref exists before the "ref presen
 Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 0) 'hook, ref present and equal to the branch: the call passes as before'
 & git -C $bw3 update-ref -d refs/remotes/origin/main
 Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 2) 'hook, after the ref is deleted again: refused'
+# The call that restored settings.local.json is refused even while the ref is unreadable (review round 1, #2887).
+function Invoke-RestoreHook([string] $Stdin) {
+    $ErrorActionPreference = 'Continue'
+    try { $null = $Stdin | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Worktree $bw2 -Ref 'refs/remotes/origin/no-such' -LocalSource $lsSrc 2>&1; return $LASTEXITCODE }
+    finally { $ErrorActionPreference = 'Stop' }
+}
+foreach ($case in @(@('Synapse tool', '{"tool_name":"mcp__synapse__dev_msg_send","tool_input":{}}'), @('git fetch repair', '{"tool_name":"Bash","tool_input":{"command":"git fetch origin"}}'))) {
+    [IO.File]::WriteAllText($lsDest, '{"hooks":{}}', $utf8)
+    Check ((Invoke-RestoreHook $case[1]) -eq 2) "hook, ref unreadable and the call restored the file: the $($case[0]) is refused"
+    Check ((Invoke-RestoreHook $case[1]) -eq 0) "hook, ref unreadable and nothing left to restore: the $($case[0]) goes through"
+}
 
 # #2771 review: .claude/agents/ is held to main's copy too (the seat's --agent file is read from it; agent files can carry hooks).
 $bw5 = Join-Path $bs 'repo5'
