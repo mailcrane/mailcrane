@@ -1211,10 +1211,17 @@ impl Depth {
     fn count_work(&mut self, name: &str, closing: bool) -> Flow {
         // A `<table>` start tag costs twice a `<br>` (610 ms for 400,000
         // against 325), and so does any tag while a link is open (the link
-        // pass walks its frames), so each is charged two units (#2166).
-        let heavy = !closing && name == "table"
-            || self.at.get("a").is_some_and(|at| !at.is_empty());
-        self.work.tags = self.work.tags.saturating_add(if heavy { 2 } else { 1 });
+        // pass walks its frames), so each adds one unit; they add up for a
+        // table in a link. An `<a>` start tag opens its link, and its end tag
+        // closes it, so they are counted that way (#2166).
+        let table = !closing && name == "table";
+        let in_link = if name == "a" {
+            !closing
+        } else {
+            self.at.get("a").is_some_and(|at| !at.is_empty())
+        };
+        let units = 1 + usize::from(table) + usize::from(in_link);
+        self.work.tags = self.work.tags.saturating_add(units);
         if self.walks(name, closing) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
         }

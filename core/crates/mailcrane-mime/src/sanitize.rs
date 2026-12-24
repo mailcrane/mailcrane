@@ -88,8 +88,8 @@ const MAX_ATTR_PAIR_WORK: usize = 6_000_000;
 /// #2166: the cap is in units of a `<br>`, about 0.8 us in a release build
 /// on a desktop, and is 600,000, so the flat table of 70,000 rows (3 MB,
 /// 560,000 tags) stays HTML (about 0.4 s) as it did before #2162. A
-/// `<table>` start tag and any tag in an open link are charged two units
-/// (1.5 and 1.2 us), so the dearest shape at the cap, 300,000 `<table>`s,
+/// `<table>` start tag and any tag in an open link are charged one unit more
+/// each (1.5 and 1.2 us; a table in a link is three), so the dearest shape at the cap, 300,000 `<table>`s,
 /// takes about 0.45 s, and 600,000 `<br>` about 0.5 s, `</b>` 0.13 s. That is
 /// over the 50 ms the other caps keep to: the time of a tag is ammonia's, so
 /// 50 ms would allow 60,000 tags and send a 35,000-row table (1.5 MB, 0.2 s,
@@ -3870,8 +3870,14 @@ mod tests {
         assert!(!nesting::over_budget(&table(99_999), &LIMITS.budget));
         assert!(nesting::over_budget(&table(100_000), &LIMITS.budget));
         // The `<table>` start tags cost two: 300,000 are at the cap.
-        assert!(!nesting::over_budget(&"<table>".repeat(300_000), &LIMITS.budget));
-        assert!(nesting::over_budget(&"<table>".repeat(300_001), &LIMITS.budget));
+        assert!(!nesting::over_budget(
+            &"<table>".repeat(300_000),
+            &LIMITS.budget
+        ));
+        assert!(nesting::over_budget(
+            &"<table>".repeat(300_001),
+            &LIMITS.budget
+        ));
     }
 
     /// #2166: the tag cap's boundary with the charge by weight, through the
@@ -3910,8 +3916,14 @@ mod tests {
     #[ignore = "release only: cap-sized inputs"]
     fn flat_table_in_release() {
         let row = "<tr><td>cell one</td><td>cell two</td></tr>";
-        stays_html("70,000 rows", &format!("<table>{}</table>", row.repeat(70_000)));
-        falls_back("100,000 rows", &format!("<table>{}</table>", row.repeat(100_000)));
+        stays_html(
+            "70,000 rows",
+            &format!("<table>{}</table>", row.repeat(70_000)),
+        );
+        falls_back(
+            "100,000 rows",
+            &format!("<table>{}</table>", row.repeat(100_000)),
+        );
         falls_back("300,001 tables", &"<table>".repeat(300_001));
     }
 
@@ -3972,15 +3984,43 @@ mod tests {
             ("<br> x590000", "<br>".repeat(590_000)),
             ("</b> x590000", "</b>".repeat(590_000)),
             ("<table> x295000", "<table>".repeat(295_000)),
-            ("<br> in open <a> x295000", format!("<a href=\"https://example.org/\">{}", "<br>".repeat(295_000))),
-            ("<span>t</span> in open <a> x147000", format!("<a href=\"https://example.org/\">{}", "<span>t</span>".repeat(147_000))),
+            (
+                "<br> in open <a> x295000",
+                format!(
+                    "<a href=\"https://example.org/\">{}",
+                    "<br>".repeat(295_000)
+                ),
+            ),
+            (
+                "<span>t</span> in open <a> x147000",
+                format!(
+                    "<a href=\"https://example.org/\">{}",
+                    "<span>t</span>".repeat(147_000)
+                ),
+            ),
+            (
+                "<table> in open <a> x195000",
+                format!(
+                    "<a href=\"https://example.org/\">{}",
+                    "<table>".repeat(195_000)
+                ),
+            ),
             (
                 "<p>x</p> x290000 after <font>",
                 format!("<font>{}", "<p>x</p>".repeat(290_000)),
             ),
-            ("flat table 70000 rows", format!("<table>{}</table>", row.repeat(70_000))),
-            ("flat table 35000 rows", format!("<table>{}</table>", row.repeat(35_000))),
-            ("flat table 10000 rows", format!("<table>{}</table>", row.repeat(10_000))),
+            (
+                "flat table 70000 rows",
+                format!("<table>{}</table>", row.repeat(70_000)),
+            ),
+            (
+                "flat table 35000 rows",
+                format!("<table>{}</table>", row.repeat(35_000)),
+            ),
+            (
+                "flat table 10000 rows",
+                format!("<table>{}</table>", row.repeat(10_000)),
+            ),
             ("<br> x80000", "<br>".repeat(80_000)),
         ];
         println!("| shape | bytes | ms | plain text |");
