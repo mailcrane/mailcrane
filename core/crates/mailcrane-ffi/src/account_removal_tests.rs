@@ -1125,13 +1125,15 @@ fn started_sign_in(server: &FakeTokenEndpoint) -> (String, String) {
 /// #2413 review: a failed add revokes nothing while another sign-in at the
 /// same provider has started and not yet come back from the browser: the
 /// user may already have approved it, and the revoke would end that grant.
-/// #2440: up to the last moment before it is `PENDING_SHARED_FOR` old.
+/// #2440: up to shortly before it is `PENDING_SHARED_FOR` old. The age keeps
+/// a margin of `SLOW_ADD`: the add starts a fake IMAP and SMTP server and
+/// a TLS handshake after the sign-in is backdated, which took over a second
+/// on a loaded Windows runner, and the sign-in aged past the limit meanwhile
+/// (#2827).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_add_never_revokes_while_another_sign_in_is_pending() {
-    let young = [
-        Duration::ZERO,
-        crate::oauth::PENDING_SHARED_FOR - Duration::from_secs(1),
-    ];
+    const SLOW_ADD: Duration = Duration::from_secs(30);
+    let young = [Duration::ZERO, crate::oauth::PENDING_SHARED_FOR - SLOW_ADD];
     for age in young {
         let server = FakeTokenEndpoint::start().await.expect("server");
         let dir = tempfile::tempdir().expect("tempdir");
