@@ -1,7 +1,7 @@
 //! Method calls (RFC 8620 §3): one request with several calls, and the
 //! responses matched back by call id.
 
-use crate::http::{send, Auth, ClientConfig};
+use crate::http::{send, send_on, Auth, ClientConfig, JmapConn};
 use crate::session::Session;
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
 use hyper::Method;
@@ -194,20 +194,69 @@ pub(crate) async fn call_using(
     using: &[&str],
     calls: &[MethodCall],
 ) -> Result<Vec<MethodResponse>, JmapError> {
+    call_over(None, session, auth, config, using, calls).await
+}
+
+/// [`call`] over `conn`'s kept connection ([`JmapConn`], #2458). Only for
+/// calls that are safe to send twice (reads): a request that fails on a
+/// connection the server had closed is sent once more on a new one.
+pub(crate) async fn call_on(
+    conn: &JmapConn,
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    calls: &[MethodCall],
+) -> Result<Vec<MethodResponse>, JmapError> {
+    call_over(
+        Some(conn),
+        session,
+        auth,
+        config,
+        &[CAP_CORE, CAP_MAIL],
+        calls,
+    )
+    .await
+}
+
+async fn call_over(
+    conn: Option<&JmapConn>,
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    using: &[&str],
+    calls: &[MethodCall],
+) -> Result<Vec<MethodResponse>, JmapError> {
     let body = json!({
         "using": using,
         "methodCalls": calls.iter().map(|c| json!([c.name, c.args, c.id])).collect::<Vec<_>>(),
     });
     let bytes = serde_json::to_vec(&body).map_err(|_| JmapError::Malformed)?;
-    let r = send(
-        Method::POST,
-        &session.api_url,
-        Some(auth),
-        Some((bytes, "application/json")),
-        config,
-        MAX_CALL_RESPONSE_BYTES,
-    )
-    .await?;
+    let body = Some((bytes, "application/json"));
+    let r = match conn {
+        Some(conn) => {
+            send_on(
+                conn,
+                Method::POST,
+                &session.api_url,
+                Some(auth),
+                body,
+                config,
+                MAX_CALL_RESPONSE_BYTES,
+            )
+            .await?
+        }
+        None => {
+            send(
+                Method::POST,
+                &session.api_url,
+                Some(auth),
+                body,
+                config,
+                MAX_CALL_RESPONSE_BYTES,
+            )
+            .await?
+        }
+    };
     match r.status {
         200..=299 => parse_response(&r.body),
         401 => Err(JmapError::Unauthorized),

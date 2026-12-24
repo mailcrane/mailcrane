@@ -352,6 +352,7 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
         .execute_batch(&format!(
             "UPDATE jmap_identities SET name = '{dirty}', text_signature = '-- \nAli\u{200b}ce';
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_last_at;
+             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
              DROP TABLE jmap_paging;
              PRAGMA user_version = 68;"

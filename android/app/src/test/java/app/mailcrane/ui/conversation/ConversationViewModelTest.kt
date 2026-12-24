@@ -264,6 +264,19 @@ class ConversationViewModelTest {
             assertNull("not offered again after a rotation", vm.undo.value.offer)
         }
 
+    /** #1870 review: Undo of an applied archive gives the card back at once, not when the hold's timer ends. */
+    @Test
+    fun anUndoLetsGoOfTheHoldAtOnce() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.archiveInline(threadMessage(2))
+            assertEquals("archived, its row waits to drop", setOf(2L), vm.held.value)
+            vm.undoOnce(vm.undo.value.offer!!)
+            testScheduler.runCurrent()
+            assertTrue("undone: the card is back before the timer", vm.held.value.isEmpty())
+        }
+
     @Test
     fun aDeleteSwipeRunsThroughTheCoreAndOffersUndoOnce() =
         runTest {
