@@ -377,7 +377,8 @@ class DataStoreAppSettings(
                         }
                         // Short pauses until the file was read once (#2741), the backoff after. The first reads keep the
                         // backoff's own 1 s.
-                        delay(if (gotFile) retryDelayMs(attempt) else minOf(retryDelayMs(attempt), unreadRetryDelayMs(attempt)))
+                        val backoff = retryDelayMs(attempt)
+                        delay(if (gotFile) backoff else minOf(backoff, unreadRetryDelayMs(attempt)))
                         true
                     }
             emitAll(read)
