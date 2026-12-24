@@ -876,7 +876,8 @@ impl Store {
                  WHERE (?1 IS NULL OR d.account_id = ?1) \
                  AND (?2 IS NULL \
                      OR lower(a.email) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
-                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
+                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
+                     OR lower(shown_name(a.display_name)) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
                  AND NOT EXISTS (SELECT 1 FROM pending_ops o WHERE o.id = d.retired_by_op \
                      AND {owns}) \
                  AND (?4 IS NULL OR ?5 \
