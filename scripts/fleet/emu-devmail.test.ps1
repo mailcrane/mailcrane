@@ -162,4 +162,79 @@ Test-Refused ([pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log =
 
 if (Test-Path -LiteralPath $other) { Remove-TrustedSourceTree $other }
 Remove-Item -LiteralPath $plain -Recurse -Force -ErrorAction SilentlyContinue
+# ---- #2740: stop's port wait and the IPv6 listener rule, with the functions read out of emu.ps1 and stubbed inputs.
+# The oracle is each case's own fakes (the port states, the pids and the WMI rows written here) and the result the
+# spec asks for, never emu.ps1's output.
+$emuAst = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+foreach ($fn in 'Wait-PortClosed', 'Test-PortListener', 'Test-RecordedOwner') {
+    $def = $emuAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
+    if (-not $def) { Check $false "emu.ps1 defines $fn"; continue }
+    Invoke-Expression $def.Extent.Text
+}
+$portPollMs = 10
+$stopWait = $null
+$fakeState = [pscustomobject]@{ pid = 4001; start = 1; heavyPid = 4002; heavyStart = 1 }
+function Reset-Wait { $script:portClosedByRefusals = $false; $script:portConfirmedClosed = $false; $script:directUnknown = $false }
+# Per-case fakes the stubs below read.
+$fake = @{ ports = @(); keeper = 'no'; run = @(); rows = @(); procs = @{} }
+function Get-PortState { param($Port, $TimeoutMs, $State) if ($fake.ports.Count -gt 1) { $v = $fake.ports[0]; $fake.ports = @($fake.ports | Select-Object -Skip 1); return $v } return $fake.ports[0] }
+function Test-Keeper($State) { return $fake.keeper }
+function Get-HeavyRunIds($State) { return @($fake.run) }
+function Get-CimInstance {
+    param($Namespace, $ClassName, $Filter, $OperationTimeoutSec, $ErrorAction)
+    if ($ClassName -eq 'MSFT_NetTCPConnection') { return $fake.rows }
+    if ($Filter -match 'ProcessId = (\d+)') { $p = $fake.procs[[int]$Matches[1]]; if ($p) { return [pscustomobject]@{ ParentProcessId = $p } } return $null }
+}
+
+# 1. Refusals, WMI unknown, the recorded run alive: three refusals don't close the port.
+Reset-Wait
+$fake.ports = @('refused'); $fake.keeper = 'no'; $fake.run = @(4002)
+Check ((Wait-PortClosed 1 $fakeState) -eq $false -and -not $script:portClosedByRefusals) 'three refusals with a live recorded run are not closed (#2740)'
+# 2. The same with the recorded processes gone: three refusals still finish it, with the flag for the warning.
+Reset-Wait
+$fake.run = @()
+Check ((Wait-PortClosed 1 $fakeState) -eq $true -and $script:portClosedByRefusals) 'three refusals with the recorded processes gone still close it'
+# ... and a live keeper alone keeps it waiting too.
+Reset-Wait
+$fake.keeper = 'yes'
+Check ((Wait-PortClosed 1 $fakeState) -eq $false) 'three refusals with the recorded keeper alive are not closed'
+# ... and with no record, as before.
+Reset-Wait
+$fake.keeper = 'yes'; $fake.run = @(4002)
+Check ((Wait-PortClosed 1) -eq $true) 'with no record the three refusals close it, as before'
+# 3. A closed read seen before the refusals: the warning flag says so.
+Reset-Wait
+$fake.keeper = 'no'; $fake.run = @(); $fake.ports = @('closed', 'open', 'refused')
+Check ((Wait-PortClosed 1 $fakeState) -eq $true -and $script:portConfirmedClosed -and $script:portClosedByRefusals) 'a closed read is remembered for the warning'
+Reset-Wait
+$fake.ports = @('refused')
+$null = Wait-PortClosed 1 $fakeState
+Check (-not $script:portConfirmedClosed) 'with no closed read the confirmation flag stays off'
+
+# 4. The listener rules. Rows are the fake WMI answer.
+function Row([string] $Addr, [int] $Owner) { [pscustomobject]@{ LocalAddress = $Addr; OwningProcess = $Owner } }
+$fake.keeper = 'yes'; $fake.run = @(4002); $fake.procs = @{ 5000 = 4002; 5001 = 1; 1 = 0 }
+$fake.rows = @(Row '::' 5001)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'an IPv6-only row owned by an unrelated process does not hold the port'
+$fake.rows = @(Row '::' 4001)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a [::] row owned by the recorded keeper holds the port'
+$fake.rows = @(Row '::' 4002)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a [::] row owned by the recorded run holds the port'
+$fake.rows = @(Row '::ffff:127.0.0.1' 5000)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a row owned by a child of the recorded run holds the port'
+$fake.rows = @(Row '127.0.0.1' 5001)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a 127.0.0.1 row owned by any process holds the port'
+$fake.rows = @(Row '0.0.0.0' 5001)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'yes') 'a 0.0.0.0 row owned by any process holds the port'
+$fake.rows = @(Row '::' 5001)
+Check ((Test-PortListener 1 1) -eq 'yes') 'with no record a [::] row counts, as before'
+$fake.rows = @(Row '::' 5001)
+$fake.keeper = 'unknown'
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner WMI cannot place makes it unknown, not no'
+$fake.keeper = 'no'; $fake.run = @()
+$fake.rows = @(Row '::' 4001)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'a [::] row owned by a recorded pid that is gone no longer holds it'
+$fake.rows = @()
+Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'no rows: nothing listens'
+
 Complete-EmuTest
