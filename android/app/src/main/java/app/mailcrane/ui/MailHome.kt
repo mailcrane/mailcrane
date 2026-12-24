@@ -72,6 +72,8 @@ fun MailHome(
     accountId: Long,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onSwitchAccount: (Long) -> Unit = {},
+    /** Opens folder [Long] of account [Long] (#1856), for "Go to" on a message of another account. */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onAddAccount: () -> Unit = {},
     onRemoveAccount: (Long) -> Unit = {},
     onAccountsChanged: () -> Unit = {},
@@ -245,6 +247,7 @@ fun MailHome(
                     accountId = accountId,
                     accounts = accounts,
                     onSwitchAccount = onSwitchAccount,
+                    onOpenAccountFolder = onOpenAccountFolder,
                     onAddAccount = onAddAccount,
                     onRemoveAccount = onRemoveAccount,
                     onAccountsChanged = onAccountsChanged,

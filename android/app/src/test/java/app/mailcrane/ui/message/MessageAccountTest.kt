@@ -7,6 +7,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.Priority
+import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.UnsubscribeMailto
 import app.mailcrane.ui.compose.ComposePrefill
 import org.junit.Assert.assertEquals
@@ -143,4 +144,56 @@ class MessageAccountTest {
             moveFoldersFor(message(accountId = 0, folderId = 20), screenAccount, screenFolders, listOf(boInbox)),
         )
     }
+
+    // #1856 item 1: Create rule files the rule under the message's own account.
+
+    @Test
+    fun ruleOfAnotherAccountsMessageIsFiledUnderThatAccount() {
+        val screenFolders = listOf(annInbox, annProjects)
+        assertEquals(2L, ruleAccountFor(message(accountId = 2, folderId = 20), screenAccount, screenFolders, accounts))
+    }
+
+    @Test
+    fun ruleOfTheScreensOwnMessageIsFiledUnderTheScreensAccount() {
+        val screenFolders = listOf(annInbox, annProjects)
+        assertEquals(1L, ruleAccountFor(message(accountId = 1, folderId = 11), screenAccount, screenFolders, accounts))
+    }
+
+    @Test
+    fun ruleOfAMessageWithNoAccountYetNeedsItsFolderOnTheScreen() {
+        val screenFolders = listOf(annInbox, annProjects)
+        assertEquals(1L, ruleAccountFor(message(accountId = 0, folderId = 11), screenAccount, screenFolders, accounts))
+        assertNull(ruleAccountFor(message(accountId = 0, folderId = 20), screenAccount, screenFolders, accounts))
+    }
+
+    @Test
+    fun ruleOfARemovedAccountsMessageIsHidden() {
+        val screenFolders = listOf(annInbox, annProjects)
+        assertNull(ruleAccountFor(message(accountId = 2, folderId = 20), screenAccount, screenFolders, listOf(ann)))
+    }
+
+    // #1856 item 4: the folder a moved message went to is looked up in its own account's folders.
+
+    @Test
+    fun movedToFolderOfAnotherAccountIsFoundInThatAccountsFolders() {
+        val failed = MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, boLists.id, 2)
+        assertEquals(boLists, movedToFolder(failed, screenAccount, listOf(annInbox, annProjects), listOf(boInbox, boLists)))
+        // Its folders not read yet, or the folder gone: the generic error shows.
+        assertNull(movedToFolder(failed, screenAccount, listOf(annInbox, annProjects), null))
+        assertNull(movedToFolder(failed, screenAccount, listOf(annInbox, annProjects), listOf(boInbox)))
+    }
+
+    @Test
+    fun movedToFolderOfTheScreensAccountIsFoundOnTheScreen() {
+        val own = MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, annProjects.id, 1)
+        assertEquals(annProjects, movedToFolder(own, screenAccount, listOf(annInbox, annProjects), null))
+        // No account known: as before, the screen's.
+        val unknown = MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, annProjects.id)
+        assertEquals(annProjects, movedToFolder(unknown, screenAccount, listOf(annInbox, annProjects), null))
+        // Another account's folder is never found among the screen's.
+        val other = MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, annProjects.id, 2)
+        assertNull(movedToFolder(other, screenAccount, listOf(annInbox, annProjects), listOf(boInbox, boLists)))
+        assertNull(movedToFolder(MessageState.Failed(SyncErrorKind.NETWORK), screenAccount, listOf(annInbox), null))
+    }
 }
+
