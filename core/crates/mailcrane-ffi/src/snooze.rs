@@ -7,6 +7,7 @@
 
 use crate::actions::now;
 use crate::sync::{ListenerAdapter, SyncEngine};
+use mailcrane_core::actions::MAX_BULK;
 use mailcrane_core::snooze::{self, SnoozeError};
 use mailcrane_store::{MessageId, Snooze, SnoozeState};
 
@@ -143,10 +144,14 @@ impl SyncEngine {
     /// Acknowledges "back from snooze" notices ([`WokenMessage::notice_id`])
     /// once they are posted, or deliberately not posted (#1350):
     /// [`Self::wake_due_snoozes`] doesn't return them again. Unknown ids
-    /// are ignored.
+    /// are ignored. Only the first [`MAX_BULK`] ids are looked at (the store
+    /// acknowledges them in one write transaction, which a huge list would
+    /// hold open); the rest stay un-acknowledged, and the next wake returns
+    /// their notices again (#2843).
     pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
-        snooze::ack_woken(&store, &notice_ids).map_err(|_| SnoozeFailure::Storage)
+        let looked = &notice_ids[..notice_ids.len().min(MAX_BULK)];
+        snooze::ack_woken(&store, looked).map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The snooze of a message, if it has one.
@@ -354,6 +359,62 @@ mod tests {
             Ok(())
         );
         assert_eq!(engine.wake_due_snoozes(), Ok(Vec::new()));
+    }
+
+    /// #2843: only the first `MAX_BULK` ids are acknowledged; the rest stay (their
+    /// notices come back on the next wake). Padding ids are unknown, so they
+    /// count toward the cap without a notice behind them.
+    #[test]
+    fn ack_woken_snoozes_looks_at_no_more_than_max_bulk_ids() {
+        let (dir, engine, _id) = setup(Some("lunch@example.net"));
+        let store = Store::open(dir.path().join("m.db")).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        for header in ["a@example.net", "b@example.net", "c@example.net"] {
+            let snooze = store
+                .snooze_message(&mailcrane_store::NewSnooze {
+                    account_id: account,
+                    message_id_header: header.into(),
+                    original_folder_id: None,
+                    hide_message: None,
+                    snapshot_from: None,
+                    wake_at: 1_000,
+                })
+                .expect("snooze")
+                .expect("not waking");
+            store.finish_snooze(snooze, true).expect("on the server");
+        }
+        let notice_ids = |engine: &SyncEngine| {
+            let mut ids: Vec<i64> = engine
+                .wake_due_snoozes()
+                .expect("wake")
+                .iter()
+                .map(|w| w.notice_id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let all = notice_ids(&engine);
+        assert_eq!(all.len(), 3, "{all:?}");
+        let (first, second, third) = (all[0], all[1], all[2]);
+
+        // MAX_BULK + 1 ids: the first is acknowledged, the last, one past the
+        // cap, is not.
+        let mut ids = vec![first];
+        ids.extend(std::iter::repeat_n(-1, MAX_BULK - 1));
+        ids.push(second);
+        assert_eq!(ids.len(), MAX_BULK + 1);
+        assert_eq!(engine.ack_woken_snoozes(ids), Ok(()));
+        assert_eq!(notice_ids(&engine), vec![second, third]);
+
+        // Exactly MAX_BULK ids: all of them are acknowledged.
+        let mut ids: Vec<i64> = std::iter::repeat_n(-1, MAX_BULK - 1).collect();
+        ids.push(second);
+        assert_eq!(ids.len(), MAX_BULK);
+        assert_eq!(engine.ack_woken_snoozes(ids), Ok(()));
+        assert_eq!(notice_ids(&engine), vec![third]);
+
+        // Empty: fine. (No wake after it: a notice is delivered at most 3 times.)
+        assert_eq!(engine.ack_woken_snoozes(Vec::new()), Ok(()));
     }
 
     /// #1470: the background retry replays every account with server work,
