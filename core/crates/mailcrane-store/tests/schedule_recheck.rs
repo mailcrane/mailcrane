@@ -153,13 +153,16 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE drafts DROP COLUMN security_chosen;
          ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 74);
+    assert_eq!(store.schema_version()?, 76);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -210,8 +213,11 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE drafts DROP COLUMN security_chosen;
          ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;

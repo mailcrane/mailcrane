@@ -1,4 +1,4 @@
--- Schema v75: whether the user chose the draft's protection (#2492).
+-- Schema v76: whether the user chose the draft's protection (#2492).
 --
 -- security_chosen: 1 = the protection in pgp_sign, pgp_encrypt and
 -- security_scheme was chosen, even all off (a deliberate "Encrypt off" with

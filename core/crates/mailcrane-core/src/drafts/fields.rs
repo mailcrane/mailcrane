@@ -255,6 +255,36 @@ mod tests {
     }
 
     #[test]
+    fn no_choice_and_a_chosen_off_stay_apart_through_the_stored_fields() {
+        // #2492
+        use crate::compose::ComposeSecurity;
+        for scheme in [
+            mailcrane_store::SecurityScheme::OpenPgp,
+            mailcrane_store::SecurityScheme::Smime,
+        ] {
+            let off = ComposeSecurity {
+                scheme,
+                ..Default::default()
+            };
+            let signed = ComposeSecurity {
+                sign: true,
+                scheme,
+                ..Default::default()
+            };
+            for security in [None, Some(off), Some(signed)] {
+                let draft = ComposeDraft {
+                    security,
+                    ..compose_of_fields(AccountId(1), DraftFields::default())
+                };
+                let fields = text_fields_of_compose(&draft);
+                assert_eq!(fields.security.chosen, security.is_some());
+                let back = compose_of_fields(AccountId(1), fields);
+                assert_eq!(back.security, security, "{scheme:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_draft_may_hold_what_a_message_may_carry() {
         assert_eq!(
             mailcrane_store::MAX_DRAFT_ATTACHMENT_BYTES,

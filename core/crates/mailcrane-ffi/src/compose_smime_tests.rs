@@ -176,6 +176,19 @@ fn an_smime_draft_keeps_its_scheme_when_saved_and_read_back() {
 }
 
 #[test]
+fn a_draft_keeps_no_choice_and_a_chosen_off_apart_when_saved_and_read_back() {
+    // #2492: both are a draft with neither Sign nor Encrypt on.
+    let w = world();
+    for chosen in [None, Some(security(false, false))] {
+        let mut d: ComposeDraft = draft(&w, &[OSCAR], security(false, false)).into();
+        d.security = chosen;
+        let id = crate::drafts::save_draft(w.db.clone(), None, d).unwrap();
+        let back = crate::drafts::get_draft(w.db.clone(), id).unwrap();
+        assert_eq!(back.security, chosen);
+    }
+}
+
+#[test]
 fn a_signed_smime_message_is_queued_signed_with_the_platform_key() {
     let w = world();
     let id = enqueue(&w, &w.keys, &draft(&w, &[OSCAR], security(true, false))).unwrap();

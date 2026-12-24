@@ -686,7 +686,9 @@ pub(crate) fn build_protected(
         }
     };
     let mut protected = protect(security);
-    if draft.protection().allow_unencrypted && matches!(protected, Err(SendError::MissingKeys { .. })) {
+    if draft.protection().allow_unencrypted
+        && matches!(protected, Err(SendError::MissingKeys { .. }))
+    {
         security.encrypt = false;
         protected = protect(security);
     }
