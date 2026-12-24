@@ -107,14 +107,29 @@ impl SyncEngine {
         // A thread that is slow to stop may still be syncing: it holds the
         // account's writer lock while it does, and the save waits for it.
         self.stop_live_updates(account.0);
+        // A thread that ignored the stop is still syncing, and a start
+        // would wait only a moment for it, so a save that gave up would
+        // leave the live updates off (#2386 review). Behind such a thread
+        // the save waits as before: its sync ends by its own limits.
+        let stuck = self
+            .live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&account.0)
+            .is_some_and(|running| running.stopping && !running.thread.is_finished());
+        // The runtime failing is not the wait giving up.
+        let Ok(waiter) = super::runtime() else {
+            if restart {
+                let _ = self.start_live_updates(account.0);
+            }
+            return Err(AddAccountError::NotReady);
+        };
         let saved = {
             let gate = self.account_lock(account);
             // Bounded (#2386): the user waits on the sign-in screen. Given
             // up on behind a silent holder, nothing is saved, and the live
             // updates stopped above start again below.
-            let held = super::runtime()
-                .ok()
-                .and_then(|waiter| self.lock_for_user(account, &gate, &waiter, true));
+            let held = self.lock_for_user(account, &gate, &waiter, !stuck);
             let saved = if held.is_none() {
                 tracing::debug!("a server move gave up on a silent write lock");
                 None
@@ -142,8 +157,12 @@ impl SyncEngine {
                 tracing::warn!(account = account.0, ?e, "live updates didn't start again");
             }
         }
+        // The server never answered the save's wait: a timeout, as setup's
+        // checks report one, not an unexpected error (#2386 review).
         let Some(saved) = saved else {
-            return Err(AddAccountError::NotReady);
+            return Err(AddAccountError::Timeout {
+                server: mailcrane_core::account::setup::Protocol::Imap.into(),
+            });
         };
         let resets = saved?;
         stored::report_server_move(&ListenerAdapter(self.listener.clone()), account, resets);

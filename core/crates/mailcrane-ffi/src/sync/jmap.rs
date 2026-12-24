@@ -182,6 +182,10 @@ impl SyncEngine {
             })?;
             let result = job(&mut syncer).await;
             drop(syncer);
+            // The threading below shows no count (#2386 review).
+            if access == JmapAccess::Writer {
+                lock.show_busy();
+            }
             // New rows join their conversations (M4-02), as after IMAP syncs,
             // announced once threaded (#745). Even when a later step failed,
             // such as a listed folder's catch-up (#1930): Email/changes may

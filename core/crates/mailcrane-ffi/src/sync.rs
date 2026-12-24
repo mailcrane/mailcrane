@@ -543,6 +543,15 @@ impl SyncEngine {
         self.sync_folder_with(folder_id, true)
     }
 
+    /// [`Self::sync_folder`] for a sync nobody waits for: the folder
+    /// worker's and the sign-in's catch-up. Its wait for the account's
+    /// write lock is never given up on (#2386 review): a Timeout banner
+    /// would tell the user of a refresh they didn't ask for, and the stale
+    /// row would stay.
+    pub fn sync_folder_in_background(&self, folder_id: i64) -> Result<u32, SyncFailure> {
+        self.sync_folder_with(folder_id, false)
+    }
+
     /// [`Self::sync_folder`]; `user` says whether a person waits for it, so
     /// its wait for the write lock is bounded (#2386). The background check
     /// passes false: nobody is told of a wait that runs long.
@@ -755,6 +764,16 @@ impl SyncEngine {
     pub fn refresh_folders(&self, account_id: i64) -> Result<Option<i64>, SyncFailure> {
         self.refresh_folders_with(account_id, true)
     }
+
+    /// [`Self::refresh_folders`] for a refresh nobody waits for: the
+    /// sign-in's catch-up. Its wait for the write lock is never given up on
+    /// (#2386 review).
+    pub fn refresh_folders_in_background(
+        &self,
+        account_id: i64,
+    ) -> Result<Option<i64>, SyncFailure> {
+        self.refresh_folders_with(account_id, false)
+    }
 }
 
 impl SyncEngine {
@@ -807,6 +826,8 @@ impl SyncEngine {
         let store = self.open_store()?;
         let listener = ListenerAdapter(self.listener.clone());
         runtime.block_on(async {
+            // Connecting and logging in show no count (#2386 review).
+            lock.show_busy();
             let mut session = self.connect(&store, account).await.map_err(report)?;
             // A search queued behind this waits while the server answers
             // (#2363).
@@ -1417,6 +1438,8 @@ impl SyncEngine {
             return Err(report(events::SyncErrorKind::Timeout));
         };
         runtime.block_on(async {
+            // Connecting and logging in show no count (#2386 review).
+            lock.show_busy();
             let mut session = self.connect(&store, account).await.map_err(report)?;
             // A search queued behind this waits while the server answers
             // (#2363).
@@ -1449,6 +1472,9 @@ impl SyncEngine {
                     FolderSyncer::new(&store, &mut session, &listener, account, self.config);
                 job(&mut syncer).await
             };
+            // From here the work has no count to show: Sieve, local rules,
+            // the logout and threading (#2386 review).
+            lock.show_busy();
             // Server-side rules (M4-23): bring the account's ManageSieve
             // script up to date when it's time (usually it isn't, and nothing
             // connects). Before local rules run, so they skip what the server

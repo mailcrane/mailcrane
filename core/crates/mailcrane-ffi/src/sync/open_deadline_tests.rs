@@ -1468,10 +1468,8 @@ fn sync_folder_waits_behind_a_holder_that_keeps_hearing() {
     assert!(errors(&s.listener).is_empty());
 }
 
-#[test]
-fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
-    let runtime = runtime_for_fakes();
-    let s = synced(&runtime, 2);
+/// A move of `s`'s account to another incoming port, planned.
+fn planned_move(s: &Synced) -> mailcrane_core::account::stored::ServerMove {
     let secrets = crate::secrets::secret_store().expect("secrets");
     let store = Store::open(&s.path).expect("store");
     let server = |port: u16, security| mailcrane_core::account::setup::ServerConfig {
@@ -1479,7 +1477,7 @@ fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
         port: u32::from(port),
         security,
     };
-    let planned = mailcrane_core::account::stored::plan_server_move(
+    mailcrane_core::account::stored::plan_server_move(
         &store,
         secrets.as_ref(),
         s.account,
@@ -1491,7 +1489,15 @@ fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
         None,
     )
     .expect("planned")
-    .expect("a change");
+    .expect("a change")
+}
+
+#[test]
+fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let store = Store::open(&s.path).expect("store");
+    let planned = planned_move(&s);
     let before = store
         .get_account(s.account)
         .expect("read")
@@ -1508,7 +1514,12 @@ fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
             &planned,
         )
     });
-    assert_eq!(moved, Err(crate::account::AddAccountError::NotReady));
+    assert_eq!(
+        moved,
+        Err(crate::account::AddAccountError::Timeout {
+            server: mailcrane_core::account::setup::Protocol::Imap.into()
+        })
+    );
     assert_gave_up(&s, &gate, took, 0);
     // Nothing was saved, and the pooled connection wasn't closed.
     assert_eq!(
@@ -2000,4 +2011,141 @@ fn search_gets_the_whole_limit_for_its_own_server_after_the_lock() {
         started.elapsed()
     );
     assert!(errors(&s.listener).is_empty());
+}
+
+/// Holds `gate` showing that it is busy with no count (connecting, Sieve,
+/// local rules), until the sender is dropped (#2386 review).
+fn hold_busy(
+    gate: &Arc<super::prefetch::AccountGate>,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+    let holder = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let _held = gate.lock();
+            gate.show_busy();
+            let _ = taken_tx.send(());
+            let _ = released.recv();
+        })
+    };
+    taken_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the holder took the lock");
+    (release, holder)
+}
+
+#[test]
+fn a_holder_busy_with_no_count_is_not_silent() {
+    // Connecting and logging in, Sieve and the local work after the server's
+    // part show no count, but they are work, not a silent server: a refresh
+    // queued behind them waits past the limit (#2386 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_busy(&gate);
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(LIMIT * 3);
+        drop(release);
+    });
+    let engine = s.engine.clone();
+    let folder = s.folder.0;
+    let (synced_now, _) = guarded(move || engine.sync_folder(folder));
+    assert_eq!(synced_now, Ok(0));
+    assert!(started.elapsed() >= LIMIT * 3, "{:?}", started.elapsed());
+    releaser.join().expect("releaser");
+    holder.join().expect("holder");
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn the_background_entries_wait_for_the_lock_past_the_limit() {
+    // The folder worker and the sign-in catch-up: no user waits, so no
+    // Timeout banner (#2386 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    for refresh in [false, true] {
+        let gate = s.engine.account_lock(s.account);
+        let (release, holder) = hold_without_a_count(&gate);
+        let started = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(LIMIT * 2);
+            drop(release);
+        });
+        let (engine, folder, account) = (s.engine.clone(), s.folder.0, s.account.0);
+        let (done, _) = guarded(move || {
+            if refresh {
+                engine.refresh_folders_in_background(account).map(|_| ())
+            } else {
+                engine.sync_folder_in_background(folder).map(|_| ())
+            }
+        });
+        assert_eq!(done, Ok(()), "refresh: {refresh}");
+        assert!(started.elapsed() >= LIMIT * 2, "{:?}", started.elapsed());
+        releaser.join().expect("releaser");
+        holder.join().expect("holder");
+    }
+    assert!(errors(&s.listener).is_empty());
+}
+
+#[test]
+fn a_server_move_behind_a_stuck_live_thread_waits_and_live_updates_come_back() {
+    // A live thread that ignores its stop holds the lock and keeps the
+    // entry marked as stopping, which a later start would not get past:
+    // a save that gave up would leave live updates off. The save waits
+    // instead (#2386 review).
+    let runtime = runtime_for_fakes();
+    let s = synced(&runtime, 2);
+    let planned = planned_move(&s);
+    let account = s.account.0;
+    let (release_thread, thread_released) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let (stop, _signal) = live_stop();
+    let thread = std::thread::spawn(move || {
+        let _ = thread_released.recv();
+        let _ = done_tx.send(());
+    });
+    s.engine.live.lock().expect("lock").insert(
+        account,
+        LiveThread {
+            stop,
+            done,
+            thread,
+            stopping: false,
+        },
+    );
+    let gate = s.engine.account_lock(s.account);
+    let (release, holder) = hold_without_a_count(&gate);
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        // After the stop gave up on the thread, and past the limit.
+        std::thread::sleep(Duration::from_secs(5));
+        drop(release);
+        let _ = release_thread.send(());
+    });
+    let engine = s.engine.clone();
+    let (moved, _) = guarded(move || {
+        engine.apply_server_move(
+            crate::secrets::secret_store().expect("secrets").as_ref(),
+            AccountId(account),
+            &planned,
+        )
+    });
+    assert!(
+        !matches!(moved, Err(crate::account::AddAccountError::Timeout { .. })),
+        "{moved:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(5), "waited");
+    releaser.join().expect("releaser");
+    holder.join().expect("holder");
+    // Started again: the entry is live and no longer stopping.
+    assert!(s
+        .engine
+        .live
+        .lock()
+        .expect("lock")
+        .get(&account)
+        .is_some_and(|running| !running.stopping));
+    s.engine.stop_live_updates(account);
 }

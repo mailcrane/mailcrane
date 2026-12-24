@@ -217,6 +217,12 @@ impl AccountGate {
         let holder = || match self.write_lock.heard() {
             Some((shown, bytes)) => Some(((true, shown, 0), bytes)),
             None => {
+                // At work with no count (#2386 review): its count is the
+                // clock, so each look finds progress. Every such step has
+                // a limit of its own.
+                if let Some(shown) = self.write_lock.shows_busy() {
+                    return Some(((true, shown, 1), busy_clock()));
+                }
                 let shown = self.write_lock.shows_pooled()?;
                 pooled().map(|(owner, bytes)| ((false, shown, owner), bytes))
             }
@@ -227,6 +233,12 @@ impl AccountGate {
         self.write_lock.show_heard(None);
         deadline.heard();
         Some(guard)
+    }
+
+    /// Shows that the holder is at work with no byte count (#2386 review):
+    /// see [`WriteLock::show_busy`]. By the holder only.
+    pub(crate) fn show_busy(&self) {
+        self.write_lock.show_busy();
     }
 
     /// Shows the bytes the holder's own connection has heard to calls
@@ -304,6 +316,17 @@ impl AccountGate {
 /// What [`AccountGate::set_on_announce`] runs (tests).
 #[cfg(test)]
 pub(crate) type AnnounceHook = Box<dyn Fn() + Send + Sync>;
+
+/// Milliseconds since the first call: the count of a holder that is busy,
+/// which grows between any two looks (#2386 review).
+fn busy_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX).saturating_add(1)
+}
 
 /// Counts a waiting call while it lives; see [`AccountGate::announce`].
 pub(crate) struct Waiting<'a>(&'a AtomicUsize);

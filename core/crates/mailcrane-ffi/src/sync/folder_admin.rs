@@ -360,6 +360,8 @@ impl SyncEngine {
             };
             let store = self.open_store().map_err(|_| FolderFailure::Storage)?;
             runtime.block_on(async {
+                // Connecting and logging in show no count (#2386 review).
+                lock.show_busy();
                 let mut session = self.connect(&store, account).await.map_err(sync)?;
                 // A search queued behind this waits while the server
                 // answers (#2363).
