@@ -36,7 +36,7 @@ class ImeInsetsTest {
     /**
      * A window-tall column shrunk for the keyboard, as the settings pages are, that clips to its bounds as a scroll does
      * (its edge is the keyboard's top) but never scrolls the focus into view, as the unfixed rule editor didn't. A
-     * [spacer] dp one above a 48 dp text field tagged "box"; returns the view.
+     * [spacer] dp tall, above a 48 dp text field tagged "box"; returns the view.
      */
     private fun clippedColumnWithBox(spacer: Int): View {
         lateinit var view: View
@@ -45,7 +45,11 @@ class ImeInsetsTest {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
                 Column(Modifier.fillMaxSize().imePadding().clipToBounds()) {
                     Spacer(Modifier.height(spacer.dp))
-                    BasicTextField(value = "", onValueChange = {}, modifier = Modifier.testTag("box").requiredHeight(BOX.dp))
+                    BasicTextField(
+                        value = "",
+                        onValueChange = {},
+                        modifier = Modifier.testTag("box").requiredHeight(BOX.dp),
+                    )
                 }
             }
         }
@@ -61,8 +65,8 @@ class ImeInsetsTest {
     }
 
     @Test
-    fun aFieldLaidOutUnderTheKeyboardInsideAScrollFails() {
-        // Ends at 304 dp, 16 dp under the keyboard's top; the scroll's clip hides that from getBoundsInRoot.
+    fun aFieldLaidOutUnderTheKeyboardInsideAClipFails() {
+        // Ends at 304 dp, 16 dp under the keyboard's top; the column's clip hides that from getBoundsInRoot.
         val view = clippedColumnWithBox(KEYBOARD_TOP + 16 - BOX)
         val keyboardTop = compose.showKeyboard(view)
         assertThrows(AssertionError::class.java) {
