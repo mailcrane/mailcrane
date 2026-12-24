@@ -574,6 +574,45 @@ pub(crate) fn revoke_expired(
     revoke_unattached(ours, how, stored_in_use, true)
 }
 
+/// Keeps the refresh `tokens` of an account removed while a sign-in at its
+/// provider waited (#2525), for [`revoke_expired`] to revoke once nothing
+/// waits there: the removal revoked nothing then, as that sign-in may hold
+/// the same grant (#2437), and nothing else would revoke them. They are
+/// kept as unused sign-ins are, in memory only (`Tokens` wipes them when
+/// dropped, and nothing is written to disk), and dropped unrevoked at twice
+/// [`FINISHED_FOR`] if no sweep can revoke them, or whenever a stored
+/// account holds the grant by then (`revoke_unattached`). If the process
+/// ends first, nothing is revoked, as for those. A token already kept is
+/// not kept twice.
+pub(crate) fn defer_revoke(
+    provider: &OAuthProvider,
+    provider_id: &str,
+    tokens: &[mailcrane_core::secrets::Secret],
+) {
+    let mut s = sessions();
+    for token in tokens {
+        let Ok(refresh) = std::str::from_utf8(token.expose()) else {
+            continue;
+        };
+        if s.expired
+            .iter()
+            .any(|f| f.tokens.refresh_token.as_deref() == Some(refresh))
+        {
+            continue;
+        }
+        s.expired.push(Finished {
+            tokens: Tokens {
+                access_token: String::new(),
+                expires_in: None,
+                refresh_token: Some(refresh.to_owned()),
+            },
+            at: Instant::now(),
+            server: provider.token_endpoint.as_str().to_owned(),
+            provider: provider_id.to_owned(),
+        });
+    }
+}
+
 /// Whether a sign-in at `provider` is under way (#2413 review): started and
 /// not yet back from the browser (the user may already have approved it),
 /// trading its code, or finished and waiting for its account. It may be the

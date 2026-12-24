@@ -1870,14 +1870,19 @@ fn remove_account_hinted(
         .and_then(|p| (how.provider)(p))
         .filter(|p| p.revocation_endpoint.is_some());
     let revoking = std::cell::Cell::new(known.as_ref().map(mailcrane_core::oauth::Revoking::start));
-    let shared = shared_hint
-        || known.as_ref().is_some_and(|known| {
-            provider_id
-                .as_deref()
-                .is_some_and(|p| stored_account_at(db_path, p, Some(account_id)))
-                || crate::oauth::sign_in_waiting(known)
-        });
+    let stored_shared = known.as_ref().is_some_and(|_| {
+        provider_id
+            .as_deref()
+            .is_some_and(|p| stored_account_at(db_path, p, Some(account_id)))
+    });
+    let waiting_shared = known.as_ref().is_some_and(crate::oauth::sign_in_waiting);
+    let shared = shared_hint || stored_shared || waiting_shared;
+    // Shared only by a sign-in under way (#2525): nothing is revoked now,
+    // but the token is kept in memory for a later sweep to revoke once
+    // that sign-in is gone. Never when an account may hold the grant.
+    let defer = shared && !shared_hint && !stored_shared;
     let quiet = Revocation::none();
+    let real_how = how;
     let how = if shared {
         tracing::info!(
             account = account_id,
@@ -1904,6 +1909,13 @@ fn remove_account_hinted(
     // read here away and keep the new one live at the provider.
     let (provider, read) =
         to_revoke(&store, secrets, id, how).map_or((None, None), |(p, t)| (Some(p), t));
+    // What a deferred revoke needs, read as `to_revoke` does with the real
+    // `how` (`how` is quiet when shared and finds nothing).
+    let mut deferred = if defer {
+        to_revoke(&store, secrets, id, real_how)
+    } else {
+        None
+    };
     // The row is gone, deleted by another removal (a double tap) or some
     // other way: the last removal under way here takes what a refresh left
     // in memory and revokes it (#1881 review). The tombstone stays.
@@ -1946,6 +1958,8 @@ fn remove_account_hinted(
             // Nor is a refresh token kept in memory (#1827) needed any
             // more: the newest one, if a refresh got one since the read
             // above, is revoked, and so is the one read (#1881).
+            // A deferred revoke takes the stored token as the one read.
+            let read = read.or_else(|| deferred.as_mut().and_then(|(_, t)| t.take()));
             cache.removal_succeeded(&scope, account_id, read)
         }
         // Already gone: the tombstone stays, and nothing is kept for it.
@@ -1967,7 +1981,13 @@ fn remove_account_hinted(
     // Its S/MIME keystore keys, found by alias prefix (#666). Best effort: logged by code, never
     // a failure of the removal, and the start-up sweep retries what's left.
     crate::smime_certs::delete_removed_account_keys(account_id);
-    // Only once the local wipe succeeded: tell the provider (#1508).
+    // Only once the local wipe succeeded: tell the provider (#1508), or
+    // keep the tokens for a sweep when only a sign-in kept it from doing so
+    // (#2525).
+    if let (Some((deferred_provider, _)), Some(provider_id)) = (&deferred, &provider_id) {
+        crate::oauth::defer_revoke(deferred_provider, provider_id, &tokens);
+        return Ok(None);
+    }
     Ok(provider.and_then(|provider| {
         revoke_later(Some(account_id), provider, tokens, how, revoking.take())
     }))

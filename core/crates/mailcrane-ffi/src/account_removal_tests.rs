@@ -3034,3 +3034,77 @@ async fn an_expired_sign_in_in_use_at_one_sweep_is_revoked_at_a_later_one() {
     none_live(&server).await;
     assert_eq!(server.revoked(), server.issued_refresh_tokens(), "once");
 }
+
+/// #2525: an account removed while a finished sign-in at its provider waits
+/// (a refused add the user gave up on) revokes nothing then, but its token
+/// is kept in memory and revoked at the first sweep after nothing waits
+/// there. It is not revoked while the sign-in still waits, nor while a
+/// stored account holds the grant, and never twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_during_a_waiting_sign_in_revokes_at_a_later_sweep() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, refresh) = signed_in_account(&server, &dir, &secrets).await;
+    let (waiting, _) = finished_sign_in(&server).await;
+    let how = revocation(&server, true);
+    let removed = remove_account_revoking(&path, &secrets, id, &how);
+    assert!(matches!(removed, Ok(None)), "nothing revoked now");
+    assert_gone(&path, &secrets, id);
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "nothing revoked");
+    // Still waiting: the sweep leaves the kept token alone.
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "still waiting");
+    assert!(crate::oauth::finished_access_token(&waiting).is_some());
+    // The sign-in ages out. A stored account holds the grant: kept again.
+    crate::oauth::backdate_finished(&waiting);
+    all_finished(crate::oauth::revoke_expired(&how, &|_| true)).await;
+    settled(&server).await;
+    assert_eq!(server.revoked(), Vec::<String>::new(), "grant in use");
+    // Nothing waits, nothing holds the grant: revoked, with the sign-in's.
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    none_live(&server).await;
+    let revoked = server.revoked();
+    assert!(revoked.contains(&refresh), "the removed account's token");
+    assert_eq!(revoked.len(), 2, "that and the sign-in's, once each");
+    // Nothing is left to revoke.
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    settled(&server).await;
+    assert_eq!(server.revoked().len(), 2, "not revoked again");
+}
+
+/// #2525: another stored account at the provider at removal time: nothing
+/// is kept, and nothing is revoked at any sweep (it may hold the grant).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_beside_a_stored_account_keeps_no_token_for_a_sweep() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, _) = signed_in_account(&server, &dir, &secrets).await;
+    let store = Store::open(&path).expect("store");
+    let other = store
+        .insert_account(&new_account("bob@example.org", 993, 465))
+        .expect("account");
+    assert!(
+        store
+            .set_oauth_provider(other, Some("google"))
+            .expect("oauth")
+    );
+    let (waiting, _) = finished_sign_in(&server).await;
+    let how = revocation(&server, true);
+    let removed = remove_account_revoking(&path, &secrets, id, &how);
+    assert!(matches!(removed, Ok(None)), "nothing revoked now");
+    crate::oauth::backdate_finished(&waiting);
+    // The sweep sees no stored account only if the test says so: the
+    // removed account's token must not be among what it revokes.
+    all_finished(crate::oauth::revoke_expired(&how, &|_| false)).await;
+    settled(&server).await;
+    assert_eq!(
+        server.revoked().len(),
+        1,
+        "only the sign-in's: {:?}",
+        server.revoked()
+    );
+}
