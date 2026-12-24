@@ -351,6 +351,30 @@ pub struct MessageHeader {
     pub priority: Priority,
 }
 
+/// How much of a conversation [`crate::Store::thread_messages`] reads
+/// (#2905): any sender can grow one thread with the same `References`, so it
+/// is never read in whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadRead<'a> {
+    /// Most messages read, the newest by [`MessageHeader::arrival`].
+    pub newest: u32,
+    /// Most messages older than those also read: the newest of the ones
+    /// unread or in `keep` (#2905 review).
+    pub older: u32,
+    /// Messages the caller already shows, kept in the read while they are in
+    /// the conversation, so one read meanwhile never leaves (#2905 review).
+    pub keep: &'a [MessageId],
+}
+
+impl ThreadRead<'static> {
+    /// Every message (tests and tools).
+    pub const ALL: Self = Self {
+        newest: u32::MAX,
+        older: 0,
+        keep: &[],
+    };
+}
+
 impl MessageHeader {
     /// When the message arrived (#2905 review): the server's arrival time
     /// (`internal_date`) when known, else the `Date:` header. The order a

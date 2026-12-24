@@ -4,7 +4,7 @@ use crate::messages::MessageSummary;
 use crate::sync::{failed, SyncFailure};
 use mailcrane_core::events;
 use mailcrane_core::threading;
-use mailcrane_store::{FolderId, Store, ThreadId};
+use mailcrane_store::{FolderId, MessageId, Store, ThreadId, ThreadRead};
 use std::collections::HashMap;
 
 /// One row of the conversation list.
@@ -95,29 +95,35 @@ pub fn list_threads(
 /// thread with the same `References`, so it is never read in whole.
 const MAX_THREAD_MESSAGES: u32 = 500;
 
-/// Most unread messages older than the newest [`MAX_THREAD_MESSAGES`] a
-/// conversation read also returns (#2905 review): the row counts them, so
-/// they must be reachable, but a flood of unread ones still has a bound.
-/// Older unread ones past it are left out until older messages page in
-/// (#2931).
-const MAX_OLDER_UNREAD: u32 = 250;
+/// Most messages older than the newest [`MAX_THREAD_MESSAGES`] a
+/// conversation read also returns (#2905 review): the unread ones, which the
+/// row counts, so they must be reachable, and the ones the screen already
+/// shows (`keep_ids`), so one read there doesn't leave. A flood of unread
+/// ones still has a bound; older ones past it are left out until older
+/// messages page in (#2931).
+const MAX_OLDER: u32 = 250;
+
+/// Most ids `keep_ids` is read with: what one read returns.
+const MAX_KEEP: usize = (MAX_THREAD_MESSAGES + MAX_OLDER) as usize;
 
 /// The newest [`MAX_THREAD_MESSAGES`] (500) messages of a conversation across
 /// folders (Sent included, Trash and Spam left out), with the newest
-/// [`MAX_OLDER_UNREAD`] (250) unread ones older than those, oldest first.
-/// Newest by arrival ([`MessageSummary::arrival`]), not by the `Date:` its
-/// sender wrote. Opened from a conversation row of a Trash or Spam folder
-/// (`origin_folder_id`, #2150), that folder's messages of it instead, as the
-/// row counted them. No origin (the Unified Inbox, search), or one that isn't
-/// the thread account's Trash or Spam, reads as before. A list of 500 or more
-/// may have left older read ones out, and one of 750 older unread ones too:
-/// the app says so. Actions on the conversation row still act on all of its
-/// messages (`apply_bulk_action`).
+/// [`MAX_OLDER`] (250) older ones that are unread or in `keep_ids` (the
+/// messages the screen shows), oldest first. Newest by arrival
+/// ([`MessageSummary::arrival`]), not by the `Date:` its sender wrote. Opened
+/// from a conversation row of a Trash or Spam folder (`origin_folder_id`,
+/// #2150), that folder's messages of it instead, as the row counted them. No
+/// origin (the Unified Inbox, search), or one that isn't the thread account's
+/// Trash or Spam, reads as before. A list of 500 or more may have left older
+/// read ones out, and one of 750 older unread ones too: the app says so.
+/// Actions on the conversation row still act on all of its messages
+/// (`apply_bulk_action`).
 #[uniffi::export]
 pub fn list_thread_messages(
     db_path: String,
     thread_id: i64,
     origin_folder_id: Option<i64>,
+    keep_ids: Vec<i64>,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
     let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
@@ -128,12 +134,16 @@ pub fn list_thread_messages(
     if let Err(e) = threading::assign_new(&store, None) {
         tracing::warn!(error = %e, "threading before reading a conversation failed");
     }
+    let keep: Vec<MessageId> = keep_ids.into_iter().take(MAX_KEEP).map(MessageId).collect();
     let rows = store
         .thread_messages(
             ThreadId(thread_id),
             origin_folder_id.map(FolderId),
-            MAX_THREAD_MESSAGES,
-            MAX_OLDER_UNREAD,
+            ThreadRead {
+                newest: MAX_THREAD_MESSAGES,
+                older: MAX_OLDER,
+                keep: &keep,
+            },
         )
         .map_err(storage)?;
     // Each message's account, from its folder (#571): a conversation's actions (move's folder
@@ -247,7 +257,8 @@ mod tests {
         assert_eq!(threads[0].subject, "Other");
         assert_eq!(threads[1].message_count, 2);
         assert_eq!(threads[1].participants, ["P2", "P1"]);
-        let messages = list_thread_messages(path, threads[1].thread_id, None).expect("messages");
+        let messages =
+            list_thread_messages(path, threads[1].thread_id, None, Vec::new()).expect("messages");
         assert_eq!(messages.len(), 2);
         // #571: each message carries its real account and folder, for the conversation's actions.
         for message in &messages {
@@ -310,7 +321,7 @@ mod tests {
             .upsert_message_header(&header(archive, 7, "b@x", "[\"a@x\"]", "Re: Plan"))
             .expect("m");
         drop(store);
-        let messages = list_thread_messages(path, thread.0, None).expect("messages");
+        let messages = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages");
         assert_eq!(
             messages.len(),
             2,
@@ -368,18 +379,20 @@ mod tests {
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].message_count, 3);
         let thread = threads[0].thread_id;
-        let shown: Vec<i64> = list_thread_messages(path.clone(), thread, Some(trash.0))
+        let shown: Vec<i64> = list_thread_messages(path.clone(), thread, Some(trash.0), Vec::new())
             .expect("messages")
             .iter()
             .map(|m| m.id)
             .collect();
         assert_eq!(shown, ids, "oldest first, the three the row counts");
-        assert!(list_thread_messages(path.clone(), thread, None)
+        assert!(list_thread_messages(path.clone(), thread, None, Vec::new())
             .expect("messages")
             .is_empty());
-        assert!(list_thread_messages(path, thread, Some(987_654))
-            .expect("a stale origin never fails the read")
-            .is_empty());
+        assert!(
+            list_thread_messages(path, thread, Some(987_654), Vec::new())
+                .expect("a stale origin never fails the read")
+                .is_empty()
+        );
     }
 
     /// #1466: a sender whose name claims another organisation's address is
@@ -560,7 +573,7 @@ mod tests {
     fn a_conversation_over_the_cap_reads_500_and_acts_on_all() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (path, inbox, thread, ids) = flood(&dir, 501);
-        let shown: Vec<i64> = list_thread_messages(path.clone(), thread.0, None)
+        let shown: Vec<i64> = list_thread_messages(path.clone(), thread.0, None, Vec::new())
             .expect("messages")
             .iter()
             .map(|m| m.id)
@@ -600,7 +613,7 @@ mod tests {
         );
         drop(store);
         assert!(
-            list_thread_messages(path, thread.0, None)
+            list_thread_messages(path, thread.0, None, Vec::new())
                 .expect("messages")
                 .is_empty(),
             "all went to Trash, which the read leaves out"
@@ -641,8 +654,8 @@ mod tests {
             .set_message_thread(no_arrival, thread, "flood", 0, h.date)
             .expect("thread");
         drop(store);
-        let read = list_thread_messages(path, thread.0, None).expect("messages");
-        let arrival = |id: mailcrane_store::MessageId| {
+        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages");
+        let arrival = |id: MessageId| {
             read.iter()
                 .find(|m| m.id == id.0)
                 .map(|m| (m.date, m.arrival))
@@ -656,7 +669,7 @@ mod tests {
     fn a_20000_message_conversation_crosses_as_500() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (path, _, thread, ids) = flood(&dir, 20_000);
-        let shown: Vec<i64> = list_thread_messages(path, thread.0, None)
+        let shown: Vec<i64> = list_thread_messages(path, thread.0, None, Vec::new())
             .expect("messages")
             .iter()
             .map(|m| m.id)

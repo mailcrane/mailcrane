@@ -4,7 +4,9 @@
 
 use super::messages::{from_row, listed_in, one_copy_each};
 use super::{narrow, woken_rows};
-use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
+use crate::{
+    AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId, ThreadRead,
+};
 use rusqlite::params;
 
 /// Most (name, address) pairs a conversation row carries. Far more than the
@@ -386,23 +388,34 @@ impl Store {
     /// the thread's account (removed by a sync, say), reads as with none, so a
     /// stale id never empties an open conversation (#785).
     ///
-    /// At most the newest `limit` of those messages (#2905), so a conversation
-    /// of thousands never reads in whole, and with them the newest
-    /// `older_unread` of the unread ones older than those, so an unread
-    /// message is never left out while fewer than that many are; still oldest
-    /// first by date. Newest by arrival ([`ARRIVAL`]), then id. Copies are
-    /// folded into one before the limits count, so they count messages, not
+    /// At most `read.newest` of those messages, the newest by arrival
+    /// ([`ARRIVAL`], then id), so a conversation of thousands never reads in
+    /// whole (#2905); with them, the newest `read.older` of the older ones
+    /// that are unread or in `read.keep` (#2905 review): an unread message is
+    /// never left out while fewer than that many are, and one the caller shows
+    /// doesn't leave when it is read. Unread as listed: a woken message to be
+    /// marked unread counts as unread. Still oldest first by date. Copies are
+    /// folded into one before the bounds count, so they count messages, not
     /// rows.
     pub fn thread_messages(
         &self,
         thread: ThreadId,
         origin: Option<FolderId>,
-        limit: u32,
-        older_unread: u32,
+        read: ThreadRead<'_>,
     ) -> Result<Vec<MessageHeader>, StoreError> {
         let origin = match origin {
             Some(folder) => self.trash_or_spam_of_thread(folder, thread)?,
             None => None,
+        };
+        let woken = match origin {
+            Some(_) => woken_rows("w.dest = ?2", true),
+            // `spam` is the role a Spam folder is stored with
+            // (`FolderRole::Spam`); `junk` was never written (#2150).
+            None => woken_rows(
+                "w.dest IN (SELECT t.id FROM folders t \
+                 WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam'))",
+                true,
+            ),
         };
         let sql = match origin {
             // The origin folder's rows only, so its copies are ranked among
@@ -414,7 +427,6 @@ impl Store {
                      WHERE m.thread_id = ?1 AND m.deleted = 0 \
                      AND ((m.folder_id = ?2 AND m.hidden = 0) \
                        OR m.id IN (SELECT id FROM ({woken})))",
-                    woken = woken_rows("w.dest = ?2", true),
                 ),
                 "",
             ),
@@ -424,40 +436,48 @@ impl Store {
                      WHERE m.thread_id = ?1 AND m.deleted = 0 \
                      AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
                      AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
-                    // `spam` is the role a Spam folder is stored with
-                    // (`FolderRole::Spam`); `junk` was never written (#2150).
-                    woken = woken_rows(
-                        "w.dest IN (SELECT t.id FROM folders t \
-                         WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam'))",
-                        true
-                    ),
                 ),
                 "",
             ),
         };
         // `n` numbers the messages newest first by arrival, `id` breaking a
-        // tie so two reads pick the same ones; `u` numbers the unread ones
-        // past the newest `limit` among themselves, newest first. Then oldest
-        // first by date. The two extra columns come last, after the ones
-        // `from_row` reads.
-        let (limit_at, unread_at) = match origin {
-            Some(_) => ("?3", "?4"),
-            None => ("?2", "?3"),
+        // tie so two reads pick the same ones. `older` marks the ones past the
+        // newest that may still come: unread (a woken row by the `seen` its
+        // listing shows, not its hidden row's) or kept. `u` numbers those
+        // among themselves, newest first. Then oldest first by date. The extra
+        // columns come last, after the ones `from_row` reads.
+        let (newest_at, older_at, keep_at) = match origin {
+            Some(_) => ("?3", "?4", "?5"),
+            None => ("?2", "?3", "?4"),
         };
         let sql = format!(
             "SELECT * FROM (\
                SELECT r.*, ROW_NUMBER() OVER (\
-                 PARTITION BY r.n > {limit_at} AND r.seen = 0 ORDER BY r.n) AS u \
-               FROM (SELECT c.*, ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n \
+                 PARTITION BY r.older AND r.n > {newest_at} ORDER BY r.n) AS u \
+               FROM (SELECT c.*, \
+                       ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n, \
+                       (c.seen = 0 \
+                        OR c.id IN (SELECT id FROM ({woken}) WHERE seen = 0) \
+                        OR c.id IN (SELECT value FROM json_each({keep_at}))) AS older \
                      FROM ({sql}) c) r) \
-             WHERE n <= {limit_at} OR (seen = 0 AND u <= {unread_at}) \
+             WHERE n <= {newest_at} OR (older AND n > {newest_at} AND u <= {older_at}) \
              ORDER BY date, id"
         );
-        let (limit, older_unread) = (i64::from(limit), i64::from(older_unread));
+        let newest = i64::from(read.newest);
+        let older = i64::from(read.older);
+        // A JSON array of ids, for `json_each`.
+        let keep = format!(
+            "[{}]",
+            read.keep
+                .iter()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = match origin {
-            Some(folder) => stmt.query(params![thread.0, folder.0, limit, older_unread])?,
-            None => stmt.query(params![thread.0, limit, older_unread])?,
+            Some(folder) => stmt.query(params![thread.0, folder.0, newest, older, keep])?,
+            None => stmt.query(params![thread.0, newest, older, keep])?,
         };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {

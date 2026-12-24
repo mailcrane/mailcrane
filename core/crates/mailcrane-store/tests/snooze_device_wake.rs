@@ -368,7 +368,7 @@ fn a_move_out_of_snoozed_to_trash_leaves_its_thread() -> R {
     let m = row(&f.store, f.snoozed, 7, true)?;
     sql(&f)?.execute("UPDATE messages SET thread_id = ?1", [thread.0])?;
     assert_eq!(
-        ids(&f.store.thread_messages(thread, None, u32::MAX, 0)?),
+        ids(&f.store.thread_messages(thread, None, ThreadRead::ALL)?),
         [m]
     );
     let message = [OpMessage {
@@ -388,7 +388,7 @@ fn a_move_out_of_snoozed_to_trash_leaves_its_thread() -> R {
     assert_eq!(ids(&f.store.list_messages(trash, 10, 0)?), [m]);
     assert!(f
         .store
-        .thread_messages(thread, None, u32::MAX, 0)?
+        .thread_messages(thread, None, ThreadRead::ALL)?
         .is_empty());
     Ok(())
 }

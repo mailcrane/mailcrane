@@ -14,8 +14,8 @@ type R = Result<(), Box<dyn std::error::Error>>;
 /// The cap the app reads with, as a number (the FFI's `MAX_THREAD_MESSAGES`).
 const CAP: u32 = 500;
 
-/// The unread messages older than those the app also reads, as a number (the
-/// FFI's `MAX_OLDER_UNREAD`, #2905 review).
+/// The older unread (or shown) messages the app also reads, as a number (the
+/// FFI's `MAX_OLDER`, #2905 review).
 const OLDER_UNREAD: u32 = 250;
 
 fn new_folder(
@@ -151,9 +151,23 @@ impl Mailbox {
     }
 
     fn read(&self, origin: Option<FolderId>) -> Result<Vec<MessageId>, StoreError> {
+        self.read_keeping(origin, &[])
+    }
+
+    /// [`Mailbox::read`] by a screen that already shows `keep`.
+    fn read_keeping(
+        &self,
+        origin: Option<FolderId>,
+        keep: &[MessageId],
+    ) -> Result<Vec<MessageId>, StoreError> {
+        let read = ThreadRead {
+            newest: CAP,
+            older: OLDER_UNREAD,
+            keep,
+        };
         Ok(self
             .store
-            .thread_messages(self.thread, origin, CAP, OLDER_UNREAD)?
+            .thread_messages(self.thread, origin, read)?
             .iter()
             .map(|h| h.id)
             .collect())
@@ -391,5 +405,49 @@ fn unread_ones_among_the_newest_count_once() -> R {
     let ids = m.fill(m.inbox, 800, None)?;
     let read = m.read(None)?;
     assert_eq!(read, ids[800 - 750..], "500 newest, then 250 older unread");
+    Ok(())
+}
+
+/// #2905 self-review: an older unread message the screen shows stays in the
+/// read once it is read, while the screen keeps it; one not kept leaves, and
+/// a kept one flagged `\Deleted` leaves too.
+#[test]
+fn a_shown_older_message_stays_once_read() -> R {
+    let m = Mailbox::new()?;
+    m.seen.set(false);
+    let unread = m.fill(m.inbox, 3, None)?;
+    m.seen.set(true);
+    let newest = m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.row(m.inbox, None, 1_000 + i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let shown = m.read(None)?;
+    assert_eq!(shown[..3], unread[..]);
+
+    let read = Flags {
+        seen: true,
+        ..Flags::default()
+    };
+    m.store.set_flags(unread[0], read)?;
+    assert!(
+        !m.read(None)?.contains(&unread[0]),
+        "read, and not kept: out"
+    );
+    let kept = m.read_keeping(None, &shown)?;
+    assert_eq!(kept, shown, "read, but shown: it stays");
+
+    let deleted = Flags {
+        deleted: true,
+        ..Flags::default()
+    };
+    m.store.set_flags(unread[1], deleted)?;
+    let kept = m.read_keeping(None, &shown)?;
+    assert!(
+        !kept.contains(&unread[1]),
+        "flagged \\Deleted: out, kept or not"
+    );
+    assert_eq!(kept.len(), 502);
+    assert!(kept.ends_with(&newest));
     Ok(())
 }
