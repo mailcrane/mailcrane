@@ -523,6 +523,49 @@ class ConversationViewModelTest {
             assertEquals(atOpen + 601L, vm.expanded.value)
         }
 
+    /**
+     * #2905 review: the core keeps a conversation's newest by when each arrived, not by the date the list is in.
+     * The shown 500 are dated 2099 and seen; a reply dated tomorrow arrives last and sorts first by date: it is
+     * expanded. A message that leaves lets in one that arrived before all the others, dated later than them all:
+     * it sorts last, but didn't arrive, so it stays collapsed.
+     */
+    @Test
+    fun aReadAtTheCapGoesByArrivalNotByDate() =
+        runTest {
+            val y2099 = 4_070_908_800L
+            val now = 1_800_000_000L
+            fun flood(id: Long) = threadMessage(id).copy(date = y2099 + id, arrival = now + id)
+            val core = FakeThreadCore()
+            core.thread = (101L..600L).map(::flood)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val atOpen = vm.expanded.value
+
+            // A reply dated tomorrow, which arrived last: by date it is first, and 101, the first to arrive, leaves.
+            val reply = threadMessage(601).copy(date = now + 86_400, arrival = now + 1_000, isSeen = false)
+            core.thread = listOf(reply) + core.thread.filter { it.id != 101L }
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
+            assertEquals("the reply arrived", atOpen + 601L, vm.expanded.value)
+
+            // 300 is deleted; the read takes in 99, dated after everything but which arrived before it all.
+            val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1, isSeen = false)
+            core.thread = core.thread.filter { it.id != 300L } + refill
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(99L, vm.messages.value?.last()?.id)
+            assertEquals("99 didn't arrive", atOpen + 601L, vm.expanded.value)
+        }
+
+    /** #2905 review: the floor is the oldest by arrival of the newest 500, ignoring the older unread ones. */
+    @Test
+    fun theArrivalFloorIsThe500thNewestByArrival() {
+        val read = (1L..600L).map { threadMessage(it).copy(date = 10_000 - it, arrival = it) }
+        assertEquals(101L, arrivalFloor(read)?.id)
+        assertEquals(null, arrivalFloor(read.take(499)))
+        // A tie on arrival goes by id, as the core's does.
+        val tied = (1L..500L).map { threadMessage(it).copy(arrival = 7) }
+        assertEquals(1L, arrivalFloor(tied)?.id)
+    }
+
     @Test
     fun aRevealedFoldAndACollapsedMessageStayRevealed() =
         runTest {

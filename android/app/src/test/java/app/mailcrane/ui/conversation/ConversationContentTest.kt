@@ -923,8 +923,9 @@ class ConversationContentTest {
     }
 
     /**
-     * #2905: the core reads at most the newest 500 messages of a conversation. A read of 500 says older ones may be
-     * left out, in one line from the string resource; 499 says nothing. The cap is written as a number here.
+     * #2905: the core reads at most the newest 500 messages of a conversation, with up to 250 older unread ones
+     * (#2905 review). A read of 500 to 749 says older read ones are left out, in one line from the string resource;
+     * one of 750 says unread ones may be too; 499 says nothing. The bounds are written as numbers here.
      */
     @Test
     fun aConversationReadAtTheCapSaysOlderOnesArentShown() {
@@ -940,11 +941,23 @@ class ConversationContentTest {
                 )
             }
         }
-        val text = "Showing the newest 500 messages. Older ones aren’t shown."
+        val text = "Showing the newest 500 messages and any older unread ones. Older read ones aren’t shown."
         compose.onNodeWithTag(CAPPED_NOTICE).assertIsDisplayed()
         compose.onNodeWithText(text).assertIsDisplayed()
         // The newest message is still the one opened.
         compose.onNodeWithText("Body 500").assertIsDisplayed()
+
+        count = 749
+        compose.waitForIdle()
+        compose.onNodeWithText(text).assertIsDisplayed()
+
+        count = 750
+        compose.waitForIdle()
+        compose
+            .onNodeWithText(
+                "Showing the newest 500 messages and 250 older unread ones. " +
+                    "Older ones aren’t shown, and some of them may be unread.",
+            ).assertIsDisplayed()
 
         count = 499
         compose.waitForIdle()

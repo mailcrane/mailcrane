@@ -49,9 +49,16 @@
     <string name="message_render_gone">This message couldn’t be shown.</string>
     <!-- #2250: under a very long plain-text message, shown after its first part; each tap shows the next part. -->
     <string name="message_show_rest">Show the rest of this message</string>
-    <!-- #2905: above a conversation of at least %d messages, the most the app reads of one; older ones aren't shown. -->
+    <!-- #2905: above a conversation of at least %d messages, the most the app reads of one. Older unread ones are
+         still shown (#2905 review), so only older read ones are left out. -->
     <plurals name="conversation_newest_only">
-        <item quantity="one">Showing the newest message. Older ones aren’t shown.</item>
-        <item quantity="other">Showing the newest %d messages. Older ones aren’t shown.</item>
+        <item quantity="one">Showing the newest message and any older unread ones. Older read ones aren’t shown.</item>
+        <item quantity="other">Showing the newest %d messages and any older unread ones. Older read ones aren’t shown.</item>
+    </plurals>
+    <!-- #2905 review: as conversation_newest_only, when the app also read the most older unread messages it reads
+         (%2$d), so some unread ones may be left out too. -->
+    <plurals name="conversation_newest_unread_cut">
+        <item quantity="one">Showing the newest %1$d message and %2$d older unread ones. Older ones aren’t shown, and some of them may be unread.</item>
+        <item quantity="other">Showing the newest %1$d messages and %2$d older unread ones. Older ones aren’t shown, and some of them may be unread.</item>
     </plurals>
 </resources>

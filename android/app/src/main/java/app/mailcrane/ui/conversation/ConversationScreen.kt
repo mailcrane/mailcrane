@@ -279,6 +279,10 @@ class ConversationViewModel
         // Whether a read has set the messages expanded at open (#1383).
         private var expandedAtOpen = false
 
+        // The last read's oldest message by arrival among the newest it kept (#2905 review); null when that read
+        // was under the cap.
+        private var arrivalFloor: MessageSummary? = null
+
         private val _confirmForGood = MutableStateFlow<MessageSummary?>(null)
 
         /**
@@ -751,17 +755,18 @@ class ConversationViewModel
                 } else {
                     val newest = read.lastOrNull()?.id
                     // A read at the cap (#2905) refills from the older end when one leaves: those were never
-                    // shown, but didn't arrive, so only what follows the first message already seen counts.
-                    val from =
-                        if (read.size < CONVERSATION_READ_CAP) {
-                            0
-                        } else {
-                            read.indexOfFirst { it.id in seen }.coerceAtLeast(0)
-                        }
+                    // shown, but didn't arrive. The core keeps the newest by arrival, not by the date the list is
+                    // in, so only a message that arrived after the last read's floor counts.
+                    val floor = arrivalFloor
                     val arrived =
-                        read.drop(from).filter { it.id !in seen && (!it.isSeen || it.id == newest) }
+                        read.filter {
+                            it.id !in seen &&
+                                (floor == null || BY_ARRIVAL.compare(it, floor) > 0) &&
+                                (!it.isSeen || it.id == newest)
+                        }
                     if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
                 }
+                arrivalFloor = arrivalFloor(read)
                 read.forEach { seen += it.id }
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
                 follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
@@ -1001,7 +1006,7 @@ fun ConversationContent(
                 )
                 // The core reads at most the newest [CONVERSATION_READ_CAP] messages (#2905): a read that long may
                 // have left older ones out. Said once, under the title, so it shows wherever the list is scrolled.
-                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice()
+                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice(messages.size)
             }
         },
     ) { padding ->
@@ -1155,11 +1160,25 @@ fun ConversationContent(
     }
 }
 
-/** "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. */
+/**
+ * "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. A read of [count]
+ * messages holds the newest [CONVERSATION_READ_CAP] and up to [CONVERSATION_OLDER_UNREAD] unread ones older than
+ * those (#2905 review): with fewer, every older unread one is there; with that many, more may have been left out,
+ * and the notice says so.
+ */
 @Composable
-private fun CappedNotice() {
+private fun CappedNotice(count: Int) {
     Text(
-        pluralStringResource(R.plurals.conversation_newest_only, CONVERSATION_READ_CAP, CONVERSATION_READ_CAP),
+        if (count < CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD) {
+            pluralStringResource(R.plurals.conversation_newest_only, CONVERSATION_READ_CAP, CONVERSATION_READ_CAP)
+        } else {
+            pluralStringResource(
+                R.plurals.conversation_newest_unread_cut,
+                CONVERSATION_READ_CAP,
+                CONVERSATION_READ_CAP,
+                CONVERSATION_OLDER_UNREAD,
+            )
+        },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(CAPPED_NOTICE),
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1817,6 +1836,23 @@ internal const val CAPPED_NOTICE = "conversation-capped-notice"
 
 /** Most messages the core reads of one conversation (`MAX_THREAD_MESSAGES` in `mailcrane-ffi`, #2905). */
 internal const val CONVERSATION_READ_CAP = 500
+
+/**
+ * Most unread messages older than the newest [CONVERSATION_READ_CAP] the core also reads (`MAX_OLDER_UNREAD` in
+ * `mailcrane-ffi`, #2905 review). A read that holds this many may have left older unread ones out.
+ */
+internal const val CONVERSATION_OLDER_UNREAD = 250
+
+/** The order the core picks a conversation's newest by (#2905 review): when each arrived, then id. */
+private val BY_ARRIVAL = compareBy<MessageSummary>({ it.arrival }, { it.id })
+
+/**
+ * The oldest message by arrival among the newest [CONVERSATION_READ_CAP] of [read] (#2905 review), which the core
+ * kept by that order; null under the cap, where the read left nothing out. A later read's message that arrived
+ * before it was taken in from the older end, not arrived.
+ */
+internal fun arrivalFloor(read: List<MessageSummary>): MessageSummary? =
+    if (read.size < CONVERSATION_READ_CAP) null else read.sortedWith(BY_ARRIVAL.reversed())[CONVERSATION_READ_CAP - 1]
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the
