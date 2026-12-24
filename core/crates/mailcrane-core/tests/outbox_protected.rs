@@ -374,6 +374,7 @@ async fn a_retry_sends_only_the_bcc_copies_not_yet_accepted() {
         &w.store,
         id,
         SendAttempt {
+            epoch: w.store.sign_in_epoch(w.account),
             result: Err(SendError::CannotConnect),
             bcc_sent: vec![carol],
             bcc_refused: vec![],
@@ -584,6 +585,7 @@ async fn a_retry_counts_the_copies_an_earlier_attempt_delivered() {
         &w.store,
         id,
         SendAttempt {
+            epoch: w.store.sign_in_epoch(w.account),
             result: Err(SendError::CannotConnect),
             bcc_sent: vec![0],
             bcc_refused: vec![],
@@ -645,6 +647,7 @@ async fn a_retry_reports_a_copy_refused_earlier_and_doesnt_send_it_again() {
         &w.store,
         id,
         SendAttempt {
+            epoch: w.store.sign_in_epoch(w.account),
             result: Err(SendError::CannotConnect),
             bcc_sent: vec![],
             bcc_refused: vec![0],

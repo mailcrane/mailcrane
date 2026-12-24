@@ -262,9 +262,7 @@ pub(crate) fn name_has_invalid_characters(name: &str) -> bool {
 /// it counts as no name (#1775 review, #2502). A name with any visible
 /// character isn't blank, hidden characters around it included.
 pub(crate) fn name_is_blank(name: &str) -> bool {
-    name.chars().all(|c| {
-        c.is_whitespace() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c)
-    })
+    mailcrane_mime::name_is_blank(name)
 }
 
 /// The display name a save stores for `name`, trimmed, and empty when

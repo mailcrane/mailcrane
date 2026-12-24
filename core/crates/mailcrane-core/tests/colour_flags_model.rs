@@ -571,6 +571,7 @@ impl Harness {
                  ALTER TABLE drafts DROP COLUMN upload_uidnext;
                  ALTER TABLE drafts DROP COLUMN upload_version;
                  ALTER TABLE drafts DROP COLUMN upload_hashes;
+            ALTER TABLE drafts DROP COLUMN upload_field_hashes;
                  ALTER TABLE pending_ops DROP COLUMN target_uidnext;
                  ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
                  ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
