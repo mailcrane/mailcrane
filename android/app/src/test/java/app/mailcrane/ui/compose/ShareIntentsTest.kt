@@ -494,6 +494,55 @@ class ShareIntentsTest {
         assertNull(shareOnCreate(Intent(Intent.ACTION_MAIN), null))
     }
 
+    // #1957: a second share before the first has opened Compose replaces it, and says so.
+    @Test
+    fun aShareArrivingWhileOneWaitsReplacesItAndIsMarked() {
+        val first = ComposePrefill(to = "", body = "first", signature = true)
+        val second = ComposePrefill(to = "", body = "second", signature = true)
+        assertEquals(second, replaceWaiting(null, second))
+        assertFalse(replaceWaiting(null, second).replacedShare)
+        assertEquals(second.copy(replacedShare = true), replaceWaiting(first, second))
+        // Three in a row: still one flag, so one note. An identical second share counts too.
+        val third = ComposePrefill(to = "", body = "third", signature = true)
+        assertEquals(third.copy(replacedShare = true), replaceWaiting(replaceWaiting(first, second), third))
+        assertTrue(replaceWaiting(first, first).replacedShare)
+    }
+
+    @Test
+    fun theReplacedFlagSurvivesTheActivityBeingRecreated() {
+        val marked = ComposePrefill(to = "", body = "second", signature = true, replacedShare = true)
+        val out = Bundle()
+        saveShare(marked, out)
+        val parcel = Parcel.obtain()
+        val restored =
+            try {
+                out.writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                Bundle.CREATOR.createFromParcel(parcel).apply { classLoader = ComposePrefill::class.java.classLoader }
+            } finally {
+                parcel.recycle()
+            }
+        val read = shareOnCreate(Intent(Intent.ACTION_SEND), restored) as ShareRequest.Open
+        assertTrue(read.prefill.replacedShare)
+        assertEquals(marked, read.prefill)
+    }
+
+    @Test
+    fun theNotesOverComposeAreTheCutOneAndTheReplacedOneOnlyWhenSet() {
+        val res = app.resources
+        val replaced = "An earlier share hadn’t opened yet, so this one replaced it."
+        assertEquals(emptyList<String>(), shareNotes(ComposePrefill(to = ""), res))
+        assertEquals(listOf(replaced), shareNotes(ComposePrefill(to = "", replacedShare = true), res))
+        assertEquals(listOf(shareTextCutNote(res)), shareNotes(ComposePrefill(to = "", textCut = true), res))
+        assertEquals(
+            listOf(shareTextCutNote(res), replaced),
+            shareNotes(ComposePrefill(to = "", textCut = true, replacedShare = true), res),
+        )
+        // The first share's own cut note goes with it: the second's flags decide.
+        val second = replaceWaiting(ComposePrefill(to = "", textCut = true), ComposePrefill(to = ""))
+        assertEquals(listOf(replaced), shareNotes(second, res))
+    }
+
     @Test
     fun aShareWaitsWhileComposeIsOpen() {
         assertEquals(full, shareToOpen(full, composing = false))
