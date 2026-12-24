@@ -240,7 +240,7 @@ pub fn list_rules(db_path: String) -> Result<Vec<RuleInfo>, RulesFailure> {
             },
             missing_folder: r
                 .missing_folder
-                .map(|n| crate::folders::folder_name_line(&n)),
+                .map(|n| crate::folders::missing_folder_line(&n)),
         })
         .collect())
 }
@@ -1079,6 +1079,66 @@ mod tests {
         drop(store);
         let listed = list_rules(path).expect("list");
         assert_eq!(listed[0].missing_folder.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_missing_folder_that_only_reads_unnamed_shows_its_encoded_name() {
+        // #2871 review: a deleted folder whose name only cleans into
+        // "Unnamed folder", or spells it with a look-alike letter, can't
+        // pass for one that had no name; one really named so keeps it.
+        for (name, shown) in [
+            ("Unnamed\u{200B} folder", "Unnamed&IAs- folder"),
+            ("Unn\u{0430}med folder", "Unn&BDA-med folder"),
+            ("Unnamed folder", "Unnamed folder"),
+            ("Old\u{200B}", "Old"),
+        ] {
+            assert_eq!(missing_line(name), shown, "{name:?}");
+        }
+    }
+
+    /// The missing-folder line a rule shows once its folder, named `name`,
+    /// is deleted.
+    fn missing_line(name: &str) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let gone = store
+            .upsert_folder(&mailcrane_store::NewFolder {
+                account_id: account,
+                remote_name: mailcrane_imap::mutf7::encode(name),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        drop(store);
+        let mut r = input("Into it");
+        r.actions = vec![RuleActionInfo::Move { folder_id: gone.0 }];
+        save_rule(path.clone(), None, r).expect("saved");
+        let store = Store::open(&path).expect("store");
+        store.delete_folder(gone).expect("deleted");
+        drop(store);
+        let listed = list_rules(path).expect("list");
+        listed[0].missing_folder.clone().expect("missing")
     }
 
     #[test]

@@ -67,6 +67,35 @@ pub(crate) fn folder_name_line(name: &str) -> String {
     without_final_joiner(one_line(&visible))
 }
 
+/// The name a deleted folder leaves on its rules (`missing_folder`), as
+/// [`folder_name_line`] shows it, unless it only reads like the name the
+/// apps show a folder with no name by ([`UNNAMED_NAMES`], #2871 review):
+/// cleaned, or a look-alike spelled differently, it's shown in modified
+/// UTF-7 instead, as the folder list shows it ([`tell_apart`]), so it can't
+/// pass for a deleted folder that had no name. Only the decoded name is
+/// kept, so it's encoded from that.
+pub(crate) fn missing_folder_line(name: &str) -> String {
+    let shown = folder_name_line(name);
+    let key = look_key(&shown);
+    let reads_unnamed = !key.is_empty()
+        && UNNAMED_NAMES
+            .iter()
+            .any(|n| look_key(&folder_name_line(n)) == key);
+    if !reads_unnamed {
+        return shown;
+    }
+    let cleaned = name.chars().any(cleaned_away);
+    let spelled_apart = has_latin_lookalike(name)
+        && !UNNAMED_NAMES
+            .iter()
+            .any(|n| spelling_key(&folder_name_line(n)) == spelling_key(&shown));
+    if cleaned || spelled_apart {
+        one_line(&mailcrane_imap::mutf7::encode(name))
+    } else {
+        shown
+    }
+}
+
 /// `name` without a zero-width joiner or non-joiner at its end, where
 /// cutting to length can leave one with nothing to join (#2540).
 fn without_final_joiner(mut name: String) -> String {
