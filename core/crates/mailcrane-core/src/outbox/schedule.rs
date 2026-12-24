@@ -197,6 +197,8 @@ pub async fn decide_scheduled_marking<G>(
     if store.needs_sign_in_for(account, SignInScope::Sending)? {
         return Ok(());
     }
+    // Before the credential is read, even if it is refreshed (#1873).
+    let epoch = store.sign_in_epoch(account);
     let (config, auth) = match smtp_settings(store, secrets, account, options) {
         Ok(settings) => settings,
         // It may work next pass: an OAuth token that couldn't be refreshed
@@ -205,10 +207,15 @@ pub async fn decide_scheduled_marking<G>(
         // sign-out, as a hand-over's 535 is below, and left undecided until
         // the user signs in again (#1940 review).
         Err(SendError::SignInAgain) => {
-            tracing::info!("scheduled messages wait for the user to sign in again");
-            crate::account::stored::record_send_sign_out(store, account);
-            // No early look while signed out; signing in starts afresh.
-            reset_failures(store, account);
+            if crate::account::stored::record_send_sign_out(store, account, epoch) {
+                tracing::info!("scheduled messages wait for the user to sign in again");
+                // No early look while signed out; signing in starts afresh.
+                reset_failures(store, account);
+            } else {
+                // Signed in again since the credential was read (#1873):
+                // look again soon, with the new one.
+                note_recheck(store, account, now);
+            }
             return Ok(());
         }
         Err(error) if is_temporary(&error) || error == SendError::Storage => {
@@ -331,7 +338,13 @@ pub async fn decide_scheduled_marking<G>(
                     code,
                     "a scheduled hand-over needs the user to sign in again"
                 );
-                crate::account::stored::record_send_sign_out(store, account);
+                let recorded = crate::account::stored::record_send_sign_out(store, account, epoch);
+                if !recorded {
+                    // Signed in again since the credential was read (#1873):
+                    // the message stays undecided, and a look comes soon.
+                    // Noted first, so a failed requeue can't skip it.
+                    note_recheck(store, account, now);
+                }
                 store.requeue_interrupted(message.id, message.not_before)?;
                 // The probe's answer already started the count again.
                 return Ok(());
