@@ -458,6 +458,8 @@ $CaptureFlag = 'files/qa-capture'
 function Invoke-Capture {
     if (@('on', 'off', 'status') -cnotcontains $Action) { Exit-Refused 'capture needs on, off or status.' }
     $entry = Resolve-Emulator
+    # A refusal after the connect (a phone, a failed write) closes the link this run opened, as install does.
+    $script:onRefuse = { Disconnect-Ours }
     $serial = Assert-Emulator $entry
     # Fixed argument lists: nothing the caller typed goes to the device.
     $runAs = @('shell', 'run-as', $DebugAppId)
