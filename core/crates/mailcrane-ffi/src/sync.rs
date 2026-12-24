@@ -1376,7 +1376,7 @@ impl SyncEngine {
         self.run_replaying(account, false, true, job)
     }
 
-    /// [`Self::run`] for a folder of `account`, which the caller has read
+    /// [`Self::run_user`] for a folder of `account`, which the caller has read
     /// once (#490); the job names the folder. Replays the account's queued
     /// actions first when `replay` is set. A replay that fails only defers
     /// the actions; the sync goes ahead. Never on the caller's stack (#462).
