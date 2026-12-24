@@ -3463,3 +3463,258 @@ async fn a_message_expunged_in_the_same_answer_is_gone_not_no_body() {
         }
     }
 }
+
+// ---- #1795: a FLAGS or PERMANENTFLAGS line over the line cap ----------
+
+/// `count` keywords of 12 characters, each followed by a space.
+fn keywords(count: usize) -> String {
+    (0..count).map(|i| format!("$kw{i:08} ")).collect()
+}
+
+/// A `SELECT` answer whose first line is `line` (with its line end).
+fn select_with(line: &str) -> Script {
+    Script::new()
+        .text(line)
+        .text("* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 4] ok\r\n")
+        .text("* OK [HIGHESTMODSEQ 99] ok\r\n")
+        .text("A0001 OK [READ-WRITE] selected\r\n")
+        .text("A0002 OK done\r\n")
+}
+
+async fn selected_ok(script: Script) -> crate::fetch::SelectInfo {
+    let (mut session, _) = script.session();
+    let info = session.select("INBOX").await.expect("selected");
+    assert_eq!((info.exists, info.uidvalidity, info.uidnext), (3, 7, 4));
+    assert_eq!(info.highestmodseq, Some(99));
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+    info
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_line_cap_is_cut_and_the_select_succeeds() {
+    // 8,000 keywords, about 104 KiB against a 64 KiB cap.
+    let line = format!("* FLAGS ({}\\Seen)\r\n", keywords(8_000));
+    assert!(line.len() > 64 * 1024);
+    let info = selected_ok(select_with(&line)).await;
+    // No PERMANENTFLAGS line: all keywords may be stored.
+    assert!(info.custom_keywords);
+}
+
+#[tokio::test]
+async fn a_permanentflags_line_over_the_cap_with_its_star_cut_off_lists_no_keywords() {
+    let line = format!(
+        "* OK [PERMANENTFLAGS (\\Seen {}\\*)] limited\r\n",
+        keywords(8_000)
+    );
+    let info = selected_ok(select_with(&line)).await;
+    assert!(!info.custom_keywords);
+    assert_eq!(info.permanent_labels, [false; 5]);
+}
+
+#[tokio::test]
+async fn a_permanentflags_line_over_the_cap_keeps_what_its_first_bytes_list() {
+    let line = format!(
+        "* OK [PERMANENTFLAGS (\\Seen \\* $label1 {}$label2)] limited\r\n",
+        keywords(8_000)
+    );
+    let info = selected_ok(select_with(&line)).await;
+    assert!(info.custom_keywords);
+    // `$label2` is past the cut.
+    assert_eq!(info.permanent_labels, [true, false, false, false, false]);
+}
+
+#[tokio::test]
+async fn a_lower_case_flags_line_over_the_cap_is_cut_too() {
+    let flags = format!("* flags ({}\\Seen)\r\n", keywords(8_000));
+    selected_ok(select_with(&flags)).await;
+    let permanent = format!(
+        "* ok [permanentflags (\\* $label3 {}\\Seen)]\r\n",
+        keywords(8_000)
+    );
+    let info = selected_ok(select_with(&permanent)).await;
+    assert!(info.custom_keywords);
+    assert_eq!(info.permanent_labels, [false, false, true, false, false]);
+}
+
+#[tokio::test]
+async fn both_flags_lines_over_the_cap_in_one_select_succeed() {
+    let flags = format!("* FLAGS ({}\\Seen)\r\n", keywords(8_000));
+    let permanent = format!("* OK [PERMANENTFLAGS (\\* {}\\Seen)]\r\n", keywords(8_000));
+    let info = selected_ok(select_with(&format!("{flags}{permanent}"))).await;
+    assert!(info.custom_keywords);
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_cap_in_the_middle_of_the_answer_is_cut_too() {
+    // Not the first line of the answer: the line is read past from the
+    // start of its own response.
+    let line = format!("* FLAGS ({}\\Seen)\r\n", keywords(8_000));
+    let script = Script::new()
+        .text("* 3 EXISTS\r\n")
+        .text(&line)
+        .text("* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 4] ok\r\n")
+        .text("* OK [HIGHESTMODSEQ 99] ok\r\n")
+        .text("A0001 OK [READ-WRITE] selected\r\n")
+        .text("A0002 OK done\r\n");
+    selected_ok(script).await;
+}
+
+#[tokio::test]
+async fn a_flags_line_at_the_line_cap_is_cut_but_one_under_it_is_framed_whole() {
+    let limits = Limits {
+        max_line: 1024,
+        ..Limits::default()
+    };
+    // Padded with one-byte keywords to `len` bytes before the line end.
+    let line = |len: usize| {
+        let head = "* OK [PERMANENTFLAGS (\\Seen ";
+        let tail = ")]";
+        let pad = len - head.len() - tail.len();
+        let words = "a ".repeat(pad / 2);
+        let odd = "b".repeat(pad % 2);
+        format!("{head}{words}{odd}{tail}\r\n")
+    };
+    for len in [1022usize, 1023, 1024, 1025, 3000] {
+        let text = line(len);
+        assert_eq!(text.len(), len + 2);
+        let (mut session, _) = select_with(&text).session_with(limits);
+        let info = session
+            .select("INBOX")
+            .await
+            .unwrap_or_else(|e| panic!("line of {len}: {e:?}"));
+        assert_eq!(info.exists, 3, "line of {len}");
+        assert!(!info.custom_keywords, "line of {len}");
+        assert!(!session.is_poisoned());
+    }
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_cap_keeps_its_star_when_the_cut_falls_after_it() {
+    let limits = Limits {
+        max_line: 1024,
+        ..Limits::default()
+    };
+    let text = format!(
+        "* OK [PERMANENTFLAGS (\\Seen \\* {})]\r\n",
+        "a ".repeat(2000)
+    );
+    let (mut session, _) = select_with(&text).session_with(limits);
+    let info = session.select("INBOX").await.expect("selected");
+    assert!(info.custom_keywords);
+}
+
+#[tokio::test]
+async fn a_flags_line_with_eight_bit_keywords_over_the_cap_is_cut() {
+    let words: String = (0..8_000).map(|i| format!("é{i:09} ")).collect();
+    let line = format!("* FLAGS ({words}\\Seen)\r\n");
+    selected_ok(select_with(&line)).await;
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_cap_ending_in_a_literal_poisons() {
+    // A flag list has no literal: what follows could not be framed.
+    let line = format!("* FLAGS ({}\\Seen) {{5}}\r\n", keywords(8_000));
+    let (mut session, _) = select_with(&line).session();
+    let result = session.select("INBOX").await;
+    assert!(matches!(result, Err(ImapError::Protocol)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_cap_ending_in_a_brace_is_still_a_flags_line() {
+    // Not a literal (`}` alone): the end of the line, as the framer reads it.
+    let line = format!("* FLAGS ({}\\Seen) }}\r\n", keywords(8_000));
+    selected_ok(select_with(&line)).await;
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_long_line_limit_still_fails_quickly() {
+    let (mut session, read) = Script::new()
+        .text("* FLAGS (")
+        .fill_with(b'a', 8 * 1024 * 1024)
+        .session();
+    let result = session.select("INBOX").await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+    let read = read.load(Ordering::SeqCst);
+    assert!(read < 1024 * 1024 + 64 * 1024, "read {read} bytes");
+}
+
+#[tokio::test]
+async fn a_flags_line_over_the_command_budget_fails_with_the_budget_error() {
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 4096,
+        max_command_bytes: 64 * 1024,
+    };
+    let (mut session, read) = Script::new()
+        .text("* FLAGS (")
+        .fill_with(b'a', 8 * 1024 * 1024)
+        .session_with(limits);
+    let result = session.select("INBOX").await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(session.is_poisoned());
+    assert!(read.load(Ordering::SeqCst) < 256 * 1024);
+}
+
+#[tokio::test]
+async fn a_flags_line_without_a_flag_list_over_the_cap_poisons() {
+    let line = format!("* FLAGS {}\r\n", "a".repeat(100 * 1024));
+    let (mut session, _) = select_with(&line).session();
+    let result = session.select("INBOX").await;
+    assert!(matches!(result, Err(ImapError::Protocol)), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_message_with_a_huge_keyword_list_in_a_flags_fetch_is_read_past() {
+    // The per-message `FETCH (FLAGS ...)` line was read past already
+    // (#1751): pinned here for #1795. The message is dropped from the
+    // answer, the next one is read, and the session goes on.
+    let long = format!("* 1 FETCH (UID 1 FLAGS (\\Seen {}))\r\n", keywords(8_000));
+    let (mut session, _) = Script::new()
+        .text(&long)
+        .text("* 2 FETCH (UID 2 FLAGS (\\Seen))\r\n")
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    let first = session.uid_fetch_flags(1, 2, None).await;
+    assert!(matches!(first, Err(ImapError::LineTooLong)), "{first:?}");
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn other_untagged_lines_over_the_line_cap_still_fail_and_poison() {
+    // #1795, same root cause: every other line the client reads for what
+    // it says is refused whole, not cut. A cut `* LIST` would name another
+    // folder, a cut `* STATUS` or `* NAMESPACE` would give wrong counts or
+    // prefixes, and none of them is a list of names the client only looks
+    // up. Only `* FLAGS` and `PERMANENTFLAGS` are cut.
+    for start in [
+        "* LIST (\\HasNoChildren) \"/\" ",
+        "* LSUB () \"/\" ",
+        "* STATUS ",
+        "* NAMESPACE ((\"\" \"/\")) NIL NIL ",
+        "* CAPABILITY IMAP4rev1 ",
+        "* ID (\"name\" ",
+        "* ENABLED ",
+        "* OK [CAPABILITY IMAP4rev1 ",
+        "* SEARCH 1 ",
+    ] {
+        let mut conn = Connection::new(
+            Box::new(Script::new().text(start).fill(100 * 1024).text("\r\n")),
+            Limits::default(),
+        );
+        conn.begin_command();
+        let result = conn.read_response().await;
+        assert!(
+            matches!(result, Err(ImapError::LineTooLong)),
+            "{start}: {result:?}"
+        );
+        assert!(conn.is_poisoned(), "{start}");
+    }
+}

@@ -219,6 +219,9 @@ impl Connection {
 
     async fn read_response_inner(&mut self) -> Result<Response, ImapError> {
         loop {
+            if self.flags_line_over_cap() {
+                self.cut_flags_line().await?;
+            }
             let framed =
                 frame_resume(&self.buf, &self.active, &mut self.scan).map_err(map_parse)?;
             if let Some(end) = framed {
@@ -241,6 +244,78 @@ impl Connection {
             }
             self.fill().await?;
         }
+    }
+
+    /// Whether the response at the front of the buffer starts with a
+    /// `* FLAGS` or `* OK [PERMANENTFLAGS` line that has reached the line
+    /// cap without its LF (#1795), so the framer would refuse it.
+    fn flags_line_over_cap(&self) -> bool {
+        let max = self.active.max_line;
+        self.buf.len() >= max
+            && is_flags_line(&self.buf)
+            && !self
+                .buf
+                .get(..max)
+                .is_some_and(|head| head.contains(&b'\n'))
+    }
+
+    /// Reads the rest of the over-long flags line at the front of the
+    /// buffer (up to [`LONG_LINE_MAX`] bytes, all counted against the
+    /// command's budget) and replaces it with a shorter one that keeps
+    /// the flags listed in its first `max_line` bytes and ends the list
+    /// there (#1795). The keywords of both lines are only ever looked up
+    /// by name, so a cut list is a shorter list; for `PERMANENTFLAGS` it
+    /// means `\*` counts only if it was kept, as for a server that does
+    /// not list it. A line that ends in a literal, or has no flag in its
+    /// first `max_line` bytes, is [`ImapError::Protocol`]: a flag list has
+    /// no literal, and the bytes that follow could not be framed.
+    async fn cut_flags_line(&mut self) -> Result<(), ImapError> {
+        let max = self.active.max_line;
+        let lf = loop {
+            if let Some(lf) = self.buf.iter().position(|&b| b == b'\n') {
+                break lf;
+            }
+            if self.buf.len() > LONG_LINE_MAX {
+                return Err(ImapError::LineTooLong);
+            }
+            if self.budget.is_some_and(|left| self.buf.len() > left) {
+                return Err(ImapError::ResponseTooLarge);
+            }
+            self.fill().await?;
+        };
+        if lf > LONG_LINE_MAX {
+            return Err(ImapError::LineTooLong);
+        }
+        let line = self.buf.get(..lf).unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if literal_suffix(line).is_some() {
+            return Err(ImapError::Protocol);
+        }
+        let permanent = line
+            .get(2..4)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"OK"));
+        // Room for the closing `)]` and the line end.
+        let head = line.get(..max.saturating_sub(4)).unwrap_or_default();
+        let from = head
+            .iter()
+            .position(|&b| b == b'(')
+            .ok_or(ImapError::Protocol)?;
+        let cut = match head.iter().skip(from).position(|&b| b == b')') {
+            Some(close) => from.saturating_add(close),
+            None => head
+                .iter()
+                .rposition(|&b| b == b' ')
+                .filter(|&space| space > from)
+                .ok_or(ImapError::Protocol)?,
+        };
+        let mut kept = head.get(..cut).unwrap_or_default().to_vec();
+        kept.extend_from_slice(if permanent { b")]\r\n" } else { b")\r\n" });
+        // The line counts whole against the budget, as one read past does.
+        let whole = lf.saturating_add(1);
+        self.spend(whole.saturating_sub(kept.len()))?;
+        self.buf.splice(..whole, kept);
+        self.scan = FrameScan::default();
+        Ok(())
     }
 
     /// Keeps [`Connection::known_exists`] in step with `u` (#2341 review).
@@ -565,6 +640,19 @@ fn is_fetch_line(line: &[u8]) -> bool {
         && rest
             .get(digits..digits.saturating_add(7))
             .is_some_and(|w| w.eq_ignore_ascii_case(b" FETCH "))
+}
+
+/// Whether `line` starts `* FLAGS ` (RFC 9051 §7.3.1) or
+/// `* OK [PERMANENTFLAGS ` (§7.1), in any case.
+fn is_flags_line(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        return false;
+    };
+    let starts = |word: &[u8]| {
+        rest.get(..word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    };
+    starts(b"FLAGS ") || starts(b"OK [PERMANENTFLAGS ")
 }
 
 /// How many FETCH lines over the line cap [`Connection::long_lines`] keeps.
