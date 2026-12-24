@@ -75,6 +75,20 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
     claimed_in(name, None)
 }
 
+/// Whether `name`, beside the real address `email`, claims another
+/// organisation (#2723): a look-alike of one ([`display_name_warning`]) or an
+/// address or domain with no usable address to back it ([`unbacked_claim`]).
+/// The one rule for a name shown where the From banner can't stand beside it,
+/// the reader's To and Cc rows and the sender rows of the lists among them
+/// (`sender::shown_sender_name`), and for the names a reply carries into a new
+/// message's To and Cc (`compose::reply`). `email` is read as it is shown, each
+/// hidden character a U+FFFD ([`mailcrane_mime::address_chars`]), so a forged
+/// domain is another organisation's.
+pub fn name_claims_other(name: &str, email: &str) -> bool {
+    let email = mailcrane_mime::address_chars(email);
+    display_name_warning(name, &email).is_some() || unbacked_claim(name, &email).is_some()
+}
+
 /// The address a message is really from, as the claims are compared with.
 struct Real {
     /// Its organisation ([`real_org`]).
