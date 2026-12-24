@@ -83,12 +83,17 @@ internal class FakeThreadCore : MailboxCore {
     /** The origin folder of each read. */
     val originsAsked = mutableListOf<Long?>()
 
+    /** The ids each read was asked to keep (#2905). */
+    val keepsAsked = mutableListOf<List<Long>>()
+
     override suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long?,
+        keep: List<Long>,
     ): List<MessageSummary> {
         readFailure?.let { throw it }
         originsAsked += originFolderId
+        keepsAsked += keep
         val seen =
             when {
                 threadId != THREAD -> emptyList()
@@ -553,6 +558,20 @@ class ConversationViewModelTest {
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             assertEquals(99L, vm.messages.value?.last()?.id)
             assertEquals("99 didn't arrive", atOpen + 601L, vm.expanded.value)
+        }
+
+    /**
+     * #2905 self-review: each read after the first asks the core to keep what the screen shows, so an older unread
+     * message read at the cap doesn't leave it.
+     */
+    @Test
+    fun aReadKeepsWhatTheScreenShows() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val shown = vm.messages.value?.map { it.id }
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(listOf(emptyList<Long>(), shown), core.keepsAsked)
         }
 
     /** #2905 review: the floor is the oldest by arrival of the newest 500, ignoring the older unread ones. */

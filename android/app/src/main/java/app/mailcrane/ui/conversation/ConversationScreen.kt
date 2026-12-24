@@ -747,7 +747,9 @@ class ConversationViewModel
         private suspend fun load() {
             val at = closes
             try {
-                val read = core.listThreadMessages(threadId, originFolderId)
+                // What it shows stays in a read at the cap once read (#2905): older ones come in unread only.
+                val shown = _messages.value?.map { it.id }.orEmpty()
+                val read = core.listThreadMessages(threadId, originFolderId, shown)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
