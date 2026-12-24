@@ -142,8 +142,13 @@ impl Store {
             conn.busy_timeout(BUSY_TIMEOUT)?;
             migrated?;
         }
-        // Once per database, whoever opens it first (#2577).
-        fixups::run(&mut conn)?;
+        // Once per database, whoever opens it first (#2577). A lock held
+        // past the timeout only puts it off to the next open.
+        if let Err(e) = fixups::run(&mut conn) {
+            if !e.is_busy() {
+                return Err(e);
+            }
+        }
         // After opening, so the file exists and its canonical path is known.
         let scope = if is_memory_path(path.as_ref()) {
             memory_scope()
