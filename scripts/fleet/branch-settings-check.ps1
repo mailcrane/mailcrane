@@ -39,23 +39,40 @@ $ErrorActionPreference = 'Stop'
 
 $script:InterpreterPattern = '(?i)^(powershell|pwsh|bash|sh|zsh|cmd|python3?|py|node|deno|bun|perl|ruby|php|env|xargs|wsl|cscript|wscript|mshta|pwsh-preview)$'
 # Wrappers: they run whatever command follows, so an allow line for one allows any command (#2778).
-$script:WrapperPattern = '(?i)^(timeout|nohup|nice|ionice|exec|eval|source|\.|command|builtin|start|call|stdbuf|time|setsid|sudo|doas|runas|chroot|unbuffer|watch|script|busybox|env|xargs|flock|parallel|taskset|numactl|strace|ltrace|setarch|iex|invoke-expression|ssh)$'
+$script:WrapperPattern = '(?i)^(timeout|nohup|nice|ionice|exec|eval|source|\.|command|builtin|start|call|stdbuf|time|setsid|sudo|doas|runas|chroot|unbuffer|watch|script|busybox|env|xargs|flock|parallel|taskset|numactl|strace|ltrace|setarch|start-process|saps|invoke-command|icm|invoke-item|ii|&|iex|invoke-expression|ssh)$'
 # Build tools: whatever the arguments, they run the branch's package.json, Makefile, build.gradle or build.rs.
-$script:BuildRunnerPattern = '(?i)^(npm|npx|pnpm|yarn|make|gmake|cmake|dotnet|cargo|gradle|gradlew|mvn|flutter|dart|pip|pipx|uv|just|xtask)$'
+$script:BuildRunnerPattern = '(?i)^(npm|npx|pnpm|yarn|make|gmake|cmake|dotnet|cargo|gradle|gradlew|mvn|flutter|dart|pip|pipx|uv|just|xtask|go|pytest|py\.test|bundle|bundler|rake|poetry|tox|nox|bazel|bazelisk|ninja|msbuild|ant|sbt|composer)$'
 $script:ScriptArgPattern = '(?i)\*|(^|\s)-(File|Command|EncodedCommand|c|e|ExecutionPolicy)\b|\.(ps1|sh|py|js|bat|cmd|rb|pl)\b|[/\\]'
+# What Claude Code reads from .claude/ besides the two settings files (checked on their own): held to main's copy (#2778). Not the
+# whole folder: Claude Code writes its own files there (a scheduled-tasks lock, for one) and removing them would break a seat.
+$script:HeldClaudePaths = @('.claude/agents', '.claude/skills', '.claude/commands', '.claude/rules', '.claude/output-styles', '.claude/hooks', '.claude/plugins', '.claude/CLAUDE.md')
 # Settings that run a command of the file's own (the branch's file has none; the maintainer's may).
 $script:CommandSettings = @('statusLine', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper', 'env', 'enableAllProjectMcpServers', 'enabledMcpjsonServers', 'mcpServers')
 
-# Why an allow line is unsafe, or $null when it is fine (or not about running a command).
-function Get-UnsafeAllowReason([string] $Line) {
+# The trusted copy's scripts folder, forward slashes (the folder start-fleet's Get-TrustedFleetScripts names).
+function Get-TrustedScriptsForCheck {
+    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
+    $root = if ($env:MAILCRANE_TRUSTED_DIR) { $env:MAILCRANE_TRUSTED_DIR } else { Join-Path $base 'mailcrane\fleet-trusted' }
+    return ((Join-Path $root 'scripts\fleet') -replace '\\', '/').TrimEnd('/')
+}
+
+# Why an allow line is unsafe, or $null when it is fine (or not about running a command). $Trusted: the trusted copy's scripts
+# folder (default Get-TrustedScriptsForCheck): a line that runs one of its scripts by absolute path is the form the guard tells
+# seats to use, and a branch can't write that copy (#2778).
+function Get-UnsafeAllowReason([string] $Line, [string] $Trusted = '') {
     $m = [regex]::Match($Line, '^\s*(Bash|PowerShell)\s*(\((.*)\))?\s*$', 'Singleline')
     if (-not $m.Success) { return $null }
     if (-not $m.Groups[2].Success) { return "allows every $($m.Groups[1].Value) command" }
     $body = ($m.Groups[3].Value.Trim() -replace '(?<=\S):\*$', ' *')
     if ($body -eq '' -or $body -eq '*') { return 'allows every command' }
     $norm = $body -replace '\\', '/'
-    if ($norm -match '(?i)scripts/+(fleet|\*)|(^|[/\s])fleet/|\*+/fleet') { return 'names scripts/fleet' }
     if ($norm -match '(^|[/\s])\.\.([/\s]|$)') { return 'has a .. path' }
+    if (-not $Trusted) { $Trusted = Get-TrustedScriptsForCheck }
+    if ($Trusted -match '^[A-Za-z]:/' -and $Trusted -notmatch '[\s"''`$;&|()*?]') {
+        $tre = '(?i)^((powershell|pwsh)(\.exe)?\s+(-(NoProfile|NoLogo|NonInteractive)\s+|-ExecutionPolicy\s+\w+\s+)*(-File\s+)?)?"?' + [regex]::Escape($Trusted) + '/[A-Za-z0-9_.-]+\.ps1"?(\s.*)?$'
+        if ($norm -match $tre) { return $null }
+    }
+    if ($norm -match '(?i)scripts/+(fleet|\*)|(^|[/\s])fleet/|\*+/fleet') { return 'names scripts/fleet' }
     # Leading VAR=value words are skipped (#2778): `FOO=1 ./build.sh` runs ./build.sh.
     while ($body -match '^[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|''[^'']*''|\S*)\s+(?=\S)') { $body = $body.Substring($Matches[0].Length) }
     $first = ($body -split '\s+')[0]
@@ -66,6 +83,10 @@ function Get-UnsafeAllowReason([string] $Line) {
     $leaf = $firstNorm -replace '(?i)\.exe$', ''
     if ($leaf -match $script:WrapperPattern) { return "lets $leaf run any command" }
     if ($leaf -match $script:BuildRunnerPattern) { return "lets $leaf run the branch's own build scripts" }
+    # A trailing wildcard lets an option run a command (#2778): find -exec, rg --pre, fd -x, and git's fetch --upload-pack,
+    # grep -O, rebase --exec and the like. git with a wildcard in the place of the subcommand is the same.
+    if ($leaf -match '^(find|rg|fd)$' -and $body -match '\*\s*$') { return "has a wildcard after $leaf, which an option such as -exec or --pre turns into a command" }
+    if ($leaf -eq 'git' -and $body -match '\*\s*$' -and ($body -match '^git(\.exe)?\s+(-|\*)' -or $body -match '(?i)^git(\.exe)?\s+(fetch|pull|push|clone|ls-remote|rebase|bisect|difftool|mergetool|submodule|grep|archive|filter-branch|daemon|am|config|alias|help)\b')) { return "has a wildcard after git $(($body -split '\s+')[1]), where an option or a config line runs a command" }
     if ($leaf -match $script:InterpreterPattern -and $body.Length -gt $first.Length) {
         $rest = $body.Substring($first.Length)
         if ($rest -match $script:ScriptArgPattern) { return "lets $leaf run a script or a wildcard" }
@@ -91,6 +112,24 @@ function Get-UnsafeHookReason([string] $Command, [bool] $Branch) {
         if ($w -eq '' -or $w -match '(?i)^(/|~|[A-Za-z]:|\$\{?(HOME|USERPROFILE|APPDATA|LOCALAPPDATA)\b|%(USERPROFILE|APPDATA|LOCALAPPDATA|HOMEPATH)%)') { continue }
         if ($w.Contains('/') -or $w -match '^[\$%]' -or $w -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl|js|mjs|cjs|ts|php)$') { return "runs a relative path or script file ($Command)" }
     }
+    return $null
+}
+
+# Why a command the user's file runs (a hook, statusLine, apiKeyHelper and the like) is unsafe by its command word, or $null (#2778):
+# the same word checks as an allow line. Leading VAR=value words are skipped; a wrapper or a build runner runs the branch's files
+# from the seat's cwd; a command word that is a relative path or a script file name resolves against it too. A rooted command
+# (C:/tools/x.exe, ~/x, $HOME/x) is the user's own. Quotes around the word are dropped.
+function Get-UnsafeCommandReason([string] $Command) {
+    $body = "$Command".Trim()
+    while ($body -match '^[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|''[^'']*''|\S*)\s+(?=\S)') { $body = $body.Substring($Matches[0].Length) }
+    $first = (($body -split '\s+')[0]).Trim('"', "'")
+    if ($first -eq '') { return $null }
+    $fn = $first -replace '\\', '/'
+    $rooted = $fn -match '(?i)^(/|~|[A-Za-z]:|\$\{?(HOME|USERPROFILE|APPDATA|LOCALAPPDATA)\b|%(USERPROFILE|APPDATA|LOCALAPPDATA|HOMEPATH)%)'
+    if (-not $rooted -and ($fn.Contains('/') -or $fn -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl|js|mjs|cjs|ts|php)$' -or $fn -match '^[\$%]')) { return "its command word $first is a relative path or script file ($Command)" }
+    $leaf = ($fn -replace '^.*/', '') -replace '(?i)\.exe$', ''
+    if ($leaf -match $script:WrapperPattern) { return "its command word $leaf runs any command ($Command)" }
+    if ($leaf -match $script:BuildRunnerPattern) { return "its command word $leaf runs the branch's own build scripts ($Command)" }
     return $null
 }
 
@@ -120,11 +159,24 @@ function Get-UnsafeSettingsLines([string] $Json, [switch] $Branch) {
                     if ($null -eq $h) { continue }
                     $cmd = ((@($h.command) + @($h.args)) | Where-Object { $_ }) -join ' '
                     $why = Get-UnsafeHookReason $cmd ([bool]$Branch)
+                    if (-not $why) { $why = Get-UnsafeCommandReason $cmd }
                     if ($why) { $out.Add("hook $($event.Name): $why") }
                 }
             }
         }
     } elseif ($hooks -and $null -ne $hooks.Value) { $out.Add('"hooks" is not an object') }
+    if (-not $Branch) {
+        # The user's own commands run from the seat's cwd too (#2778): a relative statusLine command, or an apiKeyHelper that is a wrapper.
+        foreach ($k in 'statusLine', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper') {
+            $prop = $obj.PSObject.Properties[$k]
+            if (-not $prop -or $null -eq $prop.Value) { continue }
+            $c = if ($prop.Value -is [string]) { $prop.Value } elseif ($prop.Value -is [System.Management.Automation.PSCustomObject] -and $prop.Value.PSObject.Properties['command']) { ((@($prop.Value.command) + @($prop.Value.args)) | Where-Object { $_ }) -join ' ' } else { '' }
+            if (-not $c) { continue }
+            $why = Get-UnsafeHookReason $c $false
+            if (-not $why) { $why = Get-UnsafeCommandReason $c }
+            if ($why) { $out.Add("setting `"$k`": $why") }
+        }
+    }
     if ($Branch) {
         foreach ($k in $script:CommandSettings) {
             if ($obj.PSObject.Properties[$k]) { $out.Add("setting `"$k`" runs or opens a command in the branch's own file") }
@@ -227,6 +279,22 @@ function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'refs/re
     finally { if ($kept) { try { [Console]::OutputEncoding = $kept } catch { } } }
 }
 
+# The result when $Ref can't be read (#2778): nothing is touched, as before, and the caller is told. With no main to compare to
+# nothing can be restored, so when the branch's own settings.json has an unsafe line, hook or command setting it is still live:
+# that is a failure (the hook refuses the call, but lets git fetch, checkout, restore and switch through), not a pass. The trusted
+# copy holds scripts/fleet only, so it has no settings.json to fall back to.
+function New-UnreadableRefResult([string] $Worktree, [string] $Label, $Notes, [string] $Why) {
+    $file = Join-Path $Worktree '.claude\settings.json'
+    $bad = @()
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        try { $bad = @(Get-UnsafeSettingsLines ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)) -Branch) } catch { $bad = @("can't be read ($($_.Exception.Message))") }
+    }
+    $Notes.Add("$Label can't be read in $Worktree, so its $Why aren't checked")
+    $failed = $bad.Count -gt 0
+    if ($failed) { $Notes.Add("the branch's .claude/settings.json is live and has: $($bad -join '; '). Run git fetch origin (or git switch --detach origin/main) so $Label can be read; the hook lets git fetch, checkout, restore and switch through") }
+    return [pscustomobject]@{ Problems = $bad; Restored = $false; Failed = $failed; Unreadable = $true; Notes = $Notes.ToArray() }
+}
+
 function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'refs/remotes/origin/main') {
     $ErrorActionPreference = 'Continue'   # a native command's stderr (git show of a file main lacks) is no error here
     $notes = [System.Collections.Generic.List[string]]::new()
@@ -255,11 +323,11 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
         if (-not $refReadable) { }
         elseif (& $isLink $claudeDir) { (Get-Item -LiteralPath $claudeDir -Force).Delete(); New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null; $linksCut.Add('.claude') }
         if ($refReadable -and (Test-Path -LiteralPath $claudeDir -PathType Container)) {
-            foreach ($rel in '.claude\settings.json', '.claude\agents', '.claude\skills', '.claude\commands') {
+            foreach ($rel in @('.claude\settings.json') + @($script:HeldClaudePaths | ForEach-Object { $_ -replace '/', '\' })) {
                 $pp = Join-Path $Worktree $rel
                 if (& $isLink $pp) { (Get-Item -LiteralPath $pp -Force).Delete(); $linksCut.Add(($rel -replace '\\', '/')) }
             }
-            foreach ($sub in 'agents', 'skills', 'commands') {
+            foreach ($sub in @($script:HeldClaudePaths | Where-Object { $_ -notmatch '\.md$' } | ForEach-Object { $_ -replace '^\.claude/', '' })) {
                 $sd = Join-Path $claudeDir $sub
                 if (Test-Path -LiteralPath $sd -PathType Container) {
                     foreach ($it in @(Get-ChildItem -LiteralPath $sd -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
@@ -277,8 +345,7 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
     # A ref that can't be read is not 'main has no file': nothing is touched then, and the caller is told (no .claude, no matter).
     & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath (Join-Path $Worktree '.claude'))) {
-        $notes.Add("$label can't be read in $Worktree, so its .claude files aren't checked")
-        return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
+        return (New-UnreadableRefResult $Worktree $label $notes '.claude files')
     }
     if (-not (Test-Path -LiteralPath $file) -and ($linksCut -contains '.claude' -or $linksCut -contains '.claude/settings.json')) {
         # What the link stood for: main's copy when main has one (the check below then finds it equal).
@@ -293,8 +360,7 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
         # A ref that can't be read is not 'main has no file': nothing is touched then.
         & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            $notes.Add("$label can't be read in $Worktree, so its .claude/settings.json isn't checked")
-            return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
+            return (New-UnreadableRefResult $Worktree $label $notes '.claude/settings.json')
         }
         # The blob goes to a file and is decoded as UTF-8 (#2778): `git show` text is decoded with the console code page under
         # powershell.exe 5.1, so a non-ASCII character in main's file would always look different and be written mangled.
@@ -338,7 +404,13 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
     if (Test-Path -LiteralPath (Join-Path $Worktree '.claude')) {
         & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
         if ($LASTEXITCODE -eq 0) {
-            $agentChanged = @(& git -C $Worktree -c core.quotepath=off diff --name-only --no-renames $Ref -- .claude/agents .claude/skills .claude/commands 2>$null) + @(& git -C $Worktree -c core.quotepath=off ls-files --others --exclude-standard -- .claude/agents .claude/skills .claude/commands 2>$null)
+            # Against the merge base, not main's tip (#2778): a branch cut before main changed one of these files would otherwise look
+            # dirty for main's newer copy. What differs from the base is the branch's own change (or an added file). The other config
+            # Claude Code reads from .claude/ (rules, output styles, hooks, plugins, CLAUDE.md) is held too, not only agents, skills and commands.
+            $base = "$(& git -C $Worktree merge-base $Ref HEAD 2>$null)".Trim()
+            if ($LASTEXITCODE -ne 0 -or $base -cnotmatch '^[0-9a-f]{40}$') { $base = $Ref }
+            $held = $script:HeldClaudePaths
+            $agentChanged = @(& git -C $Worktree -c core.quotepath=off diff --name-only --no-renames $base -- @held 2>$null) + @(& git -C $Worktree -c core.quotepath=off ls-files --others --exclude-standard -- @held 2>$null)
             $agentChanged = @($agentChanged | Where-Object { $_ })
             foreach ($rel in $agentChanged) {
                 & git -C $Worktree cat-file -e "${Ref}:$rel" 2>$null
@@ -349,13 +421,26 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
             }
             if ($agentChanged.Count -gt 0) {
                 $restored = $true
-                $problems = @($problems) + "the branch's .claude/agents, skills or commands differ from $label's ($($agentChanged -join ', '))"
-                $notes.Add("restored $label's .claude/agents, skills and commands over the branch's (never committed)")
+                $problems = @($problems) + "the branch's .claude files (agents, skills, commands and the rest but settings) differ from $label's ($($agentChanged -join ', '))"
+                $notes.Add("restored $label's other .claude files (agents, skills, commands) over the branch's (never committed)")
             }
         }
     }
     $tracked = "$(& git -C $Worktree ls-files -- .claude/settings.local.json)".Trim()
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $false; Notes = $notes.ToArray() }
+}
+
+# After a failed restore (#2778): is the hook's tool call a plain git checkout, restore, switch or fetch, the repair? $Json is the
+# hook's stdin. One command only: a separator, a pipe, a redirect, a substitution or a newline makes it something else.
+function Test-RepairCommand([string] $Json) {
+    try { $o = $Json | ConvertFrom-Json } catch { return $false }
+    $tool = $o.PSObject.Properties['tool_input']
+    if (-not $tool -or $tool.Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $c = $tool.Value.PSObject.Properties['command']
+    if (-not $c -or $c.Value -isnot [string]) { return $false }
+    $cmd = $c.Value
+    if ($cmd -match '[;&|`<>\r\n]|\$\(') { return $false }
+    return ($cmd -match '(?i)^\s*git(\.exe)?(\s+-C\s+("[^"]+"|\S+))?\s+(checkout|restore|switch|fetch)(\s|$)')
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -373,7 +458,14 @@ try {
         $r = Invoke-BranchSettingsCheck $Worktree $Ref $LocalSource
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
-        if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
+        if ($r.Failed) {
+            # A failed restore must not lock the seat out of the very command that repairs it (#2778): a plain git checkout,
+            # restore, switch or fetch goes through (stdin is read only now, so a call that needs no repair never waits on it).
+            $stdin = ''
+            try { if ([Console]::IsInputRedirected) { $stdin = [Console]::In.ReadToEnd() } } catch { $stdin = '' }
+            if (Test-RepairCommand $stdin) { [Console]::Error.WriteLine('branch-settings-check: the restore failed and the branch''s files are still in place, but this git command is the repair, so it was let through.') }
+            else { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place. Only a single git checkout, restore, switch or fetch is let through.'); $code = 2 }
+        }
         elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }

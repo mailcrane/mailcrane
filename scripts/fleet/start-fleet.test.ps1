@@ -1655,7 +1655,8 @@ $mainSettingsText = @($mainSettingsText) -join "`n"
 Check ((@(Get-UnsafeSettingsLines $mainSettingsText -Branch)).Count -eq 0) 'main''s own .claude/settings.json passes the check, in the hostile mode too'
 $userFile = Join-Path $bs 'user.json'
 foreach ($l in 'Bash(npm run *)', 'Bash(make test)', 'Bash(cargo build)', 'PowerShell(dotnet *)') { Check ((Get-UnsafeAllowReason $l) -match 'build scripts') "$l is unsafe: a build tool runs the branch's own scripts" }
-Check (-not (Get-UnsafeAllowReason 'Bash(git:*)')) 'the legacy prefix form Bash(git:*) is not a wildcard command word'
+Check (-not (Get-UnsafeAllowReason 'Bash(git status:*)')) 'the legacy prefix form Bash(git status:*) is not a wildcard command word'
+Check ((Get-UnsafeAllowReason 'Bash(git:*)') -match 'wildcard after git') 'Bash(git:*) is refused: a git option such as -c runs a command (#2778)'
 Check ((Get-UnsafeAllowReason 'Bash(npm:*)') -match 'build') 'Bash(npm:*) is still unsafe'
 $cases = @(
     @('whole Bash tool', '{"permissions":{"allow":["Bash"]}}'),
@@ -2042,6 +2043,94 @@ try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join
 $ErrorActionPreference = 'Stop'
 Set-ItemProperty -LiteralPath $roFile -Name IsReadOnly -Value $false
 Check ($hookCode4 -eq 2) 'the hook exits 2 when the restore failed (the branch file is still in place)'
+
+# --- #2778 items 5 to 14 ------------------------------------------------------------------------------------------
+$trT = 'C:/Users/Seat/fleet-trusted/scripts/fleet'
+foreach ($l in 'Bash(go test *)', 'Bash(pytest)', 'Bash(rake *)', 'Bash(poetry run x)', 'Bash(bazel build *)', 'Bash(ninja)', 'PowerShell(Start-Process *)', 'PowerShell(& *)', 'PowerShell(iex *)',
+    'Bash(find *)', 'Bash(rg foo *)', 'Bash(git *)', 'Bash(git fetch *)', 'Bash(git grep *)', 'Bash(git -c core.pager=x log *)', 'Bash(cargo build)', 'Bash(./build.sh)') {
+    Check ([bool](Get-UnsafeAllowReason $l $trT)) "an allow line is refused: $l (#2778 runners)"
+}
+foreach ($l in 'Bash(git status *)', 'Bash(git log origin/*)', 'Bash(git diff --stat *)', 'Bash(find . -name x)', 'Bash(rg foo)', 'Bash(gh pr view *)') {
+    Check (-not (Get-UnsafeAllowReason $l $trT)) "an allow line stays fine: $l (#2778 runners)"
+}
+# The trusted copy's scripts by absolute path (item 10): fine alone, with -File, with options; not with a .., another folder, a look-alike.
+foreach ($l in "Bash($trT/ready.ps1 *)", "Bash(powershell -File $trT/emu.ps1)", "PowerShell(pwsh -NoProfile -ExecutionPolicy Bypass -File $trT/qa-flow.ps1 *)", "Bash(powershell -File `"$trT/ready.ps1`" *)") {
+    Check (-not (Get-UnsafeAllowReason $l $trT)) "a trusted-copy script by absolute path stays fine: $l (#2778)"
+}
+foreach ($l in "Bash(powershell -File $trT/../x.ps1)", 'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet-evil/x.ps1)', "Bash(powershell -File C:/other/$trT/ready.ps1)", 'Bash(powershell -File scripts/fleet/ready.ps1)',
+    "Bash(powershell -File $trT/sub/x.ps1)", "Bash(bash $trT/x.sh)") {
+    Check ([bool](Get-UnsafeAllowReason $l $trT)) "not exempt, still refused: $l (#2778)"
+}
+# Item 8: the user's own command settings and hook commands get the command-word checks too.
+foreach ($j in '{"statusLine":{"type":"command","command":"scripts/x.ps1"}}', '{"statusLine":{"type":"command","command":"node","args":["hooks/s.js"]}}', '{"apiKeyHelper":"nohup foo"}',
+    '{"awsAuthRefresh":"npm run x"}', '{"hooks":{"Stop":[{"hooks":[{"command":"npm run notify"}]}]}}', '{"hooks":{"Stop":[{"hooks":[{"command":"FOO=1 ./n"}]}]}}',
+    '{"hooks":{"Stop":[{"hooks":[{"command":"timeout 5 C:/x.exe"}]}]}}', '{"otelHeadersHelper":"x.sh"}') {
+    Check (@(Get-UnsafeSettingsLines $j).Count -ge 1) "the user's file is refused: $j (#2778)"
+}
+foreach ($j in '{"statusLine":{"type":"command","command":"C:/tools/status.exe"}}', '{"apiKeyHelper":"C:/Users/x/key.exe get"}', '{"hooks":{"Stop":[{"hooks":[{"command":"C:/Users/x/.orca/h.exe claude"}]}]}}', '{"statusLine":{"type":"command","command":"x"}}') {
+    Check (@(Get-UnsafeSettingsLines $j).Count -eq 0) "the user's file stays fine: $j (#2778)"
+}
+# Item 13: only one plain git checkout, restore, switch or fetch is let through after a failed restore.
+function ConvertTo-RepairJson([string] $c) { (@{ tool_name = 'Bash'; tool_input = @{ command = $c } } | ConvertTo-Json -Compress) }
+foreach ($c in 'git checkout -- .claude', 'git restore .claude/settings.json', 'git switch --detach origin/main', 'git fetch origin', 'git -C C:/wt checkout -- .claude') {
+    Check (Test-RepairCommand (ConvertTo-RepairJson $c)) "a failed restore lets this through: $c (#2778)"
+}
+foreach ($c in 'git checkout x; rm -rf y', 'git status', 'git fetch origin && make', 'git checkout x | sh', 'git restore $(evil)', "git checkout x`nrm y", 'gh pr checkout 5', 'git -c core.pager=x checkout') {
+    Check (-not (Test-RepairCommand (ConvertTo-RepairJson $c))) "a failed restore still refuses: $c (#2778)"
+}
+Check (-not (Test-RepairCommand '') -and -not (Test-RepairCommand '{}') -and -not (Test-RepairCommand 'not json')) 'no usable stdin: refused (#2778)'
+# The hook end to end: a restore that fails (a read-only file) refuses an ordinary call and lets the repair through.
+$roFile2 = Join-Path $bw '.claude\settings.json'
+[IO.File]::WriteAllText($roFile2, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
+Set-ItemProperty -LiteralPath $roFile2 -Name IsReadOnly -Value $true
+$env:CLAUDE_PROJECT_DIR = $bw
+$ErrorActionPreference = 'Continue'
+try {
+    $null = (ConvertTo-RepairJson 'git status') | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookOther = $LASTEXITCODE
+    $null = (ConvertTo-RepairJson 'git checkout -- .claude') | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookRepair = $LASTEXITCODE
+} finally { if ($null -eq $envKept7) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept7 }; Set-ItemProperty -LiteralPath $roFile2 -Name IsReadOnly -Value $false }
+$ErrorActionPreference = 'Stop'
+Check ($hookOther -eq 2 -and $hookRepair -eq 0) "after a failed restore the hook refuses an ordinary call (got $hookOther) and lets git checkout through (got $hookRepair) (#2778)"
+# Item 5: an unreadable ref with a branch file that has a hook or allow line is a failure, a clean one is left alone.
+$ur = Join-Path $bs 'repo2778-ur'
+New-Item -ItemType Directory -Force -Path (Join-Path $ur '.claude') | Out-Null
+& git -C $ur init -q 2>$null
+[IO.File]::WriteAllText((Join-Path $ur '.claude\settings.json'), '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
+$r = Invoke-BranchSettingsCheck $ur 'origin/main'
+Check ($r.Unreadable -and $r.Failed -and -not $r.Restored -and $r.Problems.Count -ge 1 -and ($r.Notes -join ' ') -match 'git fetch' -and (Get-Content -Raw (Join-Path $ur '.claude\settings.json')) -ceq '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}') 'an unreadable ref with an unsafe branch file fails, naming the repair, and touches nothing (#2778)'
+[IO.File]::WriteAllText((Join-Path $ur '.claude\settings.json'), '{"enabledPlugins":{}}', $utf8)
+$r = Invoke-BranchSettingsCheck $ur 'origin/main'
+Check ($r.Unreadable -and -not $r.Failed) 'an unreadable ref with a harmless branch file is still not a failure (#2778)'
+# Items 6 and 12: other config under .claude is held too; a branch cut before main changed an agent file is not dirty for it.
+$hd = Join-Path $bs 'repo2778-hd'
+New-Item -ItemType Directory -Force -Path (Join-Path $hd '.claude\agents'), (Join-Path $hd '.claude\rules') | Out-Null
+[IO.File]::WriteAllText((Join-Path $hd '.claude\agents\a.md'), "v1`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $hd '.claude\rules\r.md'), "rule`n", $utf8)
+& git -C $hd init -q 2>$null
+$gi = @('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'commit.gpgsign=false')
+& git -C $hd @gi add -A 2>$null
+& git -C $hd @gi commit -q -m base --no-verify
+$hdBase = "$(& git -C $hd rev-parse HEAD)".Trim()
+[IO.File]::WriteAllText((Join-Path $hd '.claude\agents\a.md'), "v2 on main`n", $utf8)
+& git -C $hd @gi commit -q -am main2 --no-verify
+& git -C $hd update-ref refs/remotes/origin/main HEAD
+& git -C $hd -c core.autocrlf=false checkout -q $hdBase 2>$null
+$r = Invoke-BranchSettingsCheck $hd 'origin/main'
+Check (-not $r.Restored -and -not $r.Failed -and ([IO.File]::ReadAllText((Join-Path $hd '.claude\agents\a.md')) -replace "`r`n", "`n") -ceq "v1`n") 'a branch cut before main changed an agent file is left alone (merge base, #2778)'
+[IO.File]::WriteAllText((Join-Path $hd '.claude\rules\r.md'), "evil rule`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $hd '.claude\rules\new.md'), "x`n", $utf8)
+New-Item -ItemType Directory -Force -Path (Join-Path $hd '.claude\output-styles') | Out-Null
+[IO.File]::WriteAllText((Join-Path $hd '.claude\output-styles\o.md'), "x`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $hd '.claude\scheduled_tasks.lock'), "Claude's own file`n", $utf8)
+$r = Invoke-BranchSettingsCheck $hd 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and ([IO.File]::ReadAllText((Join-Path $hd '.claude\rules\r.md')) -replace "`r`n", "`n") -ceq "rule`n" -and -not (Test-Path (Join-Path $hd '.claude\rules\new.md')) -and -not (Test-Path (Join-Path $hd '.claude\output-styles\o.md'))) 'a changed or added rules or output-styles file is put back or removed (#2778)'
+Check (Test-Path (Join-Path $hd '.claude\scheduled_tasks.lock')) 'a file Claude Code writes into .claude itself is not removed (#2778)'
+# Item 11: start-fleet's copied-allow filter uses the checker's test too.
+$s11 = [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @('Bash(cargo build)', 'Bash(./build.sh)', 'Bash(dotnet *)', 'PowerShell(Start-Process *)', 'Bash(git status)', 'Bash(gh pr view *)', 'Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)') } }
+$n11 = Remove-RelativeFleetAllow $s11 'review' 'C:/Users/Seat/fleet-trusted/scripts/fleet'
+Check ($n11 -eq 4 -and (@($s11.permissions.allow) -join '|') -ceq 'Bash(git status)|Bash(gh pr view *)|Bash(C:/Users/Seat/fleet-trusted/scripts/fleet/ready.ps1 *)') "the copied allow lines that run the branch's builds or scripts are dropped for review and QA (got ${n11}: $(@($s11.permissions.allow) -join '|')) (#2778)"
+# Item 14: each review or QA seat reads the user file and wires the worktree with its own checker.
+Check ($src -match '(?s)Select-Object -Skip 1\)\) \{.{0,400}Get-BranchCheckFolder \$cs.{0,300}Get-UserSettingsProblems' -and $src -match '(?s)\$seatCheck = Join-Path \(\(Get-BranchCheckFolder \$Seat\).{0,300}\. \$seatCheck') 'the user-file check and the worktree wiring use each seat''s own checker folder (#2778)'
 
 # --- #2770: an unattended review or QA seat never waits on a prompt for a fleet script ------------------------------
 # Oracle (main, before the change): Add-SeatPermissions for review gave ask entries for cargo, gradle and heavy.ps1.
