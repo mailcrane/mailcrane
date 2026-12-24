@@ -155,11 +155,13 @@ internal fun printMessage(
                 if (stillWanted()) onTimedOut()
             }
         }
+
     // One deadline at a time: arming again restarts it.
     fun arm() {
         handler.removeCallbacks(deadline)
         handler.postDelayed(deadline, PRINT_LOAD_DEADLINE_MS)
     }
+
     val observer =
         LifecycleEventObserver { _, event ->
             if (!loading || view !in printing) return@LifecycleEventObserver
