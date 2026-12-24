@@ -56,6 +56,8 @@
     <string name="message_share_chooser">Share message</string>
     <!-- The print job's name for a message without a subject (#1407). -->
     <string name="message_print_untitled">Message</string>
+    <!-- Shown when a message took too long to get ready for printing and the print was dropped (#2908). -->
+    <string name="message_print_timed_out">Couldn\'t prepare the message for printing. Try again.</string>
     <!-- The header rows on top of a printed message (#1407): each label is followed by the message's own value. -->
     <string name="message_print_subject">Subject</string>
     <string name="message_print_from">From</string>
