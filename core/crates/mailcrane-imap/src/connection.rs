@@ -264,9 +264,10 @@ impl Connection {
     /// command's budget) and replaces it with a shorter one that keeps
     /// the flags listed in its first `max_line` bytes and ends the list
     /// there (#1795). The keywords of both lines are only ever looked up
-    /// by name, so a cut list is a shorter list; for `PERMANENTFLAGS` it
-    /// means `\*` counts only if it was kept, as for a server that does
-    /// not list it. A line that ends in a literal, or has no flag in its
+    /// by name, so a cut list is a shorter list. For `PERMANENTFLAGS` the
+    /// whole line is read for `\*` and the five colour keywords, and those
+    /// listed past the cut are added to the shorter line (Dovecot lists
+    /// `\*` last), so the answer about keywords is the server's. A line that ends in a literal, or has no flag in its
     /// first `max_line` bytes, is [`ImapError::Protocol`]: a flag list has
     /// no literal, and the bytes that follow could not be framed.
     async fn cut_flags_line(&mut self) -> Result<(), ImapError> {
@@ -294,8 +295,14 @@ impl Connection {
         let permanent = line
             .get(2..4)
             .is_some_and(|w| w.eq_ignore_ascii_case(b"OK"));
-        // Room for the closing `)]` and the line end.
-        let head = line.get(..max.saturating_sub(4)).unwrap_or_default();
+        // Room for the closing `)]` and the line end, and for the keywords found past the cut
+        // ([`PERMANENT_KEEP`]).
+        let room = if permanent {
+            PERMANENT_KEEP.min(max / 2) + 4
+        } else {
+            4
+        };
+        let head = line.get(..max.saturating_sub(room)).unwrap_or_default();
         let from = head
             .iter()
             .position(|&b| b == b'(')
@@ -311,6 +318,13 @@ impl Connection {
                 .ok_or(ImapError::Protocol)?,
         };
         let mut kept = head.get(..cut).unwrap_or_default().to_vec();
+        if permanent {
+            // Dovecot lists `\*` last: past the cut, but the whole line is in the buffer (#1795 review).
+            kept.extend(permanent_keepers(
+                line.get(cut..).unwrap_or_default(),
+                kept.as_slice(),
+            ));
+        }
         kept.extend_from_slice(if permanent { b")]\r\n" } else { b")\r\n" });
         // The line counts whole against the budget, as one read past does.
         let whole = lf.saturating_add(1);
@@ -643,6 +657,47 @@ fn is_fetch_line(line: &[u8]) -> bool {
             .get(digits..digits.saturating_add(7))
             .is_some_and(|w| w.eq_ignore_ascii_case(b" FETCH "))
 }
+
+/// What a cut `PERMANENTFLAGS` line still says about keywords (#1795 review): `\*` and the five colour keywords
+/// are the only ones the client reads, so those found in the part that was cut off are put back, each with its
+/// leading space, unless `kept` already has them. At most [`PERMANENT_KEEP`] bytes.
+fn permanent_keepers(rest: &[u8], kept: &[u8]) -> Vec<u8> {
+    let list = rest
+        .iter()
+        .position(|&b| b == b')')
+        .map_or(rest, |close| rest.get(..close).unwrap_or_default());
+    let words = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        bytes
+            .split(|&b| b == b' ')
+            .map(|w| w.strip_prefix(b"(").unwrap_or(w).to_ascii_lowercase())
+            .filter(|w| is_keeper(w))
+            .collect()
+    };
+    let mut seen = words(kept);
+    let mut out = Vec::new();
+    for word in list.split(|&b| b == b' ') {
+        let lower = word.to_ascii_lowercase();
+        if is_keeper(&lower) && !seen.contains(&lower) {
+            out.push(b' ');
+            out.extend_from_slice(word);
+            seen.push(lower);
+        }
+    }
+    out.truncate(PERMANENT_KEEP);
+    out
+}
+
+/// `\*`, or `$label1` to `$label5` in any case (the argument is lower case): what `fetch::select_info` reads
+/// from `PERMANENTFLAGS`; keep the two in step.
+fn is_keeper(word: &[u8]) -> bool {
+    word == b"\\*"
+        || word
+            .strip_prefix(b"$label")
+            .is_some_and(|n| matches!(n, b"1" | b"2" | b"3" | b"4" | b"5"))
+}
+
+/// The most bytes [`permanent_keepers`] adds: `\*` and five labels, each with a space.
+const PERMANENT_KEEP: usize = 3 + 5 * 8;
 
 /// Whether `line` starts `* FLAGS ` (RFC 9051 §7.3.1) or
 /// `* OK [PERMANENTFLAGS ` (§7.1), in any case.

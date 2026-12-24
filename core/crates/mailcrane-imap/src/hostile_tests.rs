@@ -3502,26 +3502,50 @@ async fn a_flags_line_over_the_line_cap_is_cut_and_the_select_succeeds() {
 }
 
 #[tokio::test]
-async fn a_permanentflags_line_over_the_cap_with_its_star_cut_off_lists_no_keywords() {
+async fn a_permanentflags_line_over_the_cap_with_its_star_cut_off_still_lists_it() {
+    // Dovecot lists `\*` last (#1795 review): it is past the cut, but the line is read whole.
     let line = format!(
         "* OK [PERMANENTFLAGS (\\Seen {}\\*)] limited\r\n",
         keywords(8_000)
     );
     let info = selected_ok(select_with(&line)).await;
-    assert!(!info.custom_keywords);
+    assert!(info.custom_keywords);
     assert_eq!(info.permanent_labels, [false; 5]);
 }
 
 #[tokio::test]
-async fn a_permanentflags_line_over_the_cap_keeps_what_its_first_bytes_list() {
+async fn a_permanentflags_line_over_the_cap_keeps_labels_and_star_listed_past_the_cut() {
+    let line = format!(
+        "* OK [PERMANENTFLAGS (\\Seen {}$Label3 $label5 $label3 \\*)] limited\r\n",
+        keywords(8_000)
+    );
+    let info = selected_ok(select_with(&line)).await;
+    assert!(info.custom_keywords);
+    assert_eq!(info.permanent_labels, [false, false, true, false, true]);
+}
+
+#[tokio::test]
+async fn a_permanentflags_line_over_the_cap_without_a_star_lists_no_keywords() {
+    let line = format!(
+        "* OK [PERMANENTFLAGS (\\Seen {}$label2)] limited\r\n",
+        keywords(8_000)
+    );
+    let info = selected_ok(select_with(&line)).await;
+    assert!(!info.custom_keywords);
+    assert_eq!(info.permanent_labels, [false, true, false, false, false]);
+}
+
+#[tokio::test]
+async fn a_permanentflags_line_over_the_cap_keeps_what_its_first_bytes_list_and_the_labels_after_them(
+) {
     let line = format!(
         "* OK [PERMANENTFLAGS (\\Seen \\* $label1 {}$label2)] limited\r\n",
         keywords(8_000)
     );
     let info = selected_ok(select_with(&line)).await;
     assert!(info.custom_keywords);
-    // `$label2` is past the cut.
-    assert_eq!(info.permanent_labels, [true, false, false, false, false]);
+    // `$label2` is past the cut, and still listed.
+    assert_eq!(info.permanent_labels, [true, true, false, false, false]);
 }
 
 #[tokio::test]
