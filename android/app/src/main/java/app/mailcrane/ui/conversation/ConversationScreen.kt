@@ -747,9 +747,11 @@ class ConversationViewModel
         private suspend fun load() {
             val at = closes
             try {
-                // What it shows stays in a read at the cap once read (#2905): older ones come in unread only.
-                val shown = _messages.value?.map { it.id }.orEmpty()
-                val read = core.listThreadMessages(threadId, originFolderId, shown)
+                // What it shows stays in a read at the cap once read (#2905): older ones come in unread only. With
+                // the copies its cards followed after a move, which the last read hasn't listed yet.
+                val before = _messages.value.orEmpty()
+                val keep = (follows.values.map { it.first } + _expanded.value + before.map { it.id }).distinct()
+                val read = core.listThreadMessages(threadId, originFolderId, keep)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
@@ -758,13 +760,16 @@ class ConversationViewModel
                     val newest = read.lastOrNull()?.id
                     // A read at the cap (#2905) refills from the older end when one leaves: those were never
                     // shown, but didn't arrive. The core keeps the newest by arrival, not by the date the list is
-                    // in, so only a message that arrived after the last read's floor counts.
+                    // in, so a message that arrived after the last read's floor counts. An unread one from before
+                    // it counts too, unless the last read was full: it would have been read with the older unread
+                    // ones, so it came back (moved back by another client, which keeps its arrival time).
                     val floor = arrivalFloor
+                    val full = before.size >= CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD
                     val arrived =
                         read.filter {
                             it.id !in seen &&
-                                (floor == null || BY_ARRIVAL.compare(it, floor) > 0) &&
-                                (!it.isSeen || it.id == newest)
+                                (!it.isSeen || it.id == newest) &&
+                                (floor == null || BY_ARRIVAL.compare(it, floor) > 0 || (!it.isSeen && !full))
                         }
                     if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
                 }

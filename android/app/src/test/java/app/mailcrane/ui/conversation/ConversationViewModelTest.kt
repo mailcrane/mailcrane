@@ -516,8 +516,9 @@ class ConversationViewModelTest {
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             val atOpen = vm.expanded.value
 
-            // 550 is deleted; the read refills with 100, older than everything shown, and unread.
-            core.thread = listOf(threadMessage(100).copy(isSeen = false)) + core.thread.filter { it.id != 550L }
+            // 550 is deleted; the read refills with 100, older than everything shown. Read: an unread one would
+            // have been read already, with the older unread ones.
+            core.thread = listOf(threadMessage(100)) + core.thread.filter { it.id != 550L }
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
             assertEquals("nothing arrived", atOpen, vm.expanded.value)
@@ -552,8 +553,8 @@ class ConversationViewModelTest {
             assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
             assertEquals("the reply arrived", atOpen + 601L, vm.expanded.value)
 
-            // 300 is deleted; the read takes in 99, dated after everything but which arrived before it all.
-            val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1, isSeen = false)
+            // 300 is deleted; the read takes in 99, read, dated after everything but which arrived before it all.
+            val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1)
             core.thread = core.thread.filter { it.id != 300L } + refill
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             assertEquals(99L, vm.messages.value?.last()?.id)
@@ -569,9 +570,32 @@ class ConversationViewModelTest {
         runTest {
             val core = FakeThreadCore()
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
-            val shown = vm.messages.value?.map { it.id }
+            val shown = vm.messages.value?.map { it.id }?.toSet()
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
-            assertEquals(listOf(emptyList<Long>(), shown), core.keepsAsked)
+            assertEquals(listOf(emptyList<Long>()), core.keepsAsked.take(1))
+            assertEquals(shown, core.keepsAsked[1].toSet())
+
+            // A card that followed its message to a copy after a move keeps the copy, not yet listed.
+            vm.followed(5, 99, ARCHIVE)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertTrue(99L in core.keepsAsked.last())
+        }
+
+    /**
+     * #2905 self-review: an unread message from before the floor that the last read, not full, didn't hold came back
+     * (another client moved it back, keeping its arrival time): it arrived, and is expanded.
+     */
+    @Test
+    fun anUnreadOneMovedBackAtTheCapArrives() =
+        runTest {
+            val core = FakeThreadCore()
+            core.thread = (101L..600L).map { threadMessage(it).copy(arrival = it) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val atOpen = vm.expanded.value
+
+            core.thread = listOf(threadMessage(50).copy(arrival = 50, isSeen = false)) + core.thread
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(atOpen + 50L, vm.expanded.value)
         }
 
     /** #2905 review: the floor is the oldest by arrival of the newest 500, ignoring the older unread ones. */

@@ -451,3 +451,35 @@ fn a_shown_older_message_stays_once_read() -> R {
     assert!(kept.ends_with(&newest));
     Ok(())
 }
+
+/// #2905 self-review: kept read messages pushed out of the newest by new mail
+/// never take the place of older unread ones: those are read first.
+#[test]
+fn kept_read_ones_come_after_older_unread_ones() -> R {
+    let m = Mailbox::new()?;
+    let rows = |from: i64, n: i64| {
+        m.store.in_transaction(|_| {
+            (from..from + n)
+                .map(|date| m.row(m.inbox, None, date))
+                .collect::<Result<Vec<_>, _>>()
+        })
+    };
+    m.seen.set(false);
+    let unread = rows(1, 10)?;
+    m.seen.set(true);
+    let shown = rows(100, 500)?;
+    let mut keep = unread.clone();
+    keep.extend(&shown);
+    // 250 new ones push 250 of the shown out of the newest 500; kept, they
+    // would fill the older bound on their own.
+    let new = rows(1_000, 250)?;
+    let read = m.read_keeping(None, &keep)?;
+    let mut expected = unread.clone();
+    expected.extend(&shown[10..]);
+    expected.extend(&new);
+    assert_eq!(
+        read, expected,
+        "10 unread, then the newest 240 kept, then 500"
+    );
+    Ok(())
+}
