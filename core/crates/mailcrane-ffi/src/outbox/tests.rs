@@ -607,9 +607,7 @@ async fn the_app_s_send_pass_runs_every_step() {
         let list = list_outbox(s.db_path.clone(), s.account).expect("list");
         queued.push(list.last().expect("queued").id);
     }
-    let [gone, due, later] = queued[..] else {
-        unreachable!()
-    };
+    let [gone, due, later]: [_; 3] = queued.try_into().expect("three queued");
     let store = Store::open(&s.db_path).expect("store");
     // Deleted an hour ago: its Undo hold has long ended.
     let deleted_at = now() - 3_600;
