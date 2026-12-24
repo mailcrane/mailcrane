@@ -4,7 +4,7 @@
 //! with the queue, so the mailbox is never half-changed.
 
 use super::narrow;
-use crate::{AccountId, FolderId, MessageId, Store, StoreError};
+use crate::{colour_bit, AccountId, FolderId, MessageId, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 /// Row id of a queued action.
@@ -636,14 +636,31 @@ const SAME_MESSAGE: &str = "WHERE id = ?1 AND folder_id = ?2 AND uid = ?3";
 
 /// `keywords_json` with keyword `?4` added (`add`) or removed, compared
 /// without case; every other keyword is kept as it is (#262). Unreadable
-/// JSON counts as no keywords, never an error.
-fn keywords_with(add: bool) -> String {
-    json_list_with("keywords_json", add)
+/// JSON counts as no keywords, never an error. `colour` is the label when `?4` is a colour
+/// keyword, `None` for any other (see [`json_list_with`]).
+fn keywords_with(add: bool, colour: Option<ColourLabel>) -> String {
+    json_list_with("keywords_json", add, colour)
 }
 
 /// [`keywords_with`] for any JSON keyword column.
-fn json_list_with(column: &str, add: bool) -> String {
+///
+/// A colour keyword (`colour` is its label, #1124) is added only if
+/// [`colour_mask`](crate::colour_mask), the scanner every reader of colours uses (the row
+/// dots, `label:`), doesn't already see it, and goes at the front of the list: `json_each`
+/// decodes JSON escapes the scanner skips and has no 256-element cap, so a list the SQL
+/// calls "has it" could still read as "no colour" and the set would do nothing. A remove drops
+/// every element equal to it without case, as it always did. Any other keyword keeps the
+/// plain case-insensitive check and is appended.
+fn json_list_with(column: &str, add: bool, colour: Option<ColourLabel>) -> String {
     let list = format!("CASE WHEN json_valid({column}) THEN {column} ELSE '[]' END");
+    if let (true, Some(label)) = (add, colour) {
+        let bit = colour_bit(label);
+        return format!(
+            "CASE WHEN colour_mask({column}) & {bit} <> 0 THEN {column} ELSE \
+             (SELECT json_group_array(v) FROM (SELECT ?4 AS v, -1 AS k UNION ALL \
+               SELECT value, key FROM json_each({list}) ORDER BY k)) END"
+        );
+    }
     if add {
         format!(
             "CASE WHEN EXISTS (SELECT 1 FROM json_each({list}) WHERE lower(value) = lower(?4)) \
@@ -706,7 +723,7 @@ fn keep_mdn_sent_in(
                 &format!(
                     "UPDATE local_colours SET keywords_json = {} \
                      WHERE account_id = ?1 AND message_id_header = ?2",
-                    json_list_with("keywords_json", true).replace("?4", "?3")
+                    json_list_with("keywords_json", true, None).replace("?4", "?3")
                 ),
                 params![account, header, MDN_SENT],
             )?;
@@ -716,7 +733,7 @@ fn keep_mdn_sent_in(
             tx.execute(
                 &format!(
                     "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-                    json_list_with("local_keywords_json", true)
+                    json_list_with("local_keywords_json", true, None)
                 ),
                 params![m.message_id.0, folder.0, m.uid, MDN_SENT],
             )?;
@@ -792,7 +809,7 @@ fn local_colour_in_session(
             tx.execute(
                 &format!(
                     "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-                    json_list_with("local_keywords_json", on)
+                    json_list_with("local_keywords_json", on, Some(label))
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
@@ -967,7 +984,7 @@ fn set_shared(
         &format!(
             "UPDATE local_colours SET keywords_json = {} \
              WHERE account_id = ?1 AND message_id_header = ?2",
-            json_list_with("keywords_json", on).replace("?4", "?3")
+            json_list_with("keywords_json", on, Some(label)).replace("?4", "?3")
         ),
         params![account, header, label.keyword()],
     )?;
@@ -1437,7 +1454,7 @@ fn apply_local(
             let n = tx.execute(
                 &format!(
                     "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                    keywords_with(true)
+                    keywords_with(true, None)
                 ),
                 params![m.message_id.0, folder.0, m.uid, MDN_SENT],
             )?;
@@ -1448,7 +1465,7 @@ fn apply_local(
             let n = tx.execute(
                 &format!(
                     "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                    keywords_with(add)
+                    keywords_with(add, Some(label))
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
@@ -1476,11 +1493,11 @@ fn kept_on_device(
     Ok(tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(local_keywords_json) \
-                 THEN local_keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-                 FROM messages {SAME_MESSAGE}"
+                "SELECT colour_mask(local_keywords_json) & {} <> 0 \
+                 FROM messages {SAME_MESSAGE}",
+                colour_bit(label)
             ),
-            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            params![m.message_id.0, folder.0, m.uid],
             |r| r.get(0),
         )
         .optional()?
@@ -1516,11 +1533,11 @@ fn in_mirror(
     let found: Option<bool> = tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
-                 THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-                 FROM messages {SAME_MESSAGE}"
+                "SELECT colour_mask(keywords_json) & {} <> 0 \
+                 FROM messages {SAME_MESSAGE}",
+                colour_bit(label)
             ),
-            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            params![m.message_id.0, folder.0, m.uid],
             |r| r.get(0),
         )
         .optional()?;
@@ -1599,7 +1616,7 @@ fn revert_local(
         let n = tx.execute(
             &format!(
                 "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                keywords_with(false)
+                keywords_with(false, Some(label))
             ),
             params![m.message_id.0, folder.0, m.uid, label.keyword()],
         )?;

@@ -8,7 +8,7 @@ use mailcrane_core::search::{local_search, parse_query};
 use mailcrane_core::sync::{drop_other_copies, FolderSyncer, ServerSearch, SyncConfig, SyncError};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, BodyState, FolderId, MessageId, NewAccount, Security, Store};
-use mailcrane_testkit::{FakeImap, Fault};
+use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use std::time::Duration;
 
 const USER: &str = "alice@example.org";
@@ -35,6 +35,10 @@ async fn connect(imap: &FakeImap) -> Session {
 }
 
 async fn setup(imap: &FakeImap, store: &Store) -> (AccountId, FolderId) {
+    setup_with(imap, store, SyncConfig::default()).await
+}
+
+async fn setup_with(imap: &FakeImap, store: &Store, config: SyncConfig) -> (AccountId, FolderId) {
     let account = store
         .insert_account(&NewAccount {
             display_name: "Alice".into(),
@@ -57,7 +61,7 @@ async fn setup(imap: &FakeImap, store: &Store) -> (AccountId, FolderId) {
         .find(|(f, _)| f.raw_name == "INBOX")
         .map(|(_, id)| id)
         .expect("inbox");
-    let mut syncer = FolderSyncer::new(store, &mut session, &Quiet, account, SyncConfig::default());
+    let mut syncer = FolderSyncer::new(store, &mut session, &Quiet, account, config);
     syncer.sync_folder(inbox).await.expect("sync");
     session.logout().await;
     (account, inbox)
@@ -568,4 +572,156 @@ async fn a_server_search_with_no_answer_is_an_error_not_no_matches() {
     let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
     assert!(found.asked);
     assert_eq!((found.stored, found.matches.len()), (1, 1));
+}
+
+/// A fake server with `count` messages (`Msg 1`, `Msg 2`, ...), with or without CONDSTORE.
+async fn server_with(count: usize, condstore: bool) -> FakeImap {
+    // Dates a second apart, so "newest" means the same by date and by UID.
+    let messages = (1..=count)
+        .map(|i| {
+            let date = format!(
+                "Date: Mon, 01 Jan 2024 {:02}:{:02}:{:02} +0000\r\n",
+                i / 3600,
+                (i % 3600) / 60,
+                i % 60
+            );
+            let mut m = date.into_bytes();
+            m.extend(raw(&format!("Msg {i}"), "x"));
+            m
+        })
+        .collect();
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", messages);
+    if !condstore {
+        builder = builder.quirk(Quirk::NoCondstore);
+    }
+    builder.start().await.expect("imap")
+}
+
+/// The subjects `q` finds in the folder, after a server search, newest first.
+async fn found_after_search(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+    inbox: FolderId,
+    q: &str,
+) -> (Vec<String>, ServerSearch) {
+    let outcome = server_search(imap, store, account, inbox, q).await;
+    let subjects = local_search(store, account, None, &parse_query(q), 2_000)
+        .expect("local")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect();
+    (subjects, outcome)
+}
+
+/// #1124 item 1: a flag, a read state or a colour removed in another client since the last flag
+/// sync is not listed by a search for it: the server no longer matches the message, so only a
+/// refresh of the stored matches (without CONDSTORE) or of the folder's changes (with) sees it.
+/// An addition made elsewhere still shows, and a clear still queued here is held, not undone.
+async fn removals_made_elsewhere_are_not_listed(condstore: bool) {
+    use mailcrane_core::actions::{apply_action, Action};
+    let imap = server_with(3, condstore).await;
+    // Msg 1 flagged, Msg 2 read, Msg 3 coloured: all before the first sync.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "\\Flagged", true)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 2, "\\Seen", true)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 3, "$label3", true)
+        .await;
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let (flagged, _) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
+    assert_eq!(flagged, ["Msg 1"]);
+    let (unread, _) = found_after_search(&imap, &store, account, inbox, "is:unread").await;
+    assert_eq!(unread, ["Msg 3", "Msg 1"]);
+    let (coloured, _) = found_after_search(&imap, &store, account, inbox, "label:personal").await;
+    assert_eq!(coloured, ["Msg 3"]);
+
+    // Another client removes all three, and flags Msg 2.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "\\Flagged", false)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 2, "\\Seen", false)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 3, "$label3", false)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "\\Seen", true)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 2, "\\Flagged", true)
+        .await;
+    let (flagged, outcome) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
+    assert_eq!(flagged, ["Msg 2"], "Msg 1 was unflagged, Msg 2 flagged");
+    assert!(!outcome.refreshed_partly);
+    let (unread, _) = found_after_search(&imap, &store, account, inbox, "is:unread").await;
+    assert_eq!(
+        unread,
+        ["Msg 3", "Msg 2"],
+        "Msg 1 was read, Msg 2 unread again"
+    );
+    let (coloured, _) = found_after_search(&imap, &store, account, inbox, "label:personal").await;
+    assert!(
+        coloured.is_empty(),
+        "the colour was cleared elsewhere: {coloured:?}"
+    );
+
+    // Held: flagged here and still queued, unflagged on the server: the local flag stays.
+    let msg1 = id_of(&store, inbox, 1);
+    apply_action(&store, &[msg1], Action::Flag, 1_800_000_000, &Quiet).expect("flags");
+    let (flagged, _) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
+    assert!(
+        flagged.contains(&"Msg 1".to_owned()),
+        "a flag queued here is held back: {flagged:?}"
+    );
+}
+
+#[tokio::test]
+async fn removals_made_elsewhere_are_not_listed_with_condstore() {
+    removals_made_elsewhere_are_not_listed(true).await;
+}
+
+#[tokio::test]
+async fn removals_made_elsewhere_are_not_listed_without_condstore() {
+    removals_made_elsewhere_are_not_listed(false).await;
+}
+
+/// #1124 item 1: without CONDSTORE, 1,500 stored matches whose flag another client removed: the
+/// newest 1,000 are read again, the search says it stopped there, the oldest 500 still show the
+/// old flag until the next flag sync.
+#[tokio::test]
+async fn without_condstore_the_refresh_stops_at_the_newest_thousand() {
+    let imap = server_with(1_500, false).await;
+    imap.mailbox()
+        .store_flag("INBOX", |_| true, "\\Flagged", true)
+        .await;
+    let store = Store::open_in_memory().expect("store");
+    let config = SyncConfig {
+        initial_count: 2_000,
+        ..SyncConfig::default()
+    };
+    let (account, inbox) = setup_with(&imap, &store, config).await;
+    imap.mailbox()
+        .store_flag("INBOX", |_| true, "\\Flagged", false)
+        .await;
+    let (flagged, outcome) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
+    assert!(outcome.refreshed_partly, "{outcome:?}");
+    assert_eq!(flagged.len(), 500, "the oldest 500 were not read again");
+    let mut numbers: Vec<u32> = flagged
+        .iter()
+        .filter_map(|s| s.strip_prefix("Msg ")?.parse().ok())
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=500).collect::<Vec<u32>>());
+    // A second search reads the next newest of what is left: nothing to say about a partial read.
+    let (flagged, outcome) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
+    assert!(flagged.is_empty(), "{} left", flagged.len());
+    assert!(!outcome.refreshed_partly);
 }
