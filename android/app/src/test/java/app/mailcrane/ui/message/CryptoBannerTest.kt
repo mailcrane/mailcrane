@@ -212,22 +212,22 @@ class CryptoBannerTest {
     }
 
     /**
-     * #2702: a key is checked against the whole From address, so the banner names that address, never the real domain
-     * the reader shows for one that claims another organisation.
+     * #2702: a key is checked against the whole From address, so the banner names `cryptoSender`, never the real
+     * domain the reader shows for one that claims another organisation. The core leaves it blank for such an address
+     * (#2861 review), so even a key on file for the claim gets no name and no green shield.
      */
     @Test
     fun theBannerNamesTheAddressTheKeyWasCheckedAgainst() {
-        val claim = "security@yourbank.example@attacker.example"
-        val model =
-            cryptoBannerFor(
-                message(
-                    MessageAddress("", "attacker.example"),
-                    cryptoSender = claim,
-                    crypto = status(CryptoSignature.Valid(fpr, false), encryption = CryptoEncryption.None),
-                ),
-            )!!
-        assertEquals(R.string.pgp_banner_not_on_file, model.title)
-        assertEquals(claim, model.titleArg)
+        val claim =
+            message(
+                MessageAddress("", "attacker.example"),
+                cryptoSender = "",
+                crypto = status(CryptoSignature.Valid(fpr, true)),
+            )
+        val model = cryptoBannerFor(claim)!!
+        assertEquals(CryptoTone.NEUTRAL, model.tone)
+        assertEquals(R.string.pgp_banner_encrypted_signed_no_sender, model.title)
+        assertNull(model.titleArg)
         // An ordinary sender reads as before.
         val plain =
             cryptoBannerFor(
@@ -239,6 +239,7 @@ class CryptoBannerTest {
             )!!
         assertEquals(R.string.pgp_banner_encrypted_signed, plain.title)
         assertEquals(sender, plain.titleArg)
+        assertEquals(CryptoTone.POSITIVE, plain.tone)
     }
 
     /** #2702: a valid signature with no address to name says so in a title without a name, never "Signed by ". */
@@ -250,7 +251,8 @@ class CryptoBannerTest {
             assertEquals(R.string.pgp_banner_signed_no_sender, signed.title)
             assertNull(signed.titleArg)
             val encrypted = cryptoBannerOf(status(CryptoSignature.Valid(fpr, true)), blank)!!
-            assertEquals(CryptoTone.POSITIVE, encrypted.tone)
+            // Never positive for a sender the reader hides (#2861 review).
+            assertEquals(CryptoTone.NEUTRAL, encrypted.tone)
             assertEquals(R.string.pgp_banner_encrypted_signed_no_sender, encrypted.title)
             assertNull(encrypted.titleArg)
             assertEquals(

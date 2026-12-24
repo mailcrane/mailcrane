@@ -53,7 +53,8 @@ internal data class CryptoBannerModel(
 /**
  * The banner for [message]'s protection: [cryptoBannerOf] naming the address its signature was checked against
  * (`cryptoSender`, #2702). A key is on file for an address, so this is never `from.email`, which shows only the real
- * domain, or nothing, for an address that claims another organisation.
+ * domain, or nothing, for an address that claims another organisation. The core leaves `cryptoSender` blank for such
+ * an address (#2861 review), so the banner names no one and is never positive.
  */
 internal fun cryptoBannerFor(message: MessageDetail): CryptoBannerModel? =
     cryptoBannerOf(message.crypto, message.cryptoSender.trim())
@@ -113,10 +114,12 @@ private fun signatureBanner(
                         detail = encryptedDetail(encrypted),
                         fingerprint = signature.fingerprint,
                     )
-                // No address to name (#2702): a title without one, never "Signed by " and nothing.
+                // No address to name (#2702): a title without one, never "Signed by " and nothing. And never
+                // positive (#2861 review): a blank sender is also one the reader hides or marks (a claim of another
+                // organisation, a hidden character, padding), which a green shield must not vouch for.
                 encrypted ->
                     CryptoBannerModel(
-                        CryptoTone.POSITIVE,
+                        if (sender.isBlank()) CryptoTone.NEUTRAL else CryptoTone.POSITIVE,
                         if (sender.isBlank()) {
                             R.string.pgp_banner_encrypted_signed_no_sender
                         } else {
