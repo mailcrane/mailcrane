@@ -126,7 +126,8 @@ $helpers = @(
     @{ File = 'foreground.ps1'; Args = @('-Serial', $S) },
     @{ File = 'modes.ps1'; Args = @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'phone-out')) },
     @{ File = 'install-pr.ps1'; Args = @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'phone-apk')) },
-    @{ File = 'teardown.ps1'; Args = @('-Serial', $S) }
+    @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
+    @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
@@ -191,6 +192,29 @@ $r = Run 'install-pr.ps1' @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $di
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'new head' -and -not ($r.Log -match 'install -r')) 'install-pr.ps1 refuses when the PR got a new head during the download'
 $r = Run 'install-pr.ps1' @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'apk6')) @{ FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha; FAKE_INSTALL_FAIL = '1' }
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'install failed') 'install-pr.ps1 reports a failed install'
+
+# ---- lock.ps1 (#2819)
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set sets the fixed PIN 1234'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings clear --old 1234") -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear clears it with --old 1234'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin 1234$' }
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234")) 'lock.ps1 -Set on a device that has a PIN retries with --old'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'set-pin failed') 'lock.ps1 -Set exits 1 when the lock command fails'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_FAIL = 'locksettings clear' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'clear failed') 'lock.ps1 -Clear exits 1 when the lock command fails'
+foreach ($a in @(@('-Set'), @('-Clear'))) {
+    $r = Run 'lock.ps1' (@('-Serial', $S) + $a) @{ FAKE_PHONE = '1' }
+    $calls = @($r.Log | Where-Object { $_ -match '^adb ' })
+    CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'locksettings') -and $calls.Count -gt 0) "lock.ps1 $($a[0]) refuses a phone before any lock command"
+}
+foreach ($a in @(@(), @('-Set', '-Clear'))) {
+    $r = Run 'lock.ps1' (@('-Serial', $S) + $a)
+    CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "lock.ps1 with '$($a -join ' ')' is refused before any adb call"
+}
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set', '-Pin', '9999')
+CheckRun $r (-not ($r.Log -match '9999') -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 has no PIN parameter: another PIN is never sent'
 
 # ---- teardown.ps1
 $r = Run 'teardown.ps1' @('-Serial', 'emulator-5554')
