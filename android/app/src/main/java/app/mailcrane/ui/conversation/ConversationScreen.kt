@@ -276,6 +276,11 @@ class ConversationViewModel
         // Whether a read has set the messages expanded at open (#1383).
         private var expandedAtOpen = false
 
+        // Main thread only: the list shown when the conversation closed, kept while a reopen reads again. A reread
+        // that fails with a passing failure puts it back, so a reopen never shows only the error where the user had a
+        // list (#2005, #781); a read that succeeds drops it.
+        private var lastRead: List<MessageSummary>? = null
+
         private val _confirmForGood = MutableStateFlow<MessageSummary?>(null)
 
         /**
@@ -336,6 +341,7 @@ class ConversationViewModel
                 expandedAtOpen = false
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
+                _messages.value?.let { lastRead = it }
                 _messages.value = null
                 _loadFailed.value = false
                 reload()
@@ -748,6 +754,7 @@ class ConversationViewModel
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
                 follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
                 _messages.value = read
+                lastRead = null
                 // After the messages, so a frame never sees this visit's flag with the last visit's list.
                 if (at == closes && !closed) _readThisVisit.value = true
                 _loadFailed.value = false
@@ -758,6 +765,14 @@ class ConversationViewModel
                     notices.post(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
                 }
                 _loadFailed.value = true
+                // A reopen whose reread failed: the list from before the close, expanded as a first open would,
+                // never an error screen over messages the user had (#2005). Not this visit's read (#1846).
+                val before = lastRead
+                if (_messages.value == null && before != null) {
+                    expandedAtOpen = true
+                    _expanded.value = initialExpanded(before)
+                    _messages.value = before
+                }
             }
         }
 
