@@ -481,6 +481,14 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000, $Sta
     }
 }
 
+# The OperationTimeoutSec of a WMI call made while a port wait runs (#2740 review): what is left of the wait's
+# deadline (at least 1 s, at most 10), so a hanging WMI can't run the wait far past it; 10 s outside a wait.
+$script:wmiDeadline = $null
+$script:portOrphan = $false
+function Get-WmiTimeoutSec {
+    if (-not $script:wmiDeadline) { return 10 }
+    return [int][Math]::Max(1, [Math]::Min(10, [Math]::Ceiling(($script:wmiDeadline - [DateTime]::UtcNow).TotalSeconds)))
+}
 # Whether a socket a 127.0.0.1 connect reaches listens on $Port: 'yes', 'no', or 'unknown' when WMI fails or hasn't
 # answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0 (any
 # owner: someone else's server still holds the port; ::ffff:127.0.0.1 is the same, #2651 self-review), or a
@@ -490,13 +498,6 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000, $Sta
 # such row counts, as before. An owner WMI can't place makes the answer 'unknown'. A listener on [::1] or another
 # address never counts. The query is Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no
 # listener is no rows, not an error.
-# The OperationTimeoutSec of a WMI call made while a port wait runs (#2740 review): what is left of the wait's
-# deadline (at least 1 s, at most 10), so a hanging WMI can't run the wait far past it; 10 s outside a wait.
-$script:wmiDeadline = $null
-function Get-WmiTimeoutSec {
-    if (-not $script:wmiDeadline) { return 10 }
-    return [int][Math]::Max(1, [Math]::Min(10, [Math]::Ceiling(($script:wmiDeadline - [DateTime]::UtcNow).TotalSeconds)))
-}
 function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
     try {
         $ls = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -OperationTimeoutSec $TimeoutSec -ErrorAction Stop |
@@ -509,6 +510,7 @@ function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
     foreach ($row in $ls) {
         switch (Test-RecordedOwner $row.OwningProcess $State $ctx) {
             'yes' { return 'yes' }
+            'orphan' { $unknown = $true; $script:portOrphan = $true }
             'unknown' { $unknown = $true }
         }
     }
@@ -524,7 +526,8 @@ function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
 # started from Explorer reaches explorer.exe, which is older, long before userinit.exe is gone); a parent pid that
 # now belongs to a newer process was reused and is read as gone; and a link to a recorded pid counts only when the
 # child is not older than that process's start. A chain that ends in a gone parent after the record's start could
-# be an orphan of the run (its keeper and heavy run were killed first): 'unknown', never 'no'.
+# be an orphan of the run (its keeper and heavy run were killed first): 'orphan' (Test-PortListener reads it as
+# unknown and sets $script:portOrphan, so Wait-PortClosed never takes three refusals as closed), never 'no'.
 function Test-RecordedOwner($Owner, $State, $Ctx = @{}) {
     if (-not $State) { return 'yes' }
     # The keeper and the run are looked up once per listener check ($Ctx), not once per row.
@@ -549,11 +552,11 @@ function Test-RecordedOwner($Owner, $State, $Ctx = @{}) {
     for ($depth = 0; $depth -lt 8 -and $p -gt 0; $depth++) {
         if ($script:wmiDeadline -and [DateTime]::UtcNow -ge $script:wmiDeadline) { return 'unknown' }
         try { $w = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop } catch { return 'unknown' }
-        if (-not $w) { if ($depth -eq 0) { return 'no' } else { return 'unknown' } }
+        if (-not $w) { if ($depth -eq 0) { return 'no' } else { return 'orphan' } }
         $born = if ($w.CreationDate) { $w.CreationDate.ToUniversalTime().Ticks } else { $null }
         if ($null -eq $born) { return 'unknown' }
         # A parent newer than its child holds a reused pid: the real parent is gone.
-        if ($null -ne $childBorn -and $born -gt $childBorn) { return 'unknown' }
+        if ($null -ne $childBorn -and $born -gt $childBorn) { return 'orphan' }
         # Older than every recorded start: not a descendant of the keeper or the run, nor are its ancestors.
         if ($Ctx.min -gt 0 -and $born -lt $Ctx.min - $tol) { return 'no' }
         $pp = [int]$w.ParentProcessId
@@ -561,7 +564,8 @@ function Test-RecordedOwner($Owner, $State, $Ctx = @{}) {
         $childBorn = $born
         $p = $pp
     }
-    return 'no'
+    # The walk ran out of steps (eight) without reaching an older process: not placed, never 'no'.
+    return 'orphan'
 }
 
 # Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.
@@ -613,7 +617,7 @@ function Test-Recorded($Id, $Start, [string] $Like) {
             $p = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Id)" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop
             if (-not $p) { return 'no' }
             if ($p.CommandLine -and $p.CommandLine -like $Like) { return 'yes' } else { return 'no' }
-        } catch { Start-Sleep -Milliseconds 300 }
+        } catch { if ($script:wmiDeadline -and [DateTime]::UtcNow -ge $script:wmiDeadline) { break }; Start-Sleep -Milliseconds 300 }
     }
     return 'unknown'
 }
@@ -844,6 +848,7 @@ function Wait-PortClosed([int] $Seconds, $Record = $null) {
     $script:portClosedByRefusals = $false
     do {
         $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        $script:portOrphan = $false
         $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left))) -State $Record
         if ($state -eq 'closed' -or $state -eq 'refused') {
             if ($state -eq 'closed') { $closedReads++ }
@@ -852,7 +857,7 @@ function Wait-PortClosed([int] $Seconds, $Record = $null) {
             if ($closedReads -ge 2) { return $true }
             if ($refusedReads -ge 3) {
                 $script:directUnknown = $false
-                if ($Record -and ((Test-Keeper $Record) -ne 'no' -or @(Get-HeavyRunIds $Record).Count -gt 0 -or $script:directUnknown)) {
+                if ($Record -and ($script:portOrphan -or (Test-Keeper $Record) -ne 'no' -or @(Get-HeavyRunIds $Record).Count -gt 0 -or $script:directUnknown)) {
                     $refusedReads = 0
                     $closedReads = 0
                 } else { $script:portClosedByRefusals = $true; return $true }

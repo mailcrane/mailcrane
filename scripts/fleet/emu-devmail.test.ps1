@@ -187,8 +187,8 @@ $sec = 10000000L
 $fakeState = [pscustomobject]@{ pid = 4001; start = $t0; heavyPid = 4002; heavyStart = $t0 }
 function Reset-Wait { $script:portClosedByRefusals = $false; $script:portConfirmedClosed = $false; $script:directUnknown = $false }
 # Per-case fakes the stubs below read. procs: pid -> @{ Parent; Born (seconds from the record's start) }.
-$fake = @{ ports = @(); keeper = 'no'; run = @(); runUnknown = $false; rows = @(); procs = @{}; timeouts = @(); wmiFails = $false }
-function Get-PortState { param($Port, $TimeoutMs, $State) if ($fake.ports.Count -gt 1) { $v = $fake.ports[0]; $fake.ports = @($fake.ports | Select-Object -Skip 1); return $v } return $fake.ports[0] }
+$fake = @{ ports = @(); keeper = 'no'; run = @(); runUnknown = $false; orphan = $false; rows = @(); procs = @{}; timeouts = @(); wmiFails = $false }
+function Get-PortState { param($Port, $TimeoutMs, $State) if ($fake.orphan) { $script:portOrphan = $true }; if ($fake.ports.Count -gt 1) { $v = $fake.ports[0]; $fake.ports = @($fake.ports | Select-Object -Skip 1); return $v } return $fake.ports[0] }
 function Test-Keeper($State) { return $fake.keeper }
 function Get-HeavyRunIds($State) { $script:directUnknown = $fake.runUnknown; if ($fake.runUnknown) { return @() }; return @($fake.run) }
 function Get-CimInstance {
@@ -221,6 +221,11 @@ Reset-Wait
 $fake.keeper = 'no'; $fake.run = @(); $fake.runUnknown = $true
 Check ((Wait-PortClosed 1 $fakeState) -eq $false -and -not $script:portClosedByRefusals) 'three refusals with the heavy run unreadable (WMI) are not closed'
 $fake.runUnknown = $false
+# ... and so do refusals from a listener whose owner is an orphan of the run (its parent gone): never closed.
+Reset-Wait
+$fake.orphan = $true
+Check ((Wait-PortClosed 1 $fakeState) -eq $false -and -not $script:portClosedByRefusals) 'three refusals with an orphaned listener are not closed'
+$fake.orphan = $false
 # ... and with no record, as before.
 Reset-Wait
 $fake.keeper = 'yes'; $fake.run = @(4002)
@@ -280,6 +285,13 @@ $fake.runUnknown = $false
 $fake.keeper = 'yes'; $fake.run = @(4002)
 $fake.rows = @(Row '::' 5002)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner newer than the record whose parent is gone is unknown, not someone else'
+# A chain deeper than the walk's eight steps is not placed: unknown (and flagged), never no.
+$chain = @{}
+for ($k = 0; $k -lt 12; $k++) { $chain[8000 + $k] = @{ Parent = 8001 + $k; Born = 20 - $k * 0.1 } }
+$savedProcs = $fake.procs; $fake.procs = $chain
+$fake.rows = @(Row '::' 8000); $script:portOrphan = $false
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown' -and $script:portOrphan) 'an owner more than eight steps below any recorded process is unknown and flagged, not no'
+$fake.procs = $savedProcs
 # WMI hanging: each lookup carries a timeout, and a failing one is unknown.
 $fake.timeouts = @(); $fake.rows = @(Row '::' 5001)
 $null = Test-PortListener 1 1 $fakeState
