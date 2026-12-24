@@ -307,7 +307,8 @@ try {
             & git -C $Worktree rev-parse --git-dir 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) {
                 $again = Invoke-BranchSettingsCheck $Worktree $Ref $LocalSource   # a fetch may have put the ref back since
-                if ($again.Unreadable) {
+                if ($again.Failed -or $again.Restored) { [Console]::Error.WriteLine('branch-settings-check: the ref came back and the branch changed the settings or agent files, so this call was refused and the trusted copies are back. Run it again.'); $code = 2 }
+                elseif ($again.Unreadable) {
                     $cmd = ''
                     try {
                         $raw = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF)

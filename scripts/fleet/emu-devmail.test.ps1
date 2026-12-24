@@ -157,14 +157,15 @@ Invoke-TestGit update-ref refs/remotes/origin/main $mainSha
 # compares with refs/remotes/origin/main, so the tree of main's commit still starts, and the hostile commit's tree is still refused.
 Set-DevMailEnv
 Invoke-TestGit branch origin/main $hostileSha
-$shadow = "$(& git -C $dir rev-parse origin/main 2>$null)" -split "\s+" | Select-Object -Last 1
-Check ($shadow -eq $hostileSha) 'shadow control: the short name origin/main is the planted branch'
-$r = Run @('dev-mail', 'start')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match "at origin/main $mainSha") 'a planted local branch origin/main: the tree is still checked against the remote-tracking commit'
-Stop-DevMailRun
-Set-DevMailEnv; New-OtherTree 'hostile'
-Test-Refused (Run @('dev-mail', 'start')) "stamped $hostileSha, which isn't origin/main" 'a planted local branch origin/main: a tree of its commit is still refused'
-Invoke-TestGit branch -D origin/main
+try {
+    $shadow = "$(& git -C $dir rev-parse origin/main 2>$null)" -split "\s+" | Select-Object -Last 1
+    Check ($shadow -eq $hostileSha) 'shadow control: the short name origin/main is the planted branch'
+    $r = Run @('dev-mail', 'start')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match "at origin/main $mainSha") 'a planted local branch origin/main: the tree is still checked against the remote-tracking commit'
+    Stop-DevMailRun
+    Set-DevMailEnv; New-OtherTree 'hostile'
+    Test-Refused (Run @('dev-mail', 'start')) "stamped $hostileSha, which isn't origin/main" 'a planted local branch origin/main: a tree of its commit is still refused'
+} finally { Invoke-TestGit branch -D origin/main }
 $plain = "$dir-plain"
 New-Item -ItemType Directory -Force $plain | Out-Null
 $env:FAKE_LOG = Join-Path $dir 'log-plain.txt'

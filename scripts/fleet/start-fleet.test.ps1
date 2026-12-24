@@ -1973,10 +1973,11 @@ Check ($hk.Code -eq 0) 'hook, a directory that is no repository (git itself is b
 # The ref present, then deleted again (git branch -rd origin/main): refused; put back: passes.
 & git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m m --no-verify 2>$null
 & git -C $bw3 update-ref refs/remotes/origin/main HEAD
-$kept3 = [IO.File]::ReadAllText((Join-Path $bw3 '.claude\settings.json'))
 & git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A 2>$null
 & git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m s --no-verify 2>$null
 & git -C $bw3 update-ref refs/remotes/origin/main HEAD
+& git -C $bw3 rev-parse --verify --quiet refs/remotes/origin/main^{commit} | Out-Null
+Check ($LASTEXITCODE -eq 0) 'hook fixture: the ref exists before the "ref present" case'
 Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 0) 'hook, ref present and equal to the branch: the call passes as before'
 & git -C $bw3 update-ref -d refs/remotes/origin/main
 Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 2) 'hook, after the ref is deleted again: refused'
