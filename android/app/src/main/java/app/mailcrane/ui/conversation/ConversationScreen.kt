@@ -771,7 +771,10 @@ class ConversationViewModel
                 if (_messages.value == null && before != null) {
                     expandedAtOpen = true
                     _expanded.value = initialExpanded(before)
+                    // Rows acted on before the close may show again until the next read: it is the list the
+                    // user last saw, and the next change reads again.
                     _messages.value = before
+                    lastRead = null
                 }
             }
         }
