@@ -200,11 +200,13 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
+         ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 59;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 76);
+    assert_eq!(store.schema_version()?, 77);
     assert_eq!(store.read_receipt_policy(a)?, Some(ReadReceiptPolicy::Ask));
     let fields = store.get_draft(draft)?.ok_or("draft")?.fields;
     assert!(!fields.request_read_receipt);

@@ -358,6 +358,8 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_chosen;
              ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN give_up_from;
+             ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
              PRAGMA user_version = 68;"
         ))
         .expect("downgrade");

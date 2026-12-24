@@ -219,6 +219,53 @@ async fn temporary_failures_back_off_then_give_up_after_a_day() {
     assert!(s.smtp.sent().await.is_empty());
 }
 
+/// #2804: the day counts from when the message was due, not from when it
+/// was queued: one held for two days gets its day of retries at its time.
+#[tokio::test]
+async fn a_message_held_for_two_days_gets_its_day_of_retries_when_due() {
+    let s = setup(&[Fault::TempFailure]).await;
+    let due = NOW + 2 * GIVE_UP_AFTER_SECS;
+    let id = enqueue(&s.store, &draft(&s, "Later"), due, NOW).expect("queued");
+    assert_eq!(state(&s, id).give_up_from, due);
+
+    // Its first attempt, two days after it was queued, fails for now.
+    let report = send_due_at(&s, due).await;
+    assert_eq!((report.failed, report.remaining), (0, 1), "retried");
+    assert_eq!(state(&s, id).state, OutboxState::Queued);
+
+    // A day after it was due, it fails for good.
+    let report = send_due_at(&s, due + GIVE_UP_AFTER_SECS).await;
+    assert_eq!(report.failed, 1);
+    assert_eq!(state(&s, id).state, OutboxState::Failed);
+}
+
+/// #2804: a message moved to a later time, or held back for a sign-in, gets
+/// its day from that time too.
+#[tokio::test]
+async fn a_moved_or_signed_out_message_counts_its_day_from_then() {
+    let s = setup(&[Fault::TempFailure]).await;
+    let later = NOW + 3 * GIVE_UP_AFTER_SECS;
+    let moved = schedule(&s.store, &draft(&s, "Moved"), NOW + 600, NOW).expect("scheduled");
+    reschedule(&s.store, moved, later).expect("moved");
+    assert_eq!(state(&s, moved).give_up_from, later);
+
+    let waiting = enqueue(&s.store, &draft(&s, "Waited"), 0, NOW).expect("queued");
+    s.store
+        .outbox_held_for_sign_in(waiting, later)
+        .expect("held for a sign-in");
+    assert_eq!(state(&s, waiting).give_up_from, later);
+    // An older note never moves it back.
+    s.store
+        .outbox_held_for_sign_in(waiting, NOW)
+        .expect("held for a sign-in");
+    assert_eq!(state(&s, waiting).give_up_from, later);
+
+    let report = send_due_at(&s, later).await;
+    assert_eq!((report.failed, report.sent), (0, 0), "both retried");
+    assert_eq!(state(&s, waiting).state, OutboxState::Queued);
+    assert_eq!(state(&s, moved).state, OutboxState::Queued);
+}
+
 #[tokio::test]
 async fn permanent_failures_fail_at_once_and_can_be_retried() {
     let s = setup(&[Fault::PermFailure]).await;

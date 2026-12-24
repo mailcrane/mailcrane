@@ -74,7 +74,9 @@ use crate::secrets::SecretStore;
 /// stored state is checked first.
 const SIGNED_OUT_RECHECK_SECS: i64 = 15 * 60;
 
-/// A message is given up after this long of temporary failures.
+/// A message is given up after this long of temporary failures, counted
+/// from when it was last due (`give_up_from`, #2804), not from when it was
+/// queued.
 pub const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
 
 /// Seconds to wait after the `attempts`-th failed try: 30 s, 1 min, 2 min,
@@ -574,6 +576,7 @@ pub fn record(
         // again; the outbox shows why. No login is tried meanwhile.
         Err(SendError::SignInAgain) => {
             let retry_at = now.saturating_add(SIGNED_OUT_RECHECK_SECS);
+            store.outbox_held_for_sign_in(id, now)?;
             store.outbox_retry_at(
                 id,
                 message.attempts,
@@ -589,7 +592,7 @@ pub fn record(
         // the message, however old it is: no give-up check (#1873 review).
         Err(error)
             if is_temporary(&error)
-                && (was_sign_in || now.saturating_sub(message.created_at) < GIVE_UP_AFTER_SECS) =>
+                && (was_sign_in || now.saturating_sub(message.give_up_from) < GIVE_UP_AFTER_SECS) =>
         {
             let retry_at = now.saturating_add(retry_delay(attempts));
             store.outbox_retry_at(id, attempts, retry_at, error_code(&error))?;
