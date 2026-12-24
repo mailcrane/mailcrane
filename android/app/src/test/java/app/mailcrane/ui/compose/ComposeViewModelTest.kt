@@ -2724,7 +2724,95 @@ class ComposeViewModelTest {
         gate.complete(Unit)
         scheduler.runCurrent()
         assertNull(vm.state.value.draftId)
-        assertTrue("the draft it made belongs to no message", 100L in fake.deleted)
+        // #2000: what was typed stays in the draft that save made, which is the earlier message's own.
+        assertTrue("the earlier message keeps its draft", 100L !in fake.deleted)
+    }
+
+    /** Message A: text, a file and High priority, on account 1, with no session (#2000). */
+    private fun typedMessage(core: FakeCore): ComposeViewModel {
+        val vm = viewModel(core)
+        vm.start(1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Noon?")
+        vm.addAttachments(picked(ComposeAttachment("a.pdf", "application/pdf", byteArrayOf(1, 2, 3))))
+        vm.setPriority(Priority.HIGH)
+        return vm
+    }
+
+    private fun assertFresh(
+        s: ComposeUiState,
+        plainText: Boolean = false,
+    ) {
+        assertTrue("no attachments: ${s.attachments}", s.attachments.isEmpty())
+        assertEquals(Priority.NORMAL, s.priority)
+        assertTrue(s.bodyStyles.isEmpty())
+        assertEquals(plainText, s.plainTextOnly)
+        assertNull(s.forwardAttachmentsOf)
+        assertTrue(s.forwardExcluded.isEmpty())
+        assertNull(s.draftId)
+    }
+
+    @Test
+    fun aReplyStartedOverAnOpenMessageInheritsNothingAndKeepsItAsADraft() {
+        // #2000: the reply carried A's file and priority, and A's text was dropped.
+        val core = twoAccounts()
+        val vm = typedMessage(core)
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        // A reply is plain text by its own load (loadReply), not by what A had.
+        assertFresh(vm.state.value, plainText = true)
+        val (draftId, saved) = core.saves.single()
+        assertNull(draftId)
+        assertEquals(1L, saved.accountId)
+        assertEquals("Noon?", saved.bodyText)
+        assertEquals(listOf("a.pdf"), saved.attachments.map { it.filename })
+        assertTrue(1L in core.uploadsSoon)
+    }
+
+    @Test
+    fun aShareStartedOverAnOpenMessageForwardsNoneOfItsFiles() {
+        val core = twoAccounts()
+        val vm = typedMessage(core)
+        vm.start(1, prefill = ComposePrefill(to = "ann@example.org", subject = "Link", signature = true))
+        assertFresh(vm.state.value)
+        assertEquals("Link", vm.state.value.subject)
+        assertEquals("Noon?", core.saves.single().second.bodyText)
+    }
+
+    @Test
+    fun aDraftOpenedOverAnOpenMessageKeepsNoneOfItsFiles() {
+        // #2000, same root cause: a draft's own files only.
+        val core = twoAccounts()
+        core.drafts[50] =
+            ComposeDraft(1, listOf("c@example.net"), emptyList(), emptyList(), "Plans", "Hi", priority = Priority.NORMAL)
+        val vm = typedMessage(core)
+        vm.start(1, draft = DraftRequest(draftId = 50))
+        assertTrue(vm.state.value.attachments.isEmpty())
+        assertEquals(Priority.NORMAL, vm.state.value.priority)
+        assertEquals(50L, vm.state.value.draftId)
+        assertEquals("Noon?", core.saves.single().second.bodyText)
+    }
+
+    @Test
+    fun theSameReplyPassedAgainKeepsWhatIsTyped() {
+        // #2000: a rotation passes the same reply again; nothing restarts.
+        val core = twoAccounts()
+        val vm = viewModel(core)
+        val reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:")
+        vm.start(2, reply = reply)
+        vm.onBodyChange("My answer")
+        vm.start(2, reply = reply)
+        assertEquals("My answer", vm.state.value.body)
+        assertEquals(1, core.replies)
+        assertTrue(core.saves.isEmpty())
+    }
+
+    @Test
+    fun anUntouchedMessageOverWhichAReplyStartsKeepsNoDraft() {
+        val core = twoAccounts()
+        val vm = viewModel(core)
+        vm.start(1)
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
     }
 
     @Test

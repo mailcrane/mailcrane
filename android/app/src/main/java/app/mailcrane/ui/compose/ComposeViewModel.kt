@@ -675,6 +675,27 @@ class ComposeViewModel
             val left = startedSession
             if (session != null && left != null && left != closedSession && session != left) finishLeft()
             startedSession = session
+            // A reply, a share or a draft started over a message still in the state, with no session to tell them
+            // apart (#2000): that message is kept as a draft and the new one starts from a fresh state, so it
+            // inherits none of its files, priority or styles. The same arguments again (a rotation) keep it.
+            if (session == null) {
+                val now = _state.value
+                val restarts =
+                    when {
+                        prefill != null -> now.prefilledWith != prefill
+                        draft != null -> now.openedDraft != draft
+                        reply != null -> now.prefilledFor != reply
+                        else -> false
+                    }
+                // Only a message that is there: a first start has nothing to end.
+                val holds =
+                    now.hasContent ||
+                        now.draftId != null ||
+                        now.openedDraft != null ||
+                        now.prefilledFor != null ||
+                        now.prefilledWith != null
+                if (restarts && holds) finishLeft()
+            }
             // A prefill may name its own account (#1785): an unsubscribe email starts From the message's account.
             val startFrom = prefill?.accountId?.takeIf { draft == null } ?: accountId
             _state.update { if (it.fromAccountId == null) it.copy(fromAccountId = startFrom) else it }
