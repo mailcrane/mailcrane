@@ -35,7 +35,7 @@ if ($rest[0] -eq 'get-state') { 'device' }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($rest[0] -eq 'push') {
-    if ($env:FAKE_PUSH_FAIL) { 'adb: error: failed to copy'; exit 1 }
+    if ($env:FAKE_PUSH_FAIL) { [Console]::Error.WriteLine('adb: error: failed to copy'); exit 1 }
     New-Item -ItemType Directory -Force $dl | Out-Null
     $dest = if (Test-Path $share) { Join-Path $share (Split-Path $rest[1] -Leaf) } else { $share }
     Copy-Item -LiteralPath $rest[1] -Destination $dest -Recurse
@@ -45,13 +45,14 @@ elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'rm' -and $rest[2] -eq '-rf') {
     if ($rest[3] -eq '/sdcard/Download/qa-share') { Remove-Item -LiteralPath $share -Recurse -Force -ErrorAction SilentlyContinue }
 }
 elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'ls') {
-    if (-not (Test-Path $share)) { "ls: $($rest[3]): No such file or directory"; exit 1 }
+    if (-not (Test-Path $share)) { [Console]::Error.WriteLine("ls: $($rest[3]): No such file or directory"); exit 1 }
     $names = @(Get-ChildItem -LiteralPath $share | Select-Object -ExpandProperty Name)
     if ($env:FAKE_LS_DROP) { $names = @($names | Select-Object -SkipLast ([int]$env:FAKE_LS_DROP)) }
     $names
 }
 elseif ($rest[0] -eq 'shell' -and ($rest[1] -eq 'content' -or $rest[1] -eq 'am')) {
-    if ($env:FAKE_SCAN_FAIL) { 'Error'; exit 1 }
+    if ($env:FAKE_SCAN_FAIL -eq '0') { 'Exception: not allowed' }
+    elseif ($env:FAKE_SCAN_FAIL) { 'Error'; exit 1 }
 }
 exit 0
 '@
@@ -87,6 +88,7 @@ foreach ($case in @(
         @{ A = @('-Count', '201', '-Serial', $S); W = '-Count 201' },
         @{ A = @('-Count', '-3', '-Serial', $S); W = 'a negative -Count' },
         @{ A = @('-Count', '5', '-Clear', '-Serial', $S); W = '-Clear with -Count' },
+        @{ A = @('-Clear', '-Count', '0', '-Serial', $S); W = '-Clear with -Count 0' },
         @{ A = @('-Clear', '-Kind', 'pdf', '-Serial', $S); W = '-Clear with -Kind' })) {
     $r = Run $case.A
     CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) "refused with no adb call: $($case.W)"
@@ -150,11 +152,14 @@ Check ([IO.File]::ReadAllText((Join-Path $r1.Sd 'Download\qa-share\qa-share-001.
 
 # ---- failures
 $r = Run @('-Count', '3', '-Serial', $S) @{ FAKE_PUSH_FAIL = '1' }
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'adb push failed') 'a failed push exits 1 and says so'
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'adb push failed .*failed to copy') 'a failed push exits 1 and says so'
 $r = Run @('-Count', '5', '-Serial', $S) @{ FAKE_LS_DROP = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'expected 5 files .* found 4') 'a device listing fewer files than N exits 1'
 $r = Run @('-Count', '3', '-Serial', $S) @{ FAKE_SCAN_FAIL = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'warning: the media scan did not run') 'a failed media scan is a warning, not a failure'
+
+$r = Run @('-Count', '3', '-Serial', $S) @{ FAKE_SCAN_FAIL = '0' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'warning: the media scan did not run') 'a scan that exits 0 but prints an Exception is still a warning'
 
 # ---- -Clear
 $sd = Join-Path $dir 'sd-clear'

@@ -48,7 +48,7 @@ function Assert-QaRemotePath([string] $Path) {
 
 # ---- the arguments, before any device is touched
 if ($Clear) {
-    if ($Count -ne 0 -or $PSBoundParameters.ContainsKey('Kind')) { Exit-Refused '-Clear takes no -Count or -Kind.' }
+    if ($PSBoundParameters.ContainsKey('Count') -or $PSBoundParameters.ContainsKey('Kind')) { Exit-Refused '-Clear takes no -Count or -Kind.' }
 }
 elseif ($Count -lt 1 -or $Count -gt 200) { Exit-Refused '-Count must be 1 to 200 (or use -Clear).' }
 
@@ -57,15 +57,18 @@ function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 # A media scan so the picker and the share sheet see what changed: the volume scan of the media provider, and the
 # older broadcast for the folder. One of them working is enough; neither is a failure of the run.
 function Invoke-QaScan([string] $Device) {
-    $a = Invoke-Adb $Device @('shell', 'content', 'call', '--uri', 'content://media/', '--method', 'scan_volume', '--arg', 'external_primary')
-    $b = Invoke-Adb $Device @('shell', 'am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', "file://$(Assert-QaRemotePath $RemoteRoot)")
-    if ($a.Code -ne 0 -and $b.Code -ne 0) { Say 'warning: the media scan did not run; the document picker still lists the files.' }
+    $a = Invoke-Adb $Device @('shell', 'content', 'call', '--uri', 'content://media/', '--method', 'scan_volume', '--arg', 'external_primary') -KeepErr
+    $b = Invoke-Adb $Device @('shell', 'am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', "file://$(Assert-QaRemotePath $RemoteRoot)") -KeepErr
+    $aBad = ($a.Code -ne 0 -or $a.Out -match 'Error|Exception')
+    $bBad = ($b.Code -ne 0 -or $b.Out -match 'Error|Exception')
+    if ($aBad -and $bBad) { Say 'warning: the media scan did not run; the document picker still lists the files.' }
 }
 
 # The names directly under the remote folder, as the device lists them ($null when the call fails).
 function Get-QaRemoteNames([string] $Device) {
-    $r = Invoke-Adb $Device @('shell', 'ls', '-1', (Assert-QaRemotePath $RemoteRoot))
-    if ($r.Code -ne 0 -and $r.Out -match 'No such file') { return ,@() }
+    $r = Invoke-Adb $Device @('shell', 'ls', '-1', (Assert-QaRemotePath $RemoteRoot)) -KeepErr
+    # adb prints ls's error on stderr (hence -KeepErr), and an older adb exits 0 after it: the text decides.
+    if ($r.Out -match 'No such file or directory') { return ,@() }
     if ($r.Code -ne 0) { return $null }
     return ,@($r.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
@@ -73,7 +76,7 @@ function Get-QaRemoteNames([string] $Device) {
 $dev = Resolve-QaDevice $Serial $Config
 
 if ($Clear) {
-    $r = Invoke-Adb $dev @('shell', 'rm', '-rf', (Assert-QaRemotePath $RemoteRoot))
+    $r = Invoke-Adb $dev @('shell', 'rm', '-rf', (Assert-QaRemotePath $RemoteRoot)) -KeepErr
     if ($r.Code -ne 0) { Say "could not remove $RemoteRoot on ${dev}: $($r.Out)"; exit 1 }
     Invoke-QaScan $dev
     $left = Get-QaRemoteNames $dev
@@ -123,9 +126,9 @@ try {
 
     # A folder from an earlier run goes first, so a smaller N doesn't leave the older files behind; and the push of
     # the folder `qa-share` into /sdcard/Download/ then creates /sdcard/Download/qa-share (it would nest in an old one).
-    $r = Invoke-Adb $dev @('shell', 'rm', '-rf', (Assert-QaRemotePath $RemoteRoot))
+    $r = Invoke-Adb $dev @('shell', 'rm', '-rf', (Assert-QaRemotePath $RemoteRoot)) -KeepErr
     if ($r.Code -ne 0) { Say "could not empty ${RemoteRoot}: $($r.Out)"; exit 1 }
-    $r = Invoke-Adb $dev @('push', $local, '/sdcard/Download/')
+    $r = Invoke-Adb $dev @('push', $local, '/sdcard/Download/') -KeepErr
     if ($r.Code -ne 0) { Say "adb push failed on ${dev}: $($r.Out)"; exit 1 }
     Invoke-QaScan $dev
 
