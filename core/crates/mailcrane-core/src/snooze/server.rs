@@ -332,7 +332,10 @@ async fn move_rows(
                         report.failed += 1;
                     }
                 } else {
-                    store.note_snooze_refusal_if(&cur.seen(), now)?;
+                    if !store.note_snooze_refusal_if(&cur.seen(), now)? {
+                        // Changed by the user meanwhile: the next sync decides.
+                        continue;
+                    }
                     let attempts = fresh.attempts.saturating_add(1);
                     store.defer_snooze(s.id, now.saturating_add(backoff_secs(attempts)))?;
                     report.remaining = report.remaining.saturating_add(1);
