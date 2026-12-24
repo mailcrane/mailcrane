@@ -922,6 +922,35 @@ class ConversationContentTest {
         assertEquals("settled: still not seen", false, shown[1L])
     }
 
+    /**
+     * #2905: the core reads at most the newest 500 messages of a conversation. A read of 500 says older ones may be
+     * left out, in one line from the string resource; 499 says nothing. The cap is written as a number here.
+     */
+    @Test
+    fun aConversationReadAtTheCapSaysOlderOnesArentShown() {
+        var count by mutableStateOf(500)
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Flood",
+                    messages = (1L..count.toLong()).map { message(it, "Ana", "Re: Flood") },
+                    onBack = {},
+                    expanded = setOf(count.toLong()),
+                    expandedBody = { Text("Body ${it.id}") },
+                )
+            }
+        }
+        val text = "Showing the newest 500 messages. Older ones aren’t shown."
+        compose.onNodeWithTag(CAPPED_NOTICE).assertIsDisplayed()
+        compose.onNodeWithText(text).assertIsDisplayed()
+        // The newest message is still the one opened.
+        compose.onNodeWithText("Body 500").assertIsDisplayed()
+
+        count = 499
+        compose.waitForIdle()
+        compose.onAllNodesWithTag(CAPPED_NOTICE).assertCountEquals(0)
+    }
+
     // Where the row is, unclipped: a row swiped off the screen has a negative x.
     private fun left(row: SemanticsNodeInteraction) =
         row

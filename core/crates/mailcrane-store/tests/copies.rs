@@ -149,7 +149,7 @@ fn search(m: &Mailbox, folder: Option<FolderId>, limit: u32) -> Result<Vec<Messa
 #[test]
 fn conversation_shows_each_message_once() -> R {
     let m = mailbox()?;
-    let got = ids(&m.store.thread_messages(m.thread, None)?);
+    let got = ids(&m.store.thread_messages(m.thread, None, u32::MAX)?);
     // Oldest first; one copy of the message, never the All Mail one.
     assert_eq!(got, [m.copy_inbox, m.impostor, m.reply]);
     Ok(())
@@ -162,7 +162,7 @@ fn conversation_prefers_a_copy_whose_body_is_downloaded() -> R {
         .store_body(m.copy_all, b"Subject: Plans\r\n\r\nhi", 1)?;
     m.store
         .store_body(m.copy_work, b"Subject: Plans\r\n\r\nhi", 1)?;
-    let got = ids(&m.store.thread_messages(m.thread, None)?);
+    let got = ids(&m.store.thread_messages(m.thread, None, u32::MAX)?);
     // All Mail still loses: archiving or moving from there does nothing useful.
     assert_eq!(got, [m.copy_work, m.impostor, m.reply]);
     Ok(())
@@ -185,7 +185,7 @@ fn a_hidden_copy_gives_way_to_another() -> R {
         }],
         1,
     )?;
-    let got = ids(&m.store.thread_messages(m.thread, None)?);
+    let got = ids(&m.store.thread_messages(m.thread, None, u32::MAX)?);
     assert_eq!(got, [m.copy_inbox, m.impostor, m.reply]);
     Ok(())
 }

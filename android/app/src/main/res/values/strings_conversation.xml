@@ -49,4 +49,9 @@
     <string name="message_render_gone">This message couldn’t be shown.</string>
     <!-- #2250: under a very long plain-text message, shown after its first part; each tap shows the next part. -->
     <string name="message_show_rest">Show the rest of this message</string>
+    <!-- #2905: above a conversation of at least %d messages, the most the app reads of one; older ones aren't shown. -->
+    <plurals name="conversation_newest_only">
+        <item quantity="one">Showing the newest message. Older ones aren’t shown.</item>
+        <item quantity="other">Showing the newest %d messages. Older ones aren’t shown.</item>
+    </plurals>
 </resources>

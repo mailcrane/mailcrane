@@ -376,10 +376,16 @@ impl Store {
     /// to move back into it. Any other origin, or one that isn't a folder of
     /// the thread's account (removed by a sync, say), reads as with none, so a
     /// stale id never empties an open conversation (#785).
+    ///
+    /// At most the newest `limit` of those messages (#2905), by date and then
+    /// id, so a conversation of thousands never reads in whole; still oldest
+    /// first. Copies are folded into one before the limit counts, so it counts
+    /// messages, not rows.
     pub fn thread_messages(
         &self,
         thread: ThreadId,
         origin: Option<FolderId>,
+        limit: u32,
     ) -> Result<Vec<MessageHeader>, StoreError> {
         let origin = match origin {
             Some(folder) => self.trash_or_spam_of_thread(folder, thread)?,
@@ -397,7 +403,7 @@ impl Store {
                        OR m.id IN (SELECT id FROM ({woken})))",
                     woken = woken_rows("w.dest = ?2", true),
                 ),
-                "ORDER BY m.date, m.id",
+                "ORDER BY m.date DESC, m.id DESC LIMIT ?3",
             ),
             None => one_copy_each(
                 &format!(
@@ -413,13 +419,17 @@ impl Store {
                         true
                     ),
                 ),
-                "ORDER BY m.date, m.id",
+                "ORDER BY m.date DESC, m.id DESC LIMIT ?2",
             ),
         };
+        // The newest `limit`, picked newest first with `id` breaking a tie of
+        // dates, so two reads pick the same ones; then put oldest first.
+        let sql = format!("SELECT * FROM ({sql}) ORDER BY date, id");
+        let limit = i64::from(limit);
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = match origin {
-            Some(folder) => stmt.query(params![thread.0, folder.0])?,
-            None => stmt.query(params![thread.0])?,
+            Some(folder) => stmt.query(params![thread.0, folder.0, limit])?,
+            None => stmt.query(params![thread.0, limit])?,
         };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {

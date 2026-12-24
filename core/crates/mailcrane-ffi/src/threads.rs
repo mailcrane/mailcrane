@@ -91,11 +91,18 @@ pub fn list_threads(
         .collect())
 }
 
-/// Every message of a conversation across folders (Sent included, Trash and
-/// Spam left out), oldest first. Opened from a conversation row of a Trash or
-/// Spam folder (`origin_folder_id`, #2150), that folder's messages of it
-/// instead, as the row counted them. No origin (the Unified Inbox, search), or
-/// one that isn't the thread account's Trash or Spam, reads as before.
+/// Most messages a conversation read returns (#2905): any sender can grow a
+/// thread with the same `References`, so it is never read in whole.
+const MAX_THREAD_MESSAGES: u32 = 500;
+
+/// The newest [`MAX_THREAD_MESSAGES`] (500) messages of a conversation across
+/// folders (Sent included, Trash and Spam left out), oldest first. Opened from
+/// a conversation row of a Trash or Spam folder (`origin_folder_id`, #2150),
+/// that folder's messages of it instead, as the row counted them. No origin
+/// (the Unified Inbox, search), or one that isn't the thread account's Trash
+/// or Spam, reads as before. A list of exactly 500 may have left older ones
+/// out: the app says so. Actions on the conversation row still act on all of
+/// its messages (`apply_bulk_action`).
 #[uniffi::export]
 pub fn list_thread_messages(
     db_path: String,
@@ -112,7 +119,11 @@ pub fn list_thread_messages(
         tracing::warn!(error = %e, "threading before reading a conversation failed");
     }
     let rows = store
-        .thread_messages(ThreadId(thread_id), origin_folder_id.map(FolderId))
+        .thread_messages(
+            ThreadId(thread_id),
+            origin_folder_id.map(FolderId),
+            MAX_THREAD_MESSAGES,
+        )
         .map_err(storage)?;
     // Each message's account, from its folder (#571): a conversation's actions (move's folder
     // picker) need it. One lookup per folder.
@@ -461,5 +472,136 @@ mod tests {
         pairs.push(pair("Bob", "bob@example.org"));
         pairs.push(pair("Cy", "cy@example.org"));
         assert_eq!(participant_labels(&pairs), ["Support", "Bob", "Cy"]);
+    }
+
+    /// #2905: a conversation of `n` messages in one account's Inbox (dated
+    /// 1..=n, all with the same `References`), with a Trash folder; the
+    /// database path, the Inbox, the thread and the ids oldest first.
+    fn flood(dir: &tempfile::TempDir, n: u32) -> (String, FolderId, ThreadId, Vec<i64>) {
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let folder = |name: &str, role| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id: account,
+                    remote_name: name.into(),
+                    display_name: name.into(),
+                    delimiter: None,
+                    role,
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let inbox = folder("INBOX", Some(mailcrane_store::FolderRole::Inbox));
+        folder("Trash", Some(mailcrane_store::FolderRole::Trash));
+        let thread = store.create_thread(account, "Flood", 1).expect("thread");
+        let ids = store
+            .in_transaction(|s| {
+                (1..=n)
+                    .map(|uid| {
+                        let mut h = header(
+                            inbox,
+                            uid,
+                            &format!("m{uid}@example.org"),
+                            "[\"root@example.org\"]",
+                            "Re: Flood",
+                        );
+                        h.date = i64::from(uid);
+                        // No Message-ID: a row with one inserts slower the
+                        // more the folder holds (minutes for 20,000 in debug).
+                        h.message_id_header = None;
+                        let id = s.upsert_message_header(&h)?;
+                        s.set_message_thread(id, thread, "flood", 0, h.date)?;
+                        Ok(id.0)
+                    })
+                    .collect()
+            })
+            .expect("messages");
+        (path, inbox, thread, ids)
+    }
+
+    /// #2905: 501 messages read as the newest 500, oldest first, and a Delete
+    /// of the conversation row still moves all 501 to Trash.
+    #[test]
+    fn a_conversation_over_the_cap_reads_500_and_acts_on_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, inbox, thread, ids) = flood(&dir, 501);
+        let shown: Vec<i64> = list_thread_messages(path.clone(), thread.0, None)
+            .expect("messages")
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(shown, ids[1..], "the newest 500, oldest first");
+
+        struct Quiet;
+        impl crate::sync::CoreEventListener for Quiet {
+            fn on_event(&self, _event: crate::sync::CoreEvent) {}
+        }
+        let engine = crate::sync::SyncEngine::new(path.clone(), std::sync::Arc::new(Quiet));
+        let applied = engine
+            .apply_bulk_action(
+                crate::actions::BulkSelection {
+                    message_ids: Vec::new(),
+                    folder_id: inbox.0,
+                    thread_ids: vec![thread.0],
+                },
+                crate::actions::MessageAction::Delete,
+            )
+            .expect("deletes");
+        assert_eq!(
+            applied.message_ids.len(),
+            501,
+            "every message, not the 500 shown"
+        );
+        let mut changed = applied.message_ids;
+        changed.sort_unstable();
+        assert_eq!(changed, ids, "the oldest, not shown, too");
+        let store = Store::open(&path).expect("store");
+        assert!(
+            store
+                .thread_message_ids_in_folder(inbox, thread)
+                .expect("inbox")
+                .is_empty(),
+            "none is left in the Inbox"
+        );
+        drop(store);
+        assert!(
+            list_thread_messages(path, thread.0, None)
+                .expect("messages")
+                .is_empty(),
+            "all went to Trash, which the read leaves out"
+        );
+    }
+
+    /// #2905: a 20,000-message conversation crosses the FFI as 500 rows.
+    #[test]
+    fn a_20000_message_conversation_crosses_as_500() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _, thread, ids) = flood(&dir, 20_000);
+        let shown: Vec<i64> = list_thread_messages(path, thread.0, None)
+            .expect("messages")
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(shown.len(), 500);
+        assert_eq!(shown, ids[ids.len() - 500..]);
     }
 }

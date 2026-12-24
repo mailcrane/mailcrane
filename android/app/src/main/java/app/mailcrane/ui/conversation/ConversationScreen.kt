@@ -978,17 +978,22 @@ fun ConversationContent(
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
-            MailcraneTopBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mc_back),
-                            contentDescription = stringResource(R.string.thread_back),
-                        )
-                    }
-                },
-            )
+            Column {
+                MailcraneTopBar(
+                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mc_back),
+                                contentDescription = stringResource(R.string.thread_back),
+                            )
+                        }
+                    },
+                )
+                // The core reads at most the newest [CONVERSATION_READ_CAP] messages (#2905): a read that long may
+                // have left older ones out. Said once, under the title, so it shows wherever the list is scrolled.
+                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice()
+            }
         },
     ) { padding ->
         if (messages == null) {
@@ -1139,6 +1144,17 @@ fun ConversationContent(
             }
         }
     }
+}
+
+/** "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. */
+@Composable
+private fun CappedNotice() {
+    Text(
+        pluralStringResource(R.plurals.conversation_newest_only, CONVERSATION_READ_CAP, CONVERSATION_READ_CAP),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(CAPPED_NOTICE),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 /** Out of layout, drawing and the semantics tree while [away], still composed so its state is kept (#1870). */
@@ -1788,6 +1804,10 @@ internal const val EXPANDED_HEADER = "conversation-expanded-header"
 internal const val EXPANDED_CARD = "conversation-expanded-card"
 internal const val CARD_ACTIONS = "conversation-card-actions"
 internal const val FOLD_ROW = "conversation-fold-row"
+internal const val CAPPED_NOTICE = "conversation-capped-notice"
+
+/** Most messages the core reads of one conversation (`MAX_THREAD_MESSAGES` in `mailcrane-ffi`, #2905). */
+internal const val CONVERSATION_READ_CAP = 500
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the

@@ -250,7 +250,9 @@ fn threads_span_folders_and_follow_new_mail() {
         (t.message_count, t.unread_count, t.last_date),
         (2, 2, NOW + 120)
     );
-    let all = store.thread_messages(t.thread_id, None).expect("messages");
+    let all = store
+        .thread_messages(t.thread_id, None, u32::MAX)
+        .expect("messages");
     let subjects: Vec<&str> = all.iter().map(|m| m.details.subject.as_str()).collect();
     assert_eq!(
         subjects,
