@@ -133,6 +133,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -402,6 +403,8 @@ class SearchViewModel
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
+            // Nor with the last one's scroll position: a refresh reads everything until the list reports (#2176).
+            shownUpTo = Int.MAX_VALUE
             // A new query starts without the last one's failure (#808 review).
             _state.update { it.withQuery(query).copy(filters = core.searchFilters(query), failed = false) }
             typing?.cancel()
@@ -794,7 +797,10 @@ class SearchViewModel
         /** How many rows of [query]'s results are read now: what a search again compares to see a page added (#2135). */
         private fun readFor(query: String): Int = _state.value.localRead.takeIf { _state.value.resultsQuery == query } ?: 0
 
-        /** The index of the last result on screen (#2176); unknown (everything read counts) until the list reports. */
+        /**
+         * The index of the last row on screen (#2176), drafts and server matches counted too, so a bound that errs
+         * towards reading more; unknown (everything read counts) until the list reports.
+         */
         private var shownUpTo = Int.MAX_VALUE
 
         /** The list reports the index of its last visible result, so a refresh reads no further than that (#2176). */
@@ -1370,7 +1376,8 @@ private fun Results(
     // What is on screen bounds what a refresh reads again (#2176).
     val shown by rememberUpdatedState(onShown)
     LaunchedEffect(listState) {
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { shown(it) }
+        // Nothing is reported while the list has no laid-out rows (first frame, rebuild): that is not "at the top".
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }.filterNotNull().collect { shown(it) }
     }
     // Asks again after each page arrives, in case the new end is still on screen.
     LaunchedEffect(nearEnd, results.size, more) {

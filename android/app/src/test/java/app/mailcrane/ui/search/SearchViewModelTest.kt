@@ -1602,7 +1602,7 @@ class SearchViewModelTest {
         scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
         scheduler.runCurrent()
         assertEquals(final.take(400).map { it.id }, vm.shownIds())
-        assertFalse(9_000L !in vm.shownIds().orEmpty())
+        assertTrue(9_000L in vm.shownIds().orEmpty())
         assertFalse(7L in vm.shownIds().orEmpty())
         // The events came faster than the half second: one refresh read two pages.
         assertEquals(listOf(0, 200), core.pagesRead)
