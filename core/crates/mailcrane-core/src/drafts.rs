@@ -1214,6 +1214,14 @@ async fn upload_one(
     // Copies the server rewrote after an upload whose copy UID it never told
     // us (#2515): at or above the floor, and decoding to the fields of one of
     // this draft's uploads, so they are ours, not another client's.
+    // Not for a draft a queued move or delete holds: with its copy's UID
+    // unknown, its old copy, which the op still needs, could be taken for one
+    // of these and deleted. That copy comes in as a conflict, as before
+    // (#2799 review).
+    let held = store
+        .held_drafts(draft.account_id)
+        .map_err(store_error)?
+        .contains(&draft.id);
     let mut rewritten: BTreeSet<u32> = BTreeSet::new();
     let mut kept = 0;
     for uid in &foreign {
@@ -1234,7 +1242,7 @@ async fn upload_one(
         else {
             continue;
         };
-        if let (true, Some(f)) = (copy_unknown, &floor) {
+        if let (false, Some(f)) = (held, &floor) {
             if *uid >= f.first_uidnext
                 && !fields_blank(&fields)
                 && f.field_hashes.contains(&fields_digest(&fields))
@@ -1358,11 +1366,7 @@ async fn upload_one(
     // with that copy goes once the op is done; one edited since (no longer
     // marked, but still held) stays dirty and uploads once the op is done or
     // undone, as before the APPEND (#1638 review).
-    if store
-        .held_drafts(draft.account_id)
-        .map_err(store_error)?
-        .contains(&draft.id)
-    {
+    if held {
         // Our own leftovers go too, not only the copy just added (#2205),
         // but never the old copy, which is left to the op.
         let ours_now: Vec<u32> = new_uid

@@ -131,3 +131,92 @@ async fn a_void_floor_keeps_the_rewritten_copy() {
     assert_eq!((report.uploaded, report.conflicts), (1, 1));
     assert_eq!(live_drafts(&imap).await.len(), 2, "nothing deleted");
 }
+
+/// The old copy of a draft a queued delete holds, its UID unknown, may look
+/// like a rewritten copy of ours: it is left to the op, never deleted by the
+/// upload (#2799 review). It came in as a conflict before #2515.
+#[tokio::test]
+async fn a_copy_a_queued_delete_holds_is_not_deleted_as_a_rewritten_one() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = stored_rewritten_then_edited(&imap, &store, account).await;
+    let drafts_id = drafts_folder(&store, account)
+        .expect("read")
+        .expect("has drafts");
+    let mut session = connect(&imap).await;
+    {
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &listener,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(drafts_id).await.expect("sync");
+    }
+    session.logout().await;
+    let message = store.list_messages(drafts_id, 10, 0).expect("list")[0].id;
+    act(&store, message, crate::actions::Action::Delete);
+    assert_eq!(
+        store.held_drafts(account).expect("held"),
+        vec![id],
+        "the delete holds the draft's copy"
+    );
+
+    // The delete was queued while an upload of the draft ran, which had
+    // listed it as free: `upload_one` meets it held.
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    let bytes = message_bytes(&store, &draft, LATER).expect("built");
+    let mut session = connect(&retry).await;
+    upload_one(&store, &mut session, &draft, &bytes, drafts_id, "Drafts", LATER)
+        .await
+        .expect("uploaded");
+    session.logout().await;
+    let live = live_drafts(&imap).await;
+    assert!(
+        live.iter().any(|(_, text)| text.contains("8bit")),
+        "the copy the delete holds is still there: {live:?}"
+    );
+}
+
+/// A lost APPEND OK after an earlier copy with a known UID (#2205): the copy
+/// the server rewrote is ours too, not a conflict (#2799 review).
+#[tokio::test]
+async fn a_rewritten_copy_after_a_known_one_is_ours() {
+    let imap = fake(&[Quirk::RewriteBodyOnAppend], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &typed("Café one"), NOW).expect("saved");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    assert!(store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .server_uid
+        .is_some());
+    save_draft(&store, account, Some(id), &typed("Café two"), NOW + 1).expect("saved");
+    // The next APPEND is stored and rewritten, but its answer never comes.
+    let lost = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Drafts", "\\Drafts")
+        .quirk(Quirk::RewriteBodyOnAppend)
+        .fault(Fault::DropAfterCommandOnce("APPEND".into()))
+        .start()
+        .await
+        .expect("starts");
+    let report = upload(&lost, &store, account, NOW + 2).await;
+    assert_eq!((report.uploaded, report.remaining), (0, 1));
+    assert_eq!(live_drafts(&imap).await.len(), 2, "both stored");
+
+    let retry = fake_sharing(&imap, &[Quirk::RewriteBodyOnAppend]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Café two"), "{live:?}");
+}
