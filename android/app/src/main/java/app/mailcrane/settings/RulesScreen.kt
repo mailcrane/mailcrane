@@ -241,6 +241,21 @@ data class RuleDraft(
             RuleDraft(name = address, conditions = listOf(ConditionDraft(ConditionKind.FROM, address)))
 
         /**
+         * The quick sheet's rule (#2334): [match] of [prefill]'s message, doing [action], for the message's own
+         * account. Unnamed, so Save makes the name up; a value the message lacks leaves the field empty, which the
+         * sheet never offers.
+         */
+        fun fromPrefill(
+            prefill: RulePrefill,
+            match: QuickMatch,
+            action: ActionDraft,
+        ): RuleDraft =
+            RuleDraft(
+                conditions = listOf(match.condition(prefill)),
+                actions = listOf(action),
+            )
+
+        /**
          * Whether "Create rule from this message" can use [address] as shown (#2585). A sender whose address
          * holds a hidden character shows U+FFFD in its place (#2561), which no stored address holds, so a rule
          * made from it would never match: the app says so instead. A blank one opens the editor, as before.
