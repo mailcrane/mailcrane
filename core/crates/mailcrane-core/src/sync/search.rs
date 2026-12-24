@@ -123,7 +123,11 @@ impl FolderSyncer<'_> {
         let by_condstore =
             refresh && self.session.supports_condstore() && self.has_modseq(folder)?;
         if by_condstore {
-            self.sync_changes_inner(folder).await?;
+            // Best effort (#1124): a failed sync is logged, and the search goes on with what
+            // is stored. A session that broke fails the next command, which ends the search.
+            if let Err(e) = self.sync_changes_inner(folder).await {
+                tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+            }
         }
         let (_, info, _) = self.select(folder).await?;
         let known: std::collections::HashSet<u32> =
@@ -171,20 +175,25 @@ impl FolderSyncer<'_> {
         if refresh && !by_condstore {
             // The stored messages the server found (an addition made elsewhere) and those the
             // local search would return for the flag terms (a removal made elsewhere: the
-            // server no longer lists them, #1124), the newest MAX_REFRESHED of both. A failure
-            // ends the search as any session error does: the session may still be waiting for
-            // that command's response.
-            let mut stored: Vec<u32> = found
+            // server no longer lists them, #1124), the newest MAX_REFRESHED of both, newest by
+            // date as the search lists them. Best effort: a failure is logged and the local
+            // search runs on what is stored.
+            let wanted: Vec<u32> = found
                 .iter()
                 .copied()
                 .filter(|uid| known.contains(uid))
                 .collect();
-            stored.extend(self.stored_flag_matches(folder, query)?);
-            stored.sort_unstable_by(|a, b| b.cmp(a));
-            stored.dedup();
-            refreshed_partly = stored.len() > MAX_REFRESHED;
-            stored.truncate(MAX_REFRESHED);
-            self.refresh_flags_of(folder, &stored).await?;
+            match self.refresh_candidates(folder, query, &wanted, MAX_REFRESHED) {
+                Ok((uids, partly)) => {
+                    refreshed_partly = partly;
+                    if let Err(e) = self.refresh_flags_of(folder, &uids).await {
+                        tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+                }
+            }
         }
         let mut missing: Vec<u32> = found
             .iter()
@@ -213,34 +222,45 @@ impl FolderSyncer<'_> {
             .is_some_and(|m| m > 0))
     }
 
-    /// The UIDs of the newest stored messages of `folder` the local search would return for
-    /// `query`'s flag terms alone (#1124), at most one more than [`MAX_REFRESHED`].
-    fn stored_flag_matches(
+    /// The UIDs to read the flags of again (#1124): `found_known` (stored UIDs the server
+    /// found) and the stored messages the local search would return for `query`'s flag terms
+    /// alone, the newest `cap` of both in the order the search lists them (by date, then row id,
+    /// both newest first), and whether more were left out.
+    fn refresh_candidates(
         &self,
         folder: FolderId,
         query: &SearchQuery,
-    ) -> Result<Vec<u32>, SyncError> {
-        let limit = u32::try_from(MAX_REFRESHED.saturating_add(1)).unwrap_or(u32::MAX);
-        Ok(self
+        found_known: &[u32],
+        cap: usize,
+    ) -> Result<(Vec<u32>, bool), SyncError> {
+        let limit = u32::try_from(cap.saturating_add(1)).unwrap_or(u32::MAX);
+        let mut all = self.store.search_messages(&SearchFilter {
+            account: Some(self.account),
+            account_name: None,
+            folder: Some(folder),
+            folder_name: None,
+            folder_role: None,
+            fts: None,
+            unread: query.unread,
+            flagged: query.flagged,
+            has_attachment: false,
+            labels: query.labels.clone(),
+            after: None,
+            before: None,
+            limit,
+        })?;
+        let ids: Vec<MessageId> = self
             .store
-            .search_messages(&SearchFilter {
-                account: Some(self.account),
-                account_name: None,
-                folder: Some(folder),
-                folder_name: None,
-                folder_role: None,
-                fts: None,
-                unread: query.unread,
-                flagged: query.flagged,
-                has_attachment: false,
-                labels: query.labels.clone(),
-                after: None,
-                before: None,
-                limit,
-            })?
+            .message_ids_for_uids(folder, found_known)?
             .into_iter()
-            .map(|m| m.details.uid)
-            .collect())
+            .map(|(_, id)| id)
+            .collect();
+        all.extend(self.store.headers_by_ids(self.account, &ids)?);
+        all.sort_by_key(|h| std::cmp::Reverse((h.details.date, h.id.0)));
+        all.dedup_by_key(|h| h.id);
+        let partly = all.len() > cap;
+        all.truncate(cap);
+        Ok((all.into_iter().map(|h| h.details.uid).collect(), partly))
     }
 
     /// The newest MAX_NEW of `found` (UIDs, newest first) that have a row

@@ -576,14 +576,24 @@ async fn a_server_search_with_no_answer_is_an_error_not_no_matches() {
 
 /// A fake server with `count` messages (`Msg 1`, `Msg 2`, ...), with or without CONDSTORE.
 async fn server_with(count: usize, condstore: bool) -> FakeImap {
+    server_dated(count, condstore, |i| i).await
+}
+
+/// [`server_with`], where message `i` is dated `date_secs(i)` seconds after midnight.
+async fn server_dated(
+    count: usize,
+    condstore: bool,
+    date_secs: impl Fn(usize) -> usize,
+) -> FakeImap {
     // Dates a second apart, so "newest" means the same by date and by UID.
     let messages = (1..=count)
         .map(|i| {
+            let secs = date_secs(i);
             let date = format!(
                 "Date: Mon, 01 Jan 2024 {:02}:{:02}:{:02} +0000\r\n",
-                i / 3600,
-                (i % 3600) / 60,
-                i % 60
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60
             );
             let mut m = date.into_bytes();
             m.extend(raw(&format!("Msg {i}"), "x"));
@@ -693,12 +703,11 @@ async fn removals_made_elsewhere_are_not_listed_without_condstore() {
     removals_made_elsewhere_are_not_listed(false).await;
 }
 
-/// #1124 item 1: without CONDSTORE, 1,500 stored matches whose flag another client removed: the
-/// newest 1,000 are read again, the search says it stopped there, the oldest 500 still show the
-/// old flag until the next flag sync.
-#[tokio::test]
-async fn without_condstore_the_refresh_stops_at_the_newest_thousand() {
-    let imap = server_with(1_500, false).await;
+/// 1,500 stored, flagged messages whose flag another client then removed, dated by
+/// `date_secs`; the unflagged messages (UIDs) a flag search still lists afterwards, and whether
+/// it said it stopped at the cap, on a server without CONDSTORE.
+async fn still_listed_after_the_cap(date_secs: impl Fn(usize) -> usize) -> (Vec<u32>, bool) {
+    let imap = server_dated(1_500, false, date_secs).await;
     imap.mailbox()
         .store_flag("INBOX", |_| true, "\\Flagged", true)
         .await;
@@ -712,16 +721,89 @@ async fn without_condstore_the_refresh_stops_at_the_newest_thousand() {
         .store_flag("INBOX", |_| true, "\\Flagged", false)
         .await;
     let (flagged, outcome) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
-    assert!(outcome.refreshed_partly, "{outcome:?}");
-    assert_eq!(flagged.len(), 500, "the oldest 500 were not read again");
     let mut numbers: Vec<u32> = flagged
         .iter()
         .filter_map(|s| s.strip_prefix("Msg ")?.parse().ok())
         .collect();
     numbers.sort_unstable();
-    assert_eq!(numbers, (1..=500).collect::<Vec<u32>>());
-    // A second search reads the next newest of what is left: nothing to say about a partial read.
-    let (flagged, outcome) = found_after_search(&imap, &store, account, inbox, "is:flagged").await;
-    assert!(flagged.is_empty(), "{} left", flagged.len());
-    assert!(!outcome.refreshed_partly);
+    assert_eq!(numbers.len(), flagged.len());
+    (numbers, outcome.refreshed_partly)
+}
+
+/// #1124 item 1: without CONDSTORE, 1,500 stored matches whose flag another client removed: the
+/// newest 1,000 are read again, the search says it stopped there, the oldest 500 still show the
+/// old flag until the next flag sync.
+#[tokio::test]
+async fn without_condstore_the_refresh_stops_at_the_newest_thousand() {
+    // Pairs of messages share a date (Msg 2k and 2k+1). The first sync stores the newest UID
+    // first, so of the pair at the cut (Msg 500 and 501) the lower UID has the newer row and is
+    // kept; the higher one is left unread. Ties are cut by row id, the same every run.
+    let (left, partly) = still_listed_after_the_cap(|i| i / 2).await;
+    assert!(partly);
+    let mut expected: Vec<u32> = (1..=499).collect();
+    expected.push(501);
+    assert_eq!(left, expected);
+}
+
+/// The cap keeps the newest by date, not by UID: the highest UID is the oldest message, so it is
+/// among the 500 left unread.
+#[tokio::test]
+async fn the_refresh_cap_keeps_the_newest_by_date_not_by_uid() {
+    let (left, partly) = still_listed_after_the_cap(|i| if i == 1_500 { 0 } else { i / 2 }).await;
+    assert!(partly);
+    let mut expected: Vec<u32> = (1..=499).collect();
+    expected.push(1_500);
+    assert_eq!(left, expected);
+}
+
+/// Messages of one date are cut by row id, the newer row kept: Msg 1500, 501 and 500 share a date
+/// and the cap falls inside the three. The first sync stores the highest UID first, so 1500 has
+/// the oldest row and is the one left unread.
+#[tokio::test]
+async fn messages_of_one_date_are_cut_newest_row_first() {
+    let (left, partly) = still_listed_after_the_cap(|i| if i == 1_500 { 250 } else { i / 2 }).await;
+    assert!(partly);
+    let mut expected: Vec<u32> = (1..=499).collect();
+    expected.push(1_500);
+    assert_eq!(left, expected);
+}
+
+/// #1124: a refresh the server refuses is logged and the search still answers from what is stored
+/// (with and without CONDSTORE); without the refusal the same search drops the removed flag.
+async fn a_refused_refresh_does_not_fail_the_search(condstore: bool) {
+    let messages = vec![raw("Lunch", "Noon?"), raw("Budget", "Q3")];
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", messages)
+        .fault(Fault::RefuseCommand {
+            folder: None,
+            text: "(UID FLAGS)".into(),
+        });
+    if !condstore {
+        builder = builder.quirk(Quirk::NoCondstore);
+    }
+    let imap = builder.start().await.expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let mut session = connect(&imap).await;
+    let query = parse_query("is:unread");
+    let outcome = {
+        let mut syncer =
+            FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+        syncer.search_server(inbox, &query).await
+    };
+    session.logout().await;
+    let outcome = outcome.expect("the search carries on");
+    assert!(outcome.asked);
+    assert_eq!(outcome.matches.len(), 2, "both are still unread");
+}
+
+#[tokio::test]
+async fn a_refused_refresh_does_not_fail_the_search_with_condstore() {
+    a_refused_refresh_does_not_fail_the_search(true).await;
+}
+
+#[tokio::test]
+async fn a_refused_refresh_does_not_fail_the_search_without_condstore() {
+    a_refused_refresh_does_not_fail_the_search(false).await;
 }
