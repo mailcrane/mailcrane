@@ -571,13 +571,19 @@ fn with_dashes(name: &str, rounds: usize) -> String {
 
 /// The name `list_folders` shows for a folder at `place`: its name
 /// cleaned ([`folder_name_line`]), or, when nothing is left of it,
-/// [`Place::fallback`], so the row isn't blank.
+/// [`Place::fallback`], so the row isn't blank. Empty when nothing is left
+/// of that either: the apps then show a translated "Unnamed folder"
+/// (#2871), as they show a standard folder's translated name.
 fn shown_name(place: &Place) -> String {
     let shown = folder_name_line(&place.name);
-    if shown.trim().is_empty() {
-        folder_name_line(&place.fallback)
+    if !shown.trim().is_empty() {
+        return shown;
+    }
+    let fallback = folder_name_line(&place.fallback);
+    if fallback.trim().is_empty() {
+        String::new()
     } else {
-        shown
+        fallback
     }
 }
 
@@ -672,17 +678,21 @@ struct Place {
     parent: Vec<String>,
     /// Shown when nothing is left of `name` once cleaned: the server's
     /// encoded name, printable ASCII for IMAP; for JMAP, the folder's own
-    /// escaped segment, not its whole path (#1434 review).
+    /// mailbox name read from its path, not its whole path (#1434 review).
     fallback: String,
 }
 
-/// The fallback name of `folder` ([`Place::fallback`]).
+/// The fallback name of `folder` ([`Place::fallback`]). For JMAP, the last
+/// segment of its path unescaped ([`mailcrane_core::sync::jmap_path_names`]):
+/// `a/b` for `a%2Fb`, and empty for a mailbox named "" (#2871), never the
+/// raw path, which reads `Parent/` for such a mailbox under "Parent".
 fn fallback_name(folder: &Folder, jmap: bool) -> String {
     let remote = folder.details.remote_name.as_str();
     if jmap {
-        if let Some(leaf) = remote.rsplit('/').next().filter(|l| !l.is_empty()) {
-            return leaf.to_owned();
-        }
+        return mailcrane_core::sync::jmap_path_names(remote)
+            .last()
+            .map(ToString::to_string)
+            .unwrap_or_default();
     }
     remote.to_owned()
 }
@@ -1824,6 +1834,187 @@ mod tests {
             names,
             ["Inv&BD4-ices", "Invoices", "Rec&IA4-eipts", "Receipts"]
         );
+    }
+
+    /// A JMAP account in a new database: the database guard, path and
+    /// account.
+    fn jmap_setup() -> (tempfile::TempDir, String, Store, AccountId) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        (dir, path, store, account)
+    }
+
+    /// A JMAP folder at the escaped path `remote` whose mailbox name is
+    /// `name`.
+    fn jmap_folder(account: AccountId, remote: &str, name: &str) -> NewFolder {
+        let mut f = folder(account, remote, None);
+        f.display_name = name.into();
+        f
+    }
+
+    /// Each row's (name shown, depth), by the folder's server path.
+    fn shown_by_path(path: &str, account: AccountId, remotes: &[&str]) -> Vec<(String, u32)> {
+        let rows = list_folders(path.to_owned(), account.0).expect("list");
+        let stored = Store::open(path)
+            .expect("store")
+            .list_folders(account)
+            .expect("folders");
+        remotes
+            .iter()
+            .map(|remote| {
+                let id = stored
+                    .iter()
+                    .find(|f| f.details.remote_name == *remote)
+                    .expect("stored")
+                    .id
+                    .0;
+                let row = rows.iter().find(|r| r.id == id).expect("listed");
+                (row.display_name.clone(), row.depth)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_jmap_folder_name_leaves_the_name_to_the_app() {
+        // #2871: a mailbox named "" showed blank at the top level, and as
+        // its raw path `Parent/` under "Parent". Nothing is left to show, so
+        // the row's name is empty and the app shows "Unnamed folder".
+        let (_dir, path, store, account) = jmap_setup();
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "", ""),
+                jmap_folder(account, "Parent", "Parent"),
+                jmap_folder(account, "Parent/", ""),
+            ])
+            .expect("folders");
+        drop(store);
+        assert_eq!(
+            shown_by_path(&path, account, &["", "Parent", "Parent/"]),
+            [
+                (String::new(), 0),
+                ("Parent".to_owned(), 0),
+                (String::new(), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_jmap_name_falls_back_to_the_folders_own_mailbox_name() {
+        // The last segment of the path, unescaped: `Work`, not
+        // `Parent/Work`, and `a/b`, not `a%2Fb` (#2871).
+        let (_dir, path, store, account) = jmap_setup();
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "Parent/Work", ""),
+                jmap_folder(account, "a%2Fb", ""),
+                // A name of only a slash, or of `%2F`, is one visible
+                // segment.
+                jmap_folder(account, "%2F", "/"),
+                jmap_folder(account, "%252F", "%2F"),
+            ])
+            .expect("folders");
+        drop(store);
+        assert_eq!(
+            shown_by_path(&path, account, &["Parent/Work", "a%2Fb", "%2F", "%252F"]),
+            [
+                ("Work".to_owned(), 0),
+                ("a/b".to_owned(), 0),
+                ("/".to_owned(), 0),
+                ("%2F".to_owned(), 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn jmap_names_that_show_nothing_are_empty_and_never_encoded() {
+        // Blanks and invisible characters show nothing; two such siblings
+        // both leave the name to the app, keep their own ids, and neither
+        // is told apart by an encoded or dashed name (#2871).
+        let (_dir, path, store, account) = jmap_setup();
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "", ""),
+                jmap_folder(account, "   ", "   "),
+                jmap_folder(account, "\u{200B}", "\u{200B}"),
+            ])
+            .expect("folders");
+        drop(store);
+        assert_eq!(
+            shown_by_path(&path, account, &["", "   ", "\u{200B}"]),
+            [(String::new(), 0), (String::new(), 0), (String::new(), 0)]
+        );
+        let rows = list_folders(path, account.0).expect("list");
+        let ids: HashSet<i64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn an_empty_jmap_parent_leaves_its_named_child_its_name() {
+        let (_dir, path, store, account) = jmap_setup();
+        let mut inbox = jmap_folder(account, "/", "");
+        inbox.role = Some(StoreRole::Inbox);
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "", ""),
+                jmap_folder(account, "/Work", "Work"),
+                // An empty name with a role: the app shows the role's name.
+                inbox,
+            ])
+            .expect("folders");
+        drop(store);
+        assert_eq!(
+            shown_by_path(&path, account, &["", "/Work"]),
+            [(String::new(), 0), ("Work".to_owned(), 1)]
+        );
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            rows.first().map(|r| (r.role, r.display_name.as_str())),
+            Some((Some(FolderRole::Inbox), ""))
+        );
+    }
+
+    #[test]
+    fn an_empty_jmap_name_past_the_depth_limit_is_empty_too() {
+        let (_dir, path, store, account) = jmap_setup();
+        let mut folders = Vec::new();
+        let mut remote = String::from("x");
+        for _ in 0..10 {
+            folders.push(jmap_folder(account, &remote, "x"));
+            remote.push_str("/x");
+        }
+        let deepest = format!("{remote}/");
+        folders.push(jmap_folder(account, &deepest, ""));
+        store.upsert_folders(&folders).expect("folders");
+        drop(store);
+        assert_eq!(
+            shown_by_path(&path, account, &[deepest.as_str()]),
+            [(String::new(), MAX_DEPTH)]
+        );
+    }
+
+    #[test]
+    fn an_imap_folder_whose_name_and_server_name_show_nothing_is_empty() {
+        // The IMAP fallback is still the server name (#2750); when that
+        // shows nothing too, the app shows "Unnamed folder" (#2871).
+        let (_dir, path, account, _) = setup_remote(&[("   ", "   ", None)]);
+        assert_eq!(shown_names(&path, account), [String::new()]);
     }
 
     #[test]
