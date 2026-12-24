@@ -2576,8 +2576,9 @@ internal fun SendFailure.toComposeError(): ComposeError =
         is SendFailure.NoServer -> ComposeError.NO_SERVER
         is SendFailure.SignInAgain -> ComposeError.SIGN_IN_AGAIN
         is SendFailure.AppPasswordRequired -> ComposeError.APP_PASSWORD_REQUIRED
-        // Secure storage locked for now (#1601): a send from compose can't meet it while the device is locked, and
-        // the outbox keeps a queued one; the storage words are the closest.
+        // Secure storage locked for now (#1601): compose sends through the outbox, which keeps such a send queued
+        // and says why (`SendResult.queuedReason`, shown as QueuedLocked: #1875, #2928), so it never fails with
+        // this; the storage words are the closest if it ever does.
         is SendFailure.Storage, is SendFailure.SecretsUnavailable -> ComposeError.STORAGE
         is SendFailure.CannotConnect -> ComposeError.CANNOT_CONNECT
         is SendFailure.TlsFailure -> ComposeError.TLS
