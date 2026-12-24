@@ -24,6 +24,10 @@ pub enum SnoozeFailure {
     /// moment, once it has landed (#431). Nothing was changed.
     #[error("the message is being woken")]
     Waking,
+    /// More than `MAX_BULK` (10 000) ids in one call (#1942). Nothing was
+    /// changed.
+    #[error("too many messages")]
+    TooMany,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -35,6 +39,7 @@ impl From<SnoozeError> for SnoozeFailure {
             SnoozeError::UnknownMessage => Self::NotFound,
             SnoozeError::NoMessageId => Self::NoMessageId,
             SnoozeError::Waking => Self::Waking,
+            SnoozeError::TooMany => Self::TooMany,
             SnoozeError::Store(_) => Self::Storage,
         }
     }
@@ -92,7 +97,8 @@ impl SyncEngine {
     /// Snoozes messages until `wake_at` (unix seconds UTC). They leave their
     /// folder at once (a `MessagesChanged` event follows); then call
     /// `replay_actions` for the account. A message already in the Snoozed
-    /// folder gets the new wake time. Returns the accounts to replay.
+    /// folder gets the new wake time. Returns the accounts to replay. More
+    /// than `MAX_BULK` (10,000) ids are refused with `TooMany` (#1942).
     pub fn snooze_messages(
         &self,
         message_ids: Vec<i64>,
@@ -106,7 +112,8 @@ impl SyncEngine {
     }
 
     /// Brings snoozed messages back now, without marking them unread.
-    /// Returns the accounts to replay (empty if none was snoozed).
+    /// Returns the accounts to replay (empty if none was snoozed). More than
+    /// `MAX_BULK` ids are refused with `TooMany` (#1942).
     pub fn unsnooze_messages(&self, message_ids: Vec<i64>) -> Result<Vec<i64>, SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
         let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
@@ -143,7 +150,7 @@ impl SyncEngine {
     /// Acknowledges "back from snooze" notices ([`WokenMessage::notice_id`])
     /// once they are posted, or deliberately not posted (#1350):
     /// [`Self::wake_due_snoozes`] doesn't return them again. Unknown ids
-    /// are ignored.
+    /// are ignored. Not capped, so a backlog of any size can be cleared.
     pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
         snooze::ack_woken(&store, &notice_ids).map_err(|_| SnoozeFailure::Storage)
@@ -718,5 +725,18 @@ mod tests {
             Err(SnoozeFailure::NotFound)
         );
         assert_eq!(engine.snooze_info(id + 100), Err(SnoozeFailure::NotFound));
+    }
+
+    /// #1942: more than `MAX_BULK` ids are refused before any is read.
+    #[test]
+    fn more_than_the_cap_is_refused_and_changes_nothing() {
+        let (_dir, engine, id) = setup(Some("lunch@example.net"));
+        let over = vec![id; mailcrane_core::actions::MAX_BULK + 1];
+        assert_eq!(
+            engine.snooze_messages(over.clone(), 4_000_000_000),
+            Err(SnoozeFailure::TooMany)
+        );
+        assert_eq!(engine.unsnooze_messages(over), Err(SnoozeFailure::TooMany));
+        assert_eq!(engine.snooze_info(id), Ok(None), "nothing was snoozed");
     }
 }
