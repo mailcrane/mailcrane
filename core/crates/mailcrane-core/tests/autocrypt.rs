@@ -154,14 +154,16 @@ fn a_from_address_that_claims_another_organisation_stores_no_key() {
         "security@yourbank.example@",
         // A real domain after the claim.
         "security@yourbank.example@attacker.example",
+        // A fullwidth `@` and a trailing `@@`, as `self_claim` reads them.
+        "security\u{FF20}yourbank.example@attacker.example",
+        "security@yourbank.example@@",
     ] {
         let (s, a) = ann();
         let raw = message(&format!("<{claim}>"), Some(t), &[header(claim, k, false)]);
         let fields = mailcrane_mime::autocrypt::autocrypt_fields(&raw).unwrap();
         assert_eq!(fields.from.len(), 1, "{claim:?} must parse as one From");
-        assert_eq!(
+        assert!(
             mailcrane_core::phishing::self_claim(&fields.from[0].email).is_some(),
-            true,
             "{claim:?} is read as a claim: {:?}",
             fields.from[0].email
         );

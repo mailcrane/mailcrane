@@ -176,16 +176,19 @@ pub fn intake(
         return Ok(None);
     };
     let from = from.email.trim().to_ascii_lowercase();
-    let Some(own) = own_address(store, account)? else {
-        return Ok(None);
-    };
-    if from == own || from.len() < 3 || from.len() > mailcrane_pgp::MAX_ADDR_BYTES {
-        return Ok(None);
-    }
     // An address that claims another organisation by itself (#2672) is no sender to keep a key
     // for: a later signed message from it would read as signed by the key on file for its
     // sender (#2862).
-    if crate::phishing::self_claim(&from).is_some() {
+    if from.len() < 3
+        || from.len() > mailcrane_pgp::MAX_ADDR_BYTES
+        || crate::phishing::self_claim(&from).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(own) = own_address(store, account)? else {
+        return Ok(None);
+    };
+    if from == own {
         return Ok(None);
     }
     let effective = effective_date(fields.date, received);
@@ -264,6 +267,10 @@ pub fn gossip_intake(
             }
         };
         if !recipients.contains(&header.addr) || own.as_deref() == Some(header.addr.as_str()) {
+            continue;
+        }
+        // No key for an address that claims another organisation by itself (#2862).
+        if crate::phishing::self_claim(&header.addr).is_some() {
             continue;
         }
         if mailcrane_pgp::public_key_info_at(&header.keydata, now).is_err() {
