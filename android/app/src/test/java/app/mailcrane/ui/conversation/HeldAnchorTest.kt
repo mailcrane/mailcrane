@@ -51,6 +51,28 @@ class HeldAnchorTest {
         assertNull(anchor.restoreOnRelease(rows, "a"))
     }
 
+    /** Self-review: a second hold after a scroll must not pull the list back to the first one's card. */
+    @Test
+    fun aSecondHoldAfterAScrollDoesNotPullTheListBack() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"))
+        anchor.userScrolled(setOf("a"))
+        assertNull(anchor.restoreOnRelease(rows, "c"))
+        // Held again with no layout in between: the list shows c, so nothing is kept.
+        anchor.seen("c", 0, setOf("a"))
+        assertNull(anchor.restoreOnRelease(rows, "c"))
+    }
+
+    /** Self-review: a fling already running when the hold starts is the user's. */
+    @Test
+    fun aFlingRunningAsTheHoldStartsIsLeftAlone() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"), scrolling = true)
+        assertNull(anchor.restoreOnRelease(rows, "c"))
+    }
+
     @Test
     fun theNextHoldStartsFresh() {
         val anchor = HeldAnchor()

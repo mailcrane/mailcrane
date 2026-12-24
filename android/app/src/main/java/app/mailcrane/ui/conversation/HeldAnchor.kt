@@ -19,6 +19,7 @@ internal class HeldAnchor {
         key: Any,
         offset: Int,
         heldKeys: Set<Any>,
+        scrolling: Boolean = false,
     ) {
         if (heldKeys.isEmpty()) {
             // [kept] stays until [restoreOnRelease] has used it: this layout may come before it.
@@ -26,12 +27,17 @@ internal class HeldAnchor {
         } else if (kept == null && !scrolled) {
             // The first layout under a hold: [free] is still the one from before it.
             kept = free?.takeIf { it.first in heldKeys }
+            // A fling already running as the hold starts is the user's: the list is theirs.
+            if (scrolling) scrolled = true
         }
     }
 
     /** The user scrolled while a card was held: its place is theirs now. */
     fun userScrolled(heldKeys: Set<Any>) {
-        if (heldKeys.isNotEmpty()) scrolled = true
+        if (heldKeys.isNotEmpty()) {
+            scrolled = true
+            free = null
+        }
     }
 
     /**
@@ -44,6 +50,8 @@ internal class HeldAnchor {
     ): Pair<Int, Int>? {
         val anchor = kept
         kept = null
+        // The next hold remembers what the list shows then, not where it was before this one.
+        free = null
         val wasScrolled = scrolled
         scrolled = false
         if (anchor == null || wasScrolled || firstKey == anchor.first) return null

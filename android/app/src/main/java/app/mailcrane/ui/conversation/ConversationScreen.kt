@@ -47,6 +47,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -1026,7 +1027,11 @@ fun ConversationContent(
                     listState.layoutInfo.visibleItemsInfo
                         .firstOrNull()
                         ?.let { it.key to listState.firstVisibleItemScrollOffset }
-                }.collect { first -> if (first != null) heldAnchor.seen(first.first, first.second, currentHeldKeys) }
+                }.collect { first ->
+                    if (first != null) {
+                        heldAnchor.seen(first.first, first.second, currentHeldKeys, listState.isScrollInProgress)
+                    }
+                }
             }
             launch {
                 snapshotFlow { listState.isScrollInProgress }.collect {
@@ -1035,6 +1040,8 @@ fun ConversationContent(
             }
             snapshotFlow { currentHeldKeys.isEmpty() }.collect { none ->
                 if (none) {
+                    // After the card has its height again, so the first visible item is the one that settled.
+                    withFrameNanos {}
                     val at =
                         heldAnchor.restoreOnRelease(
                             currentRows.map { it.key },
