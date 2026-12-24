@@ -994,15 +994,17 @@ pub(crate) fn get_message_with(
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<MessageDetail, SyncFailure> {
-    read_message(db_path, message_id, allow_remote, kw).map(|(detail, _)| detail)
+    read_message(db_path, message_id, allow_remote, kw, true).map(|(detail, _)| detail)
 }
 
-/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]).
+/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]). The reader's open
+/// passes `record_gossip: true`; Print, which the open came before, passes `false` (#1833).
 pub(crate) fn read_message(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
+    record_gossip: bool,
 ) -> Result<(MessageDetail, PrintAddresses), SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
@@ -1086,7 +1088,7 @@ pub(crate) fn read_message(
         d.from_addr.as_deref().unwrap_or_default(),
     );
     detail.crypto = opened.as_ref().map(|o| o.status.clone().into());
-    if let Some(opened) = opened.as_ref() {
+    if let Some(opened) = opened.as_ref().filter(|_| record_gossip) {
         crate::autocrypt::gossip_on_open(&store, d.folder_id, d.internal_date, &raw, opened);
     }
     let protected = Protected::of(opened.as_deref());
@@ -4238,6 +4240,25 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
                 .autocrypt_peer(account, "carol@example.org")
                 .expect("read"),
             None
+        );
+
+        // Print reads the message too, but the reader's open recorded the gossip, so it records none (#1833).
+        let labels = crate::share_print::PrintLabels {
+            subject: "Subject".into(),
+            from: "From".into(),
+            to: "To".into(),
+            cc: "Cc".into(),
+            date: "Date".into(),
+            date_text: "date".into(),
+        };
+        let printed = crate::share_print::print_document_with(&path, id, false, &labels, Some(&kw));
+        assert!(matches!(printed, Ok(Some(_))), "{printed:?}");
+        assert_eq!(
+            store
+                .autocrypt_peer(account, "carol@example.org")
+                .expect("read"),
+            None,
+            "Print records no gossip"
         );
 
         let m = get_message_with(&path, id, false, Some(&kw)).expect("message");

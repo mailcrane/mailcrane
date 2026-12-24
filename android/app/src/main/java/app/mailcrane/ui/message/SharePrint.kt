@@ -99,7 +99,9 @@ private val printing = mutableSetOf<WebView>()
  * and a print still loading then is dropped with it (#1407 review: else the web view, and the activity it holds,
  * would stay in [printing] for good). The dialog opens only if [stillWanted] says so once the page has loaded (#1407
  * review: not over another screen once the reader was left). [onNotStarted] runs if the print dialog wasn't asked
- * for, whatever the reason (#1407 QA: Print then takes a tap again). Returns the web view, for tests.
+ * for, whatever the reason (#1407 QA: Print then takes a tap again). [onStarted] runs once [startJob] has returned
+ * (#1833). From then on a dead renderer leaves the view alone: the job fails by itself and the adapter releases it, as
+ * when it ends, so the guard isn't freed under a print dialog that's still up. Returns the web view, for tests.
  */
 internal fun printMessage(
     context: Context,
@@ -108,6 +110,7 @@ internal fun printMessage(
     allowRemote: Boolean,
     inlinePart: (contentId: String) -> InlinePart?,
     onNotStarted: () -> Unit = {},
+    onStarted: () -> Unit = {},
     stillWanted: () -> Boolean = { true },
     startJob: (WebView, String) -> Unit = ::startPrintJob,
 ): WebView {
@@ -118,6 +121,7 @@ internal fun printMessage(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) view.settings.isAlgorithmicDarkeningAllowed = false
     view.setBackgroundColor(Color.WHITE)
     val owner = activity as? LifecycleOwner
+    var started = false
     val dropIfLoading =
         LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_DESTROY && view in printing) {
@@ -131,7 +135,7 @@ internal fun printMessage(
             onGone = { gone ->
                 // The renderer died (killed for memory, or crashed on the page): nothing to print from.
                 owner?.lifecycle?.removeObserver(dropIfLoading)
-                if (gone in printing) {
+                if (!started && gone in printing) {
                     release(gone)
                     onNotStarted()
                 }
@@ -147,6 +151,8 @@ internal fun printMessage(
             }
             try {
                 startJob(loaded, jobName)
+                started = true
+                onStarted()
             } catch (_: RuntimeException) {
                 // The activity went (a rotation) or printing isn't available: nothing to print with.
                 release(loaded)

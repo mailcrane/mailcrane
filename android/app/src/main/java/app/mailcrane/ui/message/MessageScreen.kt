@@ -331,6 +331,7 @@ fun MessageScreen(
                     allowRemote = effect.allowRemote,
                     inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
                     onNotStarted = { viewModel.printNotStarted(effect) },
+                    onStarted = { viewModel.printDialogOpened(effect) },
                     stillWanted = { viewModel.printStillWanted(effect) },
                 )
         }

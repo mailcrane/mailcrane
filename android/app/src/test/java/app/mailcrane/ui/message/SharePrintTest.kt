@@ -214,6 +214,49 @@ class SharePrintTest {
         assertEquals(1, notStarted)
     }
 
+    /** #1833 item 3: the job running, a dying renderer neither destroys the view nor frees the guard. */
+    @Test
+    fun aRendererThatDiesAfterTheJobStartedLeavesItAlone() {
+        var notStarted = 0
+        var onStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+                onStarted = { onStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(1, onStarted)
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        assertEquals(0, notStarted)
+        assertEquals(1, started.size)
+    }
+
+    /** #1833 item 3: before the job started, a dying renderer still drops the print and says so. */
+    @Test
+    fun aJobThatCannotStartDoesNotSayItStarted() {
+        var onStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onStarted = { onStarted++ },
+            ) { _, _ ->
+                throw IllegalStateException("no activity")
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(0, onStarted)
+    }
+
     /** #1407 review: a renderer that dies drops the print, without taking the app down. */
     @Test
     fun aPrintWhoseRendererDiesIsDropped() {
