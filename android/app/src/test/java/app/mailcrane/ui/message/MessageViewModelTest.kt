@@ -1269,13 +1269,14 @@ class MessageViewModelTest {
             vm.print(LABELS)
             assertEquals("print($ID, remote=false)", core.calls.last())
             assertEquals(LABELS, core.printLabels)
+            val first = vm.effects.first() as MessageEffect.Print
             assertEquals(
                 MessageEffect.Print("<html>print</html>", "Hi", false, ID, null),
-                (vm.effects.first() as MessageEffect.Print).copy(generation = 0),
+                first.copy(generation = 0),
             )
 
             vm.loadRemoteImages()
-            vm.backFromTheSheet()
+            vm.backFromThePrint(first)
             vm.print(LABELS)
             assertEquals("print($ID, remote=true)", core.calls.last())
             assertEquals(
@@ -2052,8 +2053,7 @@ class MessageViewModelTest {
             vm.share()
             assertEquals(1, core.calls.count { it.startsWith("print(") })
             assertEquals(1, core.calls.count { it.startsWith("share(") })
-            assertTrue(vm.effects.first() is MessageEffect.Print)
-            vm.backFromTheSheet()
+            vm.backFromThePrint(vm.effects.first() as MessageEffect.Print)
             vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
         }
@@ -2083,7 +2083,7 @@ class MessageViewModelTest {
 
             vm.backFromTheSheet()
             vm.print(LABELS)
-            assertTrue(vm.effects.first() is MessageEffect.Print)
+            val print = vm.effects.first() as MessageEffect.Print
             vm.print(LABELS)
             vm.share()
             assertEquals(1, core.calls.count { it.startsWith("print(") })
@@ -2093,7 +2093,7 @@ class MessageViewModelTest {
                     .isEmpty(),
             )
 
-            vm.backFromTheSheet()
+            vm.backFromThePrint(print)
             vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
         }
@@ -2121,6 +2121,102 @@ class MessageViewModelTest {
             vm.backFromTheSheet()
             vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /**
+     * #1833 item 1: Share asked for while the screen is already paused (multi-window, a system dialog) gets no further
+     * pause, so the guard goes straight to away: the next resume frees it, and Share takes a tap again.
+     */
+    @Test
+    fun aShareAnsweredWhileTheScreenIsPausedIsFreedByTheNextResume() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onScreenPaused()
+            vm.share()
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.share()
+            assertEquals("held until the screen is back", 1, core.calls.count { it.startsWith("share(") })
+            vm.onScreenResumed()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /**
+     * #1833 item 2: a pause and resume while Print's page loads frees nothing, so a second tap starts no second job.
+     * Once the dialog is asked for, the guard follows the screen again, and a failed start frees it at once.
+     */
+    @Test
+    fun aPauseWhilePrintLoadsDoesNotFreeIt() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertEquals("the page is still loading", 1, core.calls.count { it.startsWith("print(") })
+            vm.printDialogOpened(print)
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertEquals("the dialog came and went", 2, core.calls.count { it.startsWith("print(") })
+            val second = vm.effects.first() as MessageEffect.Print
+            vm.printNotStarted(second)
+            vm.print(LABELS)
+            assertEquals("a failed start frees it at once", 3, core.calls.count { it.startsWith("print(") })
+        }
+
+    /**
+     * #1833 review: Home before the core answers. The answer lands while the screen is stopped, the sheet opens after
+     * the start and resume, so the guard must still hold then: a second tap opens no second sheet.
+     */
+    @Test
+    fun aShareAnsweredWhileStoppedStaysHeldThroughTheResume() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onScreenPaused()
+            vm.onScreenStopped()
+            vm.share()
+            vm.onScreenStarted()
+            vm.onScreenResumed()
+            vm.share()
+            assertEquals("still held until the chooser's own pause", 1, core.calls.count { it.startsWith("share(") })
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /** #1833 item 2: a dialog asked for while the screen is paused goes straight to away: the next resume frees it. */
+    @Test
+    fun aPrintDialogOpenedWhilePausedIsFreedByTheNextResume() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.onScreenPaused()
+            vm.printDialogOpened(print)
+            vm.print(LABELS)
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            vm.onScreenResumed()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+        }
+
+    /**
+     * #1833 item 4: "Show images" tapped, its read not answered yet: Print uses the user's choice, in the core's call
+     * and in the web view's effect.
+     */
+    @Test
+    fun printUsesAnImageChoiceTheReaderHasNotShownYet() =
+        runTest {
+            val core = FakeMessageCore().apply { holdRemoteGet = CompletableDeferred() }
+            val vm = messageViewModel(core)
+            vm.loadRemoteImages()
+            vm.print(LABELS)
+            assertEquals("print($ID, remote=true)", core.calls.last())
+            assertTrue((vm.effects.first() as MessageEffect.Print).allowRemote)
         }
 
     /** #1407 QA review: a sheet or print that couldn't open takes a tap again, on either action. */
@@ -3463,6 +3559,12 @@ class MessageViewModelTest {
             vm.openAttachment(attachment(), cache)
             assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
         }
+}
+
+/** The screen went behind [print]'s dialog, which had opened, and came back (#1833). */
+private fun MessageViewModel.backFromThePrint(print: MessageEffect.Print) {
+    printDialogOpened(print)
+    backFromTheSheet()
 }
 
 /** The screen went behind the share sheet or print dialog it opened, and came back (#1407 QA). */

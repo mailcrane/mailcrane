@@ -19,6 +19,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit
 
 /** #1407: the share sheet's intent, the print job's name, and the print web view's lock-down. */
 @RunWith(RobolectricTestRunner::class)
@@ -214,6 +216,49 @@ class SharePrintTest {
         assertEquals(1, notStarted)
     }
 
+    /** #1833 item 3: the job running, a dying renderer neither destroys the view nor frees the guard. */
+    @Test
+    fun aRendererThatDiesAfterTheJobStartedLeavesItAlone() {
+        var notStarted = 0
+        var onStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+                onStarted = { onStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(1, onStarted)
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        assertEquals(0, notStarted)
+        assertEquals(1, started.size)
+    }
+
+    /** #1833 item 3: before the job started, a dying renderer still drops the print and says so. */
+    @Test
+    fun aJobThatCannotStartDoesNotSayItStarted() {
+        var onStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onStarted = { onStarted++ },
+            ) { _, _ ->
+                throw IllegalStateException("no activity")
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(0, onStarted)
+    }
+
     /** #1407 review: a renderer that dies drops the print, without taking the app down. */
     @Test
     fun aPrintWhoseRendererDiesIsDropped() {
@@ -233,5 +278,51 @@ class SharePrintTest {
         view.webViewClient.onPageFinished(view, null)
         assertTrue(started.isEmpty())
         assertEquals(1, notStarted)
+    }
+
+    /** #1833 review: a page that never finishes is dropped after the deadline, so Print and Share take a tap again. */
+    @Test
+    fun aPageThatNeverFinishesIsDroppedAtTheDeadline() {
+        var notStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+            }
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS - 1, TimeUnit.MILLISECONDS)
+        assertEquals("not yet", 0, notStarted)
+        ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS)
+        assertEquals(1, notStarted)
+        // The late finish starts nothing.
+        view.webViewClient.onPageFinished(view, null)
+        assertTrue(started.isEmpty())
+        assertEquals(1, notStarted)
+    }
+
+    /** A page that finished in time is not dropped by the deadline. */
+    @Test
+    fun aPageThatFinishedInTimeIsLeftAloneByTheDeadline() {
+        var notStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+            }
+        view.webViewClient.onPageFinished(view, null)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS * 2, TimeUnit.MILLISECONDS)
+        assertEquals(1, started.size)
+        assertEquals(0, notStarted)
     }
 }
