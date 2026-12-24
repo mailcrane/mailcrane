@@ -1050,7 +1050,11 @@ fun ConversationContent(
             followAtStart = false,
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
-        val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
+        val swipeRow = @Composable {
+                message: MessageSummary,
+                onLeaving: (Boolean) -> Unit,
+                content: @Composable (Modifier) -> Unit,
+            ->
             SwipeableRow(
                 right = swipe.right,
                 left = swipe.left,
@@ -1058,6 +1062,7 @@ fun ConversationContent(
                 onSwipe = { swipe.onSwipe(message, it) },
                 removesRow = ::conversationSwipeRemovesRow,
                 keepAway = { message.id in holding },
+                onLeaving = onLeaving,
             ) { actions -> content(Modifier.swipeActions(actions)) }
         }
         LazyColumn(
@@ -1076,7 +1081,7 @@ fun ConversationContent(
                 Column(Modifier.animateItem().heldAway(away)) {
                     when (item) {
                         is ConversationItem.Collapsed ->
-                            swipeRow(item.message) { actions ->
+                            swipeRow(item.message, {}) { actions ->
                                 CollapsedRow(
                                     item.message,
                                     now,
@@ -1086,8 +1091,11 @@ fun ConversationContent(
                                 ) { onToggle(item.message.id) }
                             }
                         is ConversationItem.Expanded -> {
+                            // The swipe's release hides the body at once, as a button's hold does, instead of
+                            // leaving it below the sliding header until the swipe settles (#1870 QA).
+                            var leaving by remember(item.key) { mutableStateOf(false) }
                             // Only the header swipes: the body's wide HTML scrolls sideways (#1383).
-                            swipeRow(item.message) { actions ->
+                            swipeRow(item.message, { leaving = it }) { actions ->
                                 ExpandedHeader(
                                     item.message,
                                     now,
@@ -1098,18 +1106,21 @@ fun ConversationContent(
                             }
                             // Collapsed, scrolled away or held, it no longer holds the cards below (#2225 QA).
                             DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
-                            LaunchedEffect(away) { if (away) laidOut.remove(item.key) }
-                            ExpandedCardScope(
-                                shown = item.key in onScreen,
-                                visible = item.key in partlyVisible,
-                                onLaidOut = {
-                                    if (away) {
-                                        laidOut.remove(item.key)
-                                    } else if (laidOut[item.key] != it) {
-                                        laidOut[item.key] = it
-                                    }
-                                },
-                            ).expandedBody(item.message)
+                            val bodyAway = away || leaving
+                            LaunchedEffect(bodyAway) { if (bodyAway) laidOut.remove(item.key) }
+                            Column(Modifier.heldAway(leaving)) {
+                                ExpandedCardScope(
+                                    shown = item.key in onScreen,
+                                    visible = item.key in partlyVisible,
+                                    onLaidOut = {
+                                        if (bodyAway) {
+                                            laidOut.remove(item.key)
+                                        } else if (laidOut[item.key] != it) {
+                                            laidOut[item.key] = it
+                                        }
+                                    },
+                                ).expandedBody(item.message)
+                            }
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }

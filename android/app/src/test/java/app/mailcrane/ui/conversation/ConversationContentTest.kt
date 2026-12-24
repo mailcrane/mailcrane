@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -21,10 +22,12 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.down
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.moveBy
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -35,6 +38,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.up
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
@@ -50,6 +54,8 @@ import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.ThreadRow
 import app.mailcrane.ui.theme.MailcraneTheme
+import java.time.ZonedDateTime
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -58,8 +64,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.time.ZonedDateTime
-import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
@@ -820,6 +824,66 @@ class ConversationContentTest {
         flagged.performTouchInput { swipeRight() }
         compose.mainClock.advanceTimeBy(1_000)
         assertEquals("a flag swipe springs back", flagStart, left(flagged), 1f)
+    }
+
+    /**
+     * #1870 QA: a swipe to Archive hides the expanded message's body from the release, while the header still
+     * slides, as the Archive button's hold does; it no longer waits for the swipe to settle. A swipe that keeps
+     * the row (Flag) leaves it, and so does one dragged back.
+     */
+    @Test
+    fun aSwipeToArchiveHidesTheExpandedBodyAtOnceAndAFlagSwipeLeavesIt() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { swipeRight() }
+        compose.mainClock.advanceTimeBy(100)
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { swipeLeft() }
+        // Released and still sliding: nothing has settled yet, so no hold has run.
+        compose.mainClock.advanceTimeBy(50)
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+    }
+
+    /** #1870 review: the body stays while the finger is down past the threshold, and goes at the release. */
+    @Test
+    fun theBodyStaysWhileTheFingerIsDownPastTheThresholdAndGoesAtTheRelease() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.9f, 0f))
+        }
+        compose.mainClock.advanceTimeBy(100)
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { up() }
+        compose.mainClock.advanceTimeBy(50)
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
     }
 
     // Where the row is, unclipped: a row swiped off the screen has a negative x.
