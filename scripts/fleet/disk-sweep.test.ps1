@@ -516,7 +516,7 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
         'agent-remote' = 'unreachable commits'
         'agent-after' = "commits after PR #14's head"
         'agent-stale' = 'stale: its admin dir is missing'
-        'agent-nogit-listed' = 'half-removed \(no \.git left; a git worktree remove stopped part-way; finish with git worktree remove --force after checking\)'
+        'agent-nogit-listed' = 'half-removed \(no \.git left; a git worktree remove stopped part-way; after checking, delete the folder, then git worktree prune\)'
         'agent-nogit-stray' = 'not a linked worktree \(no \.git file\)'
     }
     foreach ($n in $reasons.Keys) {

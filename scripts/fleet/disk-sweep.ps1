@@ -848,7 +848,7 @@ function Get-AgentKeepReason([string] $Path) {
     $dotGit = Join-Path $Path '.git'
     if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) {
         # git worktree remove deletes .git early and stops at a locked file: git still lists such a folder (#2067).
-        if (Test-WorktreeListed $Path) { return 'half-removed (no .git left; a git worktree remove stopped part-way; finish with git worktree remove --force after checking)' }
+        if (Test-WorktreeListed $Path) { return 'half-removed (no .git left; a git worktree remove stopped part-way; after checking, delete the folder, then git worktree prune)' }
         return 'not a linked worktree (no .git file)'
     }
     # git writes the gitdir line as UTF-8; 5.1 would read it in the ANSI code page.
