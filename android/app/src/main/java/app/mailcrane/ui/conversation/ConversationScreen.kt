@@ -1045,7 +1045,9 @@ fun ConversationContent(
                     val at =
                         heldAnchor.restoreOnRelease(
                             currentRows.map { it.key },
-                            listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key,
+                            listState.layoutInfo.visibleItemsInfo
+                                .firstOrNull()
+                                ?.key,
                         )
                     if (at != null) listState.scrollToItem(at.first, at.second)
                 }
