@@ -327,11 +327,18 @@ data class AppLockSettings(
 internal fun retryDelayMs(attempt: Long): Long = minOf(60_000L, 1_000L shl attempt.coerceIn(0, 6).toInt())
 
 /**
- * The longest pause between reads while the settings file was never read (#2741): the app lock gives up
- * waiting after ten seconds and opens on the defaults, so a lock that is on in the file must be found
- * within a couple of seconds of the file working again, not at the next backoff read (up to a minute).
+ * The pause between reads while the settings file was never read (#2741): the app lock gives up waiting
+ * after ten seconds and opens on the defaults, so a lock that is on in the file must be found within a
+ * couple of seconds of the file working again, not at the next backoff read (up to a minute). Short for the
+ * first [UNREAD_FAST_ATTEMPTS] reads (about 30 s), then [UNREAD_SLOW_RETRY_MS], so a file that stays broken
+ * (corrupt, a full disk) costs a few reads a minute, not thirty.
  */
+internal fun unreadRetryDelayMs(attempt: Long): Long =
+    if (attempt < UNREAD_FAST_ATTEMPTS) UNREAD_RETRY_MS else UNREAD_SLOW_RETRY_MS
+
 internal const val UNREAD_RETRY_MS = 2_000L
+private const val UNREAD_SLOW_RETRY_MS = 10_000L
+private const val UNREAD_FAST_ATTEMPTS = 15L
 
 // Not a setting, so outside DataStoreAppSettings and never written: marks the defaults emitted while the file was
 // never read (#2716).
@@ -368,8 +375,9 @@ class DataStoreAppSettings(
                             emitted = true
                             emit(NOTHING_READ)
                         }
-                        // Short pauses until the file was read once (#2741), the backoff after.
-                        delay(if (gotFile) retryDelayMs(attempt) else minOf(retryDelayMs(attempt), UNREAD_RETRY_MS))
+                        // Short pauses until the file was read once (#2741), the backoff after. The first reads keep the
+                        // backoff's own 1 s.
+                        delay(if (gotFile) retryDelayMs(attempt) else minOf(retryDelayMs(attempt), unreadRetryDelayMs(attempt)))
                         true
                     }
             emitAll(read)

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.preferencesOf
 import app.mailcrane.notify.NotificationGate
 import app.mailcrane.notify.notificationGate
+import app.mailcrane.security.AppLock
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,15 +62,23 @@ class SettingsFailClosedTest {
             val settings = DataStoreAppSettings(file)
             val read = mutableListOf<Pair<Boolean, Boolean>>()
             backgroundScope.launch { settings.appLockSettings.collect { read += it.read to it.enabled } }
-            advanceTimeBy(12_000)
+            advanceTimeBy(AppLock.UNREAD_GRACE_MS + 2_000)
             runCurrent()
             assertEquals(listOf(false to false), read)
             file.heal()
-            advanceTimeBy(2_500)
+            advanceTimeBy(UNREAD_RETRY_MS + 500)
             runCurrent()
-            // Read, with the lock on: AppLock takes that as a cold start and locks.
+            // Read, with the lock on: AppLock takes a first read as a cold start and locks (AppLockUnreadSettingsTest).
             assertEquals(listOf(false to false, true to true), read)
         }
+
+    @Test
+    fun aFileThatStaysBrokenIsReadLessOftenAfterTheFirstHalfMinute() {
+        assertEquals(2_000L, unreadRetryDelayMs(0))
+        assertEquals(2_000L, unreadRetryDelayMs(14))
+        assertEquals(10_000L, unreadRetryDelayMs(15))
+        assertEquals(10_000L, unreadRetryDelayMs(Long.MAX_VALUE))
+    }
 
     @Test
     fun contentStaysHiddenWhenTheFileSaysHide() =
