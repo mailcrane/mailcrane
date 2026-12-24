@@ -1902,7 +1902,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $ix 'wire.json'), '{}', $utf8)
     $wiring = @('wire.json')
     $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
-    $script:checkFile = 'x'
+    $ixTr = Join-Path $bs 'ix-trusted\scripts\fleet'; New-Item -ItemType Directory -Force -Path $ixTr | Out-Null; Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Destination $ixTr -Force
+    $script:checkFile = Join-Path $ixTr 'branch-settings-check.ps1'   # the seat's own checker is this one, so Initialize-Worktree dot-sources nothing (#2778 item 14)
     $envTd = $env:MAILCRANE_TRUSTED_DIR; $env:MAILCRANE_TRUSTED_DIR = Join-Path $bs 'ix-trusted'
     try { $null = Initialize-Worktree 'review' 6>$null } finally { if ($null -eq $envTd) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envTd } }
     Check ([IO.File]::ReadAllText($ixBad) -ceq $mainRaw) 'review''s worktree gets main''s settings.json back before its window opens'
@@ -1915,7 +1916,8 @@ try {
     $script:root = $ix
     function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
     $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
-    $script:checkFile = 'x'
+    $ixTr = Join-Path $bs 'ix-trusted\scripts\fleet'; New-Item -ItemType Directory -Force -Path $ixTr | Out-Null; Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Destination $ixTr -Force
+    $script:checkFile = Join-Path $ixTr 'branch-settings-check.ps1'   # the seat's own checker is this one, so Initialize-Worktree dot-sources nothing (#2778 item 14)
     [IO.File]::WriteAllText($ixRo, '{"hooks":{"SessionStart":[]}}', $utf8)
     Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $true
     $stoppedRo = $false
@@ -2136,10 +2138,10 @@ foreach ($j in '{"statusLine":{"type":"command","command":"C:/tools/status.exe"}
 }
 # Item 13: only one plain git checkout, restore, switch or fetch is let through after a failed restore.
 function ConvertTo-RepairJson([string] $c) { (@{ tool_name = 'Bash'; tool_input = @{ command = $c } } | ConvertTo-Json -Compress) }
-foreach ($c in 'git checkout -- .claude', 'git restore .claude/settings.json', 'git switch --detach origin/main', 'git fetch origin', 'git -C C:/wt checkout -- .claude') {
+foreach ($c in 'git checkout -- .claude', 'git restore .claude/settings.json', 'git switch --detach refs/remotes/origin/main', 'git fetch origin', 'git -C C:/wt checkout -- .claude') {
     Check (Test-RepairCommand (ConvertTo-RepairJson $c)) "a failed restore lets this through: $c (#2778)"
 }
-foreach ($c in 'git checkout x; rm -rf y', 'git status', 'git fetch origin && make', 'git checkout x | sh', 'git restore $(evil)', "git checkout x`nrm y", 'gh pr checkout 5', 'git -c core.pager=x checkout') {
+foreach ($c in 'git checkout x; rm -rf y', 'git status', 'git fetch origin && make', 'git checkout x | sh', 'git restore $(evil)', "git checkout x`nrm y", 'gh pr checkout 5', 'git -c core.pager=x checkout', 'git fetch --upload-pack=calc origin', 'git fetch --upload-pack calc origin', 'git switch --detach origin/main', 'git checkout origin/main') {
     Check (-not (Test-RepairCommand (ConvertTo-RepairJson $c))) "a failed restore still refuses: $c (#2778)"
 }
 Check (-not (Test-RepairCommand '') -and -not (Test-RepairCommand '{}') -and -not (Test-RepairCommand 'not json')) 'no usable stdin: refused (#2778)'

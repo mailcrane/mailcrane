@@ -434,13 +434,21 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
 # hook's stdin. One command only: a separator, a pipe, a redirect, a substitution or a newline makes it something else.
 function Test-RepairCommand([string] $Json) {
     try { $o = $Json | ConvertFrom-Json } catch { return $false }
+    if ($null -eq $o) { return $false }
     $tool = $o.PSObject.Properties['tool_input']
     if (-not $tool -or $tool.Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
     $c = $tool.Value.PSObject.Properties['command']
     if (-not $c -or $c.Value -isnot [string]) { return $false }
     $cmd = $c.Value
     if ($cmd -match '[;&|`<>\r\n]|\$\(') { return $false }
-    return ($cmd -match '(?i)^\s*git(\.exe)?(\s+-C\s+("[^"]+"|\S+))?\s+(checkout|restore|switch|fetch)(\s|$)')
+    $m = [regex]::Match($cmd, '(?i)^\s*git(\.exe)?(\s+(?-i:-C)\s+("[^"]+"|\S+))?\s+(checkout|restore|switch|fetch)(\s+(.*))?$')
+    if (-not $m.Success) { return $false }
+    # Options can name a program (git fetch --upload-pack=<cmd>), and a bare origin/main can name a planted local branch (#2810).
+    foreach ($a in @("$($m.Groups[6].Value)".Trim() -split '\s+' | Where-Object { $_ })) {
+        if ($a -cmatch '^-' -and $a -cnotin '--', '--detach', '-q', '--quiet', '--worktree', '--staged', '--source=refs/remotes/origin/main') { return $false }
+        if ($a -ceq 'origin/main') { return $false }
+    }
+    return $true
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -481,7 +489,7 @@ try {
                 elseif ($again.Unreadable) {
                     $cmd = ''; $tool = ''
                     try {
-                        $raw = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF)
+                        $raw = if ([Console]::IsInputRedirected) { [Console]::In.ReadToEnd().TrimStart([char]0xFEFF) } else { '' }
                         $in = ConvertFrom-Json $raw
                         $cmd = "$($in.tool_input.command)".Trim(); $tool = "$($in.tool_name)"
                     } catch { $cmd = ''; $tool = '' }
