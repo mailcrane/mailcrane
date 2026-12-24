@@ -462,8 +462,10 @@ val resolveLintTool by tasks.registering {
     description = "Downloads Android lint's own runtime, to warm the Gradle dependency cache."
     val lintTool = configurations.named("androidLintTool")
     doLast {
-        val files = lintTool.get().incoming.files.files
-        if (files.isEmpty()) throw GradleException("androidLintTool resolved no files: did AGP rename the configuration?")
+        val files = lintTool.get().resolve()
+        if (files.isEmpty()) {
+            throw GradleException("androidLintTool resolved no files: did AGP rename the configuration?")
+        }
         logger.lifecycle("Lint tool: ${files.size} files resolved.")
     }
 }
