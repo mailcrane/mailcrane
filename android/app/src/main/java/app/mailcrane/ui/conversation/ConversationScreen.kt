@@ -1045,12 +1045,12 @@ fun ConversationContent(
                     if (it && !restoring) heldAnchor.userScrolled(currentHeldKeys)
                 }
             }
-            // Each hold gives its place back as it ends, not once every hold has (#2914).
-            var before = currentHeldKeys
-            snapshotFlow { currentHeldKeys }.collect { now ->
-                val left = before - now
-                before = now
-                if (left.isNotEmpty()) {
+            // Each hold gives its place back as it ends, not once every hold has (#2914). The ended holds come from
+            // the anchor's own record, and it is asked again after each restore: this waits a frame or more, and
+            // snapshotFlow drops a held set equal to the last one, so a hold that starts and ends meanwhile sends
+            // nothing new (review of #2926).
+            snapshotFlow { currentHeldKeys }.collect {
+                while (heldAnchor.ended(currentHeldKeys).isNotEmpty()) {
                     // After the card has its height again, so the first visible item is the one that settled. A card
                     // held again in that frame keeps its hold (review of #2909).
                     withFrameNanos {}
@@ -1059,7 +1059,9 @@ fun ConversationContent(
                             .firstOrNull()
                             ?.let { it.key to listState.firstVisibleItemScrollOffset }
                     val stillHeld = currentHeldKeys
-                    val at = heldAnchor.release(left - stillHeld, stillHeld, currentRows.map { it.key }, first)
+                    val left = heldAnchor.ended(stillHeld)
+                    if (left.isEmpty()) break
+                    val at = heldAnchor.release(left, stillHeld, currentRows.map { it.key }, first)
                     if (at != null) {
                         restoring = true
                         try {

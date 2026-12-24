@@ -89,21 +89,38 @@ internal class HeldAnchor {
             if (target == null && firstKey != key) target = index to place.offset
         }
         known.removeAll(left)
+        withoutUnder(left)
         return target
     }
 
     /**
+     * The holds this anchor saw that are not in [heldKeys]: the ones to [release]. From its own record, not from the
+     * screen's last look at the held set, so a hold that started and ended while the screen waited still ends (review
+     * of #2926).
+     */
+    fun ended(heldKeys: Set<Any>): Set<Any> = known.filterTo(LinkedHashSet()) { it !in heldKeys }
+
+    /**
      * Forgets the holds that ended while no screen watched them (during a rotation, or before a process death that
      * emptied the held set), moving nothing: a stale place must not be given back when the same card is held again
-     * (self-review of #2914). A place taken while one of them was away is stale too.
+     * (self-review of #2914). A place a still-held card took while one of them was away stays: no restore moved the
+     * list for them, so it is still where that card was (review of #2926).
      */
     fun forgetAllBut(heldKeys: Set<Any>) {
-        val ended = known.filter { it !in heldKeys }.toSet()
+        val ended = ended(heldKeys)
         if (ended.isEmpty()) return
         for (key in ended) kept.remove(key)
-        kept.values.removeAll { place -> place.under.any { it in ended } }
         known.removeAll(ended)
+        withoutUnder(ended)
         freeHeld = freeHeld.filterTo(LinkedHashSet()) { it in heldKeys }
+    }
+
+    /** Takes [ended] out of what the kept places were measured under: those cards are no longer held away. */
+    private fun withoutUnder(ended: Set<Any>) {
+        for (entry in kept.entries) {
+            val place = entry.value
+            if (place.under.any { it in ended }) entry.setValue(Kept(place.offset, place.under - ended))
+        }
     }
 
     /** [release] of every hold: nothing is held any more. */

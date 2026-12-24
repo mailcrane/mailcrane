@@ -230,6 +230,42 @@ class HeldAnchorTest {
         assertEquals(0 to 40, after.restoreOnRelease(listOf(7L, 8L), 8L to 0))
     }
 
+    /**
+     * Review of #2926: a hold that started and ended while the screen waited on a frame sent it no new held set, yet the
+     * anchor still names it ended, so its place goes and the card's next hold gets no stale one.
+     */
+    @Test
+    fun aHoldThatStartedAndEndedUnwatchedIsStillReleased() {
+        val anchor = HeldAnchor()
+        anchor.seen("a", 40, emptySet())
+        anchor.seen("b", 0, setOf("a"))
+        assertEquals(emptySet<Any>(), anchor.ended(setOf("a")))
+        // The held set went {a} and back to {} while the screen waited: what it saw last is {} again.
+        assertEquals(setOf<Any>("a"), anchor.ended(emptySet()))
+        assertEquals(0 to 40, anchor.release(anchor.ended(emptySet()), emptySet(), rows, "b" to 0))
+        assertEquals(emptySet<Any>(), anchor.ended(emptySet()))
+        // The user is at c when a is held again: a isn't first, so its end moves nothing.
+        anchor.seen("c", 0, emptySet())
+        anchor.seen("c", 0, setOf("a"))
+        assertNull(anchor.release(anchor.ended(emptySet()), emptySet(), rows, "c" to 0))
+    }
+
+    /** Review of #2926: two holds, and the first ends during a rotation: the second, still held, keeps its place. */
+    @Test
+    fun aHoldStillRunningKeepsItsPlaceWhenAnotherEndedDuringARotation() {
+        val before = HeldAnchor()
+        before.seen(7L, 40, emptySet())
+        // 7 is held: 8 is first, then 8 is held too: 9 is first. 8's place was taken while 7 was away.
+        before.seen(8L, 12, setOf(7L))
+        before.seen(9L, 0, setOf(7L, 8L))
+        // 7's hold ended while the screen was rebuilt; 8's still runs.
+        val after = rotate(before)
+        after.forgetAllBut(setOf(8L))
+        after.seen(9L, 0, setOf(8L))
+        assertEquals(setOf<Any>(8L), after.ended(emptySet()))
+        assertEquals(1 to 12, after.release(after.ended(emptySet()), emptySet(), listOf(7L, 8L, 9L), 9L to 0))
+    }
+
     private fun rotate(anchor: HeldAnchor): HeldAnchor {
         val saved = with(HeldAnchor.saver) { SaverScope { true }.save(anchor) }!!
         return HeldAnchor.saver.restore(saved)!!
