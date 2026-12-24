@@ -52,6 +52,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -231,15 +232,11 @@ internal fun appendPage(
     return local + page.filter { seen.add(it.id) }
 }
 
-/**
- * This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full, for
- * a read [asked] to reach that many rows. A list that pages read further since is longer than this read.
- */
+/** This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. */
 private class LocalRows(
     val rows: List<MessageSummary>,
     val read: Int,
     val more: Boolean,
-    val asked: Int,
 )
 
 /** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
@@ -476,6 +473,7 @@ class SearchViewModel
                         notices.post(R.string.search_server_not_asked)
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
+                    val startedAt = readFor(query)
                     val localFound = findLocal(query, pagesFor(query))
                     val local = localFound?.rows
                     val ids = found.matches.map { it.id }
@@ -504,7 +502,7 @@ class SearchViewModel
                             // A page was added while this read the local results (#2135): its rows stay, with these
                             // matches, and the local search reads them all again, so a failed read still lists the
                             // matches (#2135 self-review).
-                            localFound != null && it.resultsQuery == query && it.localRead > localFound.asked -> {
+                            localFound != null && it.resultsQuery == query && it.localRead > startedAt -> {
                                 shorter = true
                                 it.copy(
                                     searchingServer = false,
@@ -642,6 +640,7 @@ class SearchViewModel
                 _state.update { it.copy(results = null, drafts = emptyList(), failed = false, moreResults = false) }
                 return
             }
+            val startedAt = readFor(query.trim())
             val read = findLocal(query, pagesFor(query.trim()))
             if (read == null) {
                 failedFor(query)
@@ -669,7 +668,7 @@ class SearchViewModel
                     // A fresh list per answer, so identity tells a newer one even with the same ids.
                     it.serverIds !== asked && (asked.isNotEmpty() || it.serverIds.isNotEmpty()) -> it
                     // A page was added while this read (#2135): its rows stay, and the search reads as many again.
-                    it.resultsQuery == query.trim() && it.localRead > read.asked -> {
+                    it.resultsQuery == query.trim() && it.localRead > startedAt -> {
                         shorter = true
                         it
                     }
@@ -760,7 +759,7 @@ class SearchViewModel
                 read += page.size
                 page.filterTo(rows) { seen.add(it.id) }
                 val more = page.size == LIMIT
-                if (!more || read >= upTo) return LocalRows(rows, read, more, upTo)
+                if (!more || read >= upTo) return LocalRows(rows, read, more)
             }
         }
 
@@ -780,12 +779,27 @@ class SearchViewModel
             }
 
         /**
-         * How many rows a search of [query] reads (#2135): as many as are shown for it, so searching again after a
-         * change keeps the pages read; one page for another query.
+         * How many rows a search of [query] reads (#2135, #2176): the rows on screen and one page past them, so a
+         * refresh after deep paging costs a bounded number of reads, whatever was paged in (the list reports what is
+         * on screen, [onShown]; unreported, all that was read); one page for another query. The rest is read again as
+         * the list nears its end.
          */
         private fun pagesFor(query: String): Int {
             val now = _state.value
-            return if (now.resultsQuery == query) maxOf(now.localRead, LIMIT) else LIMIT
+            if (now.resultsQuery != query) return LIMIT
+            val wanted = (shownUpTo.toLong() + 1 + 2L * LIMIT - 1) / LIMIT * LIMIT
+            return maxOf(minOf(now.localRead.toLong(), wanted).toInt(), LIMIT)
+        }
+
+        /** How many rows of [query]'s results are read now: what a search again compares to see a page added (#2135). */
+        private fun readFor(query: String): Int = _state.value.localRead.takeIf { _state.value.resultsQuery == query } ?: 0
+
+        /** The index of the last result on screen (#2176); unknown (everything read counts) until the list reports. */
+        private var shownUpTo = Int.MAX_VALUE
+
+        /** The list reports the index of its last visible result, so a refresh reads no further than that (#2176). */
+        fun onShown(lastIndex: Int) {
+            shownUpTo = lastIndex
         }
 
         /** This state with [read] as the rows this device's search has returned (#2135). */
@@ -983,6 +997,7 @@ fun SearchScreen(
         onBack = onBack,
         onRetry = viewModel::retry,
         onLoadMore = viewModel::loadMore,
+        onShown = viewModel::onShown,
         onRetryMore = viewModel::retryMore,
         onOpenDraft = onOpenDraft,
         chips =
@@ -1033,6 +1048,8 @@ fun SearchContent(
     onRetry: () -> Unit = {},
     /** The next page of results, as the list nears its end (#2135). */
     onLoadMore: () -> Unit = {},
+    /** The index of the last result on screen (#2176): a refresh reads no further than a page past it. */
+    onShown: (Int) -> Unit = {},
     /** Try again after the next page couldn't be read (#2135). */
     onRetryMore: () -> Unit = {},
     /** Opens a draft saved on this device in compose, by its id (#1300). */
@@ -1196,6 +1213,7 @@ fun SearchContent(
                                 else -> MoreResults.NONE
                             },
                         onLoadMore = onLoadMore,
+                        onShown = onShown,
                         onRetryMore = onRetryMore,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
                         noMessages =
@@ -1334,6 +1352,7 @@ private fun Results(
     /** Whether more results follow the messages (#2135). */
     more: MoreResults = MoreResults.NONE,
     onLoadMore: () -> Unit = {},
+    onShown: (Int) -> Unit = {},
     onRetryMore: () -> Unit = {},
 ) {
     val locale = LocalConfiguration.current.locales[0]
@@ -1347,6 +1366,11 @@ private fun Results(
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
             last >= info.totalItemsCount - 1 - SearchViewModel.LOAD_MORE_THRESHOLD
         }
+    }
+    // What is on screen bounds what a refresh reads again (#2176).
+    val shown by rememberUpdatedState(onShown)
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { shown(it) }
     }
     // Asks again after each page arrives, in case the new end is still on screen.
     LaunchedEffect(nearEnd, results.size, more) {
