@@ -3463,3 +3463,36 @@ async fn a_message_expunged_in_the_same_answer_is_gone_not_no_body() {
         }
     }
 }
+
+// ---- #1917: every line and literal read past counts ---------------------
+
+#[test]
+fn an_endless_run_of_short_lines_ends_at_the_budget_not_the_timeout() {
+    // `* 1 FETCH (A {0}` then `a {0}` over and over: no over-long line, so
+    // nothing was charged but the framed part. Eight times the budget is
+    // sent; the skip must stop near the budget, poisoned, without reading
+    // the rest.
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 64 * 1024,
+        max_command_bytes: 1024 * 1024,
+    };
+    let total = 8 * 1024 * 1024;
+    let script = past_the_frame_cap("{0}\r\n", "a {0}\r\n", total).text("A0001 OK done\r\n");
+    let (mut session, read) = script.session_with(limits);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let first = runtime.block_on(search(&mut session));
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(session.is_poisoned(), "stopped at the budget, not in step");
+    assert!(
+        read.load(Ordering::Relaxed) < total / 2,
+        "read {} of {total}",
+        read.load(Ordering::Relaxed)
+    );
+}

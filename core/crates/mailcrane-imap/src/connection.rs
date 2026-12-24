@@ -474,6 +474,11 @@ impl Connection {
                     }
                 }
             }
+            // A short line counts too, so an endless run of them (`a {0}`
+            // over and over) ends at the budget, not at the command
+            // timeout (#1917). The bytes of a literal still count only in
+            // a response with an over-long line.
+            self.spend(next.saturating_sub(pos))?;
             pos = next;
             lines = lines.wrapping_add(1);
             if lines.is_multiple_of(SKIP_YIELD_LINES) {
