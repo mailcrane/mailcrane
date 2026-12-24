@@ -3000,3 +3000,21 @@ fn one_malformed_keyword_list_leaves_the_prefix_query_working() -> R {
     assert_eq!(found[0].keywords, ["$mc-a"]);
     Ok(())
 }
+
+/// #1124 (self-review of the colour-set rebuild): a keyword list that is valid JSON but not an array (an
+/// object, a scalar, `null`) reads as empty, so setting a colour leaves a valid array holding it.
+#[test]
+fn a_colour_set_on_a_list_that_is_not_an_array_starts_a_new_one() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let l3 = ColourLabel::ALL[2];
+    for (uid, stored) in [
+        (20, r#"{"$mc-b":1}"#),
+        (21, "null"),
+        (22, "5"),
+        (23, r#""x""#),
+    ] {
+        let m = with_keywords(&f, uid, stored)?;
+        assert_eq!(colour_op(&f, m, l3, true)?, r#"["$label3"]"#, "{stored}");
+    }
+    Ok(())
+}

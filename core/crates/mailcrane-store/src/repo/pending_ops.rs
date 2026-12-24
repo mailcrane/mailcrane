@@ -652,7 +652,11 @@ fn keywords_with(add: bool, colour: Option<ColourLabel>) -> String {
 /// every element equal to it without case, as it always did. Any other keyword keeps the
 /// plain case-insensitive check and is appended.
 fn json_list_with(column: &str, add: bool, colour: Option<ColourLabel>) -> String {
-    let list = format!("CASE WHEN json_valid({column}) THEN {column} ELSE '[]' END");
+    // Anything but a JSON array (invalid text, an object, a scalar, null) reads as the empty list.
+    let list = format!(
+        "CASE WHEN json_valid({column}) THEN \
+         CASE WHEN json_type({column}) = 'array' THEN {column} ELSE '[]' END ELSE '[]' END"
+    );
     if let (true, Some(label)) = (add, colour) {
         let bit = colour_bit(label);
         return format!(
