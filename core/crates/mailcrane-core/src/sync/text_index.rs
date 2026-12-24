@@ -192,6 +192,33 @@ pub fn jmap_text(email: &mailcrane_jmap::EmailText) -> (String, String, TextStat
     (texts.join("\n"), snippet, TextState::TextPart)
 }
 
+/// [`jmap_text`] for an email asked for again with smaller values (#2454):
+/// a value the server cut is indexed as far as it goes, since the email has
+/// no other way to be found without a download.
+pub fn jmap_text_cut(email: &mailcrane_jmap::EmailText) -> (String, String, TextState) {
+    let mut email = email.clone();
+    for part in &mut email.parts {
+        part.truncated = false;
+    }
+    jmap_text(&email)
+}
+
+/// The text, snippet and state of a whole downloaded message (#2454): for
+/// an email whose text part was too large to ask the server for. Nothing is
+/// indexed ([`TextState::NoText`]) for an encrypted message, armour in the
+/// text, or no text; the same rules as [`jmap_text`].
+pub fn raw_text(raw: &[u8]) -> (String, String, TextState) {
+    let none = || (String::new(), String::new(), TextState::NoText);
+    if is_encrypted(raw) {
+        return none();
+    }
+    let (text, snippet) = parse_body(MessageId(0), raw).into_text();
+    if text.trim().is_empty() || text.contains(ARMOR_MESSAGE) {
+        return none();
+    }
+    (text, snippet, TextState::TextPart)
+}
+
 /// The readable text and snippet of a whole text part's content, decoded
 /// as its transfer encoding and charset say (RFC 2045), through the same
 /// parser as a downloaded body, so an HTML part gives its visible words and

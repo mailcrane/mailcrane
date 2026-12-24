@@ -168,6 +168,11 @@ struct State {
     /// [`FakeJmap::pad_email`]: bytes of padding each email's `Email/get`
     /// entry carries.
     padded: std::collections::BTreeMap<String, usize>,
+    /// [`FakeJmap::pad_email_unless_asked_small`]: bytes of padding, and
+    /// the `maxBodyValueBytes` at or under which it is left out.
+    padded_unless_small: std::collections::BTreeMap<String, (usize, usize)>,
+    /// [`FakeJmap::ignore_max_body_value_bytes`].
+    ignores_max_body_value: bool,
     /// [`FakeJmap::leave_out_of_get`]: emails left out of every `Email/get`
     /// answer, in neither `list` nor `notFound`.
     left_out_of_get: BTreeSet<String>,
@@ -924,6 +929,23 @@ impl FakeJmap {
     /// an answer over the client's cap.
     pub fn pad_email(&self, id: &str, bytes: usize) {
         lock(&self.state).padded.insert(id.to_owned(), bytes);
+    }
+
+    /// Like [`Self::pad_email`], but the padding is left out of an
+    /// `Email/get` asking for `maxBodyValueBytes` of at most `small`: as an
+    /// email with many large text parts, whose answer fits the cap once the
+    /// values are asked for cut short (#2454).
+    pub fn pad_email_unless_asked_small(&self, id: &str, bytes: usize, small: usize) {
+        lock(&self.state)
+            .padded_unless_small
+            .insert(id.to_owned(), (bytes, small));
+    }
+
+    /// From now on, `maxBodyValueBytes` is not honoured: values come back
+    /// whole, and the padding of [`Self::pad_email_unless_asked_small`]
+    /// stays, as a server that ignores the argument would answer (#2454).
+    pub fn ignore_max_body_value_bytes(&self) {
+        lock(&self.state).ignores_max_body_value = true;
     }
 
     /// From now on, email `id` is left out of every `Email/get` answer, in
@@ -1829,6 +1851,8 @@ fn method_responses(
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0);
+            let asked_value = max_value;
+            let max_value = max_value.filter(|_| !state.ignores_max_body_value);
             let once: Vec<String> = wanted
                 .iter()
                 .filter(|w| state.left_out_of_next_get.contains(**w))
@@ -1849,7 +1873,17 @@ fn method_responses(
                     if text_values {
                         add_text_body(&mut json, e, max_value);
                     }
-                    if let (Some(n), Some(o)) = (state.padded.get(&e.id), json.as_object_mut()) {
+                    let small_pad = state
+                        .padded_unless_small
+                        .get(&e.id)
+                        .filter(|(_, small)| {
+                            state.ignores_max_body_value
+                                || asked_value.is_none_or(|asked| asked > *small)
+                        })
+                        .map(|(n, _)| n);
+                    if let (Some(n), Some(o)) =
+                        (state.padded.get(&e.id).or(small_pad), json.as_object_mut())
+                    {
                         o.insert(
                             "header:X-Padding:asText".into(),
                             Value::String("x".repeat(*n)),

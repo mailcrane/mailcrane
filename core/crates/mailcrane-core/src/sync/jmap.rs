@@ -73,6 +73,12 @@ const MAX_DEPTH: usize = 32;
 /// costs at most this many more calls per chunk while the account is locked.
 const TEXT_ONE_BY_ONE: usize = 4;
 
+/// How many emails whose text answer is over the call cap even at
+/// [`mailcrane_jmap::TEXT_VALUE_RETRY_BYTES`] are downloaded whole to index
+/// their text, per [`JmapSyncer::text_batch`] (#2454). The others keep no
+/// state and a later batch asks for them again.
+const TEXT_BLOB_FALLBACKS: usize = 4;
+
 /// Refused downloads in a row after which a prefetch batch stops (#886 review).
 const PREFETCH_REFUSALS_STOP: usize = 3;
 
@@ -520,6 +526,10 @@ impl<'a> JmapSyncer<'a> {
         let mut in_a_row: Vec<(MessageId, String)> = Vec::new();
         let mut fault: Option<JmapError> = None;
         let size = self.text_get_batch().max(1);
+        // Downloads done to read an email's text, and whether the hook ended
+        // the batch while they ran.
+        let mut downloads = 0usize;
+        let mut hook_stopped = false;
         for (n, chunk) in rows.chunks(size).enumerate() {
             if n > 0 && !between().await {
                 // Ended by the hook: the rest of the batch isn't asked for.
@@ -559,12 +569,39 @@ impl<'a> JmapSyncer<'a> {
                 if reply.failed.contains(email_id) {
                     continue;
                 }
-                let (text, snippet, state) = reply
-                    .texts
-                    .iter()
-                    .find(|t| t.id == *email_id)
-                    .map(super::text_index::jmap_text)
-                    .unwrap_or((String::new(), String::new(), TextState::NoText));
+                let (text, snippet, state) = if reply.needs_download.contains(email_id) {
+                    // Over the call cap whatever the size asked for (#2454):
+                    // read it from the message, for a few per batch.
+                    if hook_stopped || downloads >= TEXT_BLOB_FALLBACKS {
+                        unasked.insert(*message);
+                        continue;
+                    }
+                    if !between().await {
+                        hook_stopped = true;
+                        unasked.insert(*message);
+                        continue;
+                    }
+                    downloads = downloads.saturating_add(1);
+                    match self.text_from_download(*message).await? {
+                        Some(read) => read,
+                        // Refused for this email: no state, and only this
+                        // run skips it.
+                        None => continue,
+                    }
+                } else {
+                    reply
+                        .texts
+                        .iter()
+                        .find(|t| t.id == *email_id)
+                        .map(|t| {
+                            if reply.retried.contains(email_id) {
+                                super::text_index::jmap_text_cut(t)
+                            } else {
+                                super::text_index::jmap_text(t)
+                            }
+                        })
+                        .unwrap_or((String::new(), String::new(), TextState::NoText))
+                };
                 let identity = mailcrane_store::RowIdentity::Jmap {
                     account: self.account,
                     email_id,
@@ -582,6 +619,14 @@ impl<'a> JmapSyncer<'a> {
             // reported rather than asked again.
             if let Some(e) = reply.stopped {
                 return Err(e.into());
+            }
+            if hook_stopped {
+                unasked.extend(
+                    rows.iter()
+                        .skip(n.saturating_add(1).saturating_mul(size))
+                        .map(|(m, _)| *m),
+                );
+                break;
             }
         }
         // A failed email the server answered about another email after has
@@ -606,6 +651,29 @@ impl<'a> JmapSyncer<'a> {
         Ok(outcome)
     }
 
+    /// The text, snippet and state of `message`, read from its downloaded
+    /// message (#2454), as [`Self::prefetch_batch`] downloads it, but not
+    /// stored. An email the server no longer has, one over the download cap
+    /// ([`mailcrane_jmap::MAX_RESPONSE_BYTES`]) and one with no readable
+    /// text have no text. `None` when the server refuses this one download.
+    async fn text_from_download(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<(String, String, TextState)>, SyncError> {
+        let none = || Some((String::new(), String::new(), TextState::NoText));
+        let Some(row) = self.store.jmap_row(message)? else {
+            return Ok(none());
+        };
+        match mailcrane_jmap::download_blob(&self.session, &self.auth, &self.config, &row.blob_id)
+            .await
+        {
+            Ok(raw) => Ok(Some(super::text_index::raw_text(&raw))),
+            Err(JmapError::Http(404) | JmapError::TooLarge) => Ok(none()),
+            Err(JmapError::BlobForbidden) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// [`mailcrane_jmap::get_text_bodies_on`] for `ids`, over `conn`. See
     /// [`text_bodies_between`].
     async fn text_bodies(
@@ -618,6 +686,16 @@ impl<'a> JmapSyncer<'a> {
         text_bodies_between(
             ids,
             |ids| mailcrane_jmap::get_text_bodies_on(conn, session, auth, config, ids),
+            |ids| {
+                mailcrane_jmap::get_text_bodies_capped_on(
+                    conn,
+                    session,
+                    auth,
+                    config,
+                    ids,
+                    mailcrane_jmap::TEXT_VALUE_RETRY_BYTES,
+                )
+            },
             between,
         )
         .await
@@ -3156,6 +3234,15 @@ struct TextReply {
     /// doesn't count, so a server failing on every body isn't taken for
     /// one that answers (#2156 review).
     answered: bool,
+    /// Emails whose answer was over the call cap alone, and again at
+    /// [`mailcrane_jmap::TEXT_VALUE_RETRY_BYTES`]: their text is read from
+    /// the downloaded message instead (#2454). They are among the `asked`
+    /// ones, and have no entry in [`Self::texts`].
+    needs_download: Vec<String>,
+    /// Emails answered only when asked again for smaller values (#2454):
+    /// their values may be cut at that size, and are indexed as far as they
+    /// go.
+    retried: Vec<String>,
 }
 
 /// What [`JmapSyncer::get_splitting`] fetched.
@@ -3242,21 +3329,36 @@ where
     F: Fn(&'a [String]) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
 {
-    text_bodies_between(ids, get, &mut async || true).await
+    // No smaller ask here: an email over the cap alone is to be downloaded.
+    text_bodies_between(
+        ids,
+        get,
+        |_| async { Err(JmapError::TooLarge) },
+        &mut async || true,
+    )
+    .await
 }
 
 /// [`text_bodies_with`] with a hook run before each one-by-one call, each
 /// of which follows the first call (#2458): when it answers `false`, no
 /// more is asked for and what was read is returned (those not asked for
 /// are beyond [`TextReply::asked`]).
-async fn text_bodies_between<'a, F, Fut>(
+///
+/// An email asked for alone whose answer is over the cap is asked for again
+/// with `get_small`, which asks for much smaller values (#2454): its texts
+/// are used if they fit, and if that answer is over the cap too the email is
+/// named in [`TextReply::needs_download`].
+async fn text_bodies_between<'a, F, Fut, G, GFut>(
     ids: &'a [String],
     get: F,
+    get_small: G,
     between: &mut impl AsyncFnMut() -> bool,
 ) -> Result<TextReply, JmapError>
 where
     F: Fn(&'a [String]) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
+    G: Fn(&'a [String]) -> GFut,
+    GFut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
 {
     let lasting = |e: &JmapError| is_lasting(e) && !about_the_account(e);
     let mut reply = TextReply::default();
@@ -3268,8 +3370,26 @@ where
             return Ok(reply);
         }
         Err(JmapError::TooLarge) if ids.len() == 1 => {
-            reply.answered = true;
+            if !between().await {
+                return Ok(reply);
+            }
             reply.asked = 1;
+            match get_small(ids).await {
+                Ok(texts) => {
+                    reply.answered = true;
+                    reply.texts = texts;
+                    reply.retried = ids.to_vec();
+                }
+                Err(JmapError::TooLarge) => {
+                    reply.answered = true;
+                    reply.needs_download = ids.to_vec();
+                }
+                Err(e) if lasting(&e) => {
+                    reply.failed = ids.to_vec();
+                    reply.fault = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
             return Ok(reply);
         }
         Err(e) if lasting(&e) && ids.len() == 1 => {
@@ -3294,7 +3414,32 @@ where
                 reply.texts.extend(texts);
                 some
             }
-            Err(JmapError::TooLarge) => true,
+            Err(JmapError::TooLarge) => {
+                if !between().await {
+                    break;
+                }
+                match get_small(std::slice::from_ref(id)).await {
+                    Ok(texts) => {
+                        reply.texts.extend(texts);
+                        reply.retried.push(id.clone());
+                        true
+                    }
+                    Err(JmapError::TooLarge) => {
+                        reply.needs_download.push(id.clone());
+                        true
+                    }
+                    Err(e) if lasting(&e) => {
+                        reply.failed.push(id.clone());
+                        reply.fault.get_or_insert(e);
+                        false
+                    }
+                    Err(e) if reply.asked == 0 => return Err(e),
+                    Err(e) => {
+                        reply.stopped = Some(e);
+                        break;
+                    }
+                }
+            }
             Err(e) if lasting(&e) => {
                 reply.failed.push(id.clone());
                 reply.fault.get_or_insert(e);
@@ -3388,10 +3533,15 @@ mod text_tests {
         };
         // Always on: every call, the first included, and no hook before it.
         let hooked = Cell::new(0);
-        let r = text_bodies_between(&ids, too_large_together, &mut async || {
-            hooked.set(hooked.get() + 1);
-            true
-        })
+        let r = text_bodies_between(
+            &ids,
+            too_large_together,
+            |_| async { Err(JmapError::TooLarge) },
+            &mut async || {
+                hooked.set(hooked.get() + 1);
+                true
+            },
+        )
         .await
         .expect("ok");
         assert_eq!((r.asked, r.texts.len()), (TEXT_ONE_BY_ONE, TEXT_ONE_BY_ONE));
@@ -3401,11 +3551,16 @@ mod text_tests {
         // the third call never made.
         calls.set(0);
         let left = Cell::new(2);
-        let r = text_bodies_between(&ids, too_large_together, &mut async || {
-            let go = left.get() > 0;
-            left.set(left.get() - 1);
-            go
-        })
+        let r = text_bodies_between(
+            &ids,
+            too_large_together,
+            |_| async { Err(JmapError::TooLarge) },
+            &mut async || {
+                let go = left.get() > 0;
+                left.set(left.get() - 1);
+                go
+            },
+        )
         .await
         .expect("a stop is no error");
         assert_eq!((r.asked, r.texts.len()), (2, 2));

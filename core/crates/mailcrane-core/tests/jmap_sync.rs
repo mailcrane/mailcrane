@@ -4725,6 +4725,149 @@ async fn text_cut_at_the_value_cap_is_left_to_the_download() {
     assert_eq!(downloads(&s).await, 0);
 }
 
+/// An email whose text has `near` at its start and `far` past the first
+/// 16 KiB (#2454).
+fn long_text_email(id: &str, near: &str, far: &str) -> FakeEmail {
+    let filler = "filler words for the text part ".repeat(700);
+    let raw = format!("From: ana@example.org\r\nSubject: Long\r\n\r\n{near} {filler} {far}\r\n");
+    email_raw(id, &raw)
+}
+
+/// What an `Email/get` for text asked of `maxBodyValueBytes`, in order.
+fn text_value_asks(s: &Setup) -> Vec<u64> {
+    s.server
+        .api_bodies()
+        .iter()
+        .filter_map(|body| {
+            let v: serde_json::Value = serde_json::from_str(body).expect("json");
+            let args = &v["methodCalls"][0][1];
+            (args["fetchTextBodyValues"] == true)
+                .then(|| args["maxBodyValueBytes"].as_u64().unwrap_or(0))
+        })
+        .collect()
+}
+
+/// #2454: an email whose answer is over the call cap at the usual value
+/// size is asked for again with smaller values, and its text is found,
+/// as far as those go, without a download.
+#[tokio::test]
+async fn text_of_an_email_over_the_cap_is_found_by_asking_for_smaller_values() {
+    use mailcrane_jmap::{MAX_CALL_RESPONSE_BYTES, TEXT_VALUE_MAX_BYTES, TEXT_VALUE_RETRY_BYTES};
+    let (s, inbox) = text_setup(vec![long_text_email("o1", "narwhal", "pangolin")]).await;
+    s.server.pad_email_unless_asked_small(
+        "o1",
+        MAX_CALL_RESPONSE_BYTES + 1,
+        TEXT_VALUE_RETRY_BYTES,
+    );
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert_eq!(text_found(&s.store, inbox, "narwhal"), ["Subject o1"]);
+    // Past the first 16 KiB of the value nothing is read.
+    assert!(text_found(&s.store, inbox, "pangolin").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(downloads(&s).await, 0, "no blob download");
+    assert_eq!(
+        text_value_asks(&s),
+        [TEXT_VALUE_MAX_BYTES as u64, TEXT_VALUE_RETRY_BYTES as u64]
+    );
+    assert_eq!(index_text(&s, inbox).await, 0, "not asked for again");
+}
+
+/// #2454: an email over the call cap whatever size of value is asked for
+/// (a server that ignores `maxBodyValueBytes`) is read from its download,
+/// whole: a word past the first 16 KiB is found.
+#[tokio::test]
+async fn text_of_an_email_over_the_cap_whatever_is_asked_is_read_from_its_download() {
+    use mailcrane_jmap::{MAX_CALL_RESPONSE_BYTES, TEXT_VALUE_RETRY_BYTES};
+    let (s, inbox) = text_setup(vec![long_text_email("o1", "narwhal", "pangolin")]).await;
+    s.server.pad_email_unless_asked_small(
+        "o1",
+        MAX_CALL_RESPONSE_BYTES + 1,
+        TEXT_VALUE_RETRY_BYTES,
+    );
+    s.server.ignore_max_body_value_bytes();
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert_eq!(text_found(&s.store, inbox, "narwhal"), ["Subject o1"]);
+    assert_eq!(text_found(&s.store, inbox, "pangolin"), ["Subject o1"]);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(downloads(&s).await, 1);
+    assert_eq!(index_text(&s, inbox).await, 0, "not asked for again");
+    assert_eq!(downloads(&s).await, 1);
+}
+
+/// #2454: an HTML-only email read from its download gives its visible
+/// words, not its markup.
+#[tokio::test]
+async fn text_of_an_html_only_email_over_the_cap_is_its_visible_words() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let raw =
+        "From: ana@example.org\r\nSubject: Page\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+               <html><body><p class=\"zzmarkup\">Visible okapi words</p></body></html>\r\n";
+    let (s, inbox) = text_setup(vec![email_raw("h1", raw)]).await;
+    s.server.pad_email("h1", MAX_CALL_RESPONSE_BYTES + 1);
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert_eq!(text_found(&s.store, inbox, "okapi"), ["Subject h1"]);
+    assert!(text_found(&s.store, inbox, "zzmarkup").is_empty());
+    assert_eq!(downloads(&s).await, 1);
+}
+
+/// #2454: an encrypted email over the cap at the usual size is never
+/// downloaded for its text, and nothing of it is indexed.
+#[tokio::test]
+async fn an_encrypted_email_over_the_cap_is_never_downloaded_for_its_text() {
+    use mailcrane_jmap::{MAX_CALL_RESPONSE_BYTES, TEXT_VALUE_RETRY_BYTES};
+    let raw = "From: ana@example.org\r\nSubject: Secret\r\n\
+               Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"b\"\r\n\r\n\
+               --b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+               --b\r\nContent-Type: application/octet-stream\r\n\r\nunicorn\r\n--b--\r\n";
+    let (s, inbox) = text_setup(vec![email_raw("x1", raw)]).await;
+    s.server.pad_email_unless_asked_small(
+        "x1",
+        MAX_CALL_RESPONSE_BYTES + 1,
+        TEXT_VALUE_RETRY_BYTES,
+    );
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert!(text_found(&s.store, inbox, "unicorn").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(downloads(&s).await, 0);
+}
+
+/// #2454: at most `TEXT_BLOB_FALLBACKS` (4) emails are downloaded per text
+/// batch; the others keep no state, and a later batch downloads them.
+#[tokio::test]
+async fn at_most_four_emails_per_batch_are_downloaded_for_their_text() {
+    use mailcrane_core::sync::text_index::candidates;
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let words = ["alpaca", "bison", "civet", "dugong", "eland", "ferret"];
+    let emails = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| long_text_email(&format!("o{i}"), w, "unused"))
+        .collect();
+    let (s, inbox) = text_setup(emails).await;
+    for i in 0..words.len() {
+        s.server
+            .pad_email(&format!("o{i}"), MAX_CALL_RESPONSE_BYTES + 1);
+    }
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    assert_eq!(todo.len(), 6);
+    let outcome = j.text_batch(&todo).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+    assert_eq!(downloads(&s).await, 4);
+    assert_eq!(unsearched(&s.store, inbox), 2);
+    // The next batch takes the other two.
+    let skip: std::collections::HashSet<_> = outcome.tried.into_iter().collect();
+    let todo = candidates(&s.store, inbox, 20, &skip).expect("todo");
+    assert_eq!(todo.len(), 2);
+    let outcome = j.text_batch(&todo).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert_eq!(downloads(&s).await, 6);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    for w in words {
+        assert_eq!(text_found(&s.store, inbox, w).len(), 1, "{w}");
+    }
+}
+
 /// Four emails with a word of their own each, one `Email/get` apiece.
 async fn four_text_calls() -> (Setup, FolderId) {
     let words = ["aardvark", "bonobo", "caracal", "dingo"];
