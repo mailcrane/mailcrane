@@ -2429,6 +2429,49 @@ try {
         Check ($held -eq $case.Want -and ($case.Want -or $row92 -match 'READY-TO-QUEUE')) "the newer PR of an OVERLAP row is not flagged READY-TO-QUEUE/UNQUEUED ($($case.Files)): $row92"
     }
 } finally { Remove-Item -LiteralPath $ovFile -Force -ErrorAction SilentlyContinue }
+# #2859: GitHub refuses a query whose estimated node count (the nested first:/last: sizes multiplied, summed over every
+# connection) is over its limit; the one query for 100 open PRs was, so the sweep exited 2 on every run. This estimate
+# is a lower bound of GitHub's (the old query scored 266,887 here and was refused at its 500,000), so each request must
+# stay under 150,000 here: far from the limit, with room for the repo to grow.
+function Get-NodeEstimate([string] $Query) {
+    $q = [regex]::Replace($Query, '(?m)^\s*#.*$', '')
+    $q = [regex]::Replace($q, 'orderBy:\s*\{[^}]*\}', '')
+    $stack = [System.Collections.Generic.Stack[long]]::new()
+    $cur = [long]1; $pending = [long]1; $total = [long]0
+    foreach ($m in [regex]::Matches($q, '\{|\}|\b(?:first|last):\s*(\d+)')) {
+        if ($m.Value -eq '{') { $stack.Push($cur); $cur = $cur * $pending; $total += $cur; $pending = 1 }
+        elseif ($m.Value -eq '}') { $cur = $stack.Pop(); $pending = 1 }
+        else { $pending = [long]$m.Groups[1].Value }
+    }
+    $total
+}
+$sweepQueries = [ordered]@{ main = $query; prPage = $prPageQuery; readyPage = $readyPageQuery; boardPage = $boardPageQuery; numberedBoard = $numberedBoardQuery }
+foreach ($k in $sweepQueries.Keys) {
+    $est = Get-NodeEstimate $sweepQueries[$k]
+    Check ($est -gt 0 -and $est -lt 150000) "#2859: the $k query's worst-case node estimate stays under 150,000 (got $est)"
+}
+# The check is not vacuous: the shape that failed (the open PRs, 100 in the main query with the same fields) is over it.
+$oldShape = $query.Replace('repository(owner: $o, name: $n) {', 'repository(owner: $o, name: $n) {' + "`n" + $prPageQuery.Substring($prPageQuery.IndexOf('pullRequests(')).Replace("first: $prPageSize,", 'first: 100,').Replace('after: $after, ', '').TrimEnd().TrimEnd('}').TrimEnd().TrimEnd('}'))
+Check ((Get-NodeEstimate $oldShape) -gt 150000) "#2859: the old shape of 100 PRs in the main query is over the bound (got $(Get-NodeEstimate $oldShape))"
+Check ($query -notmatch 'states: OPEN, first: 100' -and $query -notmatch 'files\(first') '#2859: the main query no longer carries the open PRs'
+# Merge-PrPages follows the cursor and sets the PRs on the repository; an unreadable page is a failure.
+$prData = [pscustomobject]@{ data = [pscustomobject]@{ repository = [pscustomobject]@{} } }
+$prAsked = [System.Collections.Generic.List[string]]::new()
+$prOk = Merge-PrPages $prData {
+    param($After)
+    $prAsked.Add($After)
+    if (-not $After) { [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $true; endCursor = 'p1' }; nodes = @([pscustomobject]@{ number = 1 }, [pscustomobject]@{ number = 2 }) } }
+    else { [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $false; endCursor = '' }; nodes = @([pscustomobject]@{ number = 3 }) } }
+}
+Check ($prOk -and (($prData.data.repository.pullRequests.nodes | ForEach-Object { $_.number }) -join ',') -eq '1,2,3' -and ($prAsked -join '|') -eq '|p1') '#2859: open PRs are read page by page by cursor and merged'
+$prData2 = [pscustomobject]@{ data = [pscustomobject]@{ repository = [pscustomobject]@{} } }
+$n = 0
+$prBad = Merge-PrPages $prData2 { param($After) $script:n++; if ($script:n -eq 1) { [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $true; endCursor = 'x' }; nodes = @() } } else { $null } }
+Check (-not $prBad) '#2859: a page of PRs that can''t be read fails the read'
+Check (-not (Merge-PrPages $prData2 { param($After) $null })) '#2859: no first page fails the read'
+Check (-not (Merge-PrPages ([pscustomobject]@{ data = $null }) { param($After) [pscustomobject]@{ pageInfo = $null; nodes = @() } })) '#2859: an answer with no repository fails the read, not throws'
+Check ($oldShape -match 'first: 100' -and $oldShape -match 'files\(first: 100\)') '#2859: the old shape was built (it holds the 100 PRs and their files)'
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
