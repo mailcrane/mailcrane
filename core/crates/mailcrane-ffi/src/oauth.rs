@@ -469,16 +469,15 @@ fn unattached(finished: &Finished, how: &crate::account::Revocation) -> Unattach
 /// account signs in at that provider id (each id checked on its own, even
 /// at a shared token endpoint, #2482 self-review), or a sign-in there is
 /// under way ([`sign_in_waiting`]). Counted as under way from before that
-/// check. What is skipped is put back with the expired sign-ins when
-/// `keep_skipped`, for a later sweep once the grant is free (or the
-/// database reads again), within the cap `sessions` keeps; otherwise it is
-/// dropped unrevoked (no caller passes false now, #2525). The sessions are never locked across a revoke.
+/// check. What is skipped is put back with the expired sign-ins, for a
+/// later sweep once the grant is free (or the database reads again), within
+/// the cap `sessions` keeps (#2525). The sessions are never locked across a
+/// revoke.
 /// Returns the revoking threads: only tests wait for them.
 fn revoke_unattached(
     entries: Vec<Finished>,
     how: &crate::account::Revocation,
     stored_in_use: &dyn Fn(&str) -> bool,
-    keep_skipped: bool,
 ) -> Vec<std::thread::JoinHandle<()>> {
     // (server, provider id) → its provider and the sign-ins to revoke there
     let mut by_provider: HashMap<(String, String), (OAuthProvider, Vec<Finished>)> = HashMap::new();
@@ -498,9 +497,7 @@ fn revoke_unattached(
         let revoking = core::Revoking::start(&provider);
         if stored_in_use(&provider_id) || sign_ins_waiting_at(&server) {
             tracing::info!("unused sign-in's token not revoked: grant may be in use");
-            if keep_skipped {
-                sessions().expired.extend(group);
-            }
+            sessions().expired.extend(group);
             continue;
         }
         // Moved out, not copied: `Tokens` wipes what is left.
@@ -551,7 +548,7 @@ pub(crate) fn discard_finished(
     }
     // A skipped token is kept for a later sweep, as an expired one is: a
     // sign-in at the same provider may be waiting now and be gone then (#2525).
-    revoke_unattached(vec![finished], how, stored_in_use, true)
+    revoke_unattached(vec![finished], how, stored_in_use)
 }
 
 /// Revokes the refresh tokens of finished sign-ins no account kept within
@@ -592,7 +589,7 @@ pub(crate) fn revoke_expired(
             })
             .collect()
     };
-    revoke_unattached(ours, how, stored_in_use, true)
+    revoke_unattached(ours, how, stored_in_use)
 }
 
 /// Keeps the refresh `tokens` of an account removed while a sign-in at its
