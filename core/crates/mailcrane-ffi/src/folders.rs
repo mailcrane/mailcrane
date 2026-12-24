@@ -298,7 +298,11 @@ impl Look {
         // sibling whose own name reads `&AwEDAQ-` is then told apart from
         // the row of marks `&AwEDAQ-` stands for.
         let falls_back = !shows && readable_encoding(&place.name).is_some();
+        // A name of ASCII blanks shows them as `␣` ([`blank_only`], #2757):
+        // a change too, so a sibling really named `␣␣` is told apart.
+        let blanked = blank_only(&place.name);
         let cleaned = falls_back
+            || blanked
             || (shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i)));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
         // a Cyrillic а, would read as a plain `QAaf9`. So does a kept emoji
@@ -317,7 +321,15 @@ impl Look {
             key,
             spelled,
             cleaned,
-            encoded: changed.then(|| encoded_name(&place.name)),
+            encoded: changed.then(|| {
+                if blanked {
+                    // `&` first, so each round of [`tell_apart`] has one to
+                    // turn into `&-`, and the row can't read as `␣␣`.
+                    format!("&{}", visible_blanks(&place.name))
+                } else {
+                    encoded_name(&place.name)
+                }
+            }),
         }
     }
 }
@@ -591,17 +603,44 @@ fn with_dashes(name: &str, rounds: usize) -> String {
 /// so the row isn't blank. That is the folder's own segment, printable
 /// ASCII, on IMAP and JMAP alike: an IMAP fallback is the whole server path,
 /// and a JMAP one the raw segment, which can show nothing too (#2653 review).
-/// A name whose encoding shows nothing either, empty or ASCII blanks only,
-/// shows [`Place::fallback`], as before.
+/// A name of ASCII blanks only, which modified UTF-7 leaves as they are,
+/// shows them as `␣` ([`visible_blanks`], #2757). An empty name shows
+/// [`Place::fallback`], as before.
 fn shown_name(place: &Place) -> String {
     let shown = folder_name_line(&place.name);
     if !shows_nothing(&shown) {
         shown
     } else if let Some(encoded) = readable_encoding(&place.name) {
         encoded
+    } else if blank_only(&place.name) {
+        visible_blanks(&place.name)
     } else {
         folder_name_line(&place.fallback)
     }
+}
+
+/// Whether `name` is blanks only that its encoding leaves blank: not empty,
+/// and nothing for [`readable_encoding`] to show (#2757).
+fn blank_only(name: &str) -> bool {
+    !name.is_empty() && shows_nothing(&folder_name_line(name)) && readable_encoding(name).is_none()
+}
+
+/// A blank name's characters, each shown as U+2423 `␣` (OPEN BOX), cut to
+/// the shown length: `"  "` shows `␣␣` and `"   "` `␣␣␣`, so siblings tell
+/// apart by their counts (#2757, the helper #2750 can reuse). Characters
+/// cleaning removes stay removed.
+pub(crate) fn visible_blanks(name: &str) -> String {
+    let shown: String = folder_name_line(name)
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                '\u{2423}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    one_line(&shown)
 }
 
 /// `name` encoded ([`encoded_name`]) and cleaned, when that shows
@@ -1607,10 +1646,10 @@ mod tests {
     }
 
     /// #2653 review: a name of ASCII blanks encodes to the same blanks, so
-    /// it shows its fallback as before: nested, the server path.
+    /// it has no encoded name to show; #2757 shows each blank as `␣`, its
+    /// own name nested, not the server path.
     #[test]
-    fn a_folder_name_of_spaces_still_shows_the_server_name() {
-        // A blank server name stays blank, as on main: filed separately.
+    fn a_folder_name_of_spaces_shows_open_boxes_not_the_server_name() {
         let (_dir, path, account, _) = setup_remote(&[
             ("  ", "  ", None),
             ("Work", "Work", None),
@@ -1620,9 +1659,9 @@ mod tests {
         assert_eq!(
             names_and_depths(&rows),
             [
-                ("  ".to_string(), 0),
+                ("\u{2423}\u{2423}".to_string(), 0),
                 ("Work".to_string(), 0),
-                ("Work/  ".to_string(), 1)
+                ("\u{2423}\u{2423}".to_string(), 1)
             ]
         );
     }
@@ -1674,6 +1713,106 @@ mod tests {
                 ("Zeta".to_string(), 0)
             ]
         );
+    }
+
+    /// The names `list_folders` shows for folders of these (server) names,
+    /// all on one account, in display order.
+    fn shown_for(remotes: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let folders: Vec<NewFolder> = remotes
+            .iter()
+            .map(|n| folder(account, n.rsplit('/').next().unwrap_or(n), None))
+            .zip(remotes)
+            .map(|(mut f, remote)| {
+                f.remote_name = (*remote).to_owned();
+                f
+            })
+            .collect();
+        store.upsert_folders(&folders).expect("folders");
+        drop(store);
+        shown_names(&path, account)
+    }
+
+    /// #2757: a name of spaces only shows each as `␣`, so the row isn't
+    /// blank and siblings tell apart by their counts. Tabs and NBSP are
+    /// not ASCII blanks: they show as their encoded name, as marks do
+    /// (#2653), and so differ from a space-only sibling whatever the count.
+    #[test]
+    fn a_folder_named_with_spaces_only_shows_open_boxes() {
+        assert_eq!(shown_for(&["  "]), ["\u{2423}\u{2423}"]);
+        assert_eq!(
+            shown_for(&["  ", "   "]),
+            ["\u{2423}\u{2423}", "\u{2423}\u{2423}\u{2423}"]
+        );
+        // Under a parent: `a_folder_name_of_spaces_shows_open_boxes_not_the_server_name`.
+        assert_eq!(shown_for(&["\t"]), ["&AAk-"]);
+        assert_eq!(shown_for(&["\u{a0}"]), ["&AKA-"]);
+        assert_eq!(shown_for(&["\u{3000}"]), ["&MAA-"]);
+        // Spaces among zero-width characters: the encoded name shows
+        // something, so it shows that (#2653), as for marks.
+        assert_eq!(shown_for(&["\u{200B} \u{200B} "]), ["&IAs- &IAs- "]);
+    }
+
+    /// #2757 on JMAP: a child whose display name is spaces only shows `␣`.
+    #[test]
+    fn a_jmap_folder_of_spaces_only_shows_open_boxes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let mut child = folder(account, "Work/  ", None);
+        child.display_name = "  ".into();
+        store
+            .upsert_folders(&[folder(account, "Work", None), child])
+            .expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [("Work".to_string(), 0), ("\u{2423}\u{2423}".to_string(), 1)]
+        );
+    }
+
+    /// #2757: a sibling really named `␣␣` and a folder of two spaces don't
+    /// read alike: the blank one shows with a marker.
+    #[test]
+    fn a_blank_folder_differs_from_a_sibling_named_with_open_boxes() {
+        let shown = shown_for(&["\u{2423}\u{2423}", "  "]);
+        assert_eq!(shown.len(), 2);
+        assert_ne!(shown[0], shown[1]);
+        assert!(shown.contains(&"\u{2423}\u{2423}".to_owned()));
+        assert!(shown.iter().all(|n| !n.trim().is_empty()));
+    }
+
+    /// #2757: a thousand spaces show cut at the length limit, not blank,
+    /// and two identical blank names (a shared folder) are not blank.
+    #[test]
+    fn a_very_long_blank_name_is_cut_and_not_blank() {
+        let long = " ".repeat(1000);
+        let shown = shown_for(&[long.as_str()]);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].chars().all(|c| c == '\u{2423}'));
+        assert!(shown[0].chars().count() <= mailcrane_mime::limits::MAX_SHOWN_CHARS);
+        let twins = shown_for(&["Work/  ", "Work/  "]);
+        assert!(twins.iter().all(|n| !n.trim().is_empty()));
     }
 
     fn shown_names(path: &str, account: AccountId) -> Vec<String> {
