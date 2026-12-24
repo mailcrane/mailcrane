@@ -149,6 +149,8 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
             "ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_chosen;
              ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+             DROP TRIGGER IF EXISTS drafts_upload_leftover;
+             ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
              ALTER TABLE outbox DROP COLUMN give_up_from;
              ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
              PRAGMA user_version = 75;",
@@ -160,7 +162,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 77);
+    assert_eq!(store.schema_version()?, 78);
     let chosen = |id| -> Result<bool, Box<dyn std::error::Error>> {
         Ok(store.get_draft(id)?.ok_or("draft")?.fields.security.chosen)
     };

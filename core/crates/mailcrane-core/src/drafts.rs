@@ -677,10 +677,15 @@ async fn remove_leftovers(
             let first_uidnext = own.as_ref().map_or(leftover.first_uidnext, |f| {
                 f.first_uidnext.min(leftover.first_uidnext)
             });
+            // The leftover's rewritten-copy digests come with its byte
+            // hashes (#2823), or the copy would come back as a conflict.
             let field_hashes = own
                 .as_ref()
                 .map(|f| f.field_hashes.clone())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .chain(leftover.field_hashes.iter().copied())
+                .collect();
             let hashes = own
                 .map(|f| f.hashes)
                 .unwrap_or_default()
@@ -709,7 +714,7 @@ async fn remove_leftovers(
                 .draft_copy_uid_unknown(draft.id, Some(folder))
                 .map_err(store_error)?;
         } else if !void {
-            match remove_copies(session, leftover, &kept).await {
+            match remove_copies(store, session, account, leftover, &kept, now).await {
                 Ok(Removal::Done) => {}
                 // No answer (#1924): tried again next time, with no limit:
                 // the next search may well be answered.
@@ -758,9 +763,12 @@ async fn remove_leftovers(
 /// had no answer, [`Removal::Unread`] when it wouldn't send one of the
 /// copies: either way it is tried again later.
 async fn remove_copies(
+    store: &Store,
     session: &mut Session,
+    account: AccountId,
     leftover: &DraftUploadLeftover,
     kept: &BTreeSet<u32>,
+    now: i64,
 ) -> Result<Removal, ChangeError> {
     let Some(hits) = session
         .uid_search_live_message_id(&leftover.message_id_header)
@@ -773,7 +781,21 @@ async fn remove_copies(
         .into_iter()
         .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
         .collect();
-    let (ours, unread) = sent_here(session, candidates.iter().copied(), &leftover.hashes).await?;
+    let (mut ours, mut unread) =
+        sent_here(session, candidates.iter().copied(), &leftover.hashes).await?;
+    // Copies the server rewrote (#2515): they decode to the fields of one of
+    // the draft's uploads, so they are ours too, as in the live path (#2823).
+    if !leftover.field_hashes.is_empty() {
+        // The ones it wouldn't send are not asked for again.
+        let rest = candidates
+            .iter()
+            .copied()
+            .filter(|uid| !ours.contains(uid) && !unread.contains(uid));
+        let (more, more_unread) =
+            rewritten_here(store, session, account, rest, &leftover.field_hashes, now).await?;
+        ours.extend(more);
+        unread = unread.union(&more_unread).copied().collect();
+    }
     let unread = !unread.is_empty();
     // Another client's, or ours stored changed past what `upload_hash`
     // reads (#2227): kept either way, and the leftover is forgotten, as a
@@ -1075,6 +1097,40 @@ async fn sent_here(
             Err(error) => return Err(error.into()),
         };
         if is_ours(&raw, hashes) {
+            out.insert(uid);
+        }
+    }
+    Ok((out, unread))
+}
+
+/// Of `uids`, the copies that decode to the fields one of `field_hashes` was
+/// recorded for (#2823), as [`sent_here`] reads them: the ones the server
+/// rewrote, and the ones it wouldn't send. A copy that can't be read as a
+/// draft (encrypted, say) is neither: it is kept, as in the live path.
+async fn rewritten_here(
+    store: &Store,
+    session: &mut Session,
+    account: AccountId,
+    uids: impl IntoIterator<Item = u32>,
+    field_hashes: &[[u8; 32]],
+    now: i64,
+) -> Result<(BTreeSet<u32>, BTreeSet<u32>), ChangeError> {
+    let mut out = BTreeSet::new();
+    let mut unread = BTreeSet::new();
+    for uid in uids {
+        let raw = match session.uid_fetch_body(uid).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => continue,
+            Err(ImapError::CommandFailed | ImapError::NoBody) => {
+                unread.insert(uid);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Some(fields) = fields_from_server(store, OwnKeys::default(), account, &raw, now) else {
+            continue;
+        };
+        if !fields_blank(&fields) && field_hashes.contains(&fields_digest(&fields)) {
             out.insert(uid);
         }
     }
