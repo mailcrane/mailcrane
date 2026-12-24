@@ -13,8 +13,8 @@
 #
 # A 429 (#2892): when the first attempt's log has `Received status code 429` or `Too Many Requests` and passes the
 # checks above (so no hard marker), up to 3 attempts run: the wait before attempt 2 is <wait-seconds>, the wait before
-# attempt 3 is twice that. Attempt 3 runs only if attempt 2's log also passes the checks, so a real compile, test or
-# lint failure on attempt 2 ends it. Every other resolution error keeps its single retry (2 attempts). Both waits come
+# attempt 3 is twice that. Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
+# lint failure, or a different resolution error, on attempt 2 ends it. Every other resolution error keeps its single retry (2 attempts). Both waits come
 # from the argument (0 in tests); nothing is hardcoded. Callers: release.yml's nightly
 # (around the `cargo xtask ci --strict` step, whose Gradle run comes first, and the release build; a tag release keeps
 # one attempt) and the android-test and android-apk jobs of ci.yml and the android-test job of cache-warm.yml (#2720), plus the android-lint steps of both and
@@ -53,6 +53,8 @@ hard='^e: |Compilation error|error: could not compile|error\[E|test result: FAIL
 task='^> Task :.*([Cc]ompile|[Tt]est|[Ll]int|detekt|ktlint|checkFreeDependencies|[Vv]erify).* FAILED|Execution failed for task '"'"':[^'"'"']*(compile|Test|lint|check)'
 cause='Could not resolve all (files|dependencies) for configuration|Could not download |Could not GET '"'"'|Could not HEAD '"'"
 
+rate='Received status code 429|Too Many Requests'
+
 run_once() { "$@" 2>&1 | tee "$log"; }
 
 log="$log_dir/attempt1.log"
@@ -82,7 +84,7 @@ retryable() {
 
 retryable "$log" || exit "$code"
 rate_limited=0
-if tr -d '\r' <"$log" | grep -Eq -e 'Received status code 429|Too Many Requests'; then
+if tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
   rate_limited=1
 fi
 
@@ -100,8 +102,12 @@ if [ "$code" -eq 0 ] || [ "$rate_limited" -eq 0 ]; then
   exit "$code"
 fi
 
-# A rate limit: a third attempt after twice the wait, unless attempt 2 failed for a real reason.
+# A rate limit: a third attempt after twice the wait, only if attempt 2 was rate limited again and failed for no real reason.
 retryable "$log" || exit "$code"
+if ! tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
+  echo "gradle-retry.sh: the second attempt was not rate limited; not retrying again (exit $code)" >&2
+  exit "$code"
+fi
 third_wait=$((wait_s * 2))
 echo "::warning title=Gradle resolution error::429 again, retrying after $third_wait s"
 sleep "$third_wait"
