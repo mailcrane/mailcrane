@@ -210,6 +210,7 @@ private fun refusedLine(
 ): String =
     when (file.reason) {
         RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, isolate(file.name))
+        RefusedReason.TIMED_OUT -> stringResource(R.string.compose_attach_refused_timed_out, isolate(file.name))
         RefusedReason.ALREADY_ATTACHED -> stringResource(R.string.compose_attach_refused_duplicate, isolate(file.name))
         RefusedReason.NOT_ALLOWED -> stringResource(R.string.compose_attach_refused_not_allowed, isolate(file.name))
         RefusedReason.TOO_MANY ->
