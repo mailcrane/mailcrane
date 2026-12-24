@@ -73,11 +73,19 @@ pub const MAX_ARGON2_MEMORY_EXPONENT: u8 = 18;
 /// The most passes an Argon2 S2K may ask for, for the same reason.
 pub const MAX_ARGON2_PASSES: u8 = 16;
 
-/// The most passphrase-protected key parts (primary keys and subkeys) one
-/// file may hold for [`check_unlock_cost`]: each costs a key derivation, and
-/// a file of [`MAX_KEYS`] keys with many subkeys each would keep a phone busy
-/// for minutes. A user's own keys have a handful.
-pub const MAX_PROTECTED_PARTS: usize = 16;
+/// The most passphrase-protected parts (a primary key and its subkeys) one
+/// key may hold for [`check_unlock_cost`]: each costs a key derivation, and
+/// one key with dozens of subkeys would keep a phone busy for minutes. A
+/// user's own key has a handful.
+pub const MAX_PROTECTED_PARTS_PER_KEY: usize = 16;
+
+/// The most passphrase-protected parts all the keys of one file may hold
+/// together (#2117): a keyring of several of the user's keys goes past one
+/// key's cap. An iterated-and-salted S2K part, which the Argon2 work cap
+/// doesn't count, hashes up to 65 MB, about 0.15 s of SHA-256 on a desktop
+/// (a phone is a few times slower), so 64 parts is a bounded wait of seconds,
+/// and [`MAX_PROTECTED_PARTS_PER_KEY`] stops one hostile key using it all.
+pub const MAX_PROTECTED_PARTS_PER_FILE: usize = 64;
 
 /// The most Argon2 work, in KiB times passes, one file's protected parts may
 /// ask for together: twice the most one part may.
@@ -490,10 +498,11 @@ fn protected_parts(key: &SignedSecretKey) -> impl Iterator<Item = Option<&String
 
 /// Whether unlocking every key in `keys` (one file) costs no more than a
 /// phone can give: each part within [`MAX_ARGON2_MEMORY_EXPONENT`] and
-/// [`MAX_ARGON2_PASSES`], at most [`MAX_PROTECTED_PARTS`] protected parts,
-/// and twice one part's most Argon2 work in all. `TooCostly` for one part's
-/// memory or passes, `TooCostlyTogether` for the work in all, `Unsupported`
-/// for the count; all are checked before any key derivation, so a hostile
+/// [`MAX_ARGON2_PASSES`], at most [`MAX_PROTECTED_PARTS_PER_KEY`] protected
+/// parts in one key and [`MAX_PROTECTED_PARTS_PER_FILE`] in all, and twice
+/// one part's most Argon2 work in all. `TooCostly` for one part's memory or
+/// passes, `TooCostlyTogether` for the work in all, `Unsupported` for either
+/// count; all are checked before any key derivation, so a hostile
 /// file can't hang an import.
 pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
     let mut parts = 0usize;
@@ -503,14 +512,21 @@ pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
             continue;
         };
         check_s2k_cost(secret)?;
+        let mut in_key = 0usize;
         for s2k in protected_parts(secret) {
+            in_key += 1;
             parts += 1;
             if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
                 work = work.saturating_add((1u64 << m_enc) * u64::from(*t));
             }
         }
+        if in_key > MAX_PROTECTED_PARTS_PER_KEY {
+            return Err(KeyError::Unsupported {
+                what: "this many passphrase-protected keys in one file",
+            });
+        }
     }
-    if parts > MAX_PROTECTED_PARTS {
+    if parts > MAX_PROTECTED_PARTS_PER_FILE {
         return Err(KeyError::Unsupported {
             what: "this many passphrase-protected keys in one file",
         });
