@@ -59,7 +59,8 @@ pub enum ActionError {
     UnknownFolder,
     /// The destination is a virtual folder, such as Gmail's Starred (#390): a
     /// message is in it because of a flag or the server's own judgement, so
-    /// nothing moves into it.
+    /// nothing moves into it. Nor does anything move into a folder that
+    /// can't be selected (#2513).
     #[error("not a destination")]
     NotADestination,
     /// The account has no Archive folder, so there is nowhere to archive to.
@@ -268,6 +269,14 @@ fn plan(
             (OpKind::Move, Some(to))
         }
     };
+    // A destination that can't be selected (a name with a NUL, or a
+    // `\Noselect` folder) would fail at every replay and keep the messages
+    // hidden in their folder: refused here, whichever action chose it (#2513).
+    if let (OpKind::Move, Some(to)) = (&kind, dest) {
+        if !store.get_folder(to)?.is_some_and(|f| f.details.selectable) {
+            return Err(ActionError::NotADestination);
+        }
+    }
 
     let messages: Vec<OpMessage> = headers
         .iter()

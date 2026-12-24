@@ -476,7 +476,7 @@ Check (Test-SeatTookPrompt $sess2 $l2) 'an assistant entry followed by a 400 KB 
 $wiring = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($wiring -match '(?s)Test-FreshStartRetryApplies \$still \$isUnattended \$resumeId \$Restart.*?try \{.*?Invoke-FreshStartRetry \$Restart \$launchedAt \$resumeId.*?catch \{ Stop-Fleet "the fresh session of mailbot') 'the main flow calls the retry function inside the try that wraps a failure in Stop-Fleet (#2736, #2756)'
 Check ($wiring -match '(?s)\$promptState = @\{\}.*?Test-SeatTookPrompt .*?\$launchedAt \$resumeId \$promptState.*?\$script:promptState = @\{\}; .*?Start-SeatWindow \$seat') 'the scan records are per watch and reset in the fresh launch (#2754)'
-Check ($wiring -match '(?s)Invoke-FreshStartRetry \$Restart.*?Test-SeatTookPrompt \$promptDir \$at \$resumeId \$script:promptState') 'the refusal check uses the same owner rule (#2753)'
+Check ($wiring -match '(?s)Invoke-FreshStartRetry \$Restart.*?Test-SeatTookPrompt \$promptDir \$at \$resumeId \$script:promptState -Snapshot \$snapshots\[\$Restart\] -SeatName "mailbot\.\$Restart"') 'the refusal check uses the same owner rule (#2753)'
 Check ($wiring -match 'Wait-SeatsTookPrompt @\(\$Restart\) \$extraWait \{ param\(\$seat\) Test-SeatTookPrompt \$promptDir \$at '''' \$script:promptState -Snapshot \$script:freshSnapshot -SeatName "mailbot\.\$Restart"') 'the fresh session is checked with no resumed id, the reset state, the snapshot and the seat name (#2753, #2754, #2773)'
 Check ($wiring -match '(?s)\$script:freshSnapshot = Get-SessionSnapshot \$promptDir; Start-SeatWindow \$seat') 'the retry takes its snapshot just before the fresh launch (#2773)'
 Check ($wiring -match '(?s)\$snapshots\[\$seat\] = Get-SessionSnapshot .*?Start-SeatWindow \$seat \$resumeId.*?-Snapshot \$snapshots\[\$seat\] -SeatName "mailbot\.\$seat"') 'the first launch snapshots each seat folder before its window opens, and the check gets it (#2773)'
@@ -507,7 +507,30 @@ Check (@($r7b | Where-Object { $_ -is [System.Management.Automation.WarningRecor
 $sess8 = Join-Path $tmp 'prompt-sessions8'
 New-Item -ItemType Directory -Force -Path $sess8 | Out-Null
 [IO.File]::WriteAllText((Join-Path $sess8 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
-Check (Test-SeatTookPrompt $sess8 $l7 'a1b2c3d4-0000-0000-0000-000000000001' $null -Snapshot @() -SeatName 'mailbot.lead') 'a resume id keeps the resume rule: the snapshot rule is not used (#2773)'
+$id8 = 'a1b2c3d4-0000-0000-0000-000000000001'
+Check (Test-SeatTookPrompt $sess8 $l7 $id8 $null) 'a resume with no snapshot keeps the old rule: any new file counts (#2785)'
+Check (-not (Test-SeatTookPrompt $sess8 $l7 $id8 $null -Snapshot @() -SeatName 'mailbot.lead')) 'a resume: a foreign new session with an assistant entry is not this seat (#2785; true before the fix)'
+[IO.File]::WriteAllText((Join-Path $sess8 'fork.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess8 $l7 $id8 $null -Snapshot @() -SeatName 'mailbot.lead') 'a resume that forks into a new file named for the seat counts (#2785)'
+Check (-not (Test-SeatTookPrompt $sess8 $l7 $id8 $null -Snapshot @('fork.jsonl') -SeatName 'mailbot.lead')) 'a resume: a named file already in the snapshot does not count (#2785)'
+$sess9 = Join-Path $tmp 'prompt-sessions9'
+New-Item -ItemType Directory -Force -Path $sess9 | Out-Null
+[IO.File]::WriteAllText((Join-Path $sess9 "$id8.jsonl"), ($asst7 + "`n"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess9 'foreign.jsonl'), ((& $title 'someone else') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess9 $l7 $id8 $null -Snapshot @("$id8.jsonl") -SeatName 'mailbot.lead') 'a resume: its own file counts though it is in the snapshot and unnamed (#2785)'
+[IO.File]::WriteAllText((Join-Path $sess9 'fork1.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+[IO.File]::WriteAllText((Join-Path $sess9 'fork2.jsonl'), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8)
+Check (Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>$null) 'a resume: two new named files do not hide the own file''s assistant entry (#2785)'
+$r9 = Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>&1
+Check (($r9 | Where-Object { $_ -eq $true }) -and (@($r9 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'a resume: two new named files with the own file present warn once and still count the own file (#2792 review)'
+$sess10 = Join-Path $tmp 'prompt-sessions10'
+New-Item -ItemType Directory -Force -Path $sess10 | Out-Null
+[IO.File]::WriteAllText((Join-Path $sess10 "$id8.jsonl"), "{}`n", $utf8)
+foreach ($n10 in 'fork1', 'fork2') { [IO.File]::WriteAllText((Join-Path $sess10 "$n10.jsonl"), ((& $title 'mailbot.lead') + "`n" + $asst7 + "`n"), $utf8) }
+$r10 = Test-SeatTookPrompt $sess10 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>&1
+Check (-not ($r10 | Where-Object { $_ -eq $true }) -and (@($r10 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Count -eq 1)) 'a resume: own file present with no match and two new named files is not confirmed, with the ambiguity warned (#2792 review)'
+Remove-Item (Join-Path $sess9 "$id8.jsonl")
+Check (-not (Test-SeatTookPrompt $sess9 $l7 $id8 @{} -Snapshot @() -SeatName 'mailbot.lead' 3>$null)) 'a resume with no own file and two new named files is ambiguous: not confirmed (#2785)'
 Check ($wiring -match '(?s)Get-OversizeSessionMB \(Get-SessionDir \$seatDir\) \$resumeId.*?\$resumeId = ') 'an oversize session is dropped before the resume id is used (#2736)'
 Check (([regex]::Matches($wiring, 'Start-SeatWindow \$seat ''''')).Count -eq 1) 'the fresh session is started from one place, not in a loop (#2736)'
 Check ($wiring -match '(?s)if \(\$Restart -and \$baselineRead\).*?-in ''up'', ''up-unchecked''.*?Wait-SeatsTookPrompt \$running \$extraWait') "the prompt check runs only with -Restart, for running seats, after the watch (#2641)"
@@ -2076,6 +2099,133 @@ $r = Invoke-UnattendedGuard 'review' 'gh pr comment 2772 --body "cargo xtask ci 
 Check ($r.Code -eq 0 -and -not $r.Out) 'unattended review: a gh comment that mentions xtask and heavy.ps1 passes the guard'
 $r = Invoke-UnattendedGuard 'dev1' 'powershell -NoProfile -File scripts/fleet/prepush.ps1'
 Check ($r.Code -eq 0) 'a dev seat is never refused by the unattended rule'
+
+# --- #2787: start-fleet.ps1 -RefreshTrusted refreshes the copy and the source tree, and starts or closes nothing ------
+$rtBare = Join-Path $tmp 'rt-origin.git'
+$rtSeed = Join-Path $tmp 'rt-seed'
+$rtClone = Join-Path $tmp 'rt-clone'
+$rtDest = Join-Path $tmp 'rt-trusted'
+$gitT = @('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false')
+& git init -q --bare $rtBare 2>$null
+& git -C $rtBare symbolic-ref HEAD refs/heads/main
+New-Item -ItemType Directory -Force -Path (Join-Path $rtSeed 'scripts\fleet'), (Join-Path $rtSeed 'docs'), (Join-Path $rtSeed 'core') | Out-Null
+foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json', 'branch-settings-check.ps1') { [IO.File]::WriteAllText((Join-Path $rtSeed "scripts\fleet\$n"), "# $n v1`n", $utf8) }
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\old-script.ps1'), "# old`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $rtSeed 'docs\dev-mail.md'), "dev-mail v1`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $rtSeed 'core\Cargo.toml'), "[workspace]`n", $utf8)
+& git -C $rtSeed init -q 2>$null
+& git -C $rtSeed checkout -q -b main 2>$null
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m one --no-verify
+& git -C $rtSeed remote add origin $rtBare
+& git -C $rtSeed push -q origin main 2>$null
+& git clone -q -b main $rtBare $rtClone 2>$null
+$rtScript = Join-Path $PSScriptRoot 'start-fleet.ps1'
+function Invoke-Refresh([string[]] $More = @(), [switch] $NoSync) {
+    # The checkout is brought to origin/main first, as the lead's is: -RefreshTrusted refuses a stale one.
+    $keep = $env:MAILCRANE_TRUSTED_DIR
+    $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    if (-not $NoSync) { & git -C $rtClone fetch -q origin 2>$null; & git -C $rtClone merge -q --ff-only refs/remotes/origin/main 2>$null }
+    $env:MAILCRANE_TRUSTED_DIR = $rtDest
+    Push-Location $rtClone
+    try {
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $rtScript -RefreshTrusted @More 2>&1 | ForEach-Object { "$_" }
+        return [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") }
+    } finally { Pop-Location; $env:MAILCRANE_TRUSTED_DIR = $keep; $ErrorActionPreference = $eapKept }
+}
+$sha1 = "$(& git -C $rtClone rev-parse HEAD)".Trim()
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -match "start-fleet: trusted copy at $sha1") "-RefreshTrusted builds the copy at origin/main and prints its commit (got $($r.Code): $($r.Out))"
+Check ((Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -eq '# ready.ps1 v1') 'the copy holds main''s ready.ps1'
+Check (Test-Path -LiteralPath (Join-Path $rtDest '..\rt-trusted-src\tree\core\Cargo.toml')) 'the dev-mail source tree is refreshed in the same run'
+Check ((Get-Content -Raw (Join-Path $tmp 'rt-trusted-src\tree\.trusted-src')).Trim() -eq $sha1) 'the source tree is stamped with the commit, so emu.ps1''s check passes without a restart'
+Check (-not (Test-Path (Join-Path $rtClone '.worktrees')) -and -not (Test-Path (Join-Path $rtClone '.git\hooks\pre-push'))) '-RefreshTrusted creates no worktree and installs no hook'
+# A merge to origin/main with a new file, a changed file, a changed permission list and a deleted file.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\new-script.ps1'), "# new`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\seat-permissions.json'), "# seat-permissions.json v2`n", $utf8)
+Remove-Item -LiteralPath (Join-Path $rtSeed 'scripts\fleet\old-script.ps1')
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v2`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m two --no-verify
+& git -C $rtSeed push -q origin main 2>$null
+$sha2 = "$(& git -C $rtSeed rev-parse HEAD)".Trim()
+# A mid-run target folder, as a running dev-mail build (a seat holding the heavy-job mutex) keeps it.
+$rtTarget = Join-Path $tmp 'rt-trusted-src\target'
+New-Item -ItemType Directory -Force -Path $rtTarget | Out-Null
+[IO.File]::WriteAllText((Join-Path $rtTarget 'warm.bin'), 'warm', $utf8)
+# The checkout is behind origin/main: refused, nothing changed.
+$fpBefore = Get-TreeFingerprint $rtDest
+$r = Invoke-Refresh -NoSync
+& git -C $rtClone fetch -q origin 2>$null
+Check ($r.Code -eq 1 -and $r.Out -match 'differs from origin/main' -and (Get-TreeFingerprint $rtDest) -ceq $fpBefore) "a checkout whose scripts/fleet differs from origin/main is refused with nothing changed (got $($r.Code): $($r.Out))"
+# A local branch named origin/main, pointing at the first commit, must not feed the copy (git resolves heads before remotes).
+& git -C $rtClone branch origin/main $sha1 2>$null
+$r = Invoke-Refresh
+& git -C $rtClone branch -D origin/main 2>$null | Out-Null
+Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2" -and $r.Out -notmatch $sha1) "a planted local branch origin/main does not feed the copy: the remote ref's commit does (got $($r.Out))"
+Check ($r.Out -match 'seat-permissions\.json changed' -and $r.Out -match 'restart') 'a changed seat-permissions.json warns that running seats need a restart'
+# The oracle: git archive of origin/main extracted by the test itself, compared byte for byte.
+$oracle = Join-Path $tmp 'rt-oracle'
+New-Item -ItemType Directory -Force -Path $oracle | Out-Null
+$oz = Join-Path $tmp 'rt-oracle.zip'
+& git -C $rtClone archive --format=zip -o $oz origin/main scripts/fleet docs/dev-mail.md
+Expand-Archive -LiteralPath $oz -DestinationPath $oracle -Force
+$same = $true
+foreach ($f in Get-ChildItem -LiteralPath $oracle -Recurse -File) {
+    $rel = $f.FullName.Substring($oracle.Length + 1)
+    $mine = Join-Path $rtDest $rel
+    if (-not (Test-Path -LiteralPath $mine) -or ((Get-FileHash $mine).Hash -ne (Get-FileHash $f.FullName).Hash)) { $same = $false; Write-Host "  differs: $rel" }
+}
+Check $same 'every file git archive of origin/main holds is in the copy with the same bytes'
+# And the other way: the copy holds nothing the archive doesn't (the marker .trusted-copy aside).
+$extra = @(foreach ($f in Get-ChildItem -LiteralPath $rtDest -Recurse -File -Force) {
+    $rel = $f.FullName.Substring($rtDest.Length + 1)
+    if ($rel -ne 'scripts\fleet\.trusted-copy' -and -not (Test-Path -LiteralPath (Join-Path $oracle $rel))) { $rel }
+})
+Check ($extra.Count -eq 0) "the copy holds nothing git archive doesn't (extra: $($extra -join ', '))"
+Check (-not (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\old-script.ps1'))) 'a file deleted at origin/main is gone from the copy'
+Check (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\new-script.ps1')) 'a file new at origin/main appears in the copy'
+Check ((Get-Content -Raw (Join-Path $rtTarget 'warm.bin')) -eq 'warm') 'the source tree''s target folder is left alone'
+$stamp = (Get-Item (Join-Path $rtDest 'scripts\fleet\.trusted-copy')).LastWriteTimeUtc
+$fp = Get-TreeFingerprint $rtDest
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2" -and (Get-TreeFingerprint $rtDest) -ceq $fp -and (Get-Item (Join-Path $rtDest 'scripts\fleet\.trusted-copy')).LastWriteTimeUtc -eq $stamp) 'a third run at the same commit is a no-op'
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -match '^rt-trusted(-src)?\.(new|old)' }).Count -eq 0) 'no staging or old folder is left behind'
+# Refusals: exit 1, with a reason, and nothing changes.
+foreach ($combo in @(@('-DryRun'), @('-Unattended'), @('-Restart', 'dev1'), @('-Seats', 'lead'), @('-Restart', 'dev1', '-Confirm'))) {
+    $r = Invoke-Refresh $combo
+    Check ($r.Code -eq 1 -and $r.Out -match '-RefreshTrusted runs alone') "-RefreshTrusted $($combo -join ' ') is refused with exit 1 (got $($r.Code): $($r.Out))"
+}
+Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused combinations changed nothing'
+Check ((Invoke-RefreshTrusted $rtClone $rtDest 'origin/some-branch' $false 6>$null) -eq 1) 'a ref that is not origin/main is refused'
+Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused ref changed nothing'
+# origin can't be fetched: reported, old copy kept.
+& git -C $rtClone remote set-url origin (Join-Path $tmp 'rt-nowhere.git')
+$r = Invoke-Refresh
+Check ($r.Code -eq 1 -and $r.Out -match 'fetch origin failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) 'an origin that can''t be fetched is reported and the old copy stays'
+& git -C $rtClone remote set-url origin $rtBare
+# A seat mid-call: a file in the old copy is open, so the folder can't be renamed. The old copy stays whole.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v3`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m three --no-verify
+& git -C $rtSeed push -q origin main 2>$null
+$held = [IO.File]::Open((Join-Path $rtDest 'scripts\fleet\heavy.ps1'), 'Open', 'Read', 'Read')
+try { $r = Invoke-Refresh } finally { $held.Dispose() }
+Check ($r.Code -eq 1 -and $r.Out -match 'old copy is kept') "an open file in the old copy: reported, exit 1 (got $($r.Code): $($r.Out))"
+Check ((Get-TreeFingerprint $rtDest) -ceq $fp -and (Test-Path -LiteralPath (Join-Path $rtDest 'scripts\fleet\heavy.ps1'))) 'with a file open the old copy is whole, no moment without it'
+Check (@(Get-ChildItem -LiteralPath $tmp | Where-Object { $_.Name -match '^rt-trusted\.(new|old)' }).Count -eq 0) 'the failed swap left no staging folder'
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and (Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -eq '# ready.ps1 v3') 'once the file is closed the next run swaps in the new copy'
+# A dev-mail running from the source tree: its swap fails, and the message says to stop dev-mail.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'core\Cargo.toml'), "[workspace]`n# v4`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m four --no-verify
+& git -C $rtSeed push -q origin main 2>$null
+$heldSrc = [IO.File]::Open((Join-Path $tmp 'rt-trusted-src\tree\core\Cargo.toml'), 'Open', 'Read', 'Read')
+try { $r = Invoke-Refresh } finally { $heldSrc.Dispose() }
+Check ($r.Code -eq 1 -and $r.Out -match 'dev-mail stop') "a tree held open (dev-mail running) is reported with how to go on (got $($r.Code): $($r.Out))"
+$r = Invoke-Refresh
+Check ($r.Code -eq 0) 'with dev-mail stopped the next run refreshes the source tree'
 
 # --- #2774: on an unattended start no seat holds an ask entry; the shared asks are denies with a guard reason -----------
 $allSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'docs', 'spec', 'coach', 'windows', 'doctor') + @($roles.Keys) + @((Get-Content -Raw $listFile | ConvertFrom-Json).seats.PSObject.Properties.Name)

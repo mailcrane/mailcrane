@@ -10,6 +10,7 @@
 use std::fmt;
 
 mod fetch;
+pub(crate) use fetch::valid_modseq;
 #[cfg(test)]
 pub(crate) use fetch::MAX_FLAGS;
 pub use fetch::{

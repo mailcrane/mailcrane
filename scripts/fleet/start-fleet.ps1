@@ -49,6 +49,15 @@ scripts/fleet/start-fleet.ps1 -Seats spec -DryRun
 Checks everything and prints what it would start, without creating worktrees or opening windows.
 
 .EXAMPLE
+scripts/fleet/start-fleet.ps1 -RefreshTrusted
+Fetches origin, brings the trusted copy of scripts/fleet and the dev-mail source tree to origin/main (#2787) and
+prints the commit, with no seat started or closed: a merged fix to a trusted script reaches the running seats
+at their next call (a changed seat-permissions.json or guard still needs a restart: it warns). It refuses with -Restart, -Seats, -DryRun, -Unattended or -Confirm. A file held open in the
+old copy keeps the old copy whole and exits 1 (try again); the source tree's target folder is never touched. A running
+dev-mail holds the source tree: stop it first. It copies the commit of refs/remotes/origin/main (never a local branch
+of that name) and refuses when the checkout's scripts/fleet differs from it.
+
+.EXAMPLE
 scripts/fleet/start-fleet.ps1 -Restart dev1 -Confirm
 Closes mailbot.dev1's window and opens it again with the same settings (#723), for the "Restarting a
 seat" routine in docs/fleet.md. It refuses without -Confirm, for the lead, for a seat that isn't running
@@ -105,7 +114,10 @@ param(
     # With -Unresponsive: the UTC times of the unanswered wakes (at least 2, the first and last 30+ min apart).
     [string[]] $WakeTimes = @(),
     # With -Unresponsive: the seat's last Synapse board change as the lead read it, in UTC, or 'none'.
-    [string] $LastBoardChange = ''
+    [string] $LastBoardChange = '',
+    # Refresh the trusted copy of scripts/fleet and the dev-mail source tree from origin/main, then exit (#2787).
+    # Starts, closes and writes nothing else: a running seat keeps running and reads the new copy at its next call.
+    [switch] $RefreshTrusted
 )
 
 $ErrorActionPreference = 'Stop'
@@ -835,6 +847,64 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
     return $sha
 }
 
+# -RefreshTrusted (#2787): the trusted copy and the dev-mail source tree brought to $Ref, with no seat started or closed. Returns
+# the exit code: 0 when both are at the commit, 1 when the ref isn't origin/main, the fetch failed or a swap failed.
+# A swap that fails leaves the old folder whole (Update-TrustedFleet and Update-TrustedSource rename it aside only
+# when the new one is complete, and put it back if the second rename fails), so a seat that is running a script from
+# it meanwhile never meets a half-made copy. If the old folder can't be moved because a file in it is open, that is
+# reported and the old copy stays. The source tree's target\ folder is never touched, so a seat holding the heavy-job
+# mutex doesn't block this. A running dev-mail is another matter: its server runs in the source tree, so that tree's
+# swap fails while it runs (the message says to stop it and start it again), and one swapped between runs makes the
+# keeper refuse its next run until dev-mail is started again. Running seats keep the settings, allow lines and guard hooks
+# they were started with, so a changed seat-permissions.json or guard needs a restart (a warning says so).
+# The commit is resolved once from refs/remotes/origin/main and passed to both refreshes: a local branch named
+# origin/main would win a plain "origin/main" lookup (#2788 review).
+function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main', [bool] $Fetch = $true) {
+    if ($Ref -cne 'origin/main') { Write-Host "start-fleet: -RefreshTrusted copies origin/main only, not '$Ref'." -ForegroundColor Red; return 1 }
+    if ($Fetch) {
+        & git -C $Repo fetch --quiet origin
+        if ($LASTEXITCODE -ne 0) { Write-Host 'start-fleet: git fetch origin failed, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
+    }
+    $want = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0 -or $want -cnotmatch '^[0-9a-f]{40}$') { Write-Host 'start-fleet: no refs/remotes/origin/main to copy from, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
+    # The code that builds both trees is this checkout's own start-fleet.ps1 and trusted-src.ps1: when origin/main's differ
+    # (a changed path list, say), the new emu.ps1 would refuse a tree built with the old one.
+    & git -C $Repo diff --quiet $want -- scripts/fleet
+    if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: this checkout's scripts/fleet differs from origin/main ($($want.Substring(0, 9))): update the checkout first (git pull --ff-only), then run -RefreshTrusted again. Nothing was changed." -ForegroundColor Red; return 1 }
+    $watched = 'seat-permissions.json', 'heavy-guard.ps1', 'close-guard.ps1'
+    $before = @{}
+    foreach ($n in $watched) { $f = Join-Path $TrustedRoot "scripts\fleet\$n"; if (Test-Path -LiteralPath $f) { $before[$n] = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash } }
+    $code = 0
+    $copyStale = $false; $srcStale = $false
+    try {
+        $sha = Update-TrustedFleet $Repo $TrustedRoot $want
+        Write-Host "start-fleet: trusted copy at $sha"
+    } catch {
+        $m = "$($_.Exception.Message)"
+        $inUse = if ($m -match 'being used by another process') { ' (a file in it is open: a seat is running a script from it); the old copy is kept whole, try again in a minute' } else { '; the old copy is kept' }
+        Write-Host "start-fleet: can't refresh the trusted copy ($m)$inUse." -ForegroundColor Red
+        $code = 1
+        $copyStale = $true
+    }
+    try {
+        $srcSha = Update-TrustedSource $Repo (Get-TrustedSourceRoot $TrustedRoot) $want
+        Write-Host "start-fleet: trusted source tree at $srcSha"
+    } catch {
+        $m = "$($_.Exception.Message)"
+        $dm = if ($m -match 'in use') { ' A dev-mail is running from it: stop it (emu.ps1 dev-mail stop), run -RefreshTrusted again, then start dev-mail again.' } else { '' }
+        Write-Host "start-fleet: can't refresh the trusted source tree for dev-mail ($m); the old tree is kept.$dm" -ForegroundColor Red
+        $code = 1
+        $srcStale = $true
+    }
+    if ($copyStale -and -not $srcStale) { Write-Host 'start-fleet: the copy of scripts/fleet is still at its old commit while the dev-mail source tree is at the new one; run -RefreshTrusted again to line them up.' -ForegroundColor Yellow }
+    if ($srcStale -and -not $copyStale) { Write-Host 'start-fleet: the dev-mail source tree is still at its old commit while the copy of scripts/fleet is at the new one; run -RefreshTrusted again to line them up.' -ForegroundColor Yellow }
+    if (-not $copyStale) {
+        $changed = @(foreach ($n in $watched) { $f = Join-Path $TrustedRoot "scripts\fleet\$n"; if ((Test-Path -LiteralPath $f) -and $before[$n] -ne (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash) { $n } })
+        if ($changed.Count -gt 0) { Write-Host "start-fleet: $($changed -join ', ') changed. Running seats keep the settings, allow lines and guard hooks they started with, so each one needs a restart to take that change." -ForegroundColor Yellow }
+    }
+    return $code
+}
+
 # Every file under a folder as "relative path<TAB>SHA-256" lines, sorted: two trees with the same text are the same.
 function Get-TreeFingerprint([string] $Root) {
     $base = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
@@ -1022,9 +1092,10 @@ function Test-SessionNamed([string] $Path, [string] $Name) {
 # counts only a file that is not in the snapshot and carries that name, so on a fresh start a second session started in
 # the same folder during the wait (`-Restart lead` shares the repo root) is not taken for this seat's. Two new files with the name are
 # ambiguous: not confirmed, with a warning once, and none is picked.
-# Only the fresh start is covered. Known limit: the resume path (a $OwnId, or a resume that forks into a new file) and the
-# retry's refusal check that passes the resume id still count any new session file in the folder, so a second session
-# started there during the wait can confirm a resumed seat (#2785).
+# #2785: with a resume id the same snapshot and name rule applies to every file but the resumed session's own
+# <$OwnId>.jsonl, which always counts: a resume that forks into a new file counts only when that file is new, not in the
+# snapshot, and carries the seat's name. Called without $Snapshot or $SeatName, a resume keeps the old rule (any file
+# created after the launch counts).
 # $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
 # the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
 # read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
@@ -1039,9 +1110,11 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
     $files = @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object {
         $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
     })
-    if (-not $ownName -and $null -ne $Snapshot -and $SeatName) {
+    if ($null -ne $Snapshot -and $SeatName) {
         # A file seen with the name keeps it for the watch ($State), so a poll never rereads a growing file to find it.
+        $own = @($files | Where-Object { $ownName -and $_.Name -ieq $ownName })
         $named = @($files | Where-Object {
+            if ($ownName -and $_.Name -ieq $ownName) { return $false }
             if ($Snapshot -contains $_.Name) { return $false }
             if ($State["named:$($_.FullName)"]) { return $true }
             $is = Test-SessionNamed $_.FullName $SeatName
@@ -1049,10 +1122,12 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
             $is
         })
         if ($named.Count -gt 1) {
-            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them" }
-            return $false
+            # Warned once per watch, with or without the resumed session's own file (#2792 review).
+            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them$(if ($own.Count) { ' but the resumed session''s own file' })" }
+            if ($own.Count -eq 0) { return $false }
         }
-        $files = $named
+        # Two or more new named files are ambiguous, but the resumed session's own file still decides (#2785).
+        $files = if ($named.Count -gt 1) { @($own) } else { @($own) + @($named) }
     }
     foreach ($f in $files) {
         $rec = $State[$f.FullName]
@@ -1330,6 +1405,13 @@ if (-not $root) { Stop-Fleet 'run this from inside the mailcrane repository.' }
 $root = $root -replace '/', '\'
 $common = (& git -C $root rev-parse --path-format=absolute --git-common-dir) -replace '/', '\'
 if ((Split-Path $common -Parent) -ne $root) { Stop-Fleet "run this from the main checkout ($((Split-Path $common -Parent))), not a worktree." }
+
+# -RefreshTrusted (#2787) runs alone, before anything is read, written or closed.
+if ($RefreshTrusted) {
+    $with = @(if ($Restart) { '-Restart' }; if ($PSBoundParameters.ContainsKey('Seats')) { '-Seats' }; if ($DryRun) { '-DryRun' }; if ($Unattended) { '-Unattended' }; if ($Confirm) { '-Confirm' })
+    if ($with.Count -gt 0) { Stop-Fleet "-RefreshTrusted runs alone (it starts and closes no seat); drop $($with -join ', ')." }
+    exit (Invoke-RefreshTrusted $root (Get-TrustedFleetRoot))
+}
 
 # 'powershell -File' passes '-Seats a,b' as one string; split it. Seat names
 # are the Synapse identity and window name, so use them lower-cased, once each:
@@ -1890,7 +1972,7 @@ if ($Restart -and $baselineRead) {
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
                 $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
-                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState } { param($seat) Close-SeatWindowOnly $seat } `
+                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState -Snapshot $snapshots[$Restart] -SeatName "mailbot.$Restart" } { param($seat) Close-SeatWindowOnly $seat } `
                     { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; $script:freshSnapshot = Get-SessionSnapshot $promptDir; Start-SeatWindow $seat '' } `
                     { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
                     { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState -Snapshot $script:freshSnapshot -SeatName "mailbot.$Restart" } } `

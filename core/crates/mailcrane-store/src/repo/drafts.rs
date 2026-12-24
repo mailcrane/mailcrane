@@ -1143,17 +1143,30 @@ impl Store {
         Ok(out)
     }
 
-    /// Entry `id`'s copies came back unread one more pass (#2478): adds one
-    /// to its count, which stops at `u32::MAX`, and returns the new count
-    /// (0 when the entry is gone).
-    pub fn note_draft_upload_leftover_unread(&self, id: i64) -> Result<u32, StoreError> {
+    /// Entry `id`'s copies came back unread in a pass at `now` (#2478): adds
+    /// one to its count, which stops at `u32::MAX`, only when at least
+    /// `spacing` seconds have passed since the pass that last counted (#2517),
+    /// so a short outage costs one. A clock that went back never counts, and a
+    /// last time in the future (a clock that jumped ahead, then was set right)
+    /// is taken as now, not kept: it would freeze the count (#2794 review).
+    /// Returns the count (0 when the entry is gone).
+    pub fn note_draft_upload_leftover_unread(
+        &self,
+        id: i64,
+        now: i64,
+        spacing: i64,
+    ) -> Result<u32, StoreError> {
         let count: Option<i64> = self
             .conn
             .query_row(
                 "UPDATE draft_upload_leftovers \
-                 SET unread_passes = min(unread_passes + 1, 4294967295) \
+                 SET unread_passes = CASE WHEN unread_last_at = 0 OR (?2 >= unread_last_at AND ?2 - unread_last_at >= ?3) \
+                         THEN min(unread_passes + 1, 4294967295) ELSE unread_passes END, \
+                     unread_last_at = CASE WHEN unread_last_at = 0 OR ?2 < unread_last_at \
+                             OR ?2 - unread_last_at >= ?3 \
+                         THEN ?2 ELSE unread_last_at END \
                  WHERE id = ?1 RETURNING unread_passes",
-                params![id],
+                params![id, now, spacing],
                 |r| r.get(0),
             )
             .optional()?;

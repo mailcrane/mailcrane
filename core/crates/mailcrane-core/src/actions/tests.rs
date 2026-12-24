@@ -1051,6 +1051,32 @@ async fn a_move_with_move_neither_selects_nor_searches_the_destination() {
     assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
 }
 
+/// #2513 review: a move queued before the destination was marked not
+/// selectable, by a build that didn't drop it, fails as a refused move
+/// instead of looping; the message shows again in its folder.
+#[tokio::test]
+async fn a_move_into_a_folder_marked_not_selectable_earlier_is_refused_at_replay() {
+    for quirk in [&[][..], &[Quirk::NoMove][..]] {
+        let imap = fake_with_ids(quirk, &[]).await;
+        let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+        let events = Events::default();
+        act(&s, 1, Action::Archive, &events);
+        let mut row = s
+            .store
+            .get_folder(s.folder("Archive"))
+            .expect("get")
+            .expect("folder")
+            .details;
+        row.selectable = false;
+        s.store.upsert_folder(&row).expect("marked");
+        let report = replay_now(&imap, &s, &events, NOW).await;
+        assert_eq!(report.done, 0);
+        assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+        assert_eq!(copies_of(&imap, "Archive", 1).await, 0);
+        assert_eq!(copies_of(&imap, "INBOX", 1).await, 1);
+    }
+}
+
 /// #2197, same root cause: a MOVE whose OK was lost moved the message
 /// already; the replay's MOVE then finds nothing to move and the op ends,
 /// with one copy and no error loop.
@@ -1243,6 +1269,49 @@ fn add_virtual_folder(s: &Setup) -> FolderId {
             virtual_role: Some(mailcrane_store::VirtualRole::Starred),
         })
         .expect("virtual folder")
+}
+
+#[tokio::test]
+async fn nothing_moves_into_a_folder_that_is_not_selectable() {
+    // #2513 review: a move queued into it would fail at every replay, with
+    // its messages hidden; nothing is queued or changed.
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let no_select = s
+        .store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: s.account,
+            remote_name: "Projects".into(),
+            display_name: "Projects".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: false,
+            virtual_role: None,
+        })
+        .expect("folder");
+    let events = Events::default();
+    let moved = apply_action(
+        &s.store,
+        &[s.message(1)],
+        Action::Move { to: no_select },
+        NOW,
+        &events,
+    );
+    assert!(matches!(moved, Err(ActionError::NotADestination)));
+    let bulk = apply_bulk_action(
+        &s.store,
+        &[s.message(1)],
+        Action::Move { to: no_select },
+        NOW,
+        &events,
+    );
+    assert!(matches!(bulk, Err(ActionError::NotADestination)));
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().is_empty());
 }
 
 #[tokio::test]
