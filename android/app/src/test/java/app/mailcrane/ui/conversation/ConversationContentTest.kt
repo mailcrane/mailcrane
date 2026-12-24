@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -884,6 +885,41 @@ class ConversationContentTest {
         compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { up() }
         compose.mainClock.advanceTimeBy(50)
         compose.onNodeWithTag("body-1").assertDoesNotExist()
+    }
+
+    /**
+     * #1870 review: a swipe's release leaves the card's own laid-out state alone, so a body still PENDING (its page
+     * not drawn) isn't counted as seen by its header alone: that would mark it read and release remote images.
+     */
+    @Test
+    fun aSwipesReleaseNeverCountsAHeaderOnlyCardAsSeen() {
+        val shown = mutableMapOf<Long, Boolean>()
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { m ->
+                        val scope = this
+                        shown[m.id] = scope.shown
+                        LaunchedEffect(Unit) { scope.onLaidOut(LaidOut.PENDING) }
+                        Box(Modifier.fillMaxWidth().height(600.dp).testTag("body-${m.id}"))
+                    },
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertEquals("its page isn't drawn: not seen", false, shown[1L])
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(50)
+        assertEquals("released: still not seen", false, shown[1L])
+        compose.mainClock.advanceTimeBy(2_000)
+        assertEquals("settled: still not seen", false, shown[1L])
     }
 
     // Where the row is, unclipped: a row swiped off the screen has a negative x.

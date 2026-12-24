@@ -663,7 +663,13 @@ class ConversationViewModel
                     } catch (_: ActionFailure) {
                         false
                     }
-                if (!undone) notices.post(R.string.swipe_undo_too_late)
+                if (undone) {
+                    // The message is back: its card must not wait out the hold's timer (#1870 review). Not while
+                    // a newer action on it runs: that one holds the card and lets go itself.
+                    if (messageId !in acting) release(messageId)
+                } else {
+                    notices.post(R.string.swipe_undo_too_late)
+                }
             }
         }
 
@@ -1106,14 +1112,15 @@ fun ConversationContent(
                             }
                             // Collapsed, scrolled away or held, it no longer holds the cards below (#2225 QA).
                             DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
-                            val bodyAway = away || leaving
-                            LaunchedEffect(bodyAway) { if (bodyAway) laidOut.remove(item.key) }
+                            // A swipe's release leaves the laid-out state alone: removing it would let the header
+                            // alone count as seen, so [shown] is held back instead (#1870 review).
+                            LaunchedEffect(away) { if (away) laidOut.remove(item.key) }
                             Column(Modifier.heldAway(leaving)) {
                                 ExpandedCardScope(
-                                    shown = item.key in onScreen,
+                                    shown = item.key in onScreen && !leaving,
                                     visible = item.key in partlyVisible,
                                     onLaidOut = {
-                                        if (bodyAway) {
+                                        if (away) {
                                             laidOut.remove(item.key)
                                         } else if (laidOut[item.key] != it) {
                                             laidOut[item.key] = it
