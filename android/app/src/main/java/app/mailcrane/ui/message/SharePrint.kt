@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.print.PageRange
 import android.print.PrintAttributes
@@ -87,6 +89,9 @@ private tailrec fun Context.findActivity(): Activity? =
         else -> null
     }
 
+/** How long a print's page may load before the print is dropped (#1833 review). */
+internal const val PRINT_LOAD_DEADLINE_MS = 30_000L
+
 /** The web views a print is loading or printing from, kept until their job ends (main thread only). */
 private val printing = mutableSetOf<WebView>()
 
@@ -122,9 +127,25 @@ internal fun printMessage(
     view.setBackgroundColor(Color.WHITE)
     val owner = activity as? LifecycleOwner
     var started = false
+    // True from the load to the page's end, or the renderer's (#1833 review).
+    var loading = true
+    val handler = Handler(Looper.getMainLooper())
+    val deadline =
+        Runnable {
+            // A page that never finishes (an image server holding the connection open): stop it, so Print and Share
+            // take a tap again instead of staying held for the whole visit.
+            if (loading && view in printing) {
+                loading = false
+                view.stopLoading()
+                release(view)
+                onNotStarted()
+            }
+        }
     val dropIfLoading =
         LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_DESTROY && view in printing) {
+                loading = false
+                handler.removeCallbacks(deadline)
                 release(view)
                 onNotStarted()
             }
@@ -135,6 +156,8 @@ internal fun printMessage(
             onGone = { gone ->
                 // The renderer died (killed for memory, or crashed on the page): nothing to print from.
                 owner?.lifecycle?.removeObserver(dropIfLoading)
+                loading = false
+                handler.removeCallbacks(deadline)
                 if (!started && gone in printing) {
                     release(gone)
                     onNotStarted()
@@ -142,6 +165,8 @@ internal fun printMessage(
             },
         ) { loaded ->
             owner?.lifecycle?.removeObserver(dropIfLoading)
+            loading = false
+            handler.removeCallbacks(deadline)
             // Released already: the activity went while the page loaded.
             if (loaded !in printing) return@PrintWebViewClient
             if (!stillWanted()) {
@@ -163,6 +188,7 @@ internal fun printMessage(
         }.also { it.allowRemote = allowRemote }
     printing += view
     owner?.lifecycle?.addObserver(dropIfLoading)
+    handler.postDelayed(deadline, PRINT_LOAD_DEADLINE_MS)
     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
     view.loadDataWithBaseURL(null, document, "text/html", "utf-8", null)
     return view

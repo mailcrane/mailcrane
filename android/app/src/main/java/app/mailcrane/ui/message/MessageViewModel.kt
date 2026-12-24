@@ -913,6 +913,18 @@ class MessageViewModel
             printing.paused()
         }
 
+        /** The screen is no longer started (Home): a sheet asked for now opens only once it is back (#1833). */
+        fun onScreenStopped() {
+            sharing.stopped()
+            printing.stopped()
+        }
+
+        /** The screen is started again, before its resume (#1833). */
+        fun onScreenStarted() {
+            sharing.started()
+            printing.started()
+        }
+
         /**
          * The screen is in front again (#1407 QA): a sheet or dialog it went behind has closed, so Share and Print take
          * a tap again. A read still running, or a sheet not yet up, keeps its guard.
@@ -1696,6 +1708,7 @@ private class SheetGuard {
 
     private val stage = AtomicReference(Stage.FREE)
     private val screenPaused = AtomicBoolean(false)
+    private val screenStopped = AtomicBoolean(false)
 
     fun take(): Boolean = stage.compareAndSet(Stage.FREE, Stage.READING)
 
@@ -1712,7 +1725,10 @@ private class SheetGuard {
     /** [from] to shown, or away when the screen is paused (and free again if it resumed meanwhile). */
     private fun settle(from: Stage): Boolean {
         if (!stage.compareAndSet(from, Stage.SHOWN)) return false
-        if (screenPaused.get() && stage.compareAndSet(Stage.SHOWN, Stage.AWAY) && !screenPaused.get()) {
+        // Stopped (Home) differs from paused but started (multi-window, a system dialog): a stopped screen's sheet
+        // opens only after its ON_START and ON_RESUME, so the guard stays shown until the sheet's own pause (#1833).
+        val awayNow = screenPaused.get() && !screenStopped.get()
+        if (awayNow && stage.compareAndSet(Stage.SHOWN, Stage.AWAY) && !screenPaused.get()) {
             // Resumed between the two reads: the sheet is gone already, and no resume is left to free it.
             stage.compareAndSet(Stage.AWAY, Stage.FREE)
         }
@@ -1723,6 +1739,10 @@ private class SheetGuard {
         screenPaused.set(true)
         stage.compareAndSet(Stage.SHOWN, Stage.AWAY)
     }
+
+    fun stopped() = screenStopped.set(true)
+
+    fun started() = screenStopped.set(false)
 
     fun resumed() {
         screenPaused.set(false)

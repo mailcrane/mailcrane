@@ -227,6 +227,8 @@ fun MessageScreen(
     // Back from the share sheet or the print dialog (#1407 QA): Share and Print take a tap again. Until then a second
     // quick tap, landing while the sheet opens, opens no second one.
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { viewModel.onScreenPaused() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.onScreenStopped() }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { viewModel.onScreenStarted() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.onScreenResumed() }
     // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
     LaunchedEffect(open?.message?.id, unsubscribeSent) {

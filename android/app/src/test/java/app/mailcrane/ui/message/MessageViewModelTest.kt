@@ -2166,6 +2166,27 @@ class MessageViewModelTest {
             assertEquals("a failed start frees it at once", 3, core.calls.count { it.startsWith("print(") })
         }
 
+    /**
+     * #1833 review: Home before the core answers. The answer lands while the screen is stopped, the sheet opens after
+     * the start and resume, so the guard must still hold then: a second tap opens no second sheet.
+     */
+    @Test
+    fun aShareAnsweredWhileStoppedStaysHeldThroughTheResume() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onScreenPaused()
+            vm.onScreenStopped()
+            vm.share()
+            vm.onScreenStarted()
+            vm.onScreenResumed()
+            vm.share()
+            assertEquals("still held until the chooser's own pause", 1, core.calls.count { it.startsWith("share(") })
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
     /** #1833 item 2: a dialog asked for while the screen is paused goes straight to away: the next resume frees it. */
     @Test
     fun aPrintDialogOpenedWhilePausedIsFreedByTheNextResume() =
