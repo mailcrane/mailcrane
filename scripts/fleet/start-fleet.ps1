@@ -50,7 +50,7 @@ Checks everything and prints what it would start, without creating worktrees or 
 
 .EXAMPLE
 scripts/fleet/start-fleet.ps1 -RefreshTrusted
-Fetches origin, brings the trusted copy of scripts/fleet and the dev-mail source tree to origin/main (#2787) and
+Fetches main from the fixed GitHub URL (#2809, never from remote.origin.*), brings the trusted copy of scripts/fleet and the dev-mail source tree to origin/main (#2787) and
 prints the commit, with no seat started or closed: a merged fix to a trusted script reaches the running seats
 at their next call (a changed seat-permissions.json or guard still needs a restart: it warns). It refuses with -Restart, -Seats, -DryRun, -Unattended or -Confirm. A file held open in the
 old copy keeps the old copy whole and exits 1 (try again); the source tree's target folder is never touched. A running
@@ -851,8 +851,10 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
 # remote.origin.fetch sit in the .git every worktree shares, so a seat that can run git update-ref, git config or a fetch with
 # its own refspec could plant a commit the trusted copy then takes as main. This fetches from one fixed URL (the repo the gh
 # calls below use) into refs/fleet/main, a namespace only start-fleet writes, resolves that, and moves refs/remotes/origin/main
-# to it, so the seats see the same main. The URL is never read from git config; a url.<base>.insteadOf that would rewrite it
-# is refused (git ls-remote --get-url shows what git would use). MAILCRANE_FLEET_MAIN_URL replaces the URL for tests: the
+# to it, so the seats see the same main. The URL is never read from git config. The shared .git/config can't redirect the
+# fetch: a repo-local url.<base>.insteadOf, http.*, core.sshCommand, core.gitProxy, credential.* or include setting is refused
+# (the lead's own global and system config is theirs and is left alone). The commit returned is the one the remote reports
+# (git ls-remote), and refs/fleet/main must equal it after the fetch, so a ref a seat wrote meanwhile is never taken. MAILCRANE_FLEET_MAIN_URL replaces the URL for tests: the
 # lead's own environment, never a seat's. No credential goes in the URL (one with a user or password is refused), and
 # nothing is logged beyond the URL. Returns the 40-hex commit, or $null with the reason printed and everything left as it was.
 $script:FleetMainUrl = 'https://github.com/mailcrane/mailcrane.git'
@@ -863,16 +865,22 @@ function Get-FleetMainUrl {
 function Sync-FleetMain([string] $Repo) {
     $url = Get-FleetMainUrl
     if ($url -match '^[a-z][a-z0-9+.-]*://[^/]*@') { Write-Host "start-fleet: the main URL carries a user or password, so it is refused; nothing was fetched." -ForegroundColor Red; return $null }
-    $used = "$(& git -C $Repo ls-remote --get-url $url 2>$null)".Trim()
-    if ($LASTEXITCODE -ne 0 -or ($used -replace '\\', '/') -cne ($url -replace '\\', '/')) {
-        Write-Host "start-fleet: git would fetch main from '$used' instead of $url (a url.<base>.insteadOf rewrite in the shared config), so nothing was fetched." -ForegroundColor Red
+    $bad = @(& git -C $Repo config --local --name-only --get-regexp '^(url\..*\.insteadof|http\..*|core\.(sshcommand|gitproxy)|credential\..*|include.*)$' 2>$null | ForEach-Object { "$_" })
+    if ($bad.Count -gt 0) {
+        Write-Host "start-fleet: the repository's own config sets $($bad -join ', '), which could redirect the fetch of $url, so nothing was fetched. Remove it (git config --local --unset-all <key>)." -ForegroundColor Red
         return $null
     }
     $keep = $env:GIT_TERMINAL_PROMPT; $env:GIT_TERMINAL_PROMPT = '0'
-    try { & git -C $Repo fetch --quiet --no-tags $url '+refs/heads/main:refs/fleet/main' } finally { $env:GIT_TERMINAL_PROMPT = $keep }
+    $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # git's stderr is not an error here, its exit code is
+    try {
+        $line = "$(@(& git -C $Repo ls-remote $url 'refs/heads/main' 2>$null)[0])"
+        $want = ($line -split "\s+")[0]
+        if ($LASTEXITCODE -ne 0 -or $want -cnotmatch '^[0-9a-f]{40}$') { Write-Host "start-fleet: git ls-remote of main from $url failed, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
+        & git -C $Repo fetch --quiet --no-tags $url '+refs/heads/main:refs/fleet/main'
+    } finally { $env:GIT_TERMINAL_PROMPT = $keep; $ErrorActionPreference = $eapKept }
     if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: git fetch of main from $url failed, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
     $sha = "$(& git -C $Repo rev-parse --verify --quiet 'refs/fleet/main^{commit}' 2>$null)".Trim()
-    if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { Write-Host "start-fleet: $url has no main to copy from, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
+    if ($LASTEXITCODE -ne 0 -or $sha -cne $want) { Write-Host "start-fleet: main moved or refs/fleet/main changed during the fetch (the remote said $want), so the trusted copy is left as it is; run it again." -ForegroundColor Red; return $null }
     & git -C $Repo update-ref refs/remotes/origin/main $sha
     if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: couldn't move refs/remotes/origin/main to $sha, so the trusted copy is left as it is." -ForegroundColor Red; return $null }
     return $sha
@@ -893,11 +901,13 @@ function Sync-FleetMain([string] $Repo) {
 function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main', [bool] $Fetch = $true) {
     if ($Ref -cne 'origin/main') { Write-Host "start-fleet: -RefreshTrusted copies origin/main only, not '$Ref'." -ForegroundColor Red; return 1 }
     # With a fetch, main comes from the fixed URL (Sync-FleetMain, #2809) and refs/remotes/origin/main is reset to it.
+    $want = $null
     if ($Fetch) {
-        $synced = Sync-FleetMain $Repo
-        if (-not $synced) { return 1 }
+        $want = Sync-FleetMain $Repo
+        if (-not $want) { return 1 }
+    } else {
+        $want = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
     }
-    $want = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
     if ($LASTEXITCODE -ne 0 -or $want -cnotmatch '^[0-9a-f]{40}$') { Write-Host 'start-fleet: no refs/remotes/origin/main to copy from, so the trusted copy is left as it is.' -ForegroundColor Red; return 1 }
     # The code that builds both trees is this checkout's own start-fleet.ps1 and trusted-src.ps1: when origin/main's differ
     # (a changed path list, say), the new emu.ps1 would refuse a tree built with the old one.
@@ -1756,7 +1766,7 @@ $mainSha = Sync-FleetMain $root
 if (-not $mainSha) { Stop-Fleet 'fetching main failed.' }
 
 # After the dry run and every -Restart refusal, so those never fetch or swap the folder the running seats' guards read
-# (#2710 review). The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
+# (#2710 review). The trusted copy, refreshed from the main just fetched from the fixed URL, before any window opens and on a restart too
 # (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
 $trustedRoot = Get-TrustedFleetRoot
 try {

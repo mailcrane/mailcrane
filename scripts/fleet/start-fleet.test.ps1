@@ -2163,7 +2163,7 @@ Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused ref changed nothing'
 # origin can't be fetched: reported, old copy kept.
 $rtMainUrl = Join-Path $tmp 'rt-nowhere.git'
 $r = Invoke-Refresh
-Check ($r.Code -eq 1 -and $r.Out -match 'fetch of main from .* failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) 'an origin that can''t be fetched is reported and the old copy stays'
+Check ($r.Code -eq 1 -and $r.Out -match 'of main from .* failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) "an unreachable main URL is reported and the old copy stays (got $($r.Code): $($r.Out))"
 $rtMainUrl = $rtBare
 # A seat mid-call: a file in the old copy is open, so the folder can't be renamed. The old copy stays whole.
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v3`n", $utf8)
@@ -2280,6 +2280,12 @@ Check ((Get-Content -Raw (Join-Path $fxDest 'scripts\fleet\ready.ps1')) -notmatc
 $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
 Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf' -and (Get-FxRef 'refs/remotes/origin/main') -ceq $fxPlanted) 'an insteadOf rewrite of the fixed URL is refused and changes nothing'
 & git -C $fxClone config --unset-all "url.$fxPlantedBare.insteadOf"
+foreach ($k in 'http.proxy', 'core.sshCommand', 'core.gitProxy', 'credential.helper') {
+    & git -C $fxClone config $k 'x'
+    $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+    Check ($null -eq $script:g -and ($o -join ' ') -match [regex]::Escape($k)) "a local $k is refused: it could redirect the fetch"
+    & git -C $fxClone config --unset-all $k
+}
 # A force-pushed main (not a descendant of the old one) is taken.
 & git -C $rtSeed reset -q --hard HEAD~1 2>$null
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\force.ps1'), "# forced`n", $utf8)
@@ -2298,7 +2304,9 @@ $env:MAILCRANE_FLEET_MAIN_URL = 'https://user:secret@example.invalid/mailcrane.g
 $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
 Check ($null -eq $script:g -and ($o -join ' ') -match 'user or password' -and ($o -join ' ') -notmatch 'secret') 'a URL with credentials is refused and never printed'
 $env:MAILCRANE_FLEET_MAIN_URL = $keepUrl2
-Check ((Get-FleetMainUrl) -ceq 'https://github.com/mailcrane/mailcrane.git' -or $env:MAILCRANE_FLEET_MAIN_URL) 'without an override the fixed URL is the GitHub repository'
+$envUrlKept = $env:MAILCRANE_FLEET_MAIN_URL; Remove-Item Env:MAILCRANE_FLEET_MAIN_URL -ErrorAction SilentlyContinue
+Check ((Get-FleetMainUrl) -ceq 'https://github.com/mailcrane/mailcrane.git') 'without an override the fixed URL is the GitHub repository'
+if ($envUrlKept) { $env:MAILCRANE_FLEET_MAIN_URL = $envUrlKept }
 # The start path and -RefreshTrusted use it, and nothing in start-fleet.ps1 fetches from origin any more.
 $sfAll = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Check ($sfAll -match '\$mainSha = Sync-FleetMain \$root' -and $sfAll -match 'Update-TrustedFleet \$root \$trustedRoot \$mainSha' -and $sfAll -match 'Update-TrustedSource \$root \$trustedSrc \$mainSha') 'the start and restart path resolves main with Sync-FleetMain and copies that commit'
