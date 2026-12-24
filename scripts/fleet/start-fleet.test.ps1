@@ -1730,6 +1730,24 @@ Check ($r.Restored -and [IO.File]::ReadAllText($bf) -ceq $mainRaw) 'a change tha
 [IO.File]::WriteAllText($bf, $mainRaw, $utf8)
 $r = Invoke-BranchSettingsCheck $bw 'origin/main'
 Check ($r.Problems.Count -eq 0 -and -not $r.Restored) 'main''s own file in the worktree passes untouched'
+# #2805: a local branch called origin/main (git reads refs/heads before refs/remotes for a short name) must not stand in for main:
+# its settings.json carries an allow line, and the check must still restore the REAL origin/main's copy, with the plain name and by default.
+$origBranch = "$(& git -C $bw rev-parse --abbrev-ref HEAD)".Trim()
+& git -C $bw switch -q -c planted-main 2>$null
+[IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
+& git -C $bw -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -A 2>$null
+& git -C $bw -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m planted --no-verify
+& git -C $bw branch origin/main planted-main 2>$null
+& git -C $bw switch -q $origBranch 2>$null
+Check ("$(& git -C $bw rev-parse origin/main)".Trim() -ne "$(& git -C $bw rev-parse refs/remotes/origin/main)".Trim()) 'the planted local branch origin/main shadows the short name (the test setup)'
+foreach ($refArg in @('origin/main', $null)) {
+    [IO.File]::WriteAllText($bf, '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}', $utf8)
+    $r = if ($refArg) { Invoke-BranchSettingsCheck $bw $refArg } else { Invoke-BranchSettingsCheck $bw }
+    Check ($r.Restored -and [IO.File]::ReadAllText($bf) -ceq $mainRaw) "a local branch origin/main doesn't stand in for main (ref '$refArg'): the real main's copy is restored (got: $([IO.File]::ReadAllText($bf)))"
+    Check (($r.Notes -join ' ') -match "restored origin/main's") "the note still says origin/main (got: $($r.Notes -join ' | '))"
+}
+& git -C $bw branch -D origin/main 2>&1 | Out-Null
+[IO.File]::WriteAllText($bf, $mainRaw, $utf8)
 Remove-Item -LiteralPath $bf
 $r = Invoke-BranchSettingsCheck $bw 'origin/main'
 Check ($r.Problems.Count -eq 0 -and -not (Test-Path $bf)) 'a branch that deletes .claude/settings.json is fine, and nothing is put back'

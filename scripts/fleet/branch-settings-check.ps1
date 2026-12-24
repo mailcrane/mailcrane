@@ -34,7 +34,7 @@ A restored file differs from HEAD, so before checking out a branch that also edi
 `git checkout -- .claude ; gh pr checkout N` (as its own call the branch's files would come back
 and the next call would be refused). The refusal message says so.
 #>
-param([string] $Worktree = '', [string] $Ref = 'origin/main', [string] $LocalSource = '')
+param([string] $Worktree = '', [string] $Ref = 'refs/remotes/origin/main', [string] $LocalSource = '')
 $ErrorActionPreference = 'Stop'
 
 $script:InterpreterPattern = '(?i)^(powershell|pwsh|bash|sh|zsh|cmd|python3?|py|node|deno|bun|perl|ruby|php|env|xargs|wsl|cscript|wscript|mshta|pwsh-preview)$'
@@ -201,24 +201,34 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
 
 # The worktree's .claude/settings.json against $Ref's copy: restore main's when the branch's has an unsafe line.
 # git's output is read as UTF-8 (the console's OEM page would garble a non-ASCII file name or a character in main's file).
-function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'origin/main', [string] $LocalSource = '') {
+function Invoke-BranchSettingsCheck([string] $Worktree, [string] $Ref = 'refs/remotes/origin/main', [string] $LocalSource = '') {
     $kept = $null
     try { $kept = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $kept = $null }
     try { return (Add-LocalSettingsRestore (Invoke-BranchSettingsCheckCore $Worktree $Ref) $Worktree $LocalSource) }
     finally { if ($kept) { try { [Console]::OutputEncoding = $kept } catch { } } }
 }
 
-function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'origin/main') {
+function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'refs/remotes/origin/main') {
     $ErrorActionPreference = 'Continue'   # a native command's stderr (git show of a file main lacks) is no error here
     $notes = [System.Collections.Generic.List[string]]::new()
     $problems = @()
     $restored = $false
     $failed = $false   # a restore that threw: the branch's file is still in place, so the hook refuses the call
+    # #2805: git looks a short name up in refs/heads before refs/remotes, so a local branch called 'origin/main' (any seat can make
+    # one) would feed main's copy. The plain name means the remote-tracking ref, by its full name, and every later git call uses the
+    # one commit it resolves to (as start-fleet.ps1 does, #2791); $label is what the notes call it.
+    $label = $Ref
+    if ($Ref -ceq 'origin/main') { $Ref = 'refs/remotes/origin/main' }
+    if ($Ref -ceq 'refs/remotes/origin/main') {
+        $sha = "$(& git -C $Worktree rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
+        if ($LASTEXITCODE -eq 0 -and $sha -cmatch '^[0-9a-f]{40}$') { $Ref = $sha }
+        $label = 'origin/main'
+    }
     $file = Join-Path $Worktree '.claude\settings.json'
     # A ref that can't be read is not 'main has no file': nothing is touched then, and the caller is told (no .claude, no matter).
     & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath (Join-Path $Worktree '.claude'))) {
-        $notes.Add("$Ref can't be read in $Worktree, so its .claude files aren't checked")
+        $notes.Add("$label can't be read in $Worktree, so its .claude files aren't checked")
         return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
     }
     if (Test-Path -LiteralPath $file -PathType Leaf) {
@@ -226,7 +236,7 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ori
         # A ref that can't be read is not 'main has no file': nothing is touched then.
         & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            $notes.Add("$Ref can't be read in $Worktree, so its .claude/settings.json isn't checked")
+            $notes.Add("$label can't be read in $Worktree, so its .claude/settings.json isn't checked")
             return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
         }
         $mainText = & git -C $Worktree show "${Ref}:.claude/settings.json" 2>$null
@@ -237,14 +247,14 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ori
         $differs = (-not $mainOk) -or ((& $norm $text) -cne (& $norm ((@($mainText) -join "`n"))))
         if ($differs) {
             $problems = @(Get-UnsafeSettingsLines $text -Branch)
-            if ($problems.Count -eq 0) { $problems = @("differs from $Ref's copy") }
+            if ($problems.Count -eq 0) { $problems = @("differs from $label's copy") }
             try {
                 if ($mainOk) {
                     [IO.File]::WriteAllText($file, ((@($mainText) -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
-                    $notes.Add("restored $Ref's .claude/settings.json over the branch's (never committed)")
+                    $notes.Add("restored $label's .claude/settings.json over the branch's (never committed)")
                 } else {
                     Remove-Item -LiteralPath $file -Force
-                    $notes.Add("removed the branch's .claude/settings.json ($Ref has none)")
+                    $notes.Add("removed the branch's .claude/settings.json ($label has none)")
                 }
             } catch { $failed = $true; $notes.Add("could not restore .claude/settings.json: $($_.Exception.Message)") }
             $restored = $true
@@ -265,8 +275,8 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ori
             }
             if ($agentChanged.Count -gt 0) {
                 $restored = $true
-                $problems = @($problems) + "the branch's .claude/agents, skills or commands differ from $Ref's ($($agentChanged -join ', '))"
-                $notes.Add("restored $Ref's .claude/agents, skills and commands over the branch's (never committed)")
+                $problems = @($problems) + "the branch's .claude/agents, skills or commands differ from $label's ($($agentChanged -join ', '))"
+                $notes.Add("restored $label's .claude/agents, skills and commands over the branch's (never committed)")
             }
         }
     }
