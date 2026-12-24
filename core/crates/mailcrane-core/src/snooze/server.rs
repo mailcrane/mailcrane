@@ -309,6 +309,35 @@ async fn move_rows(
                 report.failed += 1;
             }
             Err(ChangeError::Imap(ImapError::Store(e))) => return Err(SyncError::Store(e)),
+            // A transient refusal, or a search with no answer (#1924): the
+            // connection is fine, so only this row waits, and a run that
+            // lasts is given up as a refused wake is (#1932).
+            Err(ChangeError::Refused { transient: true }) => {
+                let Some(fresh) = store
+                    .get_snooze_by_id(s.id)?
+                    .filter(|f| f.seen() == cur.seen())
+                else {
+                    continue;
+                };
+                // A snooze past step 0 has a copy on the server: undoing it
+                // here would leave that behind, so it keeps waiting.
+                if give_up_due(&fresh, now) && (s.state == SnoozeState::ToWake || cur.step == 0) {
+                    tracing::warn!(snooze = s.id.0, state = ?s.state, "transient refusals given up");
+                    if s.state == SnoozeState::ToWake {
+                        let outcome =
+                            Box::pin(refused_wake(store, session, &cur, now, listener)).await;
+                        tally(store, &cur, now, outcome, &mut report)?;
+                    } else {
+                        undo(store, &cur, listener)?;
+                        report.failed += 1;
+                    }
+                } else {
+                    store.note_snooze_refusal_if(&cur.seen(), now)?;
+                    let attempts = fresh.attempts.saturating_add(1);
+                    store.defer_snooze(s.id, now.saturating_add(backoff_secs(attempts)))?;
+                    report.remaining = report.remaining.saturating_add(1);
+                }
+            }
             Err(e) if e.is_transient() => {
                 for later in work.get(index..).unwrap_or_default() {
                     let attempts = later.attempts.saturating_add(1);
@@ -533,14 +562,14 @@ async fn give_up(
             SnoozeState::ToWake => {
                 let first = strip_original_keywords(session, s, &folder).await;
                 if let Ok(dest) = wake_destination(store, s) {
-                    best_effort(s, Box::pin(unsnooze_copy(session, s, &dest)).await)?;
+                    best_effort_given_up(s, Box::pin(unsnooze_copy(session, s, &dest)).await)?;
                 }
                 first
             }
             // A copy in Snoozed that couldn't be removed.
             _ => fix_copy_keyword(session, s, &folder, None).await,
         };
-        best_effort(s, stripped)?;
+        best_effort_given_up(s, stripped)?;
     }
     undo(store, s, listener).map_err(store_err)
 }
@@ -556,6 +585,21 @@ fn best_effort(s: &Snooze, result: Result<(), ChangeError>) -> Result<(), Change
             Ok(())
         }
         Ok(()) => Ok(()),
+    }
+}
+
+/// [`best_effort`] for a give-up. The server has refused or left a search
+/// unanswered for a day by now, so a transient refusal of the cleanup ends
+/// it too, rather than keeping the row for ever (#1932); the keywords it
+/// could not reach stay on the server. A dropped connection or a database
+/// failure still comes back as an error.
+fn best_effort_given_up(s: &Snooze, result: Result<(), ChangeError>) -> Result<(), ChangeError> {
+    match result {
+        Err(ChangeError::Refused { .. }) => {
+            tracing::warn!(snooze = s.id.0, "a cleanup step on a give-up was refused");
+            Ok(())
+        }
+        other => best_effort(s, other),
     }
 }
 

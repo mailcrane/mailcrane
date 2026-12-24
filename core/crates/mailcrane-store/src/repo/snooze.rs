@@ -1655,6 +1655,24 @@ impl Store {
         Ok(done)
     }
 
+    /// Records the start of a run of transient refusals (or searches with no
+    /// answer) without touching the step, so the give-up rule can end it
+    /// (#1932). `rollback_since` keeps the first time. Only if the row is
+    /// still `seen`.
+    pub fn note_snooze_refusal_if(&self, seen: &SnoozeSeen, now: i64) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let done = Self::guarded(
+            &tx,
+            &format!(
+                "UPDATE snoozes SET rollback_since = COALESCE(rollback_since, ?8) WHERE {SEEN}"
+            ),
+            seen,
+            &[rusqlite::types::Value::Integer(now)],
+        )?;
+        tx.commit()?;
+        Ok(done)
+    }
+
     /// [`Store::reset_snooze_step`], only if the row is still `seen`.
     pub fn reset_snooze_step_if(&self, seen: &SnoozeSeen, now: i64) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
