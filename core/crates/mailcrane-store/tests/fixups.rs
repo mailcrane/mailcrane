@@ -1,0 +1,129 @@
+//! The once-only clean-up of saved JMAP session URLs (#2577).
+
+use mailcrane_store::{NewAccount, Security, Store};
+use rusqlite::Connection;
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+fn account(store: &Store, n: usize, url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    store.insert_jmap_account(
+        &NewAccount {
+            display_name: "A".into(),
+            email: format!("a{n}@example.org"),
+            imap_host: String::new(),
+            imap_port: 0,
+            imap_security: Security::Tls,
+            smtp_host: String::new(),
+            smtp_port: 0,
+            smtp_security: Security::Tls,
+            username: "a".into(),
+        },
+        url,
+    )?;
+    Ok(())
+}
+
+fn urls(path: &std::path::Path) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+    let conn = Connection::open(path)?;
+    let mut stmt = conn.prepare("SELECT jmap_session_url FROM accounts ORDER BY id")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A database that holds credentials in its URLs, as one saved before #2570
+/// does: the first open (an upgrade, or the first after this change) drops
+/// them and nothing else; an IMAP account is skipped.
+fn old_database(path: &std::path::Path) -> R {
+    // Opened once with the rows written the way an old build wrote them.
+    let store = Store::open(path)?;
+    let old = [
+        "https://h/session?access_token=old",
+        "https://h/jmap?account=1&Token=t&format=json",
+        "https://h/jmap/session",
+        "https://h/?apikey=k",
+        "https://h/session#access_token=x",
+        "https://h/jmap/token/session",
+        "not a url?token=1",
+    ];
+    for (n, url) in old.iter().enumerate() {
+        account(&store, n, url)?;
+    }
+    // An IMAP account has no URL.
+    store.insert_account(&NewAccount {
+        display_name: "B".into(),
+        email: "b@example.org".into(),
+        imap_host: "i".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "s".into(),
+        smtp_port: 465,
+        smtp_security: Security::Tls,
+        username: "b".into(),
+    })?;
+    drop(store);
+    // This database is already marked; clear the mark to see the step run.
+    Connection::open(path)?.execute("DELETE FROM one_time_fixups", [])?;
+    Ok(())
+}
+
+#[test]
+fn opening_drops_credentials_from_saved_session_urls_once() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    old_database(&path)?;
+    drop(Store::open(&path)?);
+    // The oracle is written out, not computed.
+    assert_eq!(
+        urls(&path)?,
+        [
+            Some("https://h/session".to_owned()),
+            Some("https://h/jmap?account=1&format=json".to_owned()),
+            Some("https://h/jmap/session".to_owned()),
+            Some("https://h/.well-known/jmap".to_owned()),
+            Some("https://h/session".to_owned()),
+            Some("https://h/jmap/token/session".to_owned()),
+            // Does not parse: left as it is.
+            Some("not a url?token=1".to_owned()),
+            None,
+        ]
+    );
+    // A second open reads no account: a URL put back (as a restored backup
+    // would) is not touched, because the step's name is in the table.
+    Connection::open(&path)?.execute(
+        "UPDATE accounts SET jmap_session_url = 'https://h/session?access_token=again' \
+         WHERE email = 'a0@example.org'",
+        [],
+    )?;
+    drop(Store::open(&path)?);
+    assert_eq!(
+        urls(&path)?[0],
+        Some("https://h/session?access_token=again".to_owned())
+    );
+    let marks: i64 =
+        Connection::open(&path)?
+            .query_row("SELECT count(*) FROM one_time_fixups", [], |r| r.get(0))?;
+    assert_eq!(marks, 1);
+    Ok(())
+}
+
+#[test]
+fn a_database_with_many_accounts_is_cleaned_in_one_open() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path)?;
+    for n in 0..2_000 {
+        account(
+            &store,
+            n,
+            &format!("https://h{n}.example/session?token=t{n}&x=1"),
+        )?;
+    }
+    drop(store);
+    Connection::open(&path)?.execute("DELETE FROM one_time_fixups", [])?;
+    drop(Store::open(&path)?);
+    let all = urls(&path)?;
+    assert_eq!(all.len(), 2_000);
+    assert_eq!(all[7], Some("https://h7.example/session?x=1".to_owned()));
+    assert!(all.iter().flatten().all(|u| !u.contains("token")));
+    Ok(())
+}

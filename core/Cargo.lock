@@ -1901,6 +1901,7 @@ dependencies = [
 name = "mailcrane-store"
 version = "0.0.0"
 dependencies = [
+ "mailcrane-jmap",
  "mailcrane-mime",
  "rusqlite",
  "tempfile",

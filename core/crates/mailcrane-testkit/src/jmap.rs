@@ -29,6 +29,8 @@ const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub struct JmapSentRequest {
     pub method: String,
     pub path: String,
+    /// The raw query string as sent, without the `?`; empty for none (#2577).
+    pub query: String,
     /// The `Host` header as sent (`localhost:<port>` or `127.0.0.1:<port>`).
     pub host: String,
     /// Whether the request carried an `Authorization` header at all.
@@ -1932,6 +1934,7 @@ async fn jmap_response(
     requests.write().await.push(JmapSentRequest {
         method: method.clone(),
         path: path.clone(),
+        query: request.uri().query().unwrap_or_default().to_owned(),
         host: headers
             .get(hyper::header::HOST)
             .and_then(|v| v.to_str().ok())

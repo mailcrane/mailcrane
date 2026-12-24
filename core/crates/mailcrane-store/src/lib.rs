@@ -56,6 +56,7 @@ macro_rules! snooze_replay_sql {
 
 mod colour;
 mod error;
+mod fixups;
 mod migrate;
 mod model;
 mod repo;
@@ -141,6 +142,8 @@ impl Store {
             conn.busy_timeout(BUSY_TIMEOUT)?;
             migrated?;
         }
+        // Once per database, whoever opens it first (#2577).
+        fixups::run(&mut conn)?;
         // After opening, so the file exists and its canonical path is known.
         let scope = if is_memory_path(path.as_ref()) {
             memory_scope()
