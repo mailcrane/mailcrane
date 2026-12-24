@@ -225,14 +225,14 @@ class SharePrintTest {
     }
 
     /**
-     * #1833 item 3, #2904: the job running, a dying renderer neither destroys the view nor frees the guard; it cancels
+     * #1833 item 3, #2904: the job running, a dying renderer neither destroys the view nor frees the guard; it tells the job once
      * the job, once, which is what releases the view (the adapter's onFinish).
      */
     @Test
-    fun aRendererThatDiesAfterTheJobStartedCancelsTheJob() {
+    fun aRendererThatDiesAfterTheJobStartedTellsTheJobOnce() {
         var notStarted = 0
         var onStarted = 0
-        var cancelled = 0
+        var told = 0
         val view =
             printMessage(
                 context,
@@ -244,46 +244,46 @@ class SharePrintTest {
                 onStarted = { onStarted++ },
             ) { loaded, name ->
                 started += loaded to name
-                val cancel: () -> Unit = { cancelled++ }
-                cancel
+                val tell: () -> Unit = { told++ }
+                tell
             }
         view.webViewClient.onPageFinished(view, null)
         assertEquals(1, onStarted)
-        assertEquals(0, cancelled)
+        assertEquals(0, told)
         assertTrue(view.webViewClient.onRenderProcessGone(view, null))
-        assertEquals(1, cancelled)
-        // A second report cancels nothing more.
+        assertEquals(1, told)
+        // A second report tells it nothing more.
         assertTrue(view.webViewClient.onRenderProcessGone(view, null))
-        assertEquals(1, cancelled)
+        assertEquals(1, told)
         assertEquals(0, notStarted)
         assertEquals(1, started.size)
     }
 
-    /** #2904: a job that can't be cancelled (the spooler gone) doesn't take the app down with the renderer. */
+    /** #2904: a job whose notice throws doesn't take the app down with the renderer. */
     @Test
-    fun aJobThatFailsToCancelDoesNotCrashTheApp() {
+    fun aNoticeThatThrowsDoesNotCrashTheApp() {
         val view =
             printMessage(context, "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { loaded, name ->
                 started += loaded to name
-                val cancel: () -> Unit = { throw SecurityException("no spooler") }
-                cancel
+                val tell: () -> Unit = { throw IllegalStateException("notice failed") }
+                tell
             }
         view.webViewClient.onPageFinished(view, null)
         assertTrue(view.webViewClient.onRenderProcessGone(view, null))
     }
 
-    /** #2904: a renderer that dies before the job started has no job to cancel. */
+    /** #2904: a renderer that dies before the job started has no job to tell. */
     @Test
-    fun aRendererThatDiesBeforeTheJobStartedCancelsNothing() {
-        var cancelled = 0
+    fun aRendererThatDiesBeforeTheJobStartedTellsNothing() {
+        var told = 0
         val view =
             printMessage(context, "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { _, _ ->
-                val cancel: () -> Unit = { cancelled++ }
-                cancel
+                val tell: () -> Unit = { told++ }
+                tell
             }
         assertTrue(view.webViewClient.onRenderProcessGone(view, null))
         view.webViewClient.onPageFinished(view, null)
-        assertEquals(0, cancelled)
+        assertEquals(0, told)
     }
 
     /** #1833 item 3: before the job started, a dying renderer still drops the print and says so. */
@@ -420,5 +420,18 @@ class SharePrintTest {
         adapter.onFinish()
         assertEquals("a dead renderer's adapter isn't told", 0, inner.finishes)
         assertEquals(1, done)
+    }
+
+    /** #2904: the notice never undoes a document already written: what finished stays finished, only later asks fail. */
+    @Test
+    fun aRendererThatDiesAfterTheDocumentWasWrittenKeepsItWritten() {
+        val inner = CountingAdapter()
+        val adapter = releasing(inner)
+        val write = RecordingWriteCallback()
+        adapter.onWrite(emptyArray(), target(), null, write)
+        adapter.rendererGone = true
+        assertEquals(1, write.finished)
+        assertEquals(0, write.failed)
+        assertEquals(1, inner.writes)
     }
 }

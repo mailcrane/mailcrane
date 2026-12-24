@@ -105,10 +105,11 @@ private val printing = mutableSetOf<WebView>()
  * would stay in [printing] for good). The dialog opens only if [stillWanted] says so once the page has loaded (#1407
  * review: not over another screen once the reader was left). [onNotStarted] runs if the print dialog wasn't asked
  * for, whatever the reason (#1407 QA: Print then takes a tap again). [onStarted] runs once [startJob] has returned
- * (#1833). [startJob] returns what cancels the job, if it can be cancelled. From then on a dead renderer cancels the job
- * (#2904: Android says a web view whose renderer is gone is not to be used again, and the print adapter would go on
- * calling it, for a paper-size change say); the adapter then fails layout and write, and its `onFinish` releases the
- * view, as when the job ends.
+ * (#1833). [startJob] returns what tells the job its renderer is gone, if there is one. From then on a dead
+ * renderer calls it, once (#2904: Android says a web view whose renderer is gone is not to be used again, and the print adapter would go on
+ * calling it, for a paper-size change say); the adapter then fails the layout and write it is asked for, and its
+ * `onFinish` releases the view, as when the job ends. The job isn't cancelled: that would drop a document the user
+ * confirmed and that may be written already.
  * The guard is freed only when the job ends, never under a print dialog that is still up. Returns the web view, for
  * tests.
  */
@@ -131,7 +132,7 @@ internal fun printMessage(
     view.setBackgroundColor(Color.WHITE)
     val owner = activity as? LifecycleOwner
     var started = false
-    var cancelJob: (() -> Unit)? = null
+    var rendererGone: (() -> Unit)? = null
     // True from the load to the page's end, or the renderer's (#1833 review).
     var loading = true
     val handler = Handler(Looper.getMainLooper())
@@ -167,12 +168,13 @@ internal fun printMessage(
                     release(gone)
                     onNotStarted()
                 } else if (started && gone in printing) {
-                    // Cancelling ends the job (the adapter's onFinish releases the view); a failure to cancel is
-                    // no worse than leaving it.
+                    // The job is not cancelled (PrintJob.cancel acts only on a job the user already confirmed, whose
+                    // document may be written): its adapter fails what it is still asked for. The view is released
+                    // when the job ends.
                     try {
-                        val cancel = cancelJob
-                        cancelJob = null
-                        cancel?.invoke()
+                        val tell = rendererGone
+                        rendererGone = null
+                        tell?.invoke()
                     } catch (_: RuntimeException) {
                     }
                 }
@@ -189,7 +191,7 @@ internal fun printMessage(
                 return@PrintWebViewClient
             }
             try {
-                cancelJob = startJob(loaded, jobName)
+                rendererGone = startJob(loaded, jobName)
             } catch (_: RuntimeException) {
                 // The activity went (a rotation) or printing isn't available: nothing to print with.
                 release(loaded)
@@ -220,12 +222,10 @@ internal fun startPrintJob(
     check(view.context.findActivity()?.isDestroyed != true) { "the activity went" }
     // Null without a print service (FEATURE_PRINTING missing, or the spooler off): nothing opened.
     val adapter = ReleasingAdapter(view.createPrintDocumentAdapter(jobName)) { release(view) }
-    val job = checkNotNull(manager.print(jobName, adapter, null)) { "printing isn't available" }
-    // Cancelling does nothing for a job still in the preview dialog, so the adapter also refuses further work itself.
-    return {
-        adapter.rendererGone = true
-        job.cancel()
-    }
+    checkNotNull(manager.print(jobName, adapter, null)) { "printing isn't available" }
+    // Not cancelled: PrintJob.cancel does nothing for a job still in the preview dialog and, for one the user
+    // confirmed, would drop a document that may be written already. The adapter fails what it's still asked for.
+    return { adapter.rendererGone = true }
 }
 
 private fun release(view: WebView) {
