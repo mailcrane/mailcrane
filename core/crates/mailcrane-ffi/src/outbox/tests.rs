@@ -864,8 +864,7 @@ fn left_sending(s: &Setup, subject: &str) -> OutboxId {
 /// keeps a hold of it to record (#1978).
 fn nothing_in_flight(s: &Setup) -> bool {
     let scope = Store::scope_of(&s.db_path);
-    in_flight_set().keys().all(|(other, _)| *other != scope)
-        && unrecorded_set().keys().all(|(other, _)| *other != scope)
+    in_flight_set().keys().all(|(other, _)| *other != scope) && !outbox::has_unrecorded(&scope)
 }
 
 /// #1932: a message held `sending` (the Sent search got no answer, #1924)
@@ -1392,13 +1391,13 @@ fn an_unrecorded_hold_is_kept_from_recovery_and_recorded_next_pass() {
     // The other database's hold is its own: still waiting, then recorded
     // by its own pass.
     let scope = Store::scope_of(&other.db_path);
-    assert!(is_unrecorded(&scope, OutboxId(elsewhere)));
+    assert!(outbox::is_unrecorded(&scope, OutboxId(elsewhere)));
     runtime.block_on(pass(&other, other.account));
     assert_eq!(
         mode_and_state(&other, elsewhere),
         (ScheduleMode::Server, OutboxState::Sent)
     );
-    assert!(!is_unrecorded(&scope, OutboxId(elsewhere)));
+    assert!(!outbox::is_unrecorded(&scope, OutboxId(elsewhere)));
     assert_eq!(runtime.block_on(other.smtp.sent()).len(), 1);
 }
 
@@ -1411,13 +1410,13 @@ async fn an_unrecorded_hold_whose_message_is_gone_is_forgotten() {
     fail_held_writes(&s, 3);
     pass(&s, s.account).await;
     let scope = Store::scope_of(&s.db_path);
-    assert!(is_unrecorded(&scope, OutboxId(id)));
+    assert!(outbox::is_unrecorded(&scope, OutboxId(id)));
     rusqlite::Connection::open(&s.db_path)
         .expect("db")
         .execute("DELETE FROM outbox WHERE id = ?1", [id])
         .expect("deleted");
     let status = pass(&s, s.account).await;
-    assert!(!is_unrecorded(&scope, OutboxId(id)), "forgotten");
+    assert!(!outbox::is_unrecorded(&scope, OutboxId(id)), "forgotten");
     assert!(nothing_in_flight(&s));
     assert_eq!((status.remaining, status.held), (0, 0));
     assert!(Store::open(&s.db_path)

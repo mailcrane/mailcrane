@@ -44,6 +44,7 @@
 
 mod save_sent;
 mod schedule;
+mod unrecorded;
 
 pub use save_sent::{
     save_sent_copies, save_sent_copies_remembering, CopiesAppended, Forgetful, SaveReport,
@@ -53,6 +54,11 @@ pub(crate) use schedule::retrying;
 pub use schedule::{
     decide_scheduled, decide_scheduled_marking, record_held, reschedule, schedule,
     schedule_protected, schedule_protected_with, RECORD_PAUSES,
+};
+pub(crate) use unrecorded::leaves_alone;
+pub use unrecorded::{
+    forget_unrecorded, has_unrecorded, is_unrecorded, keep_sent, record_unrecorded,
+    unrecorded_rejected,
 };
 
 use mailcrane_imap::{SearchAnswer, Session};
@@ -411,14 +417,14 @@ pub struct AcceptedSend {
 /// A send the server accepted is recorded with [`record_sent`], tried again
 /// after each of [`RECORD_PAUSES`] (#1996), and its Bcc marks never stop
 /// that: nothing is sent again once it is recorded sent. When every try
-/// fails, `unrecorded` is given the send to record later (the FFI keeps it
-/// from recovery meanwhile) and the error is returned.
+/// fails, the send is kept to record later ([`record_unrecorded`], which
+/// [`send_pass`] runs first; recovery leaves it alone meanwhile, #2001) and
+/// the error is returned.
 pub async fn record_attempt(
     store: &Store,
     id: OutboxId,
     attempt: SendAttempt,
     now: i64,
-    unrecorded: &dyn Fn(&AcceptedSend),
 ) -> Result<SendOutcome, StoreError> {
     let marked = mark_bcc(store, id, &attempt);
     let epoch = attempt.epoch;
@@ -442,7 +448,7 @@ pub async fn record_attempt(
         Ok(true) => {}
         Ok(false) => tracing::info!("a sent message moved on before it was recorded"),
         Err(error) => {
-            unrecorded(&sent);
+            unrecorded::keep_sent(store.cache_scope(), sent);
             return Err(error);
         }
     }
@@ -613,18 +619,16 @@ pub async fn send_one(
     options: &SendOptions,
     now: i64,
 ) -> Result<Option<SendOutcome>, StoreError> {
-    send_one_with(store, secrets, id, options, &|| now, &no_unrecorded_sent).await
+    send_one_with(store, secrets, id, options, &|| now).await
 }
 
-/// [`send_one`] with the pass's clock, read at each write, and its hook for
-/// a send the server accepted that couldn't be recorded ([`PassHooks`]).
+/// [`send_one`] with the pass's clock, read at each write.
 async fn send_one_with(
     store: &Store,
     secrets: &dyn SecretStore,
     id: OutboxId,
     options: &SendOptions,
     now: &dyn Fn() -> i64,
-    unrecorded: &dyn Fn(&AcceptedSend),
 ) -> Result<Option<SendOutcome>, StoreError> {
     let prepared = match prepare(store, secrets, id, options, now()) {
         Ok(Some(p)) => p,
@@ -637,39 +641,26 @@ async fn send_one_with(
         mark_copy_done(store, id, position, delivered)
     })
     .await;
-    record_attempt(store, id, attempt, now(), unrecorded)
-        .await
-        .map(Some)
+    record_attempt(store, id, attempt, now()).await.map(Some)
 }
 
-/// What the app's sender adds to a [`send_pass`] (#1943): it keeps, for
+/// What the app's sender adds to a [`send_pass`] (#1943): it marks, for
 /// the life of its process, what recovery must leave alone. Core's own
-/// callers pass [`PassHooks::NONE`].
+/// callers pass [`PassHooks::NONE`]. What the server accepted but couldn't
+/// be recorded is kept by core itself ([`record_unrecorded`], #2001).
 pub struct PassHooks<'a, G> {
     /// Marks a message as being sent by this process until the guard it
     /// returns is dropped (#1932): each scheduled message handed to the
     /// server (#1940), and each due message from before its claim until
     /// its send is recorded.
     pub mark: &'a dyn Fn(OutboxId) -> G,
-    /// A hold the server accepted that couldn't be recorded (#1978), as
-    /// [`decide_scheduled_marking`]'s `unrecorded`.
-    pub unrecorded_hold: &'a dyn Fn(&OutboxMessage, &[String], i64),
-    /// A send the server accepted that couldn't be recorded (#1996), as
-    /// [`record_attempt`]'s `unrecorded`.
-    pub unrecorded_sent: &'a dyn Fn(&AcceptedSend),
 }
 
 fn no_mark(_: OutboxId) {}
-fn no_unrecorded_hold(_: &OutboxMessage, _: &[String], _: i64) {}
-fn no_unrecorded_sent(_: &AcceptedSend) {}
 
 impl PassHooks<'static, ()> {
     /// No hooks: nothing is kept beyond the store.
-    pub const NONE: Self = Self {
-        mark: &no_mark,
-        unrecorded_hold: &no_unrecorded_hold,
-        unrecorded_sent: &no_unrecorded_sent,
-    };
+    pub const NONE: Self = Self { mark: &no_mark };
 }
 
 /// What one [`send_pass`] did.
@@ -705,34 +696,20 @@ pub async fn send_pass<G>(
     hooks: &PassHooks<'_, G>,
 ) -> Result<PassOutcome, StoreError> {
     let mut outcome = PassOutcome::default();
+    // What an earlier pass couldn't record (#2001), before anything is
+    // handed over or sent again.
+    record_unrecorded(store);
     // A failed purge only keeps held messages a little longer; nothing
     // sends them either way.
     let _ = purge_deleted(store, now());
     // Scheduled messages the server can hold go to it now (M4-07); one
     // whose time has passed goes to the device and out in this pass.
-    let decided = decide_scheduled_marking(
-        store,
-        secrets,
-        account,
-        options,
-        now(),
-        hooks.mark,
-        hooks.unrecorded_hold,
-    )
-    .await;
+    let decided =
+        decide_scheduled_marking(store, secrets, account, options, now(), hooks.mark).await;
     for message in store.due_outbox(account, now())? {
         // Before the claim, until this message is done with (#1932).
         let _in_flight = (hooks.mark)(message.id);
-        match send_one_with(
-            store,
-            secrets,
-            message.id,
-            options,
-            now,
-            hooks.unrecorded_sent,
-        )
-        .await?
-        {
+        match send_one_with(store, secrets, message.id, options, now).await? {
             Some(SendOutcome::Sent { .. }) => outcome.sent += 1,
             Some(SendOutcome::Failed { .. }) => outcome.failed += 1,
             // The server is unreachable: the rest would fail the same way.
@@ -961,9 +938,9 @@ pub(crate) fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
 /// gave to the device.
 ///
 /// A hold the server accepted but whose record failed on every try
-/// (#1978) looks the same. The FFI marks those `in_flight` for the life of
-/// the process and records them on a later pass, so they are left alone
-/// here; a process killed between the server's accept and the write leaves
+/// (#1978) looks the same. Core keeps those for the life of the process
+/// ([`is_unrecorded`], #2001) and records them on a later pass, so they are
+/// left alone here, as are those `in_flight` says are being sent; a process killed between the server's accept and the write leaves
 /// one this gives to the device: at most one extra copy, never a lost one.
 pub fn recover_interrupted_holds(
     store: &Store,
@@ -971,9 +948,10 @@ pub fn recover_interrupted_holds(
     now: i64,
     in_flight: &dyn Fn(OutboxId) -> bool,
 ) -> Result<usize, StoreError> {
+    let scope = store.cache_scope();
     let mut moved = 0;
     for message in store.interrupted_outbox(account)? {
-        if !is_hand_over(&message, now) || in_flight(message.id) {
+        if !is_hand_over(&message, now) || unrecorded::leaves_alone(scope, message.id, in_flight) {
             continue;
         }
         if store.requeue_for_device(message.id, message.not_before)? {
@@ -996,9 +974,12 @@ pub fn recover_local_interrupted(
     now: i64,
     in_flight: &dyn Fn(OutboxId) -> bool,
 ) -> Result<usize, StoreError> {
+    let scope = store.cache_scope();
     let mut queued = 0;
     for message in store.interrupted_outbox(account)? {
-        if !in_flight(message.id) && store.requeue_interrupted(message.id, now)? {
+        if !unrecorded::leaves_alone(scope, message.id, in_flight)
+            && store.requeue_interrupted(message.id, now)?
+        {
             queued += 1;
         }
     }
@@ -1020,7 +1001,10 @@ pub async fn recover_interrupted_except(
 ) -> Result<usize, crate::sync::SyncError> {
     use mailcrane_imap::ChangeError;
 
-    recover_interrupted_holds(store, account, now, in_flight)?;
+    // What this process keeps unrecorded is left alone too (#2001).
+    let scope = store.cache_scope().to_owned();
+    let in_flight = |id| unrecorded::leaves_alone(&scope, id, in_flight);
+    recover_interrupted_holds(store, account, now, &in_flight)?;
     let interrupted: Vec<_> = store
         .interrupted_outbox(account)?
         .into_iter()

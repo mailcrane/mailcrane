@@ -12,9 +12,7 @@ use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secret_at_rest::{KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
 use mailcrane_core::secrets::SecretStore;
-use mailcrane_store::{
-    AccountId, OutboxId, OutboxMessage, OutboxState, ScheduleMode, SentCopy, Store,
-};
+use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -39,52 +37,13 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A send the server accepted whose record failed on every try: what is
-/// needed to record it later.
-#[derive(Debug, Clone)]
-enum Unrecorded {
-    /// A hold (#1978), for [`outbox::record_held`].
-    Held {
-        /// As the hand-over read it, shared so a pass doesn't copy its raw
-        /// MIME (#1999 self-review).
-        message: std::sync::Arc<OutboxMessage>,
-        rejected: Vec<String>,
-        /// The hand-over time, kept from the first attempt.
-        at: i64,
-    },
-    /// A send from this device (#1996), for [`outbox::record_sent`].
-    Sent(outbox::AcceptedSend),
-}
-
-/// The sends this process couldn't record, holds (#1978) and the device's
-/// own (#1996), by database and id, as [`IN_FLIGHT`]. Left `sending` and
-/// undecided, they look like a send a stopped app cut off, which recovery
-/// queues again or gives to the device: it would send the message a second
-/// time. So they count as in flight for recovery, [`send_outbox_with`]
-/// tries to record them on every pass, and [`status`] counts them as held
-/// so the sender comes back for that within [`outbox::HOLD_RECHECK_SECS`].
-/// Lost with the process: a new one's recovery looks for them in Sent, and
-/// sends again those it doesn't find, at most one extra copy (#1940; the
-/// restart window in core's outbox docs).
-static UNRECORDED: Mutex<BTreeMap<(String, i64), Unrecorded>> = Mutex::new(BTreeMap::new());
-
-fn unrecorded_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), Unrecorded>> {
-    UNRECORDED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn is_unrecorded(scope: &str, id: OutboxId) -> bool {
-    unrecorded_set().contains_key(&(scope.to_owned(), id.0))
-}
-
 /// Whether this process is sending message `id` of the database `scope`
-/// right now, or holds a record of its hand-over it couldn't write yet
-/// (#1978): either way recovery leaves it alone.
+/// right now, or core keeps a record of its hand-over or send it couldn't
+/// write yet ([`outbox::is_unrecorded`], #1978, #2001): either way recovery
+/// leaves it alone. Core's recovery checks the second itself; this is for
+/// the app's own count of what recovery would check.
 fn is_in_flight(scope: &str, id: OutboxId) -> bool {
-    // Each set's guard is dropped before the other is taken (#1999 review).
-    let sending = in_flight_set().contains_key(&(scope.to_owned(), id.0));
-    sending || is_unrecorded(scope, id)
+    is_sending_now(scope, id) || outbox::is_unrecorded(scope, id)
 }
 
 /// Whether this process is sending message `id` right now (not counting
@@ -328,13 +287,13 @@ enum NotWritten {
     /// The store failed; nothing is known to have gone.
     Failed,
     /// The server accepted it, refusing `rejected`, but every try to record
-    /// it failed (#1996): kept in [`UNRECORDED`] for the next pass.
+    /// it failed (#1996): kept by core for the next pass.
     Accepted { rejected: Vec<String> },
 }
 
 /// Records a send, as core's [`outbox::record_attempt`] (tried again while
 /// the store fails); one the server accepted that couldn't be recorded is
-/// kept in [`UNRECORDED`].
+/// kept by core ([`outbox::keep_sent`]).
 async fn record_one(
     db_path: &str,
     id: OutboxId,
@@ -354,20 +313,16 @@ async fn record_one(
                     at: now(),
                 };
                 let rejected = sent.rejected.clone();
-                unrecorded_set().insert((scope, id.0), Unrecorded::Sent(sent));
+                outbox::keep_sent(&scope, sent);
                 NotWritten::Accepted { rejected }
             }
             Err(_) => NotWritten::Failed,
         });
     };
-    let kept = std::cell::RefCell::new(None);
-    let unrecorded = |sent: &outbox::AcceptedSend| {
-        unrecorded_set().insert((scope.clone(), sent.id.0), Unrecorded::Sent(sent.clone()));
-        *kept.borrow_mut() = Some(sent.rejected.clone());
-    };
-    match outbox::record_attempt(&store, id, attempt, now(), &unrecorded).await {
+    match outbox::record_attempt(&store, id, attempt, now()).await {
         Ok(outcome) => Ok(outcome),
-        Err(_) => Err(match kept.into_inner() {
+        // Kept by core when the server had accepted it (#1996).
+        Err(_) => Err(match outbox::unrecorded_rejected(&scope, id) {
             Some(rejected) => NotWritten::Accepted { rejected },
             None => NotWritten::Failed,
         }),
@@ -663,55 +618,6 @@ pub struct OutboxStatus {
     pub next_copy_at: Option<i64>,
 }
 
-/// Tries again to record the sends this process couldn't record, holds
-/// (#1978) and the device's own (#1996), for every account in `scope`.
-/// Each is forgotten once recorded, or once its message has moved on
-/// (deleted, or changed meanwhile: nothing is written then, and that is
-/// logged). At the first that fails again, it and the rest are kept for the
-/// next pass. Not capped: forgetting one would let recovery send it a
-/// second time, so it is tried on each pass for the life of the process,
-/// and each failure is logged with its kind (#1999 review).
-fn record_unrecorded(store: &Store, scope: &str) {
-    let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
-        .iter()
-        // Every account's, not only the one being sent: a removed
-        // account's entries are then forgotten (its message is gone).
-        .filter(|((s, _), _)| s == scope)
-        .map(|((_, id), u)| (*id, u.clone()))
-        .collect();
-    for (id, waiting) in waiting {
-        let recorded = match &waiting {
-            Unrecorded::Held {
-                message,
-                rejected,
-                at,
-            } => outbox::record_held(store, message, rejected, *at),
-            Unrecorded::Sent(sent) => outbox::record_sent(store, sent),
-        };
-        match recorded {
-            Ok(recorded) => {
-                if !recorded {
-                    tracing::warn!(
-                        outbox = id,
-                        "a send the server accepted found its message moved on"
-                    );
-                }
-                unrecorded_set().remove(&(scope.to_owned(), id));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    outbox = id,
-                    kind = store_error_kind(&error),
-                    "still couldn't record a send the server accepted"
-                );
-                // The store is failing: the rest would wait out the same
-                // error (#1999 self-review). Tried on the next pass.
-                break;
-            }
-        }
-    }
-}
-
 /// The Sent copies this process appended but couldn't record saved
 /// (#1996), by database and id, as [`IN_FLIGHT`]: the next pass marks
 /// them saved rather than appending them again. Lost with the process; a
@@ -751,19 +657,6 @@ impl outbox::CopiesAppended for Appended<'_> {
     }
 }
 
-/// A fixed name for a store error's kind, for logs: never its text, which
-/// may quote stored values.
-fn store_error_kind(error: &mailcrane_store::StoreError) -> &'static str {
-    use mailcrane_store::StoreError;
-    match error {
-        StoreError::DiskFull => "disk full",
-        StoreError::Sqlite(_) => "sqlite",
-        StoreError::Corrupt { .. } => "corrupt",
-        StoreError::Invalid { .. } => "invalid",
-        _ => "other",
-    }
-}
-
 /// Whether [`SyncEngine::recover_outbox`] checks the account's messages
 /// left `sending` (#1955): the one rule for [`status`] and
 /// [`outbox_accounts`], so the two never disagree. Recovery settles them
@@ -787,7 +680,8 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
     let checked = recovery_checks(&store, account);
     // A hold this process couldn't record (#1978) counts as held, whatever
     // the protocol: the next pass records it.
-    let in_flight = |id| !is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
+    let in_flight =
+        |id| !outbox::is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
     let pending = outbox::status(&store, account, now(), &in_flight)
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
@@ -828,27 +722,12 @@ pub(crate) async fn send_outbox_with(
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     let store = Store::open(db_path).map_err(storage)?;
     let scope = Store::scope_of(db_path);
-    // The holds and sends an earlier pass couldn't record (#1978, #1996).
-    record_unrecorded(&store, &scope);
     // Core's pass, the one step order (#1943). Each message being sent is
     // marked in flight, so recovery leaves it alone (#1932, #1940); a send
-    // the server accepted that couldn't be recorded is kept in
-    // [`UNRECORDED`] and recorded first on a later pass.
+    // the server accepted that couldn't be recorded is kept by core, which
+    // records it first on a later pass (#1978, #1996, #2001).
     let hooks = outbox::PassHooks {
         mark: &|id| InFlight::mark(&scope, id),
-        unrecorded_hold: &|message, rejected, at| {
-            unrecorded_set().insert(
-                (scope.clone(), message.id.0),
-                Unrecorded::Held {
-                    message: std::sync::Arc::new(message.clone()),
-                    rejected: rejected.to_vec(),
-                    at,
-                },
-            );
-        },
-        unrecorded_sent: &|sent| {
-            unrecorded_set().insert((scope.clone(), sent.id.0), Unrecorded::Sent(sent.clone()));
-        },
     };
     let pass = outbox::send_pass(&store, secrets, account, options, &now, &hooks)
         .await
