@@ -1,6 +1,7 @@
 package app.mailcrane.ui.conversation
 
 import android.app.Application
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -8,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -119,9 +121,12 @@ class ConversationContentTest {
         compose.onNodeWithText("Body 1").assertDoesNotExist()
     }
 
-    /** #1870: a held expanded message shows nothing of itself, and comes back whole when it is let go. */
+    /**
+     * #1870: a held expanded message, held by a button as by a swipe, shows nothing of itself, header and body,
+     * and comes back whole when it is let go.
+     */
     @Test
-    fun aHeldExpandedMessageHidesItsBodyUntilItIsLetGo() {
+    fun aHeldExpandedMessageHidesItsHeaderAndBodyUntilItIsLetGo() {
         var held by mutableStateOf(emptySet<Long>())
         compose.setContent {
             MailcraneTheme {
@@ -141,13 +146,48 @@ class ConversationContentTest {
         compose.waitForIdle()
         // Gone from the semantics tree, so TalkBack can't reach its buttons either.
         compose.onNodeWithTag("body-1").assertDoesNotExist()
-        compose.onAllNodesWithTag(EXPANDED_HEADER).assertCountEquals(1)
+        // The header goes too: a button's Archive or Delete never swiped it, so nothing else would keep it away.
+        compose.onAllNodesWithTag(EXPANDED_HEADER).assertCountEquals(0)
         // The collapsed row is unaffected.
         compose.onNodeWithContentDescription("Bob", substring = true).assertIsDisplayed()
         held = emptySet()
         compose.waitForIdle()
         compose.onNodeWithTag("body-1").assertIsDisplayed()
         compose.onNodeWithText("Body 1").assertIsDisplayed()
+        compose.onAllNodesWithTag(EXPANDED_HEADER).assertCountEquals(1)
+    }
+
+    /** #1870: what the user opened in a card (loaded images, details, the quote) is still there after a hold. */
+    @Test
+    fun aHeldCardKeepsWhatTheUserOpenedInItWhenItIsLetGo() {
+        var held by mutableStateOf(emptySet<Long>())
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = {
+                        var imagesLoaded by rememberSaveable { mutableStateOf(false) }
+                        Text(
+                            if (imagesLoaded) "Images loaded" else "Images blocked",
+                            Modifier.testTag("body-${it.id}").clickable { imagesLoaded = true },
+                        )
+                    },
+                    held = held,
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").performClick()
+        compose.onNodeWithText("Images loaded").assertIsDisplayed()
+        held = setOf(1L)
+        compose.waitForIdle()
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+        held = emptySet()
+        compose.waitForIdle()
+        compose.onNodeWithText("Images loaded").assertIsDisplayed()
     }
 
     /** #1870: holding a collapsed message leaves an expanded one's body alone. */

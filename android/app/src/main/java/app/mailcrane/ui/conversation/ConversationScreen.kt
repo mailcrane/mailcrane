@@ -7,7 +7,6 @@ import android.text.format.DateFormat
 import androidx.activity.compose.LocalActivity
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -49,6 +48,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -1066,7 +1068,12 @@ fun ConversationContent(
             items(rows, key = { it.key }, contentType = { it::class }) { item ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).
-                Column(Modifier.animateItem()) {
+                // An expanded message being acted on (a swipe, a button or a delete question in flight) shows nothing
+                // of itself, header and body, and its buttons leave the TalkBack tree (#1870). It stays composed, only
+                // out of layout, so what the user opened in it (loaded images, details, the quote) is there when
+                // Undo, a refusal or No brings it back.
+                val away = item is ConversationItem.Expanded && item.message.id in holding
+                Column(Modifier.animateItem().heldAway(away)) {
                     when (item) {
                         is ConversationItem.Collapsed ->
                             swipeRow(item.message) { actions ->
@@ -1089,17 +1096,20 @@ fun ConversationContent(
                                     current = item.message.id in openMessageIds,
                                 ) { onToggle(item.message.id) }
                             }
-                            // A held message (a swipe or a delete question in flight) shows nothing of itself: the
-                            // body goes with its header, and its buttons leave the TalkBack tree (#1870).
-                            AnimatedVisibility(visible = item.message.id !in holding) {
-                                // Collapsed, scrolled away or held, it no longer holds the cards below (#2225 QA).
-                                DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
-                                ExpandedCardScope(
-                                    shown = item.key in onScreen,
-                                    visible = item.key in partlyVisible,
-                                    onLaidOut = { if (laidOut[item.key] != it) laidOut[item.key] = it },
-                                ).expandedBody(item.message)
-                            }
+                            // Collapsed, scrolled away or held, it no longer holds the cards below (#2225 QA).
+                            DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
+                            LaunchedEffect(away) { if (away) laidOut.remove(item.key) }
+                            ExpandedCardScope(
+                                shown = item.key in onScreen,
+                                visible = item.key in partlyVisible,
+                                onLaidOut = {
+                                    if (away) {
+                                        laidOut.remove(item.key)
+                                    } else if (laidOut[item.key] != it) {
+                                        laidOut[item.key] = it
+                                    }
+                                },
+                            ).expandedBody(item.message)
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }
@@ -1112,6 +1122,20 @@ fun ConversationContent(
         }
     }
 }
+
+/** Out of layout, drawing and the semantics tree while [away], still composed so its state is kept (#1870). */
+private fun Modifier.heldAway(away: Boolean): Modifier =
+    if (away) {
+        layout { measurable, constraints ->
+            measurable.measure(constraints)
+            layout(0, 0) {}
+        }
+            // An HTML body is a real View, which an unplaced node doesn't hide: no alpha, no draw.
+            .graphicsLayer { alpha = 0f }
+            .clearAndSetSemantics {}
+    } else {
+        this
+    }
 
 /** A collapsed message (#1383): its list row, read as "Collapsed", whose tap expands it. */
 @Composable
@@ -1384,7 +1408,8 @@ private fun LoadedMessageBody(
             onDismiss = viewModel::dismissLinkPreview,
         )
     }
-    // Per message, kept while it scrolls away and across a rotation: the lazy list saves each item's state.
+    // Per message, kept while it scrolls away, while it is held and across a rotation: the lazy list saves each item's
+    // state, and a held card stays composed (#1870).
     var headerExpanded by rememberSaveable { mutableStateOf(false) }
     var quoteShown by rememberSaveable { mutableStateOf(false) }
     ExpandedMessageCard(
