@@ -89,8 +89,12 @@ const MAX_ATTR_PAIR_WORK: usize = 6_000_000;
 /// on a desktop, and is 600,000, so the flat table of 70,000 rows (3 MB,
 /// 560,000 tags) stays HTML (about 0.4 s) as it did before #2162. A
 /// `<table>` start tag and any tag in an open link are charged one unit more
-/// each (1.5 and 1.2 us; a table in a link is three), so the dearest shape at the cap, 300,000 `<table>`s,
-/// takes about 0.45 s, and 600,000 `<br>` about 0.5 s, `</b>` 0.13 s. That is
+/// each (1.5 and 1.2 us; a table in a link is three), so 300,000 `<table>`s
+/// take about 0.45 s, and 600,000 `<br>` about 0.5 s, `</b>` 0.13 s. The
+/// dearest shape measured is 290,000 `<p>x</p>` after a `<font>` (0.52 to
+/// 0.61 s, which html5ever reconstructs for and the charge doesn't weight):
+/// the worst case at the cap is about what it was before (0.61 s), not
+/// lower. That is
 /// over the 50 ms the other caps keep to: the time of a tag is ammonia's, so
 /// 50 ms would allow 60,000 tags and send a 35,000-row table (1.5 MB, 0.2 s,
 /// HTML today) to plain text.
@@ -3890,7 +3894,7 @@ mod tests {
             tags: small,
             ..LIMITS.budget.work
         });
-        let cases: [(&str, String, String, usize); 3] = [
+        let cases: [(&str, String, String, usize); 4] = [
             ("<br>", String::new(), "<br>".into(), 1),
             ("<table>", String::new(), "<table>".into(), 2),
             (
@@ -3898,6 +3902,14 @@ mod tests {
                 "<a href=\"https://example.org/\">".into(),
                 "<span>t</span>".into(),
                 4,
+            ),
+            // html5ever opens the link again at the first `<br>`: the model's
+            // `at` has lost it, but it is pending, so each is charged two.
+            (
+                "<br> in a link opened again",
+                "<p><a href=\"https://example.org/\"></p>".into(),
+                "<br>".into(),
+                2,
             ),
         ];
         for (label, head, tag, units) in cases {
