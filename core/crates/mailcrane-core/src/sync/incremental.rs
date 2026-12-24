@@ -855,10 +855,11 @@ impl FolderSyncer<'_> {
                     super::initial::uid_span(&[start, top]),
                 )
                 .await?;
-            // A window with no answer: what it holds is unknown. The UIDs
-            // found are above it, and storing them would move the next
-            // sync's start past it for good, so nothing is fetched and the
-            // stored `UIDNEXT` stays: the next sync asks again (#1923).
+            // A window with no answer: what it holds is unknown, and the UIDs
+            // found are above it; storing them alone would move the next
+            // sync's start past it for good (#1923). The range is read with
+            // `UID FETCH` instead (#1932), whose reply is reliable; if that
+            // fails too, the sync fails and the stored `UIDNEXT` stays.
             let found = if scan.unanswered {
                 self.fetched_uids(folder, start, top).await?
             } else {
@@ -875,7 +876,8 @@ impl FolderSyncer<'_> {
         // One stopped at a window with no answer resumes at that window's
         // bottom the same way (windows below it answered empty are
         // progress too); stopped at the first window, no progress was made,
-        // so the sync fails and is tried again (#1923).
+        // so the range is read with `UID FETCH` instead (#1932; one that
+        // fails too fails the sync, which is tried again, #1923).
         let scan = self.session.uid_scan_up(start, top).await?;
         if scan.unanswered && scan.next.is_none_or(|next| next <= start) {
             let found = self.fetched_uids(folder, start, top).await?;
