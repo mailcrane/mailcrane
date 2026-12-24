@@ -887,8 +887,10 @@ function Sync-FleetMain([string] $Repo) {
     # but remote.origin.* is refused too (#2888 review).
     $bad = @(& git -C $Repo config --show-scope --name-only --get-regexp '^(url\..*\.insteadof|http\..*|core\.(sshcommand|gitproxy)|credential\..*|include.*|remote\..+\..+)$' 2>$null | ForEach-Object {
         $p = "$_" -split "\s+", 2
-        if ($p.Count -eq 2 -and $p[0] -cnotin 'global', 'system' -and $p[1] -inotmatch '^remote\.origin\.') { $p[1] }
+        if ($p.Count -eq 2 -and $p[0] -cnotin 'global', 'system' -and $p[1] -cnotmatch '^remote\.origin\.') { $p[1] }
     })
+    $cfgCode = $LASTEXITCODE
+    if ($cfgCode -gt 1) { Write-Host "start-fleet: git config could not be read (exit $cfgCode; --show-scope needs git 2.26), so nothing was fetched from $url." -ForegroundColor Red; return $null }
     if ($bad.Count -gt 0) {
         Write-Host "start-fleet: the repository's own config sets $($bad -join ', '), which could redirect the fetch of $url, so nothing was fetched. Remove it (git config --local --unset-all <key>)." -ForegroundColor Red
         return $null
@@ -1877,7 +1879,7 @@ function Initialize-Worktree([string] $Seat) {
              else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt $mainSha }
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
-        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
+        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, the synced main commit missing from the shared object store) and start again." }
     }
     return $wt
 }

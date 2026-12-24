@@ -2318,6 +2318,7 @@ Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf') 'an insteadOf
 & git -C $fxClone config "remote.$rtBare.url" $fxPlantedBare
 $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
 Check ($null -eq $script:g -and ($o -join ' ') -match 'remote\.') 'a remote named after the fixed URL is refused'
+Check ((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1') -Raw) -match '\$cfgCode -gt 1') 'a git config read that fails (exit above 1) stops the fetch instead of passing the scan'
 & git -C $fxClone config --remove-section "remote.$rtBare" 2>$null
 & git -C $fxClone config remote.origin.uploadpack 'planted-program'
 $got = Sync-FleetMain $fxClone 6>$null
