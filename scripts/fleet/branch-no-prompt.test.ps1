@@ -90,9 +90,9 @@ try {
     Write-File (Join-Path $repo 'README.md') "changed`n"
     $env:GIT_MERGE_AUTOEDIT = 'no'
     $cmds = @(
-        @('status'), @('diff'), @('diff', '--cached'), @('diff', '--stat', 'origin/main...HEAD'), @('diff', '--name-only', 'origin/main...HEAD'),
+        @('status'), @('diff'), @('diff', '--cached'), @('diff', '--stat', 'refs/remotes/origin/main...HEAD'), @('diff', '--name-only', 'refs/remotes/origin/main...HEAD'),
         @('log', '--oneline', '-3'), @('fetch', 'origin'), @('fetch'), @('add', '-A'), @('add', 'new.txt'), @('diff', '--cached'),
-        @('status', '-s'), @('merge', 'origin/main', '--no-edit'), @('switch', '--detach', 'origin/main')
+        @('status', '-s'), @('merge', 'refs/remotes/origin/main', '--no-edit'), @('switch', '--detach', 'refs/remotes/origin/main')
     )
     foreach ($c in $cmds) {
         if ($c[0] -eq 'merge') { $null = Invoke-G @('commit', '-q', '-am', 'wip') }
@@ -100,8 +100,23 @@ try {
         Check (-not (Test-Path -LiteralPath $marker)) "git $($c -join ' ') on a hostile branch runs no branch code" "exit $($r.Code): $($r.Out)"
     }
     $head = (Invoke-G @('rev-parse', '--abbrev-ref', 'HEAD')).Out
-    Check ((Invoke-G @('rev-parse', 'HEAD')).Out -eq (Invoke-G @('rev-parse', 'origin/main')).Out) 'the switch --detach really moved to origin/main (the case ran, not failed early)'
+    Check ((Invoke-G @('rev-parse', 'HEAD')).Out -eq (Invoke-G @('rev-parse', 'refs/remotes/origin/main')).Out) 'the switch --detach really moved to origin/main (the case ran, not failed early)'
+    # #2810: a local branch literally named origin/main (gh pr checkout of such a PR makes one) shadows the short name
+    # (refs/heads is searched first), so the allow lines name refs/remotes/origin/main, which it can't shadow.
+    $realMain = (Invoke-G @('rev-parse', 'refs/remotes/origin/main')).Out
+    $null = Invoke-G @('branch', 'origin/main', 'main')
+    $plantedMain = (Invoke-G @('rev-parse', 'refs/heads/origin/main')).Out
+    Check ($plantedMain -ne $realMain -and (Invoke-G @('rev-parse', 'origin/main')).Out -match "$plantedMain`$") 'shadow control: the short name origin/main resolves to the planted local branch'
+    $null = Invoke-G @('switch', '-q', '--detach', 'refs/remotes/origin/main')
+    Check ((Invoke-G @('rev-parse', 'HEAD')).Out -eq $realMain) 'git switch --detach refs/remotes/origin/main lands on the remote-tracking commit, not the planted branch'
+    Check ((Invoke-G @('diff', '--name-only', 'refs/remotes/origin/main...HEAD')).Out -eq '') 'git diff refs/remotes/origin/main...HEAD compares with the remote-tracking commit'
+    $null = Invoke-G @('merge', '--no-edit', 'refs/remotes/origin/main')
+    Check ((Invoke-G @('rev-parse', 'HEAD')).Out -eq $realMain) 'git merge refs/remotes/origin/main merges the remote-tracking commit (already up to date), not the planted branch'
+    $null = Invoke-G @('branch', '-D', 'origin/main')
     Remove-Item Env:\GIT_MERGE_AUTOEDIT -ErrorAction SilentlyContinue
+    $lists0 = Get-Content -Raw (Join-Path $PSScriptRoot 'seat-permissions.json') | ConvertFrom-Json
+    $plain = @(@($lists0.allow) | Where-Object { $_ -match '(?<!refs/remotes/)origin/main' })
+    Check ($plain.Count -eq 0) "no allow line names origin/main without refs/remotes/ in front ($($plain -join '; '))"
     # start-fleet's own hook runs the pushing worktree's prepush.sh, but only on `git push`, which no allow line lists.
     $lists = Get-Content -Raw (Join-Path $PSScriptRoot 'seat-permissions.json') | ConvertFrom-Json
     Check (@(@($lists.allow) | Where-Object { $_ -match 'git push' }).Count -eq 0) 'no allow line runs git push (the pre-push hook runs the pushing worktree''s prepush.sh)'
@@ -259,7 +274,7 @@ foreach ($line in $allow) {
     }
 }
 Check (@($allow | Where-Object { $_ -match 'heavy|prepush' }).Count -eq 0) 'heavy.ps1 and prepush.ps1 stay unlisted: a seat asks (the policy for building a PR is #2621)'
-Check (@($allow | Where-Object { $_ -ceq 'Bash(zola build)' -or $_ -ceq 'Bash(zola check *)' -or $_ -ceq 'Bash(git merge origin/main)' -or $_ -ceq 'Bash(git add *)' -or $_ -ceq 'Bash(git switch --detach origin/main)' }).Count -eq 5) 'the zola and git lines stay as they were (their checks above found no branch code)'
+Check (@($allow | Where-Object { $_ -ceq 'Bash(zola build)' -or $_ -ceq 'Bash(zola check *)' -or $_ -ceq 'Bash(git merge refs/remotes/origin/main)' -or $_ -ceq 'Bash(git add *)' -or $_ -ceq 'Bash(git switch --detach refs/remotes/origin/main)' }).Count -eq 5) 'the zola and git lines stay as they were (their checks above found no branch code)'
 Check (@($allow | Where-Object { $_ -match '^Bash\(cargo fmt' }).Count -eq 0) 'no cargo fmt line is allowed: a branch [alias] fmt runs its code (#2628 review)'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

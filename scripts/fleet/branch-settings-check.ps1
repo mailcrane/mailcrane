@@ -194,7 +194,7 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
     } elseif ($tracked) {
         # Not a failure (#2776, review): the hook runs on every call, so refusing here would lock the seat out of the git switch
         # that leaves the branch. The call goes through with this warning; a restart of the seat writes the copy.
-        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource). Leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat to write the copy")
+        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource). Leave the branch (git switch --detach refs/remotes/origin/main), then run start-fleet -Restart for this seat to write the copy")
     }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
 }
@@ -300,6 +300,24 @@ try {
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
+        elseif ($r.Unreadable) {
+            # #2842: with main's ref gone (git branch -rd origin/main) nothing can be compared, and letting every call through would
+            # leave the branch's settings live. Refuse, except the exact fetch that repairs it (the whole command, not a prefix:
+            # `git fetch origin && gh pr checkout 5` is refused). Not a repository at all: git itself is the broken part, so pass.
+            & git -C $Worktree rev-parse --git-dir 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $again = Invoke-BranchSettingsCheck $Worktree $Ref $LocalSource   # a fetch may have put the ref back since
+                if ($again.Unreadable) {
+                    $cmd = ''
+                    try {
+                        $raw = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF)
+                        $cmd = "$((ConvertFrom-Json $raw).tool_input.command)".Trim()
+                    } catch { $cmd = '' }
+                    if ($cmd -cmatch '^git fetch( origin( main)?)?$') { [Console]::Error.WriteLine("branch-settings-check: refs/remotes/origin/main is missing; this call ($cmd) is the repair, so it goes through.") }
+                    else { [Console]::Error.WriteLine("branch-settings-check: refs/remotes/origin/main can't be read, so the branch's .claude files can't be checked and this call was refused. Run: git fetch origin"); $code = 2 }
+                }
+            }
+        }
         elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }

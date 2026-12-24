@@ -1284,9 +1284,9 @@ foreach ($c in $dangerous) { Check ((Get-Verdict $c 'PowerShell') -eq 'deny') "d
 $routine = @(
     'gh pr create --draft --label fleet --title x --body-file b.md', 'gh pr view 1', 'gh pr checks 1176',
     'gh issue view 420 --json assignees', 'gh issue comment 420 --body x', 'gh run view 1 --log-failed',
-    'git status', 'git status -s', 'git diff', 'git diff --stat origin/main...HEAD', 'git log --oneline -1',
+    'git status', 'git status -s', 'git diff', 'git diff --stat refs/remotes/origin/main...HEAD', 'git log --oneline -1',
     'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git diff --stat',
-    'git switch --detach origin/main', 'git merge origin/main',
+    'git switch --detach refs/remotes/origin/main', 'git merge refs/remotes/origin/main',
     'zola build', 'zola check', "lychee --offline --config $trusted/lychee.toml docs",
     'adb devices', 'adb shell dumpsys window'
 )
@@ -1370,7 +1370,8 @@ $bypasses = @(
     'git commit -an -m x', 'git commit -m x -an', 'git push -fq origin x', 'git push origin x -fq',
     'git push origin x -dq', 'git push origin HEAD:refs/tags/vX', 'git push origin HEAD:refs/tags/v1.2.3',
     'git push --tags', 'git push origin HEAD:main', 'git push -u origin x', 'git push',
-    'git merge origin/main --no-verify', 'git merge -s ours origin/main', 'git merge origin/main -s ours',
+    'git merge origin/main', 'git switch --detach origin/main', 'git diff origin/main...HEAD', 'git diff --stat origin/main...HEAD', 'git diff --name-only origin/main...HEAD',
+    'git merge refs/remotes/origin/main --no-verify', 'git merge -s ours refs/remotes/origin/main', 'git merge refs/remotes/origin/main -s ours',
     'git switch --disc main', 'git switch main --f', 'git diff --ext -p', 'git log -p --ext',
     'git difftool --extcmd=x', 'cargo check --config build.rustc-wrapper=x', 'zola build -o C:/x --force',
     'git switch -qf main', 'git switch main -qf', 'git switch -C 420-x origin/main', 'git switch --orphan x',
@@ -1937,6 +1938,48 @@ Push-Location $bw3
 try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode3 = $LASTEXITCODE } finally { Pop-Location; if ($null -eq $envKept5) { Remove-Item Env:CLAUDE_PROJECT_DIR } else { $env:CLAUDE_PROJECT_DIR = $envKept5 } }
 $ErrorActionPreference = 'Stop'
 Check ($hookCode3 -eq 2 -and [IO.File]::ReadAllText($bf) -ceq $mainRaw -and (Get-Content -Raw (Join-Path $bw3 '.claude\settings.json')) -ceq '{"hooks":{}}') 'the hook checks CLAUDE_PROJECT_DIR''s worktree, not the one its cwd is in'
+
+# #2842: in hook mode a missing refs/remotes/origin/main refuses the call (a branch's settings would stay live otherwise), except
+# the exact fetch that repairs it; a worktree without .claude, and a directory that is no repository, still pass.
+function Invoke-SettingsHook([string] $Dir, [string] $Stdin) {
+    $keep = $env:CLAUDE_PROJECT_DIR
+    $env:CLAUDE_PROJECT_DIR = $Dir
+    $ErrorActionPreference = 'Continue'
+    try { $out = $Stdin | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $code = $LASTEXITCODE }
+    finally { if ($null -eq $keep) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $keep }; $ErrorActionPreference = 'Stop' }
+    return [pscustomobject]@{ Code = $code; Out = ($out -join "`n") }
+}
+$hk = Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}'
+Check ($hk.Code -eq 2 -and $hk.Out -match 'git fetch origin') 'hook, refs/remotes/origin/main missing and a .claude folder: git status is refused, naming git fetch origin'
+foreach ($ok in 'git fetch', 'git fetch origin', 'git fetch origin main') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_input = @{ command = $ok } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 0) "hook, ref missing: '$ok' (the repair) goes through"
+}
+foreach ($bad in 'git fetch origin && gh pr checkout 5', 'git fetch origin; ls', 'git fetch origin main --tags', 'git status') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_input = @{ command = $bad } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 2) "hook, ref missing: '$bad' is not the repair and is refused"
+}
+foreach ($stdin in '', 'not json', '{}', '{"tool_input":{}}') {
+    Check ((Invoke-SettingsHook $bw3 $stdin).Code -eq 2) "hook, ref missing: stdin '$stdin' names no command and is refused"
+}
+$bw3b = Join-Path $bs 'repo3-noclaude'
+New-Item -ItemType Directory -Force -Path $bw3b | Out-Null
+& git -C $bw3b init -q 2>$null
+Check ((Invoke-SettingsHook $bw3b '{"tool_input":{"command":"git status"}}').Code -eq 0) 'hook, ref missing but no .claude folder: the call passes'
+$bw3c = Join-Path $bs 'not-a-repo'
+New-Item -ItemType Directory -Force -Path (Join-Path $bw3c '.claude') | Out-Null
+$hk = Invoke-SettingsHook $bw3c '{"tool_input":{"command":"git status"}}'
+Check ($hk.Code -eq 0) 'hook, a directory that is no repository (git itself is broken): the call passes'
+# The ref present, then deleted again (git branch -rd origin/main): refused; put back: passes.
+& git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m m --no-verify 2>$null
+& git -C $bw3 update-ref refs/remotes/origin/main HEAD
+$kept3 = [IO.File]::ReadAllText((Join-Path $bw3 '.claude\settings.json'))
+& git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A 2>$null
+& git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m s --no-verify 2>$null
+& git -C $bw3 update-ref refs/remotes/origin/main HEAD
+Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 0) 'hook, ref present and equal to the branch: the call passes as before'
+& git -C $bw3 update-ref -d refs/remotes/origin/main
+Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 2) 'hook, after the ref is deleted again: refused'
 
 # #2771 review: .claude/agents/ is held to main's copy too (the seat's --agent file is read from it; agent files can carry hooks).
 $bw5 = Join-Path $bs 'repo5'
