@@ -2773,9 +2773,11 @@ class ComposeViewModelTest {
         val core = twoAccounts()
         val vm = typedMessage(core)
         vm.start(1, prefill = ComposePrefill(to = "ann@example.org", subject = "Link", signature = true))
-        assertFresh(vm.state.value)
-        assertEquals("Link", vm.state.value.subject)
-        assertEquals("Noon?", core.saves.single().second.bodyText)
+        val s = vm.state.value
+        assertFresh(s)
+        assertEquals("Link", s.subject)
+        val (_, saved) = core.saves.single()
+        assertEquals("Noon?", saved.bodyText)
     }
 
     @Test
@@ -2783,13 +2785,23 @@ class ComposeViewModelTest {
         // #2000, same root cause: a draft's own files only.
         val core = twoAccounts()
         core.drafts[50] =
-            ComposeDraft(1, listOf("c@example.net"), emptyList(), emptyList(), "Plans", "Hi", priority = Priority.NORMAL)
+            ComposeDraft(
+                1,
+                listOf("c@example.net"),
+                emptyList(),
+                emptyList(),
+                "Plans",
+                "Hi",
+                priority = Priority.NORMAL,
+            )
         val vm = typedMessage(core)
         vm.start(1, draft = DraftRequest(draftId = 50))
-        assertTrue(vm.state.value.attachments.isEmpty())
-        assertEquals(Priority.NORMAL, vm.state.value.priority)
-        assertEquals(50L, vm.state.value.draftId)
-        assertEquals("Noon?", core.saves.single().second.bodyText)
+        val s = vm.state.value
+        assertTrue(s.attachments.isEmpty())
+        assertEquals(Priority.NORMAL, s.priority)
+        assertEquals(50L, s.draftId)
+        val (_, saved) = core.saves.single()
+        assertEquals("Noon?", saved.bodyText)
     }
 
     @Test
