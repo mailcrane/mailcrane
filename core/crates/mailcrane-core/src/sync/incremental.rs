@@ -859,11 +859,12 @@ impl FolderSyncer<'_> {
             // found are above it, and storing them would move the next
             // sync's start past it for good, so nothing is fetched and the
             // stored `UIDNEXT` stays: the next sync asks again (#1923).
-            if scan.unanswered {
-                tracing::warn!(folder = folder.0, "new-mail search got no answer");
-                return Err(SyncError::SearchUnanswered);
-            }
-            let mut uids = self.unstored(folder, scan.uids)?;
+            let found = if scan.unanswered {
+                self.fetched_uids(folder, start, top).await?
+            } else {
+                scan.uids
+            };
+            let mut uids = self.unstored(folder, found)?;
             // Oldest first, so an interrupted fetch leaves the rest above
             // what was stored.
             uids.reverse();
@@ -877,11 +878,35 @@ impl FolderSyncer<'_> {
         // so the sync fails and is tried again (#1923).
         let scan = self.session.uid_scan_up(start, top).await?;
         if scan.unanswered && scan.next.is_none_or(|next| next <= start) {
-            tracing::warn!(folder = folder.0, "new-mail search got no answer");
-            return Err(SyncError::SearchUnanswered);
+            let found = self.fetched_uids(folder, start, top).await?;
+            let uids = self.unstored(folder, found)?;
+            return Ok((self.fetch_batches(folder, &uids).await?, None));
         }
         let uids = self.unstored(folder, scan.uids)?;
         Ok((self.fetch_batches(folder, &uids).await?, scan.next))
+    }
+
+    /// The UIDs in `start..=top`, newest first, read with `UID FETCH`
+    /// (RFC 9051 §6.4.5) after a search of them got no answer (#1932): a
+    /// FETCH reply is reliable, since a UID that is not in it is not on the
+    /// server, where a search with no answer says nothing. The stored
+    /// `UIDNEXT` moves only past what it returned. A FETCH that fails too
+    /// fails the sync, which keeps `UIDNEXT` and is tried again.
+    async fn fetched_uids(
+        &mut self,
+        folder: FolderId,
+        start: u32,
+        top: u32,
+    ) -> Result<Vec<u32>, SyncError> {
+        tracing::warn!(
+            folder = folder.0,
+            "new-mail search got no answer; reading the UIDs with FETCH"
+        );
+        let fetched = self.session.uid_fetch_flags(start, top, None).await?;
+        let mut uids: Vec<u32> = fetched.updates.iter().map(|u| u.uid).collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.dedup();
+        Ok(uids)
     }
 
     /// `uids` without those already stored in the folder, in the same order:
