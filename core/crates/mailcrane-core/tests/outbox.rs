@@ -1177,6 +1177,27 @@ async fn a_rejection_after_signing_in_again_retries_like_a_temporary_failure() {
     assert_ne!(m.last_error.as_deref(), Some("sign_in_again"));
 }
 
+/// #1873 review: a message queued more than a day ago (a long-scheduled
+/// one, or one waiting for a sign-in) isn't given up on because a stale
+/// rejection came back as a connection error: it is retried.
+#[tokio::test]
+async fn a_stale_rejection_of_an_old_message_is_retried_not_failed() {
+    let s = setup(&[Fault::RejectLogin]).await;
+    let id = enqueue(&s.store, &draft(&s, "Old"), 0, NOW).expect("queued");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW)
+        .expect("prepare")
+        .expect("claimed");
+    s.store.clear_sign_in_needed(s.account).expect("signed in");
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
+    let later = NOW + 3 * mailcrane_core::outbox::GIVE_UP_AFTER_SECS;
+    let outcome = record_attempt(&s.store, id, attempt, later, &|_| ())
+        .await
+        .expect("recorded");
+    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued, "not failed");
+}
+
 /// Reads from `inner`, and the user signs in again as the password is read:
 /// after the pass took its sign-in count, before the server's answer.
 struct SignsInOnRead {

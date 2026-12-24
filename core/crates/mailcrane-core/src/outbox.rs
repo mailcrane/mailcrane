@@ -553,6 +553,7 @@ pub fn record(
         });
     };
     let attempts = message.attempts.saturating_add(1);
+    let was_sign_in = matches!(result, Err(SendError::SignInAgain));
     let result =
         result.map_err(|e| crate::compose::settle_sign_out(store, message.account_id, epoch, e));
     Ok(match result {
@@ -584,9 +585,11 @@ pub fn record(
                 retry_at,
             }
         }
+        // A rejection the user's newer sign-in has settled isn't a failure of
+        // the message, however old it is: no give-up check (#1873 review).
         Err(error)
             if is_temporary(&error)
-                && now.saturating_sub(message.created_at) < GIVE_UP_AFTER_SECS =>
+                && (was_sign_in || now.saturating_sub(message.created_at) < GIVE_UP_AFTER_SECS) =>
         {
             let retry_at = now.saturating_add(retry_delay(attempts));
             store.outbox_retry_at(id, attempts, retry_at, error_code(&error))?;
