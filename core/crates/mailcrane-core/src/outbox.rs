@@ -594,7 +594,8 @@ pub fn record(
         // the message, however old it is: no give-up check (#1873 review).
         Err(error)
             if is_temporary(&error)
-                && (was_sign_in || now.saturating_sub(message.give_up_from) < GIVE_UP_AFTER_SECS) =>
+                && (was_sign_in
+                    || now.saturating_sub(message.give_up_from) < GIVE_UP_AFTER_SECS) =>
         {
             let retry_at = now.saturating_add(retry_delay(attempts));
             store.outbox_retry_at(id, attempts, retry_at, error_code(&error))?;
