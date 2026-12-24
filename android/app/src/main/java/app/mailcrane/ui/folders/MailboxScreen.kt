@@ -519,6 +519,8 @@ fun MailboxScreen(
                         SnackbarHost(ruleSnackbar, Modifier.align(Alignment.BottomCenter))
                     }
                 } else {
+                    // No message is open, so none can be asked about (#2334).
+                    LaunchedEffect(Unit) { ruleMessage = null }
                     NoMessageSelected()
                 }
             }

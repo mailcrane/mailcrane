@@ -299,7 +299,10 @@ internal fun QuickRuleSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = { onClose(null) }) { Text(stringResource(R.string.rules_cancel)) }
-                TextButton(onClick = { onMore(prefill.accountId, draft) }) {
+                TextButton(
+                    enabled = quick == QuickSave.Idle,
+                    onClick = { onMore(prefill.accountId, draft) },
+                ) {
                     Text(stringResource(R.string.rules_quick_more))
                 }
                 Button(

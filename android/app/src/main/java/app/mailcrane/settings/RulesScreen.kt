@@ -677,7 +677,8 @@ class RulesViewModel
                     } else {
                         R.string.rules_quick_saved to -1
                     }
-                _quick.value = QuickSave.Done(note)
+                // The sheet may have closed while this ran: then nothing waits for the note.
+                if (_quick.value == QuickSave.Saving) _quick.value = QuickSave.Done(note)
                 reload()
             }
         }
