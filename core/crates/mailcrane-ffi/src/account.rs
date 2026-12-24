@@ -246,13 +246,7 @@ pub fn default_port(server: MailServer, security: ConnectionSecurity) -> u16 {
 /// the save makes, so the two can't drift.
 #[uniffi::export]
 pub fn check_sender_name(name: String) -> Option<FieldProblem> {
-    core::sender_name_problem(&name).map(|p| {
-        FieldError::from(core::FieldError {
-            field: core::Field::DisplayName,
-            problem: p,
-        })
-        .problem
-    })
+    core::sender_name_problem(&name).map(|_| FieldProblem::InvalidCharacters)
 }
 
 /// Checks the form without contacting any server. An empty list means every
