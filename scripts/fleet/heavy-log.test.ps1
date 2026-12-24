@@ -280,11 +280,13 @@ Check ($rows.Count -eq 1 -and $rows[0].cls -eq 'cargo-test' -and $rows[0].outcom
 # came up one short. A child rewrites a record in a loop and is killed at random moments: the record always reads.
 $recFile = Join-Path $tmp 'kill-write.lock.job-1.json'
 $jobsScript = Join-Path $PSScriptRoot 'heavy-jobs.ps1'
+$jobsQ = $jobsScript.Replace("'", "''")
+$recQ = $recFile.Replace("'", "''")
 $unreadable = 0
 $killRuns = 20
 for ($i = 1; $i -le $killRuns; $i++) {
     Remove-Item -Force $recFile -ErrorAction SilentlyContinue
-    $writer = "`$ErrorActionPreference = 'Stop'; . '$jobsScript'; `$j = [pscustomobject]@{ pid = 1; pidStart = 5; command = ('x' * 4000) } | ConvertTo-Json -Compress; while (`$true) { Write-HeavyRecordFile '$recFile' `$j }"
+    $writer = "`$ErrorActionPreference = 'Stop'; . '$jobsQ'; `$j = [pscustomobject]@{ pid = 1; pidStart = 5; command = ('x' * 4000) } | ConvertTo-Json -Compress; while (`$true) { Write-HeavyRecordFile '$recQ' `$j }"
     $child = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $writer)
     $until = (Get-Date).AddSeconds(30)
     while (-not (Test-Path $recFile) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 20 }

@@ -1320,6 +1320,8 @@ $jobWaiting = $true
 foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
     if ([long]$old.sinceTicks -lt [DateTime]::UtcNow.AddHours(-24).Ticks -and -not (Test-HeavyJobAlive ([int]$old.pid) ([long]$old.pidStart) $old.endedTicks)) {
         Remove-Item -Force -LiteralPath $old.Path, "$($old.Path).logged" -ErrorAction SilentlyContinue
+        # What a run killed in the middle of writing a record left beside it (#2848).
+        Remove-Item -Force -Path "$([Management.Automation.WildcardPattern]::Escape($old.Path)).tmp-*" -ErrorAction SilentlyContinue
     }
 }
 Write-JobRecord
