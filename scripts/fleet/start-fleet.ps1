@@ -1774,6 +1774,7 @@ if (-not (Get-Command Set-FileFromSource -ErrorAction SilentlyContinue) -or -not
         . ([scriptblock]::Create($fn.Extent.Text))
     }
 }
+if (-not (Get-Command Set-FileFromSource -ErrorAction SilentlyContinue) -or -not (Get-Command Remove-TreeNoFollow -ErrorAction SilentlyContinue)) { Stop-Fleet "$PSScriptRoot\branch-settings-check.ps1 defines no Set-FileFromSource or Remove-TreeNoFollow, so no seat's worktree can be wired; nothing was started." }
 $worktreeSettings = @{}
 $warned = $false
 foreach ($s in $roles.Keys) {
@@ -1821,10 +1822,16 @@ function Initialize-Worktree([string] $Seat) {
     }
     # A .claude that was a link or a file is now an empty folder holding only settings.local.json, yet seats launch with
     # --agent <role>: main's agent files and settings.json go back in (#2889 review), staged outside every worktree like the rest.
-    if ($claudeReplaced) {
+    # Also when an earlier start left a bare .claude behind (settings.local.json only).
+    if ($claudeReplaced -or -not (Test-Path -LiteralPath (Join-Path $wt '.claude\settings.json')) -or -not (Test-Path -LiteralPath (Join-Path $wt '.claude\agents'))) {
         $mainClaude = Join-Path $root '.claude'
-        $restore = @(Get-ChildItem -LiteralPath $mainClaude -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
-            $rel = $_.FullName.Substring($mainClaude.Length).TrimStart('\'); $rel -ceq 'settings.json' -or $rel -like 'agents\*' })
+        # Never the whole folder: .claude\worktrees holds whole checkouts, and 5.1 follows a link while recursing.
+        $restore = @()
+        $sj = Get-Item -LiteralPath (Join-Path $mainClaude 'settings.json') -Force -ErrorAction SilentlyContinue
+        if ($sj -and -not $sj.PSIsContainer) { $restore += $sj }
+        $ag = Get-Item -LiteralPath (Join-Path $mainClaude 'agents') -Force -ErrorAction SilentlyContinue
+        if ($ag -and $ag.PSIsContainer) { $restore += @(Get-ChildItem -LiteralPath $ag.FullName -File -Force -ErrorAction SilentlyContinue) }
+        if ($restore.Count -eq 0 -and $claudeReplaced) { Stop-Fleet "main's .claude has no settings.json or agents folder to put back in mailbot.${Seat}'s worktree; no window was opened." }
         foreach ($rf in $restore) {
             $rel = $rf.FullName.Substring($mainClaude.Length).TrimStart('\')
             $stage = Split-Path (Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat) -Parent
