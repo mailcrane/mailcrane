@@ -303,10 +303,12 @@ foreach ($seat in $noteSeats.Keys) {
         if ($c -ne 'direct' -and $noteSeats[$seat] -notcontains $c) { Check ($note -notmatch "channel: $c\b") "${seat}'s note does not ask for $c" }
     }
     Check ($note -match 'channel: alerts' -and $note -match 'channel: direct') "${seat}'s note reads alerts and direct"
+    Check ($note -match 'limit: 200' -and $note -match 'full 200' -and $note -match 'UTC ISO 8601') "${seat}'s note sets limit 200, says to page on a full 200, and gives since as a UTC ISO time"
 }
 foreach ($seat in 'lead', 'coach') {
     $note = Get-UnattendedNote $seat
-    Check ($note -match 'dev_msg_history' -and $note -match 'everything' -and $note -match '600 s' -and $note -notmatch 'channel: ') "$seat reads everything, with no per-channel list"
+    Check ($note -match 'dev_msg_history' -and $note -match 'no channel argument' -and $note -match '600 s' -and $note -notmatch 'channel: ') "$seat reads everything, with no per-channel list"
+    Check ($note -match 'no channel argument' -and $note -match 'never the value all') "$seat is told to pass no channel, not the all channel"
 }
 $odd = Get-UnattendedNote 'dev3'
 Check ($odd -match 'channel: dev3' -and $odd -match 'channel: alerts' -and $odd -match 'channel: direct') 'a seat not in the table gets the default list with its own name'

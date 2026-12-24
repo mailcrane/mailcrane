@@ -1396,10 +1396,10 @@ function Get-UnattendedNote {
     param([string] $Seat)
     $head = ' Unattended restart (#984): this window has no live Synapse channel, so at every wake-up read dev_msg_history'
     $tail = ' Keep a wake-up scheduled at most 600 s apart.'
-    $since = 'each time with since set to your last wake-up and compact: true (on your first wake-up, with no last wake-up, read the last 20 messages instead).'
+    $since = 'each time with since set to your last wake-up as a UTC ISO 8601 time (for example 2026-12-24T22:00:00Z), compact: true and limit: 200 (on your first wake-up, with no last wake-up, read the last 20 messages instead: limit: 20 and no since). When a call returns a full 200, read again with since set to the time of the last message you got, until one returns fewer.'
     $list = Get-SeatChannels $Seat
     if ($list -eq 'all') {
-        return "$head for everything: $since$tail"
+        return "$head by calling dev_msg_history with no channel argument (never the value all, which returns only the all channel), $since$tail"
     }
     $names = @()
     foreach ($c in ($list -split ',')) {
