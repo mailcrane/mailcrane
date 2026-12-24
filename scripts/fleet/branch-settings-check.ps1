@@ -218,7 +218,7 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
     # one) would feed main's copy. The plain name means the remote-tracking ref, by its full name, and every later git call uses the
     # one commit it resolves to (as start-fleet.ps1 does, #2791); $label is what the notes call it.
     $label = $Ref
-    if ($Ref -ceq 'origin/main') { $Ref = 'refs/remotes/origin/main'; $label = 'origin/main' }
+    if ($Ref -ceq 'origin/main') { $Ref = 'refs/remotes/origin/main' }
     if ($Ref -ceq 'refs/remotes/origin/main') {
         $sha = "$(& git -C $Worktree rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
         if ($LASTEXITCODE -eq 0 -and $sha -cmatch '^[0-9a-f]{40}$') { $Ref = $sha }
