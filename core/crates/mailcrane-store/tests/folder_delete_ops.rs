@@ -139,6 +139,7 @@ fn deleting_the_destination_shows_the_message_again_and_reports_the_move() -> R 
             folder_id: f.inbox,
             message_ids: vec![f.m[0].message_id],
             step: 0,
+            dest_kept: false,
         }]
     );
     assert!(!dropped[0].half_done());
@@ -172,6 +173,7 @@ fn a_folder_gone_from_the_list_undoes_the_moves_into_it() -> R {
             folder_id: f.inbox,
             message_ids: vec![f.m[0].message_id],
             step: 0,
+            dest_kept: false,
         }]
     );
     assert_eq!(f.shown()?, [7, 8, 9]);
@@ -390,12 +392,14 @@ fn a_folder_marked_not_selectable_undoes_the_moves_into_it() -> R {
                 folder_id: f.inbox,
                 message_ids: vec![f.m[0].message_id],
                 step: 0,
+                dest_kept: true,
             },
             DroppedOp {
                 kind: OpKind::Move,
                 folder_id: f.inbox,
                 message_ids: vec![f.m[1].message_id],
                 step: 0,
+                dest_kept: true,
             },
         ]
     );
@@ -410,20 +414,25 @@ fn a_folder_marked_not_selectable_undoes_the_moves_into_it() -> R {
 }
 
 #[test]
-fn marking_a_folder_queues_the_undelete_of_a_move_that_had_copied() -> R {
+fn marking_a_folder_leaves_a_move_that_had_copied_to_finish() -> R {
+    // #2513 review: the folder is kept, so the copy made at step 1 is in it
+    // still; undoing the move would leave the message in both places.
     for step in [1, 2] {
         let f = fixture()?;
         let op = f.move_to(f.x, &[f.m[0]])?;
         f.store.set_op_step(op, step)?;
+        f.move_to(f.x, &[f.m[1]])?;
         let dropped = mark(&f, f.x)?;
+        // Only the move that hadn't copied is undone.
         assert_eq!(dropped.len(), 1, "step {step}");
-        assert_eq!(dropped[0].step, step, "step {step}");
+        assert_eq!(dropped[0].step, 0, "step {step}");
+        assert_eq!(dropped[0].message_ids, [f.m[1].message_id], "step {step}");
         let ops = f.store.pending_ops(f.account)?;
         assert_eq!(ops.len(), 1, "step {step}");
-        assert_eq!(ops[0].kind, OpKind::Undelete, "step {step}");
-        assert_eq!(ops[0].folder_id, f.inbox, "step {step}");
+        assert_eq!(ops[0].kind, OpKind::Move, "step {step}");
+        assert_eq!(ops[0].step, step, "step {step}");
         assert_eq!(ops[0].messages, [f.m[0]], "step {step}");
-        assert_eq!(f.shown()?, [7, 8, 9], "step {step}");
+        assert_eq!(f.shown()?, [8, 9], "step {step}");
     }
     Ok(())
 }

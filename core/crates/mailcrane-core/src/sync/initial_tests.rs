@@ -1912,7 +1912,7 @@ fn a_move_queued_into_a_folder_marked_not_selectable_is_undone_and_reported_once
             .iter()
             .filter(|e| {
                 matches!(e, CoreEvent::ActionFailed {
-                    message_ids, reason: SyncErrorKind::NotFound, ..
+                    message_ids, reason: SyncErrorKind::Protocol, ..
                 } if *message_ids == [message])
             })
             .count()

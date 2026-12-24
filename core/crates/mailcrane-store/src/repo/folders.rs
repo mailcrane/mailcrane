@@ -123,7 +123,7 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         id: FolderId,
     ) -> Result<Option<Vec<crate::DroppedOp>>, StoreError> {
-        let dropped = super::pending_ops::take_ops_into(tx, id)?;
+        let dropped = super::pending_ops::take_ops_into(tx, id, false)?;
         self.conn.execute(
             "UPDATE rules SET enabled = 0, \
              missing_folder = (SELECT display_name FROM folders WHERE id = ?1) \
@@ -145,8 +145,10 @@ impl Store {
     /// column, but marked not selectable (#2480). The moves queued into a
     /// folder that this call turns not selectable, by `unselectable` or by a
     /// row saved with `selectable: false`, are undone and dropped too
-    /// (#2513): they would fail at every replay. A folder already not
-    /// selectable drops nothing more. On error nothing changes.
+    /// (#2513): they would fail at every replay. A move that had already
+    /// copied stays queued and finishes, as undoing it would leave the
+    /// message in both folders. A folder already not selectable drops
+    /// nothing more: the core queues no move into it (#2513). On error nothing changes.
     pub fn apply_folder_list(
         &self,
         renames: &[(FolderId, String, String)],
@@ -162,7 +164,7 @@ impl Store {
                 params![id.0],
             )?;
             if n > 0 {
-                dropped.extend(super::pending_ops::take_ops_into(&tx, *id)?);
+                dropped.extend(super::pending_ops::take_ops_into(&tx, *id, true)?);
             }
         }
         for (id, remote, display) in renames {
@@ -190,7 +192,7 @@ impl Store {
             };
             let id = self.upsert_folder(f)?;
             if was_selectable == Some(true) {
-                dropped.extend(super::pending_ops::take_ops_into(&tx, id)?);
+                dropped.extend(super::pending_ops::take_ops_into(&tx, id, true)?);
             }
             ids.push(id);
         }
