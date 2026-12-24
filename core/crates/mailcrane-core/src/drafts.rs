@@ -1130,6 +1130,8 @@ async fn rewritten_here(
         let Some(fields) = fields_from_server(store, OwnKeys::default(), account, &raw, now) else {
             continue;
         };
+        // A copy with the same fields is ours whoever wrote it, as in the
+        // live path (#2515): only the candidates at or above the floor get here.
         if !fields_blank(&fields) && field_hashes.contains(&fields_digest(&fields)) {
             out.insert(uid);
         }

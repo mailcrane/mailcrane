@@ -1152,7 +1152,8 @@ impl Store {
     ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
-             unread_passes, field_hashes FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
+             unread_passes, field_hashes FROM draft_upload_leftovers \
+             WHERE account_id = ?1 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account.0])?;
         let mut out = Vec::new();
