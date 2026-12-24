@@ -127,6 +127,17 @@ function Get-SeatLocalSourcePath([string] $TrustedRoot, [string] $Seat) {
     return ([IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\') + "-local\$Seat.settings.local.json")
 }
 
+# Removes a folder and what is in it without ever following a link (#2776): Windows PowerShell 5.1's Remove-Item -Recurse
+# goes through a junction or directory symlink and deletes what it points to, so a branch could aim one at the user's files.
+# A link (any reparse point) is deleted as the link only; a real folder is emptied child by child, then removed.
+function Remove-TreeNoFollow([string] $Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $item.Delete(); return }
+    if (-not $item.PSIsContainer) { $item.IsReadOnly = $false; $item.Delete(); return }
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) { Remove-TreeNoFollow $child.FullName }
+    $item.Delete()
+}
+
 # Puts $Source's bytes at $Dest, whatever is there now (a branch's file, a symlink, a directory, a read-only file, nothing):
 # written to a temp file in the same folder and moved into place, so a reader never sees half a file. UTF-8 bytes are copied
 # as they are (no BOM added). Returns $true when it changed something; throws when it could not.
@@ -152,7 +163,7 @@ function Set-FileFromSource([string] $Source, [string] $Dest) {
         [IO.File]::WriteAllBytes($tmp, $want)
         if ($item) {
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $item.Delete() }   # the link only, never its target
-            elseif ($item.PSIsContainer) { Remove-Item -LiteralPath $Dest -Recurse -Force -ErrorAction Stop }
+            elseif ($item.PSIsContainer) { Remove-TreeNoFollow $Dest }
             else { $item.IsReadOnly = $false }
         }
         Move-Item -LiteralPath $tmp -Destination $Dest -Force -ErrorAction Stop
@@ -181,8 +192,9 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
             }
         } catch { $failed = $true; $notes.Add("could not restore .claude/settings.local.json: $($_.Exception.Message)") }
     } elseif ($tracked) {
-        $failed = $true
-        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource)")
+        # Not a failure (#2776, review): the hook runs on every call, so refusing here would lock the seat out of the git switch
+        # that leaves the branch. The call goes through with this warning; a restart of the seat writes the copy.
+        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource). Leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat to write the copy")
     }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
 }
