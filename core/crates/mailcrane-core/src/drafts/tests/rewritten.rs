@@ -171,9 +171,17 @@ async fn a_copy_a_queued_delete_holds_is_not_deleted_as_a_rewritten_one() {
     let draft = store.get_draft(id).expect("read").expect("kept");
     let bytes = message_bytes(&store, &draft, LATER).expect("built");
     let mut session = connect(&retry).await;
-    upload_one(&store, &mut session, &draft, &bytes, drafts_id, "Drafts", LATER)
-        .await
-        .expect("uploaded");
+    upload_one(
+        &store,
+        &mut session,
+        &draft,
+        &bytes,
+        drafts_id,
+        "Drafts",
+        LATER,
+    )
+    .await
+    .expect("uploaded");
     session.logout().await;
     let live = live_drafts(&imap).await;
     assert!(
