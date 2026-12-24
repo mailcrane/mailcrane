@@ -1364,20 +1364,9 @@ impl SyncEngine {
         Store::open(&self.db_path).map_err(|_| failed(events::SyncErrorKind::Storage))
     }
 
-    /// Connects for the folder's account and runs `job` with a syncer.
-    pub(crate) fn run<T: Send>(
-        &self,
-        folder: FolderId,
-        job: impl for<'a> FnOnce(&'a mut FolderSyncer<'_>) -> SyncFuture<'a, T> + Send,
-    ) -> Result<T, SyncFailure> {
-        // The folder's account, a short database read here, so a job thread
-        // that can't run is reported for it (#470 review).
-        let account = self.folder_account(folder)?;
-        self.run_replaying(account, false, false, job)
-    }
-
-    /// [`Self::run`] for a call the user waits for (#2386): its wait for the
-    /// write lock gives up on a silent holder.
+    /// Connects for the folder's account and runs `job` with a syncer, for a
+    /// call the user waits for (#2386): its wait for the write lock gives up
+    /// on a silent holder.
     fn run_user<T: Send>(
         &self,
         folder: FolderId,
