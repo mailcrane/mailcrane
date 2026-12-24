@@ -20,20 +20,15 @@ use mailcrane_core::phishing;
 /// name, or to what they show for a message with no sender.
 pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
     let shown = name_line(name);
-    // The address as shown, each hidden character a U+FFFD (so a forged
-    // domain is another organisation's), but uncut (#2575 review): the
-    // check reads only the domain after the last '@', and a quoted local
-    // part padded past the shown line's cut would push the '@' out of it.
-    let addr = mailcrane_mime::address_chars(addr);
-    // The raw name for what bidi controls make it look like (an RLO-reversed
-    // address), and the shown one for what is left once they are gone: a
-    // name padded with thousands of them would hide its address from the
-    // check's 4,096-character cap.
-    let claims = |name: &str| {
-        phishing::display_name_warning(name, &addr).is_some()
-            || phishing::unbacked_claim(name, &addr).is_some()
-    };
-    if claims(name) || claims(&shown) {
+    // The address is read as shown, each hidden character a U+FFFD, but
+    // uncut (#2575 review): the check reads only the domain after the last
+    // '@', and a quoted local part padded past the shown line's cut would
+    // push the '@' out of it. The raw name for what bidi controls make it
+    // look like (an RLO-reversed address), and the shown one for what is
+    // left once they are gone: a name padded with thousands of them would
+    // hide its address from the check's 4,096-character cap. The rule is
+    // core's, shared with reply (#2723).
+    if phishing::name_claims_other(name, addr) || phishing::name_claims_other(&shown, addr) {
         return String::new();
     }
     shown

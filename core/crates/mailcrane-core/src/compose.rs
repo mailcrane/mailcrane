@@ -18,7 +18,7 @@ use mailcrane_mime::{
     TransferEncoding,
 };
 use mailcrane_smtp::{Envelope, SmtpAuth, SmtpConfig, SmtpError, SmtpSecurity};
-use mailcrane_store::{AccountId, Security, Store};
+use mailcrane_store::{AccountId, Security, SignInEpoch, Store};
 
 use crate::secrets::{SecretKey, SecretStore};
 
@@ -321,6 +321,8 @@ pub struct PreparedSend {
     /// Whether a JMAP server files it in Sent (RFC 8621 §7.5
     /// onSuccessUpdateEmail): not a read receipt (#264).
     file_in_sent: bool,
+    /// The account's sign-in it read its credential under (#1873).
+    epoch: SignInEpoch,
 }
 
 /// The Bcc copies earlier attempts finished with (#1537 review): a retry
@@ -339,6 +341,9 @@ pub(crate) struct CopiesBefore {
 #[derive(Debug)]
 pub struct SendAttempt {
     pub result: Result<SendReport, SendError>,
+    /// The account's sign-in the send's credential was read under (#1873):
+    /// [`settle_sign_out`] records a rejection only if it still holds.
+    pub epoch: SignInEpoch,
     /// Positions of the Bcc copies accepted.
     pub bcc_sent: Vec<u32>,
     /// Positions of the Bcc copies whose address was refused for good
@@ -348,9 +353,10 @@ pub struct SendAttempt {
 
 impl SendAttempt {
     /// An attempt that failed before anything was handed over.
-    pub fn failed(error: SendError) -> Self {
+    pub fn failed(error: SendError, epoch: SignInEpoch) -> Self {
         Self {
             result: Err(error),
+            epoch,
             bcc_sent: Vec::new(),
             bcc_refused: Vec::new(),
         }
@@ -826,8 +832,14 @@ pub(crate) fn smtp_settings(
 }
 
 /// A built message with its server and credentials, ready to send.
-pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8>) -> PreparedSend {
+pub(crate) fn prepared(
+    transport: Transport,
+    envelope: Envelope,
+    message: Vec<u8>,
+    epoch: SignInEpoch,
+) -> PreparedSend {
     PreparedSend {
+        epoch,
         transport,
         envelope,
         message,
@@ -839,6 +851,12 @@ pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8
 }
 
 impl PreparedSend {
+    /// The sign-in its credential was read under (#1873): hand it to
+    /// [`settle_sign_out`] if the server rejects the credential.
+    pub fn sign_in_epoch(&self) -> SignInEpoch {
+        self.epoch
+    }
+
     /// Adds the Bcc copies still to send (#527), and what earlier attempts
     /// did with the others.
     pub(crate) fn with_bcc(
@@ -940,9 +958,11 @@ pub fn prepare_send(
     if draft.security.any() {
         return Err(SendError::Internal);
     }
+    // Before the credential is read, even if it is refreshed (#1873).
+    let epoch = store.sign_in_epoch(draft.account_id);
     let built = build_for_sending(store, draft)?;
     let transport = send_settings(store, secrets, draft.account_id, options)?;
-    Ok(prepared(transport, built.envelope, built.raw).with_identity(built.identity_id))
+    Ok(prepared(transport, built.envelope, built.raw, epoch).with_identity(built.identity_id))
 }
 
 /// Sends a prepared message.
@@ -966,6 +986,7 @@ pub async fn send_prepared_attempt(
 ) -> SendAttempt {
     let mut bcc_sent = Vec::new();
     let mut bcc_refused = Vec::new();
+    let epoch = prepared.epoch;
     let CopiesBefore {
         delivered: delivered_before,
         refused: mut rejected,
@@ -1008,6 +1029,7 @@ pub async fn send_prepared_attempt(
             Err(error) => {
                 return SendAttempt {
                     result: Err(error),
+                    epoch,
                     bcc_sent,
                     bcc_refused,
                 }
@@ -1062,6 +1084,7 @@ pub async fn send_prepared_attempt(
     };
     SendAttempt {
         result,
+        epoch,
         bcc_sent,
         bcc_refused,
     }
@@ -1120,12 +1143,37 @@ pub async fn send(
     options: &SendOptions,
 ) -> Result<SendReport, SendError> {
     let prepared = prepare_send(store, secrets, draft, options)?;
-    let result = send_prepared(prepared).await;
-    if matches!(result, Err(SendError::SignInAgain)) {
-        // The server rejected the credentials (#867 review): no more logins.
-        crate::account::stored::record_send_sign_out(store, draft.account_id);
+    let epoch = prepared.sign_in_epoch();
+    send_prepared(prepared)
+        .await
+        // The server rejected the credentials (#867 review): no more
+        // logins, unless the user signed in again meanwhile (#1873).
+        .map_err(|e| settle_sign_out(store, draft.account_id, epoch, e))
+}
+
+/// What a send's `error` is once [`SendError::SignInAgain`] has been
+/// recorded for `account` (#1873): the error itself when the sign-out was
+/// recorded; [`SendError::CannotConnect`], a temporary one, when the user
+/// signed in again since the send read its credential (the rejection was
+/// of the old one, so the next try sends the new, as
+/// [`crate::account::stored::REPLACED_CREDENTIAL`] does for a sync); and
+/// [`SendError::AccountNotFound`] when the account is gone. Any other
+/// error is returned as it is.
+pub fn settle_sign_out(
+    store: &Store,
+    account: AccountId,
+    epoch: SignInEpoch,
+    error: SendError,
+) -> SendError {
+    if !matches!(error, SendError::SignInAgain)
+        || crate::account::stored::record_send_sign_out(store, account, epoch)
+    {
+        return error;
     }
-    result
+    match store.get_account(account) {
+        Ok(None) => SendError::AccountNotFound,
+        _ => SendError::CannotConnect,
+    }
 }
 
 /// A JMAP account's session and credentials, for [`send_jmap`].
