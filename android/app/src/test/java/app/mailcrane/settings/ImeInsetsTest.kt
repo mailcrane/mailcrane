@@ -19,6 +19,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
@@ -88,6 +89,6 @@ class ImeInsetsTest {
         const val BOX = 48
 
         // The window is 480 dp tall (the @Config), the keyboard KEYBOARD_SHARE of it.
-        val KEYBOARD_TOP = (480 * (1 - KEYBOARD_SHARE)).toInt()
+        val KEYBOARD_TOP = (480 * (1 - KEYBOARD_SHARE)).roundToInt()
     }
 }

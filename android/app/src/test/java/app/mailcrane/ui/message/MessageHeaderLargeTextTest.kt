@@ -137,13 +137,13 @@ class MessageHeaderLargeTextTest {
         show()
         compose.waitForIdle()
         val scroll = compose.onNodeWithTag(MESSAGE_SCROLL).fetchSemanticsNode().boundsInRoot
-        // The body's unclipped top: the scroll clips a body that starts above it, which would hide lines out of view.
+        // The body's unclipped top, held to the scroll's top: lines scrolled out above it aren't shown.
         val bodyTop =
             compose
                 .onNodeWithTag("message-plain", useUnmergedTree = true)
                 .fetchSemanticsNode()
                 .positionInRoot.y
-        val lines = (scroll.bottom - bodyTop) / bodyLinePx
+        val lines = (scroll.bottom - maxOf(bodyTop, scroll.top)) / bodyLinePx
         assertTrue("at least 4 body lines show without scrolling: $lines", lines >= 4f)
         val bar = compose.onNodeWithTag(REPLY_BAR).getUnclippedBoundsInRoot()
         assertTrue("the reply bar is at most 64 dp tall: $bar", bar.bottom - bar.top <= 64.dp)
