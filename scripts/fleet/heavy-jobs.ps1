@@ -301,6 +301,40 @@ function Test-HeavyJobAlive([int] $Id, [long] $StartTicks, $EndedTicks = $null) 
 
 function Get-HeavyJobRecordPath([string] $LockPath, [int] $Id) { return "$LockPath.job-$Id.json" }
 
+# Writes a job record whole or not at all (#2848). Set-Content empties the file first, so a reader in that
+# moment saw nothing and a run killed during the write (-Cancel stops a holder while it rewrites its own
+# record) left an empty record: every later read of it failed quietly and the run got no log row. The text goes
+# to a file beside it, which then takes the record's place in one step (MoveFileEx with MOVEFILE_REPLACE_EXISTING,
+# one NTFS operation: [IO.File]::Replace goes through a backup file and, killed in the middle, leaves no record
+# at all). A reader holding the old file open for a moment makes the move fail, so it is tried again. Throws when
+# it still fails after 10 tries.
+function Initialize-FleetFileType {
+    if ('FleetFile' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class FleetFile {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool MoveFileExW(string from, string to, int flags);
+    public static int Replace(string from, string to) { return MoveFileExW(from, to, 1 | 8) ? 0 : Marshal.GetLastWin32Error(); }
+}
+'@
+}
+function Write-HeavyRecordFile([string] $Path, [string] $Json) {
+    $tmp = "$Path.tmp-$PID"
+    try {
+        [IO.File]::WriteAllText($tmp, $Json, [Text.UTF8Encoding]::new($false))
+        Initialize-FleetFileType
+        for ($try = 1; ; $try++) {
+            $err = [FleetFile]::Replace($tmp, $Path)
+            if ($err -eq 0) { return }
+            if ($try -ge 10) { throw "couldn't replace $Path (error $err)" }
+            Start-Sleep -Milliseconds 50
+        }
+    } finally {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+    }
+}
+
 # Every job record beside this lock file, each with its Path. Unreadable ones are skipped.
 function Get-HeavyJobRecords([string] $LockPath) {
     $dir = Split-Path -Parent $LockPath
@@ -327,7 +361,7 @@ function Complete-HeavyJobRecord([string] $LockPath, [int] $Id, [long] $StartTic
         if ($null -ne $r.endedTicks -and -not ($How -eq 'cancelled' -and "$($r.exit)" -eq 'killed')) { return }
         if ($null -eq $r.endedTicks) { $r.endedTicks = [DateTime]::UtcNow.Ticks }
         $r.exit = $How
-        $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+        Write-HeavyRecordFile $path ($r | ConvertTo-Json -Compress)
     } catch {}
 }
 
@@ -341,6 +375,6 @@ function Undo-HeavyJobRecordEnd([string] $LockPath, [int] $Id, [long] $StartTick
         if ([long]$r.pidStart -ne $StartTicks -or "$($r.exit)" -ne $How) { return }
         $r.endedTicks = $null
         $r.exit = $null
-        $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+        Write-HeavyRecordFile $path ($r | ConvertTo-Json -Compress)
     } catch {}
 }

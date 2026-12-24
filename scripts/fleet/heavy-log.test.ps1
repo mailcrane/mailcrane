@@ -75,6 +75,16 @@ function Wait-LiveRecord([int] $Seconds = 60) {
     }
     return Get-LiveRecord
 }
+# Waits until the live record says the run holds a slot (heldTicks set): its last rewrite before it runs.
+function Wait-Held([int] $Seconds = 60) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) {
+        $r = Get-LiveRecord
+        if ($r -and $r.heldTicks) { return $r }
+        Start-Sleep -Milliseconds 100
+    }
+    return Get-LiveRecord
+}
 function Wait-Holder {
     $until = (Get-Date).AddSeconds(30)
     while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
@@ -139,15 +149,17 @@ Check ($r.Code -eq 3 -and $rows.Count -eq 4 -and $rows[3].outcome -eq 'refused')
 # 6. A waiter that gives up writes its own row, and the holder's cancel writes one for the run it stops.
 $holder = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
 Wait-Holder
-Start-Sleep -Seconds 1
+# Until the holder has its slot in its record, not for a fixed second (#2848): the lock file shows before the
+# run rewrites its record once more, and -Cancel killing it in that write left an empty record and no row.
+$null = Wait-Held
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '2'
 $r = Invoke-Heavy @('powershell.exe', '-NoProfile', '-Command', 'exit 0')
 Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 $rows = @(Get-Rows)
 Check ($r.Code -eq 3 -and $rows.Count -eq 5 -and $rows[4].outcome -eq 'timed-out-waiting' -and $rows[4].run -eq '0' -and [double]::Parse($rows[4].wait, [Globalization.CultureInfo]::InvariantCulture) -ge 2) "a waiter that times out writes a timed-out-waiting row with its wait (exit $($r.Code), $($rows.Count) rows)" $r.Out
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
+$cancel = Invoke-Heavy @('-Cancel')
 $rows = @(Get-Rows)
-Check ($rows.Count -eq 6 -and $rows[5].outcome -eq 'cancelled' -and $rows[5].seat -eq 'log-seat') "-Cancel writes a cancelled row for the run it stops ($($rows.Count) rows)"
+Check ($rows.Count -eq 6 -and $rows[5].outcome -eq 'cancelled' -and $rows[5].seat -eq 'log-seat') "-Cancel writes a cancelled row for the run it stops ($($rows.Count) rows, cancel exit $($cancel.Code))" $cancel.Out
 if ($rows.Count -eq 6) { Check ([double]::Parse($rows[5].run, [Globalization.CultureInfo]::InvariantCulture) -ge 1) "the cancelled row's run_s counts from taking the slot ($($rows[5].run))" }
 if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
 
@@ -261,6 +273,28 @@ $rows = @(Get-Rows)
 $marker = (Get-Content -Raw -LiteralPath "$fakePath.logged").Trim()
 Remove-Item -Force -LiteralPath $fakePath, "$fakePath.logged" -ErrorAction SilentlyContinue
 Check ($rows.Count -eq 1 -and $rows[0].cls -eq 'cargo-test' -and $rows[0].outcome -eq 'killed' -and $marker -eq '77') "a stopper's row uses the recorded class, once per run ($($rows.Count) rows, marker ${marker}: $($rows | ConvertTo-Json -Compress))"
+
+
+# A job record is written whole or not at all (#2848): a run killed while it rewrites its record (-Cancel does that
+# to a holder that has just taken its slot) used to leave it empty, and the run got no log row, so a count of rows
+# came up one short. A child rewrites a record in a loop and is killed at random moments: the record always reads.
+$recFile = Join-Path $tmp 'kill-write.lock.job-1.json'
+$jobsScript = Join-Path $PSScriptRoot 'heavy-jobs.ps1'
+$unreadable = 0
+$killRuns = 20
+for ($i = 1; $i -le $killRuns; $i++) {
+    Remove-Item -Force $recFile -ErrorAction SilentlyContinue
+    $writer = "`$ErrorActionPreference = 'Stop'; . '$jobsScript'; `$j = [pscustomobject]@{ pid = 1; pidStart = 5; command = ('x' * 4000) } | ConvertTo-Json -Compress; while (`$true) { Write-HeavyRecordFile '$recFile' `$j }"
+    $child = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $writer)
+    $until = (Get-Date).AddSeconds(30)
+    while (-not (Test-Path $recFile) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 20 }
+    Start-Sleep -Milliseconds (Get-Random -Minimum 0 -Maximum 150)
+    Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+    $child.WaitForExit()
+    try { $got = Get-Content -Raw -LiteralPath $recFile -ErrorAction Stop | ConvertFrom-Json; if ($got.pidStart -ne 5) { $unreadable++ } } catch { $unreadable++ }
+}
+Check ($unreadable -eq 0) "a job record is never left unreadable by a run killed while it writes it ($unreadable of $killRuns)"
+Remove-Item -Force "$recFile*" -ErrorAction SilentlyContinue
 
 # 7. Two runs at once: whole rows, one each.
 Reset-Log

@@ -1310,7 +1310,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
             freeMb = $script:jobFreeMb; heldTicks = $script:jobHeldTicks; class = $jobClass; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
-        } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
+        } | ConvertTo-Json -Compress | ForEach-Object { Write-HeavyRecordFile $jobRecordPath $_ }
     } catch {}
 }
 $jobSince = [DateTime]::UtcNow.Ticks
