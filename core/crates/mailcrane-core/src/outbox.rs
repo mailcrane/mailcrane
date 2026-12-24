@@ -606,9 +606,6 @@ pub fn record(
 
 /// Sends queued message `id` now (if it's still queued). `Ok(None)` if
 /// there was nothing to send.
-///
-/// The future borrows `store`; the FFI calls [`prepare`], the SMTP send and
-/// [`record`] itself to keep its future `Send`.
 pub async fn send_one(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -616,7 +613,20 @@ pub async fn send_one(
     options: &SendOptions,
     now: i64,
 ) -> Result<Option<SendOutcome>, StoreError> {
-    let prepared = match prepare(store, secrets, id, options, now) {
+    send_one_with(store, secrets, id, options, &|| now, &no_unrecorded_sent).await
+}
+
+/// [`send_one`] with the pass's clock, read at each write, and its hook for
+/// a send the server accepted that couldn't be recorded ([`PassHooks`]).
+async fn send_one_with(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    id: OutboxId,
+    options: &SendOptions,
+    now: &dyn Fn() -> i64,
+    unrecorded: &dyn Fn(&AcceptedSend),
+) -> Result<Option<SendOutcome>, StoreError> {
+    let prepared = match prepare(store, secrets, id, options, now()) {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
         Err(NotPrepared::Recorded(outcome)) => return Ok(Some(outcome)),
@@ -627,9 +637,111 @@ pub async fn send_one(
         mark_copy_done(store, id, position, delivered)
     })
     .await;
-    record_attempt(store, id, attempt, now, &|_| ())
+    record_attempt(store, id, attempt, now(), unrecorded)
         .await
         .map(Some)
+}
+
+/// What the app's sender adds to a [`send_pass`] (#1943): it keeps, for
+/// the life of its process, what recovery must leave alone. Core's own
+/// callers pass [`PassHooks::NONE`].
+pub struct PassHooks<'a, G> {
+    /// Marks a message as being sent by this process until the guard it
+    /// returns is dropped (#1932): each scheduled message handed to the
+    /// server (#1940), and each due message from before its claim until
+    /// its send is recorded.
+    pub mark: &'a dyn Fn(OutboxId) -> G,
+    /// A hold the server accepted that couldn't be recorded (#1978), as
+    /// [`decide_scheduled_marking`]'s `unrecorded`.
+    pub unrecorded_hold: &'a dyn Fn(&OutboxMessage, &[String], i64),
+    /// A send the server accepted that couldn't be recorded (#1996), as
+    /// [`record_attempt`]'s `unrecorded`.
+    pub unrecorded_sent: &'a dyn Fn(&AcceptedSend),
+}
+
+fn no_mark(_: OutboxId) {}
+fn no_unrecorded_hold(_: &OutboxMessage, _: &[String], _: i64) {}
+fn no_unrecorded_sent(_: &AcceptedSend) {}
+
+impl PassHooks<'static, ()> {
+    /// No hooks: nothing is kept beyond the store.
+    pub const NONE: Self = Self {
+        mark: &no_mark,
+        unrecorded_hold: &no_unrecorded_hold,
+        unrecorded_sent: &no_unrecorded_sent,
+    };
+}
+
+/// What one [`send_pass`] did.
+#[derive(Debug, Default)]
+pub struct PassOutcome {
+    pub sent: usize,
+    pub failed: usize,
+    /// Why deciding who sends the scheduled messages failed, if it did.
+    /// The due messages were sent all the same (#1938 review): the
+    /// undecided ones are asked about again on the next pass.
+    pub undecided: Option<StoreError>,
+}
+
+/// The account's send pass, in its one order (#1943): forgets deleted
+/// messages whose Undo hold has ended, decides who sends the scheduled
+/// messages ([`decide_scheduled_marking`]), then sends those due, oldest
+/// first. [`send_due`] and the app's sender both run it, so a step added
+/// here reaches both (#1938 was one missing from the app's copy).
+///
+/// `now` is read at each step and each write: a pass with many slow
+/// messages runs for minutes. A message kept queued for a reason the rest
+/// share (offline, signed out for sending, #766) ends the loop; one that
+/// failed, or wasn't there to send, doesn't.
+///
+/// No write transaction is open across an await: each store call commits
+/// before the next network step.
+pub async fn send_pass<G>(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    options: &SendOptions,
+    now: &dyn Fn() -> i64,
+    hooks: &PassHooks<'_, G>,
+) -> Result<PassOutcome, StoreError> {
+    let mut outcome = PassOutcome::default();
+    // A failed purge only keeps held messages a little longer; nothing
+    // sends them either way.
+    let _ = purge_deleted(store, now());
+    // Scheduled messages the server can hold go to it now (M4-07); one
+    // whose time has passed goes to the device and out in this pass.
+    let decided = decide_scheduled_marking(
+        store,
+        secrets,
+        account,
+        options,
+        now(),
+        hooks.mark,
+        hooks.unrecorded_hold,
+    )
+    .await;
+    for message in store.due_outbox(account, now())? {
+        // Before the claim, until this message is done with (#1932).
+        let _in_flight = (hooks.mark)(message.id);
+        match send_one_with(
+            store,
+            secrets,
+            message.id,
+            options,
+            now,
+            hooks.unrecorded_sent,
+        )
+        .await?
+        {
+            Some(SendOutcome::Sent { .. }) => outcome.sent += 1,
+            Some(SendOutcome::Failed { .. }) => outcome.failed += 1,
+            // The server is unreachable: the rest would fail the same way.
+            Some(SendOutcome::Queued { .. }) => break,
+            None => {}
+        }
+    }
+    outcome.undecided = decided.err();
+    Ok(outcome)
 }
 
 /// What one [`send_due`] did.
@@ -768,7 +880,11 @@ fn recheck_at(stored: i64, failures: i64, now: i64) -> i64 {
     }
 }
 
-/// Sends the account's queued messages that are due by `now`, oldest first.
+/// Sends the account's queued messages that are due by `now`, oldest
+/// first: [`send_pass`] with a fixed clock and no hooks. A failure to
+/// decide who sends the scheduled messages is returned after the due
+/// messages went (#1943, as the app's sender: their send never waits on
+/// it).
 pub async fn send_due(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -776,30 +892,22 @@ pub async fn send_due(
     options: &SendOptions,
     now: i64,
 ) -> Result<OutboxReport, StoreError> {
-    let mut report = OutboxReport::default();
     let started = std::time::Instant::now();
-    // A failed purge only keeps held messages a little longer; nothing
-    // sends them either way.
-    let _ = purge_deleted(store, now);
-    // Scheduled messages the server can hold go to it now (M4-07).
-    decide_scheduled(store, secrets, account, options, now).await?;
-    for message in store.due_outbox(account, now)? {
-        match send_one(store, secrets, message.id, options, now).await? {
-            Some(SendOutcome::Sent { .. }) => report.sent += 1,
-            Some(SendOutcome::Failed { .. }) => report.failed += 1,
-            // The server is unreachable: the rest would fail the same way.
-            Some(SendOutcome::Queued { .. }) => break,
-            None => {}
-        }
+    let pass = send_pass(store, secrets, account, options, &|| now, &PassHooks::NONE).await?;
+    if let Some(error) = pass.undecided {
+        return Err(error);
     }
     // Every send of this pass has finished: whatever is still `sending`
     // waits for recovery. The recheck counts from the end of the pass, not
     // its start (#1947 review): `now` moved on by the time it took.
     let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
     let pending = status(store, account, now.saturating_add(elapsed), &|_| false)?;
-    report.remaining = pending.remaining;
-    report.next_attempt_at = pending.next_attempt_at;
-    Ok(report)
+    Ok(OutboxReport {
+        sent: pass.sent,
+        failed: pass.failed,
+        remaining: pending.remaining,
+        next_attempt_at: pending.next_attempt_at,
+    })
 }
 
 /// For messages left `sending` by a stopped app: marks them sent if their
