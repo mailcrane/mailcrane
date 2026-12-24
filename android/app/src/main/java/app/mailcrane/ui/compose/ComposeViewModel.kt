@@ -149,7 +149,6 @@ enum class ComposeError {
     DRAFT_UNAVAILABLE,
 }
 
-/** How the screen ended. */
 /**
  * How a send that didn't fail closes compose: sent, or queued and why (#2928). Only a locked secret store gets
  * its own result; every other queued send is the usual "back online" one.
@@ -161,6 +160,7 @@ internal fun SendResult.toComposeResult(): ComposeResult =
         else -> ComposeResult.Queued
     }
 
+/** How the screen ended. */
 sealed interface ComposeResult {
     /** Sent; [rejected] lists addresses the server refused while accepting the rest. */
     data class Sent(
