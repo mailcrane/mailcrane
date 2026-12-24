@@ -192,17 +192,6 @@ pub fn jmap_text(email: &mailcrane_jmap::EmailText) -> (String, String, TextStat
     (texts.join("\n"), snippet, TextState::TextPart)
 }
 
-/// [`jmap_text`] for an email asked for again with smaller values (#2454):
-/// a value the server cut is indexed as far as it goes, since the email has
-/// no other way to be found without a download.
-pub fn jmap_text_cut(email: &mailcrane_jmap::EmailText) -> (String, String, TextState) {
-    let mut email = email.clone();
-    for part in &mut email.parts {
-        part.truncated = false;
-    }
-    jmap_text(&email)
-}
-
 /// The text, snippet and state of a whole downloaded message (#2454): for
 /// an email whose text part was too large to ask the server for. Nothing is
 /// indexed ([`TextState::NoText`]) for an encrypted message, armour in the

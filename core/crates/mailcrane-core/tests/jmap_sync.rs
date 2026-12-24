@@ -4749,11 +4749,12 @@ fn text_value_asks(s: &Setup) -> Vec<u64> {
 
 /// #2454: an email whose answer is over the call cap at the usual value
 /// size is asked for again with smaller values, and its text is found,
-/// as far as those go, without a download.
+/// when it fits them, without a download.
 #[tokio::test]
 async fn text_of_an_email_over_the_cap_is_found_by_asking_for_smaller_values() {
     use mailcrane_jmap::{MAX_CALL_RESPONSE_BYTES, TEXT_VALUE_MAX_BYTES, TEXT_VALUE_RETRY_BYTES};
-    let (s, inbox) = text_setup(vec![long_text_email("o1", "narwhal", "pangolin")]).await;
+    let raw = "From: ana@example.org\r\nSubject: Short\r\n\r\nnarwhal and pangolin\r\n";
+    let (s, inbox) = text_setup(vec![email_raw("o1", raw)]).await;
     s.server.pad_email_unless_asked_small(
         "o1",
         MAX_CALL_RESPONSE_BYTES + 1,
@@ -4761,8 +4762,7 @@ async fn text_of_an_email_over_the_cap_is_found_by_asking_for_smaller_values() {
     );
     assert_eq!(index_text(&s, inbox).await, 1);
     assert_eq!(text_found(&s.store, inbox, "narwhal"), ["Subject o1"]);
-    // Past the first 16 KiB of the value nothing is read.
-    assert!(text_found(&s.store, inbox, "pangolin").is_empty());
+    assert_eq!(text_found(&s.store, inbox, "pangolin"), ["Subject o1"]);
     assert_eq!(unsearched(&s.store, inbox), 0);
     assert_eq!(downloads(&s).await, 0, "no blob download");
     assert_eq!(
@@ -4772,11 +4772,31 @@ async fn text_of_an_email_over_the_cap_is_found_by_asking_for_smaller_values() {
     assert_eq!(index_text(&s, inbox).await, 0, "not asked for again");
 }
 
-/// #2454: an email over the call cap whatever size of value is asked for
-/// (a server that ignores `maxBodyValueBytes`) is read from its download,
-/// whole: a word past the first 16 KiB is found.
+/// #2454: an email over the call cap at the usual size whose text is cut
+/// at the smaller one is read from its download, whole: a word past the
+/// first 16 KiB is found.
 #[tokio::test]
-async fn text_of_an_email_over_the_cap_whatever_is_asked_is_read_from_its_download() {
+async fn text_of_an_email_cut_at_the_smaller_value_is_read_from_its_download() {
+    use mailcrane_jmap::{MAX_CALL_RESPONSE_BYTES, TEXT_VALUE_RETRY_BYTES};
+    let (s, inbox) = text_setup(vec![long_text_email("o1", "narwhal", "pangolin")]).await;
+    s.server.pad_email_unless_asked_small(
+        "o1",
+        MAX_CALL_RESPONSE_BYTES + 1,
+        TEXT_VALUE_RETRY_BYTES,
+    );
+    assert_eq!(index_text(&s, inbox).await, 1);
+    assert_eq!(text_found(&s.store, inbox, "narwhal"), ["Subject o1"]);
+    assert_eq!(text_found(&s.store, inbox, "pangolin"), ["Subject o1"]);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(downloads(&s).await, 1);
+    assert_eq!(index_text(&s, inbox).await, 0, "not asked for again");
+    assert_eq!(downloads(&s).await, 1);
+}
+
+/// #2454: a server that ignores `maxBodyValueBytes` answers the second ask
+/// whole too, so an email over the cap is read from its download.
+#[tokio::test]
+async fn a_server_ignoring_the_value_size_leaves_an_over_cap_email_to_its_download() {
     use mailcrane_jmap::{MAX_CALL_RESPONSE_BYTES, TEXT_VALUE_RETRY_BYTES};
     let (s, inbox) = text_setup(vec![long_text_email("o1", "narwhal", "pangolin")]).await;
     s.server.pad_email_unless_asked_small(
@@ -4786,12 +4806,27 @@ async fn text_of_an_email_over_the_cap_whatever_is_asked_is_read_from_its_downlo
     );
     s.server.ignore_max_body_value_bytes();
     assert_eq!(index_text(&s, inbox).await, 1);
-    assert_eq!(text_found(&s.store, inbox, "narwhal"), ["Subject o1"]);
     assert_eq!(text_found(&s.store, inbox, "pangolin"), ["Subject o1"]);
-    assert_eq!(unsearched(&s.store, inbox), 0);
     assert_eq!(downloads(&s).await, 1);
-    assert_eq!(index_text(&s, inbox).await, 0, "not asked for again");
-    assert_eq!(downloads(&s).await, 1);
+}
+
+/// #2454: a download the server refuses leaves that email without a state
+/// (asked again later) and doesn't stop the others behind it.
+#[tokio::test]
+async fn a_refused_download_for_text_leaves_that_email_for_later() {
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let (s, inbox) = text_setup(vec![
+        long_text_email("o1", "alpaca", "unused"),
+        long_text_email("o2", "bison", "unused"),
+    ])
+    .await;
+    s.server.pad_email("o1", MAX_CALL_RESPONSE_BYTES + 1);
+    s.server.pad_email("o2", MAX_CALL_RESPONSE_BYTES + 1);
+    s.server.refuse_download("blob-o1");
+    index_text(&s, inbox).await;
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    assert_eq!(text_found(&s.store, inbox, "bison").len(), 1);
+    assert!(text_found(&s.store, inbox, "alpaca").is_empty());
 }
 
 /// #2454: an HTML-only email read from its download gives its visible

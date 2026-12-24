@@ -581,25 +581,25 @@ impl<'a> JmapSyncer<'a> {
                         unasked.insert(*message);
                         continue;
                     }
-                    downloads = downloads.saturating_add(1);
                     match self.text_from_download(*message).await? {
-                        Some(read) => read,
+                        Some(read) => {
+                            downloads = downloads.saturating_add(1);
+                            read
+                        }
                         // Refused for this email: no state, and only this
-                        // run skips it.
-                        None => continue,
+                        // run skips it. A refused one doesn't use a slot,
+                        // but ends the downloads of the batch.
+                        None => {
+                            downloads = TEXT_BLOB_FALLBACKS;
+                            continue;
+                        }
                     }
                 } else {
                     reply
                         .texts
                         .iter()
                         .find(|t| t.id == *email_id)
-                        .map(|t| {
-                            if reply.retried.contains(email_id) {
-                                super::text_index::jmap_text_cut(t)
-                            } else {
-                                super::text_index::jmap_text(t)
-                            }
-                        })
+                        .map(super::text_index::jmap_text)
                         .unwrap_or((String::new(), String::new(), TextState::NoText))
                 };
                 let identity = mailcrane_store::RowIdentity::Jmap {
@@ -670,6 +670,9 @@ impl<'a> JmapSyncer<'a> {
             Ok(raw) => Ok(Some(super::text_index::raw_text(&raw))),
             Err(JmapError::Http(404) | JmapError::TooLarge) => Ok(none()),
             Err(JmapError::BlobForbidden) => Ok(None),
+            // A lasting failure of this one download is this email's, not
+            // the batch's: no state, and only this run skips it.
+            Err(e) if is_lasting(&e) && !about_the_account(&e) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -3239,10 +3242,6 @@ struct TextReply {
     /// the downloaded message instead (#2454). They are among the `asked`
     /// ones, and have no entry in [`Self::texts`].
     needs_download: Vec<String>,
-    /// Emails answered only when asked again for smaller values (#2454):
-    /// their values may be cut at that size, and are indexed as far as they
-    /// go.
-    retried: Vec<String>,
 }
 
 /// What [`JmapSyncer::get_splitting`] fetched.
@@ -3339,6 +3338,20 @@ where
     .await
 }
 
+/// Keeps the texts of the smaller ask ([`text_bodies_between`]) that came
+/// whole, and names the emails with a value cut at that size in
+/// [`TextReply::needs_download`]: indexed as they are, a word past the cut
+/// could never be found (#2454).
+fn keep_whole_texts(reply: &mut TextReply, texts: Vec<mailcrane_jmap::EmailText>) {
+    for text in texts {
+        if text.parts.iter().any(|p| p.truncated) {
+            reply.needs_download.push(text.id);
+        } else {
+            reply.texts.push(text);
+        }
+    }
+}
+
 /// [`text_bodies_with`] with a hook run before each one-by-one call, each
 /// of which follows the first call (#2458): when it answers `false`, no
 /// more is asked for and what was read is returned (those not asked for
@@ -3346,7 +3359,7 @@ where
 ///
 /// An email asked for alone whose answer is over the cap is asked for again
 /// with `get_small`, which asks for much smaller values (#2454): its texts
-/// are used if they fit, and if that answer is over the cap too the email is
+/// are used if every value fits, and if that answer is over the cap too the email is
 /// named in [`TextReply::needs_download`].
 async fn text_bodies_between<'a, F, Fut, G, GFut>(
     ids: &'a [String],
@@ -3377,8 +3390,7 @@ where
             match get_small(ids).await {
                 Ok(texts) => {
                     reply.answered = true;
-                    reply.texts = texts;
-                    reply.retried = ids.to_vec();
+                    keep_whole_texts(&mut reply, texts);
                 }
                 Err(JmapError::TooLarge) => {
                     reply.answered = true;
@@ -3420,8 +3432,7 @@ where
                 }
                 match get_small(std::slice::from_ref(id)).await {
                     Ok(texts) => {
-                        reply.texts.extend(texts);
-                        reply.retried.push(id.clone());
+                        keep_whole_texts(&mut reply, texts);
                         true
                     }
                     Err(JmapError::TooLarge) => {
