@@ -497,8 +497,9 @@ function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
     } catch { $script:portWmiUnknown = $true; return 'unknown' }
     if (@($ls | Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0' }).Count -gt 0) { return 'yes' }
     $unknown = $false
+    $ctx = @{}
     foreach ($row in $ls) {
-        switch (Test-RecordedOwner $row.OwningProcess $State) {
+        switch (Test-RecordedOwner $row.OwningProcess $State $ctx) {
             'yes' { return 'yes' }
             'unknown' { $unknown = $true }
         }
@@ -511,18 +512,25 @@ function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
 # started by one of them: 'yes', 'no', or 'unknown' when WMI didn't answer. With no record, 'yes' (#2740). The
 # keeper and the run are the live ones Test-Keeper and Get-HeavyRunIds vouch for (start time and command line, never
 # the pid alone). The parent chain is followed up to eight steps.
-function Test-RecordedOwner($Owner, $State) {
+function Test-RecordedOwner($Owner, $State, $Ctx = @{}) {
     if (-not $State) { return 'yes' }
-    $k = Test-Keeper $State
-    if ($k -eq 'unknown') { return 'unknown' }
-    $ids = @(Get-HeavyRunIds $State)
-    if ($script:directUnknown) { return 'unknown' }
-    if ($k -eq 'yes') { $ids += [int]$State.pid }
+    # The keeper and the run are looked up once per listener check ($Ctx), not once per row.
+    if (-not $Ctx.ContainsKey('keeper')) {
+        $Ctx.keeper = Test-Keeper $State
+        $script:directUnknown = $false
+        $Ctx.ids = @(Get-HeavyRunIds $State)
+        $Ctx.directUnknown = [bool]$script:directUnknown
+        if ($Ctx.keeper -eq 'yes') { $Ctx.ids += [int]$State.pid }
+    }
+    if ($Ctx.keeper -eq 'unknown' -or $Ctx.directUnknown) { return 'unknown' }
+    $ids = $Ctx.ids
     $p = [int]$Owner
     for ($depth = 0; $depth -lt 8 -and $p -gt 0; $depth++) {
         if ($p -in $ids) { return 'yes' }
         try { $w = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction Stop } catch { return 'unknown' }
-        if (-not $w) { return 'no' }
+        # The owner gone is no. A parent gone (an orphan: its keeper and heavy run were killed first) can't be
+        # placed, so it isn't read as someone else's (#2740 self-review).
+        if (-not $w) { if ($depth -eq 0) { return 'no' } else { return 'unknown' } }
         $p = [int]$w.ParentProcessId
     }
     return 'no'
@@ -797,6 +805,9 @@ function Wait-PortClosed([int] $Seconds, $Record = $null) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     $closedReads = 0
     $refusedReads = 0
+    # Each wait says its own: stop makes two.
+    $script:portConfirmedClosed = $false
+    $script:portClosedByRefusals = $false
     do {
         $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
         $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left))) -State $Record
@@ -806,6 +817,7 @@ function Wait-PortClosed([int] $Seconds, $Record = $null) {
             if ($state -eq 'closed') { $script:portConfirmedClosed = $true }
             if ($closedReads -ge 2) { return $true }
             if ($refusedReads -ge 3) {
+                $script:directUnknown = $false
                 if ($Record -and ((Test-Keeper $Record) -ne 'no' -or @(Get-HeavyRunIds $Record).Count -gt 0 -or $script:directUnknown)) {
                     $refusedReads = 0
                     $closedReads = 0

@@ -183,7 +183,7 @@ function Get-HeavyRunIds($State) { return @($fake.run) }
 function Get-CimInstance {
     param($Namespace, $ClassName, $Filter, $OperationTimeoutSec, $ErrorAction)
     if ($ClassName -eq 'MSFT_NetTCPConnection') { return $fake.rows }
-    if ($Filter -match 'ProcessId = (\d+)') { $p = $fake.procs[[int]$Matches[1]]; if ($p) { return [pscustomobject]@{ ParentProcessId = $p } } return $null }
+    if ($Filter -match 'ProcessId = (\d+)') { $id = [int]$Matches[1]; if ($fake.procs.ContainsKey($id)) { $p = $fake.procs[$id]; return [pscustomobject]@{ ParentProcessId = $p } } return $null }
 }
 
 # 1. Refusals, WMI unknown, the recorded run alive: three refusals don't close the port.
@@ -231,6 +231,10 @@ Check ((Test-PortListener 1 1) -eq 'yes') 'with no record a [::] row counts, as 
 $fake.rows = @(Row '::' 5001)
 $fake.keeper = 'unknown'
 Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner WMI cannot place makes it unknown, not no'
+# An orphan: its parent is gone, so it can't be told from the recorded server's: unknown, not no.
+$fake.keeper = 'yes'; $fake.run = @(4002); $fake.procs = @{ 5002 = 6000 }
+$fake.rows = @(Row '::' 5002)
+Check ((Test-PortListener 1 1 $fakeState) -eq 'unknown') 'an owner whose parent is gone is unknown, not someone else'
 $fake.keeper = 'no'; $fake.run = @()
 $fake.rows = @(Row '::' 4001)
 Check ((Test-PortListener 1 1 $fakeState) -eq 'no') 'a [::] row owned by a recorded pid that is gone no longer holds it'
