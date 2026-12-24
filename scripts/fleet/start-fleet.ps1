@@ -782,10 +782,23 @@ function Move-DirectoryRetry([string] $From, [string] $To, [int] $Tries = 20, [i
     }
 }
 
+# The full commit SHA of the remote-tracking origin/main, or '' when there is none (#2791). git looks a short name up in
+# refs/heads before refs/remotes, so a local branch called 'origin/main' (any seat can make one; `gh pr checkout` of a
+# PR whose head branch has that name does too) would win a plain "origin/main" lookup and feed the trusted copy. The full
+# refs/remotes/origin/main name is matched as it stands, so no branch can shadow it, and the SHA is used for the rest of
+# the run (the copy, the source tree and the worktrees all come from one commit).
+function Get-RemoteMainSha([string] $Repo) {
+    try {
+        $sha = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
+        if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { return '' }
+        return $sha
+    } catch { return '' }
+}
+
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
 # (or sits in) a link, since a link into a worktree is the same hole. It writes next to the copy and swaps, and
 # marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
-function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
+function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'refs/remotes/origin/main') {
     $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
     Assert-TrustedFolder $full $Repo 'trusted copy'
     $sha = "$(& git -C $Repo rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim()
@@ -1636,8 +1649,12 @@ if ($LASTEXITCODE -ne 0) { Stop-Fleet 'git fetch origin failed.' }
 # (#2710 review). The trusted copy, refreshed from the origin/main just fetched, before any window opens and on a restart too
 # (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
 $trustedRoot = Get-TrustedFleetRoot
+# One commit for the start: the remote-tracking ref's SHA, never the name 'origin/main' (#2791). With none, the full ref name
+# is passed on, so each step fails with its usual message instead of using a local branch.
+$mainRef = Get-RemoteMainSha $root
+if (-not $mainRef) { $mainRef = 'refs/remotes/origin/main' }
 try {
-    $trustedSha = Update-TrustedFleet $root $trustedRoot 'origin/main'
+    $trustedSha = Update-TrustedFleet $root $trustedRoot $mainRef
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
 } catch {
     $copyMsg = "can't refresh the trusted copy of scripts/fleet ($($_.Exception.Message))"
@@ -1650,7 +1667,7 @@ if ($trustedRefusal) { Stop-Fleet $trustedRefusal }
 # a tree that is missing or doesn't match its commit, so a failure here is a warning, never a stop.
 $trustedSrc = Get-TrustedSourceRoot $trustedRoot
 try {
-    $srcSha = Update-TrustedSource $root $trustedSrc 'origin/main'
+    $srcSha = Update-TrustedSource $root $trustedSrc $mainRef
     Write-Host "Trusted source tree for dev-mail at $trustedSrc\tree: origin/main $($srcSha.Substring(0, 9))."
 } catch {
     Write-Warning "start-fleet: can't refresh the trusted source tree for dev-mail ($($_.Exception.Message)); dev-mail start uses the tree already there if it still matches its commit, and refuses otherwise"
@@ -1683,9 +1700,11 @@ foreach ($s in $roles.Keys) {
 }
 
 function Initialize-Worktree([string] $Seat) {
+    # The commit the start resolved (#2791); the full ref name when this runs without that step, never the plain 'origin/main'.
+    $mainRef = if ($script:mainRef) { $script:mainRef } else { 'refs/remotes/origin/main' }
     $wt = Join-Path $root ".worktrees\$Seat"
     if (-not (Test-Path $wt)) {
-        & git -C $root worktree add --detach $wt origin/main --quiet
+        & git -C $root worktree add --detach $wt $mainRef --quiet
         if ($LASTEXITCODE -ne 0) { Stop-Fleet "could not create the worktree for $Seat." }
         Write-Host "  created worktree .worktrees\$Seat"
     }
@@ -1702,7 +1721,7 @@ function Initialize-Worktree([string] $Seat) {
     # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
     # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
     if ($Seat -in 'review', 'qa' -and $script:checkFile) {
-        $r = Invoke-BranchSettingsCheck $wt 'origin/main'
+        $r = Invoke-BranchSettingsCheck $wt $mainRef
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
         if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }

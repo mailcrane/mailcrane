@@ -979,7 +979,27 @@ foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal 
 $iNarrow = $src.LastIndexOf('$Seats = @($Restart)', $iFetch)
 $iRefuse = $src.IndexOf('Get-TrustedSeatRefusal $Seats')
 Check ($iNarrow -gt 0 -and $iRefuse -gt $iFetch -and $iRefuse -gt $iNarrow) 'the review/QA refusal runs after -Restart narrows $Seats'
-Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
+Check ($src -match '(?s)fetch origin --quiet.*Get-RemoteMainSha \$root.*Update-TrustedFleet \$root \$trustedRoot \$mainRef.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy from the remote-tracking SHA after the fetch, before Initialize-Worktree (#2791)'
+Check ($src -match 'Update-TrustedSource \$root \$trustedSrc \$mainRef' -and $src -match 'worktree add --detach \$wt \$mainRef' -and $src -match 'Invoke-BranchSettingsCheck \$wt \$mainRef') 'the source tree, the seats'' worktrees and the settings check use the same resolved commit (#2791)'
+Check (-not ($src -match 'Update-TrustedFleet \$root \$trustedRoot ''origin/main''|Update-TrustedSource \$root \$trustedSrc ''origin/main''|worktree add --detach \$wt origin/main|Invoke-BranchSettingsCheck \$wt ''origin/main''')) 'no start path looks up the bare name origin/main (#2791)'
+# #2791: a local branch called origin/main wins a plain lookup of that name; the remote-tracking SHA does not.
+$shRepo = Join-Path $tmp 'shadow-repo'
+Copy-Item -LiteralPath $trRepo -Destination $shRepo -Recurse
+[IO.File]::WriteAllText((Join-Path $shRepo 'scripts\fleet\ready.ps1'), "'PLANTED'`n", $utf8)
+& git -C $shRepo -c user.name=t -c user.email=t@t add -A
+& git -C $shRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m planted --no-verify
+$evilSha = "$(& git -C $shRepo rev-parse HEAD)".Trim()
+& git -C $shRepo branch origin/main $evilSha 2>$null
+& git -C $shRepo update-ref refs/remotes/origin/main $mainSha
+$eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # git warns "refname 'origin/main' is ambiguous" on stderr
+$plain = "$(& git -C $shRepo rev-parse --verify 'origin/main^{commit}' 2>$null)".Trim()
+$ErrorActionPreference = $eapKept
+Check ($plain -ceq $evilSha) 'the planted local branch origin/main shadows the plain name (the premise of #2791)'
+Check ((Get-RemoteMainSha $shRepo) -ceq $mainSha) 'Get-RemoteMainSha returns the remote-tracking commit, not the planted branch (#2791)'
+$shDest = Join-Path $tmp 'shadow-dest'
+$null = Update-TrustedFleet $shRepo $shDest (Get-RemoteMainSha $shRepo)
+Check ((Get-Content -Raw (Join-Path $shDest 'scripts\fleet\ready.ps1')).Trim() -eq "'main version'") 'the trusted copy holds the remote-tracking commit''s files, not the planted branch''s (#2791)'
+Check ((Get-RemoteMainSha (Join-Path $tmp 'no-such-repo')) -ceq '') 'no repository or no remote-tracking ref gives an empty SHA (#2791)'
 Check ($src -match "Add-SeatPermissions \`$settings \(\(Join-Path \`$listFolder 'seat-permissions\.json'\).*\`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
 $envKept = $env:MAILCRANE_TRUSTED_DIR
 Remove-Item Env:MAILCRANE_TRUSTED_DIR
@@ -1116,7 +1136,7 @@ if ($junction) {
 $threw = $false
 try { $null = Update-TrustedSource $tsRepo (Join-Path $tmp 'ts-nowhere') 'origin/nope' } catch { $threw = $true }
 Check ($threw -and -not (Test-Path (Join-Path $tmp 'ts-nowhere\tree'))) 'a ref that does not exist is refused and makes no tree'
-Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*Update-TrustedSource \$root \$trustedSrc ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
+Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot \$mainRef.*Update-TrustedSource \$root \$trustedSrc \$mainRef.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
 Remove-TrustedSourceTree $tsRoot
 
 # #1274: a seat's "denyExcept" leaves those deny patterns, and their PowerShell twins, out of that seat's list only.

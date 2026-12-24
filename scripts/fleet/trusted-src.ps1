@@ -260,7 +260,7 @@ function Write-TrustedBlobs([string] $Repo, $Expected, [string] $Stage) {
 # already match is kept (only its stamp is rewritten), so the build cache stays warm and nothing is swapped under a
 # running dev-mail. Otherwise a new tree is made beside it and swapped in. Returns the commit the tree is now at.
 # Throws with a message; a tree in use (dev-mail runs from it) can't be swapped, and then the old one stays.
-function Update-TrustedSource([string] $Repo, [string] $SourceRoot, [string] $Ref = 'origin/main') {
+function Update-TrustedSource([string] $Repo, [string] $SourceRoot, [string] $Ref = 'refs/remotes/origin/main') {
     $root = [IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')
     Assert-TrustedFolder $root $Repo 'trusted source'
     $sha = "$(@(Invoke-TrustedGit $Repo @('rev-parse', '--verify', '--quiet', "$Ref^{commit}") "no $Ref to copy from")[0])".Trim()
