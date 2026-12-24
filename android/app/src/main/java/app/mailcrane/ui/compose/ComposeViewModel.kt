@@ -21,12 +21,14 @@ import app.mailcrane.core.DraftKind
 import app.mailcrane.core.ForwardedFile
 import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.Priority
+import app.mailcrane.core.QueuedReason
 import app.mailcrane.core.RecipientEntry
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.RecipientProblem
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SecurityScheme
 import app.mailcrane.core.SendFailure
+import app.mailcrane.core.SendResult
 import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.security.CryptoUi
@@ -148,6 +150,17 @@ enum class ComposeError {
 }
 
 /** How the screen ended. */
+/**
+ * How a send that didn't fail closes compose: sent, or queued and why (#2928). Only a locked secret store gets
+ * its own result; every other queued send is the usual "back online" one.
+ */
+internal fun SendResult.toComposeResult(): ComposeResult =
+    when {
+        !queued -> ComposeResult.Sent(rejected)
+        queuedReason == QueuedReason.SECRETS_UNAVAILABLE -> ComposeResult.QueuedLocked
+        else -> ComposeResult.Queued
+    }
+
 sealed interface ComposeResult {
     /** Sent; [rejected] lists addresses the server refused while accepting the rest. */
     data class Sent(
@@ -162,6 +175,12 @@ sealed interface ComposeResult {
 
     /** Not sent yet: in the outbox, sent when the network or server is back. */
     data object Queued : ComposeResult
+
+    /**
+     * Not sent yet because secure storage was locked for now (#2928): in the outbox, sent once it unlocks,
+     * so the notice doesn't say "back online".
+     */
+    data object QueuedLocked : ComposeResult
 
     /** Scheduled to go out at [sendAt] (Unix seconds). */
     data class Scheduled(
@@ -2162,7 +2181,7 @@ class ComposeViewModel
                         onSuccess = {
                             s.copy(
                                 sending = false,
-                                result = if (it.queued) ComposeResult.Queued else ComposeResult.Sent(it.rejected),
+                                result = it.toComposeResult(),
                             )
                         },
                         onFailure = { e -> s.withFailure(e) },
