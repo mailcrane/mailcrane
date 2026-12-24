@@ -239,4 +239,9 @@ pub enum Quirk {
     /// first, `Date` gets a fixed value, and `Subject` is folded again before
     /// every word (RFC 5322 §2.2.3). The body is kept as sent. Every folder.
     RewriteOnAppend,
+    /// IMAP: `APPEND` stores the body in another transfer encoding than it
+    /// was sent in (#2515): a quoted-printable text part is stored decoded as
+    /// `8bit`, so the bytes differ, and no header hash matches, while the
+    /// decoded content is the same. Every folder.
+    RewriteBodyOnAppend,
 }

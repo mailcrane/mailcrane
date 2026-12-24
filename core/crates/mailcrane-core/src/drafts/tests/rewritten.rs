@@ -1,0 +1,267 @@
+//! A server that stores another encoding of what it was sent (#2515): a copy
+//! whose UID was never told is taken as ours when it decodes to what an
+//! upload sent, never when it says something else.
+
+use super::*;
+
+/// A server on `imap`'s mailbox without UIDPLUS that stores the body decoded
+/// (`8bit`) and gets no answer to the search for the copy it just stored.
+async fn rewriting_and_silent(imap: &FakeImap) -> FakeImap {
+    FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Drafts", "\\Drafts")
+        .quirk(Quirk::NoUidplus)
+        .quirk(Quirk::RewriteBodyOnAppend)
+        .fault(Fault::SearchWithoutAnswerAfterAppend {
+            text: "Message-ID".into(),
+            times: usize::MAX,
+        })
+        .start()
+        .await
+        .expect("starts")
+}
+
+fn typed(body: &str) -> DraftFields {
+    DraftFields {
+        subject: "Plans".into(),
+        ..fields(body)
+    }
+}
+
+/// The first version uploaded through [`rewriting_and_silent`]: stored,
+/// rewritten, its UID unknown; then an edit waits for the next upload.
+async fn stored_rewritten_then_edited(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+) -> DraftId {
+    let id = save_draft(store, account, None, &typed("Café one"), NOW).expect("saved");
+    let lost = rewriting_and_silent(imap).await;
+    let report = upload(&lost, store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (1, 0));
+    assert_eq!(
+        store.get_draft(id).expect("read").expect("kept").server_uid,
+        None
+    );
+    let live = live_drafts(imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(
+        live[0].1.contains("8bit"),
+        "the server rewrote it: {live:?}"
+    );
+    save_draft(store, account, Some(id), &typed("Café two"), NOW + 1).expect("saved");
+    id
+}
+
+/// Another client's copy under the draft's Message-ID, saying `body`.
+async fn append_copy(imap: &FakeImap, store: &Store, id: DraftId, body: &str) {
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    let theirs = format!(
+        "From: alice@example.org\r\nTo: Bob <bob@example.net>\r\nSubject: Plans\r\nMessage-ID: <{}>\r\n\r\n{body}\r\n",
+        draft.message_id_header
+    );
+    imap.mailbox()
+        .append("Drafts", theirs.into_bytes(), vec!["\\Draft".into()])
+        .await
+        .expect("appended");
+}
+
+#[tokio::test]
+async fn our_rewritten_copy_is_replaced_without_a_conflict() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = stored_rewritten_then_edited(&imap, &store, account).await;
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Caf=C3=A9 two"), "{live:?}");
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!(draft.server_uid, Some(live[0].0));
+}
+
+#[tokio::test]
+async fn another_clients_copy_with_other_content_stays_a_conflict() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = stored_rewritten_then_edited(&imap, &store, account).await;
+    append_copy(&imap, &store, id, "Theirs").await;
+    append_copy(&imap, &store, id, "Theirs again").await;
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 2));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 3, "ours replaced, theirs kept: {live:?}");
+    assert!(live.iter().filter(|(_, t)| t.contains("Theirs")).count() == 2);
+    assert!(!live.iter().any(|(_, t)| t.contains("8bit")), "ours went");
+}
+
+#[tokio::test]
+async fn a_copy_saying_what_we_sent_is_ours_whoever_wrote_it() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = stored_rewritten_then_edited(&imap, &store, account).await;
+    // Same recipients, subject and body as the first upload, other bytes.
+    append_copy(&imap, &store, id, "Café one\r\n\r\n").await;
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    assert_eq!(live_drafts(&imap).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_void_floor_keeps_the_rewritten_copy() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    stored_rewritten_then_edited(&imap, &store, account).await;
+    imap.mailbox().set_uidvalidity(7);
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 1));
+    assert_eq!(live_drafts(&imap).await.len(), 2, "nothing deleted");
+}
+
+/// The old copy of a draft a queued delete holds, its UID unknown, may look
+/// like a rewritten copy of ours: it is left to the op, never deleted by the
+/// upload (#2799 review). It came in as a conflict before #2515.
+#[tokio::test]
+async fn a_copy_a_queued_delete_holds_is_not_deleted_as_a_rewritten_one() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = stored_rewritten_then_edited(&imap, &store, account).await;
+    let drafts_id = drafts_folder(&store, account)
+        .expect("read")
+        .expect("has drafts");
+    let mut session = connect(&imap).await;
+    {
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &listener,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(drafts_id).await.expect("sync");
+    }
+    session.logout().await;
+    let message = store.list_messages(drafts_id, 10, 0).expect("list")[0].id;
+    act(&store, message, crate::actions::Action::Delete);
+    assert_eq!(
+        store.held_drafts(account).expect("held"),
+        vec![id],
+        "the delete holds the draft's copy"
+    );
+
+    // The delete was queued while an upload of the draft ran, which had
+    // listed it as free: `upload_one` meets it held.
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    let bytes = message_bytes(&store, &draft, LATER).expect("built");
+    let mut session = connect(&retry).await;
+    upload_one(
+        &store,
+        &mut session,
+        &draft,
+        &bytes,
+        drafts_id,
+        "Drafts",
+        LATER,
+    )
+    .await
+    .expect("uploaded");
+    session.logout().await;
+    let live = live_drafts(&imap).await;
+    assert!(
+        live.iter().any(|(_, text)| text.contains("8bit")),
+        "the copy the delete holds is still there: {live:?}"
+    );
+}
+
+/// A lost APPEND OK after an earlier copy with a known UID (#2205): the copy
+/// the server rewrote is ours too, not a conflict (#2799 review).
+#[tokio::test]
+async fn a_rewritten_copy_after_a_known_one_is_ours() {
+    let imap = fake(&[Quirk::RewriteBodyOnAppend], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &typed("Café one"), NOW).expect("saved");
+    assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+    assert!(store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .server_uid
+        .is_some());
+    save_draft(&store, account, Some(id), &typed("Café two"), NOW + 1).expect("saved");
+    // The next APPEND is stored and rewritten, but its answer never comes.
+    let lost = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Drafts", "\\Drafts")
+        .quirk(Quirk::RewriteBodyOnAppend)
+        .fault(Fault::DropAfterCommandOnce("APPEND".into()))
+        .start()
+        .await
+        .expect("starts");
+    let report = upload(&lost, &store, account, NOW + 2).await;
+    assert_eq!((report.uploaded, report.remaining), (0, 1));
+    assert_eq!(live_drafts(&imap).await.len(), 2, "both stored");
+
+    let retry = fake_sharing(&imap, &[Quirk::RewriteBodyOnAppend]).await;
+    let report = upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Café two"), "{live:?}");
+}
+
+/// A delete queued while the APPEND runs holds the draft's old copy by the
+/// time the upload settles it: that copy is left to the op, as when the op
+/// was queued before the upload (#2799 review).
+#[tokio::test]
+async fn a_delete_queued_during_the_append_keeps_the_old_copy_for_the_op() {
+    let (imap, store, account, message, id) = opened_from_drafts(true).await;
+    let mut fields = store.get_draft(id).expect("read").expect("kept").fields;
+    fields.body = "Edited here".into();
+    save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+    let hold = mailcrane_testkit::Hold::new();
+    let slow = flaky(
+        &imap,
+        &[Fault::HoldOnce {
+            text: "APPEND".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let uploading = upload(&slow, &store, account, NOW + 3);
+    let deleting = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the APPEND");
+        act(&store, message, crate::actions::Action::Delete);
+        hold.release();
+    };
+    let (_, ()) = tokio::join!(uploading, deleting);
+
+    let live = copies_in(&imap, "Drafts").await;
+    assert!(
+        live.iter().any(|t| t.contains("From another device")),
+        "the old copy is still there for the delete: {live:?}"
+    );
+    replay_and_upload(&imap, &store, account, NOW + 10).await;
+    assert!(copies_in(&imap, "Trash").await.len() == 1, "the op ran");
+}
