@@ -44,9 +44,8 @@ object QaCapture {
     /** A system property through the hidden `SystemProperties`; a failure reads as unset, so the switch stays off. */
     internal fun property(name: String): String? =
         try {
-            Class.forName("android.os.SystemProperties")
-                .getMethod("get", String::class.java)
-                .invoke(null, name) as? String
+            val cls = Class.forName("android.os.SystemProperties")
+            cls.getMethod("get", String::class.java).invoke(null, name) as? String
         } catch (_: Exception) {
             null
         }

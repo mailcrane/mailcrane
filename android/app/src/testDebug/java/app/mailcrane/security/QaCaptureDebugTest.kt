@@ -105,7 +105,12 @@ class QaCaptureDebugTest {
     @Test
     fun theSecureDialogsKeepTheirOwnSecureWindowWhateverTheSwitchSays() {
         // The switch lifts only the activity window's request flag; these dialogs set SecureOn themselves.
-        val root = generateSequence(File("").absoluteFile) { it.parentFile }.first { File(it, "app/src/main").isDirectory }
+        val root =
+            generateSequence(File("").absoluteFile) { dir ->
+                dir.parentFile
+            }.first { dir ->
+                File(dir, "app/src/main").isDirectory
+            }
         listOf(
             "ui/account/SignInAgain.kt",
             "settings/PgpKeysScreen.kt",
