@@ -338,6 +338,9 @@ async fn run<S: Source>(
     }
 }
 
+/// Unanswered syncs in a row after which the connection is given up on.
+const MAX_UNANSWERED: u32 = 10;
+
 /// Syncs, then waits for the next change, until stopped or failed.
 async fn serve<C: Conn>(
     conn: &mut C,
@@ -345,6 +348,8 @@ async fn serve<C: Conn>(
     backoff: &mut Backoff,
     stop: &mut LiveStopSignal,
 ) -> Served {
+    // Syncs in a row that got no search answer.
+    let mut silent = 0u32;
     loop {
         let synced = tokio::select! {
             biased;
@@ -359,6 +364,13 @@ async fn serve<C: Conn>(
             // Closing a working connection for this would only reconnect
             // into the same silence: wait, then ask again on it.
             Ok(Synced::Unanswered) => {
+                silent += 1;
+                // A socket that is half dead answers nothing either: after
+                // a while the normal reconnect and back-off apply.
+                if silent >= MAX_UNANSWERED {
+                    tracing::warn!("live sync got no search answer again and again");
+                    return Served::Failed;
+                }
                 tracing::warn!("live sync got no search answer; trying again");
                 tokio::select! {
                     biased;
@@ -367,7 +379,7 @@ async fn serve<C: Conn>(
                 }
                 continue;
             }
-            Ok(Synced::Done) => {}
+            Ok(Synced::Done) => silent = 0,
         }
         backoff.reset();
         loop {

@@ -440,7 +440,7 @@ async fn an_unanswered_search_keeps_the_connection() {
     let mock = Rc::new(Mock::new());
     mock.sync_unanswered.set(2);
     let config = exact();
-    run_mock(&mock, config, 10 * MINUTE).await;
+    run_mock(&mock, config, 12 * MINUTE).await;
     assert_eq!(mock.times(Ev::Connect), [Duration::ZERO]);
     assert_eq!(
         mock.times(Ev::Sync),
@@ -448,6 +448,17 @@ async fn an_unanswered_search_keeps_the_connection() {
     );
     assert_eq!(mock.times(Ev::Idle), [config.poll_every * 2]);
     assert!(mock.times(Ev::Close).len() == 1, "closed only on stop");
+}
+
+/// A connection that never gets an answer is given up on after a while, so
+/// the usual reconnect applies.
+#[tokio::test(start_paused = true)]
+async fn endless_silence_reconnects() {
+    let mock = Rc::new(Mock::new());
+    mock.sync_unanswered.set(usize::MAX);
+    let config = exact();
+    run_mock(&mock, config, config.poll_every * 12).await;
+    assert!(mock.times(Ev::Connect).len() >= 2, "reconnected");
 }
 
 #[tokio::test(start_paused = true)]
