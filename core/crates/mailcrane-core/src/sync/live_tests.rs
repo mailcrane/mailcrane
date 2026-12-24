@@ -74,6 +74,8 @@ struct Mock {
     connect_failures: Cell<usize>,
     connect_error: Cell<SyncErrorKind>,
     sync_failures: Cell<usize>,
+    /// Syncs that end with a search no one answered.
+    sync_unanswered: Cell<usize>,
     idle: bool,
     idle_plan: RefCell<VecDeque<IdlePlan>>,
     close_hangs: bool,
@@ -89,6 +91,7 @@ impl Mock {
             connect_failures: Cell::new(0),
             connect_error: Cell::new(SyncErrorKind::Network),
             sync_failures: Cell::new(0),
+            sync_unanswered: Cell::new(0),
             idle: true,
             idle_plan: RefCell::new(VecDeque::new()),
             close_hangs: false,
@@ -144,13 +147,16 @@ impl Conn for MockConn {
         self.0.idle
     }
 
-    async fn sync(&mut self) -> Result<(), SyncErrorKind> {
+    async fn sync(&mut self) -> Result<Synced, SyncErrorKind> {
         if Mock::take(&self.0.sync_failures) {
             self.0.record(Ev::SyncFailed);
             return Err(SyncErrorKind::Network);
         }
         self.0.record(Ev::Sync);
-        Ok(())
+        if Mock::take(&self.0.sync_unanswered) {
+            return Ok(Synced::Unanswered);
+        }
+        Ok(Synced::Done)
     }
 
     async fn idle(
@@ -425,6 +431,23 @@ async fn failed_syncs_keep_backing_off_until_one_succeeds() {
         [Duration::ZERO, 2 * SEC, 6 * SEC, ok, ok + MINUTE + 2 * SEC]
     );
     assert_eq!(mock.times(Ev::Sync), [ok, ok + MINUTE + 2 * SEC]);
+}
+
+/// #1932: a search with no answer does not close a working connection: it
+/// is asked again on the same one after a poll interval.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_search_keeps_the_connection() {
+    let mock = Rc::new(Mock::new());
+    mock.sync_unanswered.set(2);
+    let config = exact();
+    run_mock(&mock, config, 10 * MINUTE).await;
+    assert_eq!(mock.times(Ev::Connect), [Duration::ZERO]);
+    assert_eq!(
+        mock.times(Ev::Sync),
+        [Duration::ZERO, config.poll_every, config.poll_every * 2]
+    );
+    assert_eq!(mock.times(Ev::Idle), [config.poll_every * 2]);
+    assert!(mock.times(Ev::Close).len() == 1, "closed only on stop");
 }
 
 #[tokio::test(start_paused = true)]

@@ -217,7 +217,7 @@ trait Source {
 trait Conn {
     fn supports_idle(&self) -> bool;
     /// Incremental sync of the inbox; leaves it selected.
-    async fn sync(&mut self) -> Result<(), SyncErrorKind>;
+    async fn sync(&mut self) -> Result<Synced, SyncErrorKind>;
     async fn idle(
         &mut self,
         max: Duration,
@@ -226,6 +226,16 @@ trait Conn {
     ) -> Result<IdleOutcome, SyncErrorKind>;
     /// `LOGOUT` and close.
     async fn close(&mut self);
+}
+
+/// How a sync of the inbox ended, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Synced {
+    Done,
+    /// A search got no answer (#1932): the connection works, the server just
+    /// did not say, so the connection is kept and the sync tried again
+    /// after a poll interval.
+    Unanswered,
 }
 
 /// How a connection's run ended.
@@ -341,9 +351,23 @@ async fn serve<C: Conn>(
             () = stop.stopped() => return Served::Stopped,
             synced = conn.sync() => synced,
         };
-        if let Err(kind) = synced {
-            tracing::warn!(?kind, "live sync failed");
-            return Served::Failed;
+        match synced {
+            Err(kind) => {
+                tracing::warn!(?kind, "live sync failed");
+                return Served::Failed;
+            }
+            // Closing a working connection for this would only reconnect
+            // into the same silence: wait, then ask again on it.
+            Ok(Synced::Unanswered) => {
+                tracing::warn!("live sync got no search answer; trying again");
+                tokio::select! {
+                    biased;
+                    () = stop.stopped() => return Served::Stopped,
+                    () = tokio::time::sleep(config.poll_every) => {}
+                }
+                continue;
+            }
+            Ok(Synced::Done) => {}
         }
         backoff.reset();
         loop {
@@ -504,7 +528,7 @@ fn find_inbox(store: &Store, account: AccountId) -> Result<Option<FolderId>, Syn
 impl ImapConn<'_> {
     /// Incremental sync of the inbox; leaves it selected. Reports its own
     /// failures as events.
-    async fn sync_inbox(&mut self) -> Result<(), SyncErrorKind> {
+    async fn sync_inbox(&mut self) -> Result<Synced, SyncErrorKind> {
         let session = self.session.as_mut().ok_or(SyncErrorKind::Network)?;
         FolderSyncer::new(
             self.store,
@@ -515,8 +539,11 @@ impl ImapConn<'_> {
         )
         .sync_changes(self.inbox)
         .await
-        .map(|_| ())
-        .map_err(|e| e.kind())
+        .map(|_| Synced::Done)
+        .or_else(|e| match e {
+            crate::sync::SyncError::SearchUnanswered => Ok(Synced::Unanswered),
+            e => Err(e.kind()),
+        })
     }
 }
 
@@ -547,15 +574,17 @@ impl Conn for ImapConn<'_> {
         !self.idle_refused && self.session.as_ref().is_some_and(Session::supports_idle)
     }
 
-    async fn sync(&mut self) -> Result<(), SyncErrorKind> {
+    async fn sync(&mut self) -> Result<Synced, SyncErrorKind> {
         // One writer per account: a sync the app started finishes first.
         let lock = self.write_lock.clone();
         let _writing = lock.lock().await;
         // A search queued behind this waits while the server answers
         // (#2363).
         lock.show_heard(self.session.as_ref().map(Session::received_bytes));
-        let result: Result<(), SyncErrorKind> = async {
-            self.sync_inbox().await?;
+        let result: Result<Synced, SyncErrorKind> = async {
+            if self.sync_inbox().await? == Synced::Unanswered {
+                return Ok(Synced::Unanswered);
+            }
             // What a sync from the app does next, so mail that arrives live is
             // treated the same: rules on new inbox mail (M4-09), the actions
             // they queue, and threading (M4-02). A failure in these only leaves
@@ -570,10 +599,10 @@ impl Conn for ImapConn<'_> {
                 // watches the selected one: select the inbox again, catching
                 // anything that arrived meanwhile.
                 if replayed.is_ok_and(|r| r.done > 0 || r.failed > 0) {
-                    self.sync_inbox().await?;
+                    return self.sync_inbox().await;
                 }
             }
-            Ok(())
+            Ok(Synced::Done)
         }
         .await;
         // Even when a step failed, headers already stored are threaded and
