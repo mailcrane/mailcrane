@@ -1943,6 +1943,9 @@ $wkMain = Join-Path $wk 'main'
 New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.synapse'), (Join-Path $wkMain '.claude') | Out-Null
 [IO.File]::WriteAllText((Join-Path $wkMain '.mcp.json'), '{"mcp":"é"}', $utf8)
 [IO.File]::WriteAllText((Join-Path $wkMain '.synapse\config.json'), '{"syn":1}', $utf8)
+New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.claude\agents') | Out-Null
+[IO.File]::WriteAllText((Join-Path $wkMain '.claude\settings.json'), '{"hooks":{}}', $utf8)
+[IO.File]::WriteAllText((Join-Path $wkMain '.claude\agents\mailcrane-dev.md'), 'agent', $utf8)
 $wkSettings = '{"permissions":{"allow":["Bash(git status)"]},"note":"caf' + [char]0xe9 + '"}'
 $wkOut = Join-Path $wk 'outside'
 function Get-WkState { (Get-ChildItem -LiteralPath $wkOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
@@ -1956,7 +1959,7 @@ try {
     $script:checkFile = 'x'
     $env:MAILCRANE_TRUSTED_DIR = Join-Path $wk 'trusted'
     $seatNo = 0
-    foreach ($case in 'normal', 'claude-junction', 'synapse-junction', 'mcp-junction-to-dir', 'dangling', 'claude-file', 'readonly') {
+    foreach ($case in 'normal', 'claude-junction', 'claude-broken-junction', 'synapse-junction', 'mcp-junction-to-dir', 'dangling', 'claude-file', 'readonly') {
         foreach ($seatName in 'dev1', 'lead', 'docs') {
             $seatNo++
             $worktreeSettings = @{ $seatName = $wkSettings }
@@ -1966,13 +1969,14 @@ try {
             $made = $true
             switch ($case) {
                 'claude-junction'    { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.claude') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'claude-broken-junction' { try { $bj = Join-Path $wk "gone-$seatNo"; New-Item -ItemType Directory -Force -Path $bj | Out-Null; New-Item -ItemType Junction -Path (Join-Path $wtd '.claude') -Target $bj | Out-Null; Remove-Item -LiteralPath $bj -Force } catch { $made = $false } }
                 'synapse-junction'   { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.synapse') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
                 'mcp-junction-to-dir' { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.mcp.json') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
                 'dangling'           { try { New-Item -ItemType SymbolicLink -Path (Join-Path $wtd '.mcp.json') -Target (Join-Path $wkOut 'missing.txt') | Out-Null } catch { $made = $false } }
                 'claude-file'        { [IO.File]::WriteAllText((Join-Path $wtd '.claude'), 'a file where the folder goes', $utf8) }
                 'readonly'           { New-Item -ItemType Directory -Force -Path (Join-Path $wtd '.claude') | Out-Null; [IO.File]::WriteAllText((Join-Path $wtd '.claude\settings.local.json'), 'old', $utf8); Set-ItemProperty -LiteralPath (Join-Path $wtd '.claude\settings.local.json') -Name IsReadOnly -Value $true }
             }
-            if (-not $made -and $case -eq 'dangling') { continue }
+            if (-not $made -and $case -eq 'dangling') { Write-Host "skip: this machine refuses a symlink ($case/$seatName)"; continue }
             if (-not $made) { Check $false "could not make the $case link for $seatName"; continue }
             $threw = $null
             try { $null = Initialize-Worktree $seatName 6>$null } catch { $threw = "$_" }
@@ -1983,6 +1987,7 @@ try {
                 $wi = Get-Item -LiteralPath (Join-Path $wtd $wf) -Force -ErrorAction SilentlyContinue
                 Check ($wi -and -not $wi.PSIsContainer -and -not ($wi.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not ((Get-Item -LiteralPath (Split-Path $wi.FullName -Parent) -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) "${tag}: $wf is a plain file in a plain folder"
             }
+            if ($case -in 'claude-junction', 'claude-broken-junction', 'claude-file') { Check ((Test-Path -LiteralPath (Join-Path $wtd '.claude\agents\mailcrane-dev.md')) -and (Test-Path -LiteralPath (Join-Path $wtd '.claude\settings.json'))) "${tag}: main's agent files and settings.json are back in the new .claude folder" }
             $got = [IO.File]::ReadAllBytes((Join-Path $wtd '.claude\settings.local.json'))
             Check (($got.Length -gt 3 -and $got[0] -ne 0xEF) -and ([Text.Encoding]::UTF8.GetString($got) -ceq $wkSettings)) "${tag}: the settings copy is UTF-8 without a BOM, byte for byte"
             Check (([IO.File]::ReadAllText((Join-Path $wtd '.mcp.json')) -ceq '{"mcp":"é"}') -and ([IO.File]::ReadAllText((Join-Path $wtd '.synapse\config.json')) -ceq '{"syn":1}')) "${tag}: the two copied files equal the main checkout's"
@@ -1999,6 +2004,7 @@ try {
     $null = Initialize-Worktree 'x y' 6>$null
     Check (Test-Path -LiteralPath (Join-Path $wkMain '.worktrees\x y\.claude\settings.local.json')) '#2812: a seat path with a space works'
     $src2 = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+    Check ($src2 -notmatch '\. \(Join-Path \$PSScriptRoot ''branch-settings-check\.ps1''\)') '#2889 review: the checkout''s branch-settings-check.ps1 is never dot-sourced over the trusted checker'
     Check ($src2 -match 'could not put \$f in mailbot\.\$\{Seat\}.*no window was opened') '#2812: a link that can''t be replaced stops the start naming the file, before any window'
 } catch { Check $false "the #2812 wiring tests failed: $_" } finally {
     $script:root = $rootKept9; Set-Item function:Stop-Fleet $stopKept9; $script:checkFile = $ckKept9; $wiring = $wiKept9; $worktreeSettings = $wsKept9
