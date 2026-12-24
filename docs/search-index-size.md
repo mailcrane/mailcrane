@@ -27,14 +27,28 @@ are made up and indexed too. `db bytes added` is
 |  100,000 | 1,132,812,521 |  1,711,611,904 |         17,116,119 |   1.51 |
 |  500,000 | not run: the figures are linear and it needs about 9 GB of disk | | | |
 
-The factor (database bytes per text byte) is 1.5 and does not grow with the
-mailbox. The budget costs at most about `1.6 x budget` of database growth.
+The factor without a budget (database bytes per text byte) is 1.5 and does
+not grow with the mailbox. With the budget on, the database also carries the
+headers of every message and what the blanked text leaves behind, so the
+growth is measured with it (`text_budget ... budget=200`, the budget dropping
+the oldest text after every batch of 500 messages, as the job does):
+
+| messages | text bytes  | db bytes added | factor (db / text) | db / budget |
+|---------:|------------:|---------------:|-------------------:|------------:|
+|   20,000 | 209,710,263 |    327,225,344 |               1.56 |        1.56 |
+|  100,000 | 209,661,562 |    444,719,104 |               2.12 |        2.12 |
+
+At 100,000 messages the index holds the newest 200 MiB of text and the
+database has grown 424 MiB, more than the budget as the headers of the
+messages that lost their text stay.
 
 ## The constant
 
-200 MiB x 1.6 = 320 MiB of growth, under the 800 MiB limit, so the spec's
-200 MiB is kept. The testkit's ignored test at 100,000 messages checks the
-growth stays within `1.6 x budget x 1.1`.
+424 MiB at 100,000 messages is under the 800 MiB limit, so the spec's 200 MiB
+is kept. The growth beyond the budget is the headers and the pages the blanked
+text leaves, about 1.5 MB per 1,000 messages once the budget is full (20,000 to 100,000 messages); the
+mailbox's headers are not capped by this. The testkit's ignored test at
+100,000 messages checks the growth stays within `2.3 x budget x 1.1`.
 
 ## What the budget does not do
 

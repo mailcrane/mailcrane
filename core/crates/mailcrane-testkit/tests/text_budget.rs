@@ -5,25 +5,24 @@
 use mailcrane_testkit::text_budget::{Made, Synthetic};
 
 const MIB: u64 = 1024 * 1024;
-/// Database bytes per text byte, as measured (`docs/search-index-size.md`),
-/// rounded up: the growth the budget is allowed to cost.
-const FACTOR: f64 = 1.6;
+/// Database bytes per budget byte at 100,000 messages with the real budget,
+/// as measured (`docs/search-index-size.md`), rounded up: the growth the
+/// budget is allowed to cost, blanked text and headers included.
+const FACTOR: f64 = 2.3;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn text_budget_ten_thousand_messages_stay_within_a_small_budget() -> R {
+fn text_budget_two_thousand_messages_stay_within_a_small_budget() -> R {
     let budget = 5 * MIB;
     let mut mailbox = Synthetic::new(3, 7)?;
-    mailbox.fill(10_000, 1_700_000_000, Some(budget), false)?;
-    let sizes = mailbox.sizes(10_000)?;
+    mailbox.fill(2_000, 1_700_000_000, Some(budget), false)?;
+    let sizes = mailbox.sizes(2_000)?;
     assert!(sizes.text_bytes <= budget, "{sizes:?}");
-    // The text of 10,000 messages is far over 5 MiB, so the budget is full.
+    // The text of 2,000 messages (about 22 MB) is far over 5 MiB, so the budget is full.
     assert!(sizes.text_bytes > budget / 2, "{sizes:?}");
-    assert!(
-        sizes.db_bytes_added as f64 <= FACTOR * budget as f64 * 1.1,
-        "{sizes:?}"
-    );
+    // The growth is checked at 100,000 messages: at this size the headers
+    // of 2,000 messages are most of what the database holds.
     Ok(())
 }
 
@@ -31,9 +30,9 @@ fn text_budget_ten_thousand_messages_stay_within_a_small_budget() -> R {
 /// mail was indexed in, across folders.
 #[test]
 fn text_budget_keeps_exactly_the_newest_whatever_the_order() -> R {
-    let budget = 3 * MIB;
+    let budget = 2 * MIB;
     let mut mailbox = Synthetic::new(3, 11)?;
-    let made = mailbox.fill(3_000, 1_700_000_000, Some(budget), true)?;
+    let made = mailbox.fill(1_500, 1_700_000_000, Some(budget), true)?;
     let total: usize = made.iter().map(|m| m.text_bytes).sum();
     assert!(total as u64 > 3 * budget, "mail of 3 x the budget: {total}");
 

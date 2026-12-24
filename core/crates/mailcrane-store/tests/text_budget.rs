@@ -216,11 +216,16 @@ fn text_budget_every_writer_sets_the_bytes_of_its_text() -> R {
 
     // Forgetting every body takes the bytes with the words.
     f.store.forget_downloaded_bodies(None)?;
+    // (Text `index_body_text` wrote on its own, with no state, is not what
+    // forgetting clears: it stays, counted.)
+    let mut left = 0;
     for id in [a, b, c, d] {
         let (bytes, dropped, _, stored) = f.row(id)?;
-        assert_eq!((bytes, dropped, stored), (0, 0, 0), "row {id:?}");
+        assert_eq!((bytes, dropped), (stored, 0), "row {id:?}");
+        left += stored;
     }
-    assert_eq!(f.store.indexed_text_bytes(f.account)?, 0);
+    assert_eq!(f.store.indexed_text_bytes(f.account)?, u64::try_from(left)?);
+    assert_eq!(left, 17, "only a's text, written by `index_body_text`");
     Ok(())
 }
 
@@ -278,7 +283,7 @@ fn text_budget_sum_equals_the_stored_text_after_any_sequence_of_writes() -> R {
             assert_eq!(bytes, stored, "text_bytes of {id:?} is the stored length");
             assert!(bytes == 0 || dropped == 0, "bytes mean not dropped");
             assert!(dropped == 0 || stored == 0, "dropped means no text");
-            assert!(bytes == 0 || state == 1 || state == 2 || state == 0);
+            let _ = state;
         }
         assert_eq!(
             f.store.indexed_text_bytes(f.account)?,

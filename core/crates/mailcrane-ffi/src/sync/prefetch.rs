@@ -495,7 +495,14 @@ impl Prefetcher {
                     && text_index::candidates(&store, job.folder, 1, &HashSet::new())
                         .is_ok_and(|t| !t.is_empty())
             };
-            bodies.is_ok_and(|b| !b.is_empty()) || texts()
+            // An account left over its text budget (a run killed between a
+            // batch and its enforcement) is brought back within it (#2124).
+            let over = || {
+                store
+                    .indexed_text_bytes(job.account)
+                    .is_ok_and(|bytes| bytes > self.limits().text_budget)
+            };
+            bodies.is_ok_and(|b| !b.is_empty()) || texts() || over()
         });
         if !has_work {
             return;
