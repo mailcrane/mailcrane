@@ -157,6 +157,7 @@ private fun AttachNotice(
 ) {
     val context = LocalContext.current
     val limit = Formatter.formatShortFileSize(context, MAX_ATTACHMENT_BYTES)
+    val total = refused.size + dropped
     Row(
         modifier =
             Modifier
@@ -172,7 +173,7 @@ private fun AttachNotice(
                 .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
         ) {
             Text(
-                text = pluralStringResource(R.plurals.compose_attach_refused, refused.size + dropped, refused.size + dropped),
+                text = pluralStringResource(R.plurals.compose_attach_refused, total, total),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
             )

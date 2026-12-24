@@ -173,8 +173,8 @@ fun shareRequestOf(intent: Intent?): ShareRequest? {
     // A CharSequence's styling is dropped: Compose takes plain text here.
     val text = readOrNull { intent.getCharSequenceExtra(Intent.EXTRA_TEXT) }?.toString()
     val body = text?.let(::cleanBody)
-    val shared =
-        if (sending) sharedUris(intent, multiple = action == Intent.ACTION_SEND_MULTIPLE) else SharedUris(emptyList(), 0)
+    val noFiles = SharedUris(emptyList(), 0)
+    val shared = if (sending) sharedUris(intent, multiple = action == Intent.ACTION_SEND_MULTIPLE) else noFiles
     val files = shared.kept
     return ShareRequest.Open(
         base.copy(
