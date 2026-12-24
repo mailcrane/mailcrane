@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    discover, download_blob, email_changes, get_emails, query_mailbox, query_mailbox_from, Auth,
-    ClientConfig, JmapError, Session, Start,
+    discover, download_blob, email_changes, get_emails, get_text_bodies, get_text_bodies_on,
+    query_mailbox, query_mailbox_from, Auth, ClientConfig, JmapConn, JmapError, Session, Start,
 };
 use mailcrane_testkit::{FakeEmail, FakeJmap};
 use std::time::Duration;
@@ -45,6 +45,46 @@ async fn setup() -> (FakeJmap, ClientConfig, Auth, Session) {
         .await
         .expect("session");
     (server, cfg, auth, session)
+}
+
+/// #2458: text calls over one [`JmapConn`] share one connection; the same
+/// calls without one open a connection each. The answers are the same.
+#[tokio::test]
+async fn text_calls_over_a_kept_connection_share_one_connection() {
+    let (server, cfg, auth, session) = setup().await;
+    let ids = |id: &str| vec![id.to_owned()];
+    let before = server.connections_accepted();
+    for id in ["m1", "m2", "m3"] {
+        let texts = get_text_bodies(&session, &auth, &cfg, &ids(id))
+            .await
+            .expect("texts");
+        assert_eq!(texts.len(), 1);
+    }
+    assert_eq!(server.connections_accepted() - before, 3);
+
+    let conn = JmapConn::new();
+    let before = server.connections_accepted();
+    for id in ["m1", "m2", "m3"] {
+        let texts = get_text_bodies_on(&conn, &session, &auth, &cfg, &ids(id))
+            .await
+            .expect("texts");
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].id, id);
+    }
+    assert_eq!(server.connections_accepted() - before, 1);
+    // A call that fails (a method error is an answer, the connection stays;
+    // too many ids is refused before any request) leaves it usable.
+    let too_many: Vec<String> = (0..2000).map(|i| format!("x{i}")).collect();
+    assert_eq!(
+        get_text_bodies_on(&conn, &session, &auth, &cfg, &too_many)
+            .await
+            .map(|_| ()),
+        Err(JmapError::TooLarge)
+    );
+    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids("m1"))
+        .await
+        .expect("texts");
+    assert_eq!(server.connections_accepted() - before, 1);
 }
 
 /// #2548: a page can start right after an email (RFC 8620 §5.5 `anchor`,

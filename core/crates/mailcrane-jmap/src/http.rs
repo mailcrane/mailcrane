@@ -242,11 +242,40 @@ async fn send_inner(
     config: &ClientConfig,
     limit: usize,
 ) -> Result<Response, JmapError> {
+    let mut live = open(url, config).await?;
+    exchange(&mut live.sender, method, url, auth, body, limit).await
+}
+
+/// One open HTTPS connection to a server, with the task that drives it.
+/// Dropping it ends the task and closes the connection.
+struct Live {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    driver: tokio::task::JoinHandle<()>,
+    /// The origin it was opened to: host and port.
+    origin: (String, u16),
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// The origin (host and port) of an `https:` URL, as a connection is bound
+/// to it.
+fn origin_of(url: &url::Url) -> Result<(String, u16), JmapError> {
     if url.scheme() != "https" {
         return Err(JmapError::InvalidUrl);
     }
     let host = url.host_str().ok_or(JmapError::InvalidUrl)?;
     let port = url.port_or_known_default().ok_or(JmapError::InvalidUrl)?;
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+/// Connects to `url`'s origin: TCP, TLS and the HTTP/1.1 handshake.
+async fn open(url: &url::Url, config: &ClientConfig) -> Result<Live, JmapError> {
+    let origin = origin_of(url)?;
+    let host = url.host_str().ok_or(JmapError::InvalidUrl)?;
     let bare = host
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -255,7 +284,7 @@ async fn send_inner(
     // Taken here, in the caller's task: the connection's driver below runs
     // in a task of its own, outside `counting_reads`' scope.
     let received = RECEIVED.try_with(Arc::clone).ok();
-    let tcp = TcpStream::connect((bare.as_str(), port))
+    let tcp = TcpStream::connect((bare.as_str(), origin.1))
         .await
         .map_err(|_| JmapError::Network)?;
     let tcp = Counted {
@@ -266,10 +295,29 @@ async fn send_inner(
         .connect(name, tcp)
         .await
         .map_err(|_| JmapError::Tls)?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
         .map_err(|_| JmapError::Network)?;
-    let driver = tokio::spawn(conn);
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(Live {
+        sender,
+        driver,
+        origin,
+    })
+}
+
+/// One request and its answer on an open connection, as [`send`] documents.
+async fn exchange(
+    sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    method: Method,
+    url: &url::Url,
+    auth: Option<&Auth>,
+    body: Option<(Vec<u8>, &str)>,
+    limit: usize,
+) -> Result<Response, JmapError> {
+    let host = url.host_str().ok_or(JmapError::InvalidUrl)?;
     let mut target = url.path().to_owned();
     if let Some(q) = url.query() {
         target.push('?');
@@ -325,7 +373,6 @@ async fn send_inner(
     // is reported as what it is and not as an answer over the cap (#1519
     // self-review).
     if !(200..=299).contains(&status) {
-        driver.abort();
         return Ok(Response {
             status,
             location,
@@ -336,7 +383,6 @@ async fn send_inner(
     // A `Content-Length` (RFC 9112 §6.3) over the cap: refused before any
     // of the body is read (#1519).
     if hyper::body::Body::size_hint(response.body()).lower() > limit as u64 {
-        driver.abort();
         return Err(JmapError::TooLarge);
     }
     let collected = Limited::new(response.into_body(), limit)
@@ -351,7 +397,6 @@ async fn send_inner(
                 JmapError::Network
             }
         })?;
-    driver.abort();
     Ok(Response {
         status,
         location,
@@ -360,6 +405,106 @@ async fn send_inner(
         // only owner (one chunk).
         body: Vec::from(collected.to_bytes()),
     })
+}
+
+/// One HTTPS connection kept for several requests (#2458): HTTP/1.1
+/// keep-alive (RFC 9112 §9.3; the client offers only `http/1.1` in ALPN, so
+/// there is no HTTP/2 stream to reuse). It is opened by the first request
+/// and bound to that request's origin (host and port): a request to
+/// another origin never goes over it, and gets a connection of its own
+/// that replaces it, so `Authorization` goes only to the host its caller
+/// named. Every error, timeout, over-cap or non-success answer drops the
+/// connection, and so does a server's close; the next request opens a new
+/// one. Dropping the handle closes the connection.
+///
+/// The bytes a request reads are counted into the [`counting_reads`] scope
+/// the connection was opened in.
+#[derive(Default)]
+pub struct JmapConn {
+    live: tokio::sync::Mutex<Option<Live>>,
+}
+
+impl JmapConn {
+    /// A handle with no connection yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// [`send`] over `conn`'s connection, opening one when it has none or the
+/// server closed it. A request that fails on a connection already used (the
+/// server closed it between requests, as keep-alive allows, RFC 9112 §9.8)
+/// is sent once more on a new connection: only for requests that are safe
+/// to repeat, such as the read-only `Email/get`. The one timeout covers
+/// both tries.
+pub(crate) async fn send_on(
+    conn: &JmapConn,
+    method: Method,
+    url: &url::Url,
+    auth: Option<&Auth>,
+    body: Option<(Vec<u8>, &str)>,
+    config: &ClientConfig,
+    limit: usize,
+) -> Result<Response, JmapError> {
+    tokio::time::timeout(
+        config.timeout,
+        send_on_inner(conn, method, url, auth, body, config, limit),
+    )
+    .await
+    .map_err(|_| {
+        // The request may be half-way: the connection is dropped by the
+        // next request, which finds it unusable or not yet answered.
+        JmapError::Timeout
+    })?
+}
+
+async fn send_on_inner(
+    conn: &JmapConn,
+    method: Method,
+    url: &url::Url,
+    auth: Option<&Auth>,
+    body: Option<(Vec<u8>, &str)>,
+    config: &ClientConfig,
+    limit: usize,
+) -> Result<Response, JmapError> {
+    let origin = origin_of(url)?;
+    let mut slot = conn.live.lock().await;
+    // Another origin's connection is never reused.
+    if slot.as_ref().is_some_and(|l| l.origin != origin) {
+        *slot = None;
+    }
+    let mut reused = false;
+    if let Some(live) = slot.as_mut() {
+        if live.sender.ready().await.is_ok() {
+            reused = true;
+        } else {
+            *slot = None;
+        }
+    }
+    let mut live = match slot.take() {
+        Some(live) => live,
+        None => open(url, config).await?,
+    };
+    let (again, content_type) = match &body {
+        Some((bytes, content_type)) if reused => (Some(bytes.clone()), *content_type),
+        _ => (None, ""),
+    };
+    let first = exchange(&mut live.sender, method.clone(), url, auth, body, limit).await;
+    let result = match first {
+        Err(JmapError::Network) if reused => {
+            // The server closed an idle connection: once more on a new one.
+            drop(live);
+            live = open(url, config).await?;
+            let body = again.map(|bytes| (bytes, content_type));
+            exchange(&mut live.sender, method, url, auth, body, limit).await
+        }
+        other => other,
+    };
+    // Kept only after an answer that left the connection in order.
+    if matches!(&result, Ok(r) if (200..=299).contains(&r.status)) {
+        *slot = Some(live);
+    }
+    result
 }
 
 /// Whether the `WWW-Authenticate` values name the `Bearer` scheme among
