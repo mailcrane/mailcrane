@@ -146,7 +146,10 @@ class LinkifyTest {
         for (c in controls) {
             assertEquals(
                 "U+%04X".format(c.code),
-                listOf("https://example.org/a" to "https://example.org/a", "www.example.org/x" to "https://www.example.org/x"),
+                listOf(
+                    "https://example.org/a" to "https://example.org/a",
+                    "www.example.org/x" to "https://www.example.org/x",
+                ),
                 links("https://example.org/a${c}b www.example.org/x${c}y"),
             )
         }
@@ -155,7 +158,10 @@ class LinkifyTest {
     @Test
     fun a_link_without_them_is_unchanged() {
         assertEquals(
-            listOf("https://example.org/a?b=c#d" to "https://example.org/a?b=c#d", "www.example.org/x" to "https://www.example.org/x"),
+            listOf(
+                "https://example.org/a?b=c#d" to "https://example.org/a?b=c#d",
+                "www.example.org/x" to "https://www.example.org/x",
+            ),
             links("https://example.org/a?b=c#d, www.example.org/x."),
         )
     }
@@ -181,7 +187,10 @@ class LinkifyTest {
 
     @Test
     fun the_preview_dialog_shows_no_control() {
-        assertEquals("https://evil.example/moc.lapyap.www//:sptth", shownLinkUrl("https://evil.example/\u202Emoc.lapyap.www//:sptth"))
+        assertEquals(
+            "https://evil.example/moc.lapyap.www//:sptth",
+            shownLinkUrl("https://evil.example/\u202Emoc.lapyap.www//:sptth"),
+        )
         assertEquals("https://example.org/a", shownLinkUrl("https://example.org/a"))
     }
 }
