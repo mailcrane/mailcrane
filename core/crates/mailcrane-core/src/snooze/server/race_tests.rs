@@ -368,7 +368,7 @@ async fn degraded(
         .mailbox(imap.mailbox().clone())
         .user(USER, PASSWORD);
     for q in quirks {
-        builder = builder.quirk(q.clone());
+        builder = builder.quirk(*q);
     }
     for f in faults {
         builder = builder.fault(f);
