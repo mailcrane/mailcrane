@@ -204,6 +204,61 @@ fn removing_the_account_leaves_nothing_behind() -> R {
     Ok(())
 }
 
+/// #2517: a pass counts only a spacing after the last counted one; a row at
+/// `unread_last_at` 0 counts at once, a clock gone back or a huge `now` never
+/// panics or counts wrongly.
+#[test]
+fn an_unread_pass_counts_only_a_spacing_after_the_last() -> R {
+    let (store, account, drafts) = fixture_in(Store::open_in_memory()?)?;
+    let deleted = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.set_draft_upload_floor(deleted, Some(&floor(drafts, 1)))?;
+    store.delete_draft(deleted)?;
+    let id = store.draft_upload_leftovers(account)?[0].id;
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 10_000, 3600)?,
+        1
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 10_001, 3600)?,
+        1
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 13_599, 3600)?,
+        1
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 13_600, 3600)?,
+        2
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 5, 3600)?,
+        2,
+        "clock back"
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, i64::MAX, 3600)?,
+        3,
+        "a huge now counts once"
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, i64::MAX, 3600)?,
+        3
+    );
+    // The last time is now far in the future: it is taken as now, so the
+    // count isn't frozen until the clock catches up.
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 20_000, 3600)?,
+        3,
+        "the future time becomes now, no count"
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 23_600, 3600)?,
+        4,
+        "counts a spacing later"
+    );
+    Ok(())
+}
+
 /// #2478: a leftover's unread passes start at 0, from the trigger and from
 /// `leave_draft_upload_leftovers` alike, count up one a call, and stay
 /// across a reopen of the file. A leftover already gone counts nothing.
@@ -224,8 +279,14 @@ fn a_leftovers_unread_passes_count_up_and_are_kept() -> R {
         vec![0, 0]
     );
 
-    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 1);
-    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 2);
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(left[0].id, 1000, 3600)?,
+        1
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(left[0].id, 5000, 3600)?,
+        2
+    );
     drop(store);
     let store = Store::open(&path)?;
     let again = store.draft_upload_leftovers(account)?;
@@ -234,10 +295,16 @@ fn a_leftovers_unread_passes_count_up_and_are_kept() -> R {
         vec![2, 0],
         "kept, and only that one's"
     );
-    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 3);
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(left[0].id, 9000, 3600)?,
+        3
+    );
 
     store.forget_draft_upload_leftover(left[0].id)?;
-    assert_eq!(store.note_draft_upload_leftover_unread(left[0].id)?, 0);
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(left[0].id, 99_000, 3600)?,
+        0
+    );
     assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
     Ok(())
 }
