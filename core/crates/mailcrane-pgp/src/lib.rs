@@ -84,9 +84,10 @@ pub const MAX_PROTECTED_PARTS_PER_KEY: usize = 16;
 /// key's cap. An iterated-and-salted S2K part, which the Argon2 work cap
 /// doesn't count, hashes up to 65 MB, measured at 0.16 s of SHA-256 on a
 /// desktop (a phone is a few times slower), so 64 parts is a bounded wait of
-/// about 10 s on a desktop and tens of seconds on a phone, the worst case of
-/// a hostile file; [`MAX_PROTECTED_PARTS_PER_KEY`] stops one hostile key
-/// using it all.
+/// about 10 s on a desktop and tens of seconds on a phone with SHA-256. The
+/// file picks the hash, and the slowest one it may pick is not measured yet
+/// (#2820), so that is the worst case only for SHA-256;
+/// [`MAX_PROTECTED_PARTS_PER_KEY`] stops one hostile key using it all.
 pub const MAX_PROTECTED_PARTS_PER_FILE: usize = 64;
 
 /// The most Argon2 work, in KiB times passes, one file's protected parts may
