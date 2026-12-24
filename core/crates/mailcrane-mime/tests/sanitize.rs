@@ -3661,7 +3661,6 @@ fn a_percentage_size_resolves_against_the_nearest_sized_ancestor() {
     let cases = [
         (format!("<div style=\"width:2px;height:2px\"><img src=\"{PIXEL}\" style=\"width:100%;height:100%\"></div>"), 1),
         (format!("<div style=\"width:2px;height:2px\"><img src=\"{PIXEL}\" width=\"100%\" height=\"100%\"></div>"), 1),
-        (format!("<table width=\"2\" height=\"2\"><tr><td><img src=\"{PIXEL}\" style=\"width:100%;height:100%\"></td></tr></table>"), 1),
         (format!("<div style=\"width:2px;height:2px\"><div style=\"width:100%;height:100%\"><img src=\"{PIXEL}\" style=\"width:100%;height:100%\"></div></div>"), 1),
         (format!("<div style=\"width:3px\"><img src=\"{PIXEL}\" style=\"width:50%\"></div>"), 1),
         (format!("<div style=\"width:3px\"><img src=\"{HERO}\" style=\"width:80%\"></div>"), 0),
@@ -3716,4 +3715,135 @@ fn a_zero_in_any_length_unit_is_a_tracker() {
         let html = format!("<img src=\"{HERO}\" style=\"{style}\" width=\"600\" height=\"300\">");
         assert_trackers(&[(html.as_str(), 0)]);
     }
+}
+
+/// #2941 review: where the box a `%` or `em` is measured against can't be
+/// told, the image is read as it was before (a `%` is at most 4 px per percent,
+/// an `em` is 16 px), so no visible image is removed and no tracker loaded that
+/// was removed.
+fn wrapped(wrap: &str, close: &str, src: &str, style: &str) -> String {
+    format!("{wrap}<img src=\"{src}\" style=\"{style}\">{close}")
+}
+
+fn check_old_reading(cases: Vec<(String, u32)>) {
+    let cases: Vec<(&str, u32)> = cases.iter().map(|(h, n)| (h.as_str(), *n)).collect();
+    assert_trackers(&cases);
+}
+
+/// #2941 review 1: an inline box has no width, a table grows past its cells.
+#[test]
+fn an_inline_box_or_table_cell_does_not_set_the_box_a_percentage_measures() {
+    let wrapped_hero = |w: &str, c: &str, st: &str| wrapped(w, c, HERO, st);
+    let wrapped_pixel = |w: &str, c: &str, st: &str| wrapped(w, c, PIXEL, st);
+    check_old_reading(vec![
+        // Blocking 1: an inline box has no width, a table grows past its cells.
+        (
+            wrapped_hero("<span style=\"width:1px\">", "</span>", "width:100%"),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<a href=\"https://e.example/\" style=\"width:1px\">",
+                "</a>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_pixel("<span style=\"width:100000px\">", "</span>", "width:0.5%"),
+            1,
+        ),
+        (
+            wrapped_hero(
+                "<table width=\"600\"><tr><td width=\"1\">",
+                "</td></tr></table>",
+                "width:100%",
+            ),
+            0,
+        ),
+        // A shrink-to-fit or floated box's auto width isn't its parent's.
+        (
+            wrapped_hero(
+                "<div style=\"width:2px\"><div style=\"float:left\">",
+                "</div></div>",
+                "width:100%",
+            ),
+            0,
+        ),
+    ]);
+}
+
+/// #2941 review 2: auto, inherit and the like make the size unknown.
+#[test]
+fn a_size_that_cannot_be_priced_is_unknown_not_skipped() {
+    let wrapped_hero = |w: &str, c: &str, st: &str| wrapped(w, c, HERO, st);
+    check_old_reading(vec![
+        // Blocking 2: a value that can't be priced makes the size unknown.
+        (
+            wrapped_hero(
+                "<div style=\"width:2px;width:auto\">",
+                "</div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"width:2px;width:inherit\">",
+                "</div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"font-size:0\"><div style=\"font:inherit\">",
+                "</div></div>",
+                "width:50em;height:50em",
+            ),
+            0,
+        ),
+    ]);
+}
+
+/// #2941 review 5: a padded or bordered box has no definite content size.
+#[test]
+fn padding_and_border_are_not_part_of_the_content_box() {
+    let wrapped_hero = |w: &str, c: &str, st: &str| wrapped(w, c, HERO, st);
+    let wrapped_pixel = |w: &str, c: &str, st: &str| wrapped(w, c, PIXEL, st);
+    check_old_reading(vec![
+        // Blocking 5: padding and border are not part of the content box.
+        (
+            wrapped_pixel(
+                "<div style=\"box-sizing:border-box;width:1000px;padding:0 499px\">",
+                "</div>",
+                "width:0.5%;height:0.5%",
+            ),
+            1,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"width:2px;border:1px solid red\">",
+                "</div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"width:2px\"><div style=\"padding:10px\">",
+                "</div></div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<blockquote style=\"width:2px\"><blockquote>",
+                "</blockquote></blockquote>",
+                "width:100%",
+            ),
+            0,
+        ),
+    ]);
 }

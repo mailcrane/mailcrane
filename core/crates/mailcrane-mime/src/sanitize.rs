@@ -1750,8 +1750,9 @@ pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)]) -> bool {
 }
 
 /// The size and visibility rules for one image's attributes inside `parent`,
-/// the context its open ancestors give (#2932, #2933). `quote.rs` has no
-/// ancestors and passes the root's.
+/// the context its open ancestors give (#2932, #2933). `quote.rs` keeps its
+/// own stack of open elements but doesn't resolve sizes on it, so it passes the root's
+/// (#2939 reuses that stack).
 fn size_or_visibility(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<TrackerKind> {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;

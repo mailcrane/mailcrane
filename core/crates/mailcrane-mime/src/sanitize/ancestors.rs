@@ -104,33 +104,126 @@ struct Decl<'a> {
     important: bool,
 }
 
-/// The winning value among the declarations of `props`: the last one that
-/// `read` accepts, unless an earlier accepted one is `!important` and it
-/// isn't. An invalid value is dropped, as a browser drops it.
+/// The winning value among the declarations of `props`: the last one, unless
+/// an earlier `!important` one beats it. `None` is no declaration at all;
+/// `Some(None)` is a winner `read` can't price (`auto`, `calc()`, `inherit`, an
+/// invalid value), which the caller must treat as unknown, never as absent:
+/// an earlier tiny value must not show through it (#2941 review).
 fn winner<T>(
     decls: &[Decl<'_>],
     props: &[&str],
     read: impl Fn(&str, &str) -> Option<T>,
-) -> Option<T> {
-    let mut best: Option<(T, bool)> = None;
+) -> Option<Option<T>> {
+    let mut best: Option<(Option<T>, bool)> = None;
     for d in decls.iter().filter(|d| props.contains(&d.prop.as_str())) {
-        let Some(v) = read(&d.prop, d.value) else {
-            continue;
-        };
         if matches!(best, Some((_, true))) && !d.important {
             continue;
         }
-        best = Some((v, d.important));
+        best = Some((read(&d.prop, d.value), d.important));
     }
     best.map(|(v, _)| v)
 }
 
-/// The context of an element with these attributes inside `parent`.
+/// Elements whose `width` and `height` CSS ignores (inline boxes): a child's
+/// `%` is measured against the block around them, so they pass the parent's
+/// size through.
+fn is_inline(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "acronym"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "big"
+            | "cite"
+            | "code"
+            | "dfn"
+            | "em"
+            | "font"
+            | "i"
+            | "kbd"
+            | "label"
+            | "mark"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "time"
+            | "tt"
+            | "u"
+            | "var"
+    )
+}
+
+/// Table parts: a table grows past its cells' `width`, so no size here is
+/// definite for a `%` child.
+fn is_table_part(name: &str) -> bool {
+    matches!(
+        name,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "col" | "colgroup"
+    )
+}
+
+/// Elements whose own margin or padding narrows an auto-width box by the
+/// browser's default styles.
+fn has_default_inset(name: &str) -> bool {
+    matches!(
+        name,
+        "blockquote" | "ul" | "ol" | "dd" | "menu" | "dir" | "fieldset" | "figure" | "body"
+    )
+}
+
+/// Whether a declaration takes room inside or around the box in a way this
+/// doesn't subtract: padding, border or margin that isn't zero, or that this
+/// can't read. Then the content box is unknown, which is main's bound.
+fn takes_room(decls: &[Decl<'_>]) -> bool {
+    decls.iter().any(|d| {
+        let boxy = ["padding", "border", "margin"]
+            .iter()
+            .any(|p| d.prop.starts_with(p));
+        boxy && !d
+            .value
+            .split(css_number::is_css_space)
+            .filter(|t| !t.is_empty())
+            .all(|t| {
+                matches!(t.to_ascii_lowercase().as_str(), "none" | "auto" | "hidden")
+                    || css_number::single(t).is_some_and(|n| n.value == 0.0)
+            })
+    })
+}
+
+/// A box that is not an ordinary block in flow: shrink-to-fit or out of flow,
+/// so its auto width isn't its parent's.
+fn leaves_flow(decls: &[Decl<'_>]) -> bool {
+    decls.iter().any(|d| match d.prop.as_str() {
+        "display" => !matches!(
+            d.value.trim().to_ascii_lowercase().as_str(),
+            "block" | "list-item" | "flow-root"
+        ),
+        "float" => !d.value.trim().eq_ignore_ascii_case("none"),
+        "position" => matches!(
+            d.value.trim().to_ascii_lowercase().as_str(),
+            "absolute" | "fixed"
+        ),
+        _ => false,
+    })
+}
+
+/// The context of the element `name` with these attributes inside `parent`.
+/// Where it can't tell a size, that size is unknown (`None`), and a `%` below
+/// it is read as the check read it before this module (#2941 review).
 pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) -> Context {
-    let attr = |name: &str| {
+    let name = name.to_ascii_lowercase();
+    let attr = |n: &str| {
         attrs
             .iter()
-            .find(|(n, _)| *n == name)
+            .find(|(k, _)| *k == n)
             .map(|(_, raw)| unescape(raw))
     };
     let style = attr("style").unwrap_or_default();
@@ -149,14 +242,32 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
         })
         .collect();
 
-    let font_px = winner(&decls, &["font-size", "font"], |prop, v| {
+    let font_px = match winner(&decls, &["font-size", "font"], |prop, v| {
         if prop == "font" {
             font_shorthand_size(v, parent.font_px)
         } else {
             font_size_of(v, parent.font_px)
         }
-    })
-    .map_or(parent.font_px, css_number::saturate);
+    }) {
+        None => parent.font_px,
+        Some(Some(px)) => css_number::saturate(px),
+        // Declared and not readable: the root's, as the check read it before.
+        Some(None) => Context::ROOT.font_px,
+    };
+
+    // An inline box has no size of its own: its children measure against the
+    // block around it.
+    if is_inline(&name) {
+        return Context { font_px, ..parent };
+    }
+    let unknown = Context {
+        font_px,
+        width_px: None,
+        height_px: None,
+    };
+    if is_table_part(&name) || leaves_flow(&decls) || takes_room(&decls) {
+        return unknown;
+    }
 
     let held = |axis: &str| {
         let min = format!("min-{axis}");
@@ -175,57 +286,57 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
         }
         dimension_px_at(&d, font_px)
     };
-    // An HTML `width`/`height` attribute, which a style overrides.
-    // Only the elements whose `width` and `height` HTML maps to a size
-    // (HTML §15.3.3 and §15.4.2): on a `div` the attribute does nothing.
-    let sized_by_attribute = matches!(
-        name.to_ascii_lowercase().as_str(),
-        "img"
-            | "table"
-            | "td"
-            | "th"
-            | "col"
-            | "colgroup"
-            | "video"
-            | "canvas"
-            | "iframe"
-            | "embed"
-            | "object"
-            | "svg"
-            | "input"
-    );
-    let attribute = |name: &str, of: Option<f32>| -> Option<f32> {
-        if !sized_by_attribute {
-            return None;
-        }
-        let (n, percent) = html_dimension(&attr(name)?)?;
-        if percent {
-            of.map(|p| css_number::saturate(n * p / 100.0))
-        } else {
-            Some(n)
+    // `None`: nothing declared. `Some(None)`: declared and not readable.
+    let declared = |axis: &str, of: Option<f32>| -> Option<Option<f32>> {
+        match winner(&decls, &[axis], |_, v| length(v, of)) {
+            Some(w) => Some(w),
+            // The HTML attribute counts only where the style says nothing.
+            None if name == "img" => {
+                attr(axis)
+                    .and_then(|a| html_dimension(&a))
+                    .map(|(n, percent)| {
+                        if percent {
+                            of.map(|p| css_number::saturate(n * p / 100.0))
+                        } else {
+                            Some(n)
+                        }
+                    })
+            }
+            None => None,
         }
     };
-    let declared = |axis: &str, of: Option<f32>| {
-        winner(&decls, &[axis], |_, v| length(v, of)).or_else(|| attribute(axis, of))
+    // The cap `max-` sets: nothing, a length, or unknown.
+    let cap = |axis: &str, of: Option<f32>| -> Option<Option<f32>> {
+        winner(&decls, &[axis], |_, v| length(v, of))
+    };
+    let capped = |size: Option<f32>, cap: Option<Option<f32>>| -> Option<f32> {
+        match cap {
+            None => size,
+            Some(None) => None,
+            Some(Some(m)) => size.map(|s| s.min(m)),
+        }
     };
 
-    let max_width = winner(&decls, &["max-width"], |_, v| length(v, parent.width_px));
     let width_px = if held("width") {
         None
     } else {
+        let max = cap("max-width", parent.width_px);
         match declared("width", parent.width_px) {
-            Some(w) => Some(max_width.map_or(w, |m| w.min(m))),
-            None => match (parent.width_px, max_width) {
-                (Some(p), Some(m)) => Some(p.min(m)),
-                (p, m) => p.or(m),
-            },
+            Some(w) => capped(w, max),
+            // Auto width: the parent's, less what a default style takes.
+            None if has_default_inset(&name) => None,
+            None => capped(parent.width_px, max).or_else(|| match max {
+                Some(Some(m)) if parent.width_px.is_none() => Some(m),
+                _ => None,
+            }),
         }
     };
-    let max_height = winner(&decls, &["max-height"], |_, v| length(v, parent.height_px));
     let height_px = if held("height") {
         None
     } else {
-        declared("height", parent.height_px).map(|h| max_height.map_or(h, |m| h.min(m)))
+        let max = cap("max-height", parent.height_px);
+        // An auto height has no definite size.
+        declared("height", parent.height_px).and_then(|h| capped(h, max))
     };
 
     Context {
@@ -312,12 +423,14 @@ mod tests {
         let zero = ctx("font-size:0", root);
         assert_eq!(ctx("font-size:2em", zero).font_px, 0.0);
         assert_eq!(ctx("font-size:1e30em", zero).font_px, 0.0);
-        // The last valid one wins; an invalid one and a global keyword leave the parent's.
+        // The last one wins. A value that can't be read makes the font unknown, the root's:
+        // an earlier 0 or 12px never shows through it (#2941 review).
         assert_eq!(ctx("font-size:0;font-size:12px", root).font_px, 12.0);
-        assert_eq!(ctx("font-size:12px;font-size:-1px", root).font_px, 12.0);
-        assert_eq!(ctx("font-size:abc", ten).font_px, 10.0);
-        assert_eq!(ctx("font-size:inherit", ten).font_px, 10.0);
-        assert_eq!(ctx("font-size:calc(1px)", ten).font_px, 10.0);
+        assert_eq!(ctx("font-size:0;font-size:-1px", root).font_px, 16.0);
+        assert_eq!(ctx("font-size:abc", ten).font_px, 16.0);
+        assert_eq!(ctx("font-size:inherit", ten).font_px, 16.0);
+        assert_eq!(ctx("font-size:0;font-size:calc(1px)", ten).font_px, 16.0);
+        assert_eq!(ctx("font:inherit", zero).font_px, 16.0);
         // `!important` beats a later plain one.
         assert_eq!(
             ctx("font-size:0 !important;font-size:12px", root).font_px,
@@ -364,10 +477,29 @@ mod tests {
         );
         assert_eq!(ctx("font-size:10px;width:0.1em", root).width_px, Some(1.0));
         // An HTML attribute, overridden by a style.
-        let table = context_of("table", &[("width", "2"), ("height", "2")], root);
-        assert_eq!((table.width_px, table.height_px), (Some(2.0), Some(2.0)));
-        let styled = context_of("table", &[("width", "2"), ("style", "width:9px")], root);
+        let img = context_of("img", &[("width", "2"), ("height", "2")], root);
+        assert_eq!((img.width_px, img.height_px), (Some(2.0), Some(2.0)));
+        let styled = context_of("img", &[("width", "2"), ("style", "width:9px")], root);
         assert_eq!(styled.width_px, Some(9.0));
+        // A style that can't be priced hides the attribute too.
+        let auto = context_of("img", &[("width", "2"), ("style", "width:auto")], root);
+        assert_eq!(auto.width_px, None);
+        // A table, its cells, a floated box and a box with padding have no definite size;
+        // an inline box passes its parent's through.
+        let two = ctx("width:2px;height:2px", root);
+        for name in ["table", "td", "tr"] {
+            let c = context_of(name, &[("width", "9")], two);
+            assert_eq!((c.width_px, c.height_px), (None, None), "{name}");
+        }
+        assert_eq!(ctx("width:2px;float:left", root).width_px, None);
+        assert_eq!(ctx("width:2px;padding:1px", root).width_px, None);
+        assert_eq!(
+            ctx("width:2px;padding:0;border:none", root).width_px,
+            Some(2.0)
+        );
+        let span = context_of("span", &[("style", "width:100px")], two);
+        assert_eq!((span.width_px, span.height_px), (Some(2.0), Some(2.0)));
+        assert_eq!(context_of("blockquote", &[], two).width_px, None);
         // On a `div` the attribute is not a size.
         let div = context_of("div", &[("width", "2")], root);
         assert_eq!(div.width_px, None);
