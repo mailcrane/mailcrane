@@ -326,6 +326,13 @@ data class AppLockSettings(
  */
 internal fun retryDelayMs(attempt: Long): Long = minOf(60_000L, 1_000L shl attempt.coerceIn(0, 6).toInt())
 
+/**
+ * The longest pause between reads while the settings file was never read (#2741): the app lock gives up
+ * waiting after ten seconds and opens on the defaults, so a lock that is on in the file must be found
+ * within a couple of seconds of the file working again, not at the next backoff read (up to a minute).
+ */
+internal const val UNREAD_RETRY_MS = 2_000L
+
 // Not a setting, so outside DataStoreAppSettings and never written: marks the defaults emitted while the file was
 // never read (#2716).
 private val NOT_READ = booleanPreferencesKey("_not_read")
@@ -349,16 +356,22 @@ class DataStoreAppSettings(
             // The defaults only while nothing was read: a failure after a read keeps what was read, the
             // app lock and hiding among it (#2634 review).
             var emitted = false
+            var gotFile = false
             val read =
-                dataStore.data.onEach { emitted = true }.retryWhen { e, attempt ->
-                    if (e !is IOException) return@retryWhen false
-                    if (!emitted) {
+                dataStore.data
+                    .onEach {
                         emitted = true
-                        emit(NOTHING_READ)
+                        gotFile = true
+                    }.retryWhen { e, attempt ->
+                        if (e !is IOException) return@retryWhen false
+                        if (!emitted) {
+                            emitted = true
+                            emit(NOTHING_READ)
+                        }
+                        // Short pauses until the file was read once (#2741), the backoff after.
+                        delay(if (gotFile) retryDelayMs(attempt) else minOf(retryDelayMs(attempt), UNREAD_RETRY_MS))
+                        true
                     }
-                    delay(retryDelayMs(attempt))
-                    true
-                }
             emitAll(read)
         }
 

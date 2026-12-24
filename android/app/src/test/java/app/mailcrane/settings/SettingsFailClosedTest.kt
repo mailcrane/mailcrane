@@ -53,6 +53,25 @@ class SettingsFailClosedTest {
         }
 
     @Test
+    fun aLockThatIsOnLocksWithinSecondsOfTheFileWorkingAgainAfterTheGrace() =
+        runTest {
+            // #2741: unreadable for 12 s, so the app lock's 10 s grace is over and it opened on the defaults. The
+            // next read must come within seconds, not at the next backoff read (15 s, then 31 s and more).
+            val file = UnreadableDataStore(preferencesOf(booleanPreferencesKey("app_lock_enabled") to true))
+            val settings = DataStoreAppSettings(file)
+            val read = mutableListOf<Pair<Boolean, Boolean>>()
+            backgroundScope.launch { settings.appLockSettings.collect { read += it.read to it.enabled } }
+            advanceTimeBy(12_000)
+            runCurrent()
+            assertEquals(listOf(false to false), read)
+            file.heal()
+            advanceTimeBy(2_500)
+            runCurrent()
+            // Read, with the lock on: AppLock takes that as a cold start and locks.
+            assertEquals(listOf(false to false, true to true), read)
+        }
+
+    @Test
     fun contentStaysHiddenWhenTheFileSaysHide() =
         runTest {
             val file =
