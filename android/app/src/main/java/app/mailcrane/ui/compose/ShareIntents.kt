@@ -173,7 +173,9 @@ fun shareRequestOf(intent: Intent?): ShareRequest? {
     // A CharSequence's styling is dropped: Compose takes plain text here.
     val text = readOrNull { intent.getCharSequenceExtra(Intent.EXTRA_TEXT) }?.toString()
     val body = text?.let(::cleanBody)
-    val files = if (sending) sharedUris(intent, multiple = action == Intent.ACTION_SEND_MULTIPLE) else emptyList()
+    val shared =
+        if (sending) sharedUris(intent, multiple = action == Intent.ACTION_SEND_MULTIPLE) else SharedUris(emptyList(), 0)
+    val files = shared.kept
     return ShareRequest.Open(
         base.copy(
             to = to.joinToString(", "),
@@ -183,6 +185,7 @@ fun shareRequestOf(intent: Intent?): ShareRequest? {
             body = body?.first ?: base.body,
             textCut = body?.second ?: base.textCut,
             attachments = files,
+            droppedFiles = shared.dropped,
             signature = true,
             filesGranted = files.isNotEmpty() && grantsAll(intent, files),
         ),
@@ -304,11 +307,22 @@ internal fun splitAddresses(list: String): List<String> {
     return parts
 }
 
-/** The shared file links (#1341): one `EXTRA_STREAM` for `SEND`, a list for `SEND_MULTIPLE`; a wrong type gives none. */
-private fun sharedUris(
+/** The links a share kept, and how many it left out (#1956): over [MAX_SHARED_URI_CHARS], or past the cap. */
+internal data class SharedUris(
+    val kept: List<String>,
+    val dropped: Int,
+)
+
+/**
+ * The shared file links (#1341): one `EXTRA_STREAM` for `SEND`, a list for `SEND_MULTIPLE`; a wrong type gives none.
+ * Keeps the first [MAX_KEPT_SHARED_URIS] of at most [MAX_SHARED_URI_CHARS] each and counts the rest as dropped (#1956).
+ * Past the cap it stops reading the links and counts the list's size, so a hostile list of 100,000 is not turned into
+ * strings; a null entry in that unread tail counts too, which only a hostile sender sends.
+ */
+internal fun sharedUris(
     intent: Intent,
     multiple: Boolean,
-): List<String> {
+): SharedUris {
     val uris =
         if (multiple) {
             readOrNull { IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) }
@@ -316,13 +330,21 @@ private fun sharedUris(
         } else {
             listOfNotNull(readOrNull { IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) })
         }
-    return uris
-        .asSequence()
-        .filterNotNull()
-        .map(Uri::toString)
-        .filter { it.length <= MAX_SHARED_URI_CHARS }
-        .take(MAX_KEPT_SHARED_URIS)
-        .toList()
+    val kept = ArrayList<String>()
+    var dropped = 0
+    for ((i, uri) in uris.withIndex()) {
+        val text = uri?.toString() ?: continue
+        if (text.length > MAX_SHARED_URI_CHARS) {
+            dropped++
+            continue
+        }
+        kept += text
+        if (kept.size == MAX_KEPT_SHARED_URIS) {
+            dropped += uris.size - (i + 1)
+            break
+        }
+    }
+    return SharedUris(kept, dropped)
 }
 
 /** [read], or null when it throws: a hostile intent can hold extras that can't be unparcelled. */

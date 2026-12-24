@@ -45,6 +45,11 @@
         <item quantity="one">%d file wasn’t attached</item>
         <item quantity="other">%d files weren’t attached</item>
     </plurals>
+    <!-- Last line of that notice: links a share held past the 51 it keeps, or too long to read, left out before Compose opened; %d is how many (#1956). -->
+    <plurals name="compose_attach_dropped">
+        <item quantity="one">and %d more file wasn’t attached</item>
+        <item quantity="other">and %d more files weren’t attached</item>
+    </plurals>
     <!-- Shown with a progress indicator while files shared from another app or picked with Attach are still read in; Send waits for them (#1959). -->
     <plurals name="compose_reading_files">
         <item quantity="one">Adding %d file…</item>

@@ -48,7 +48,9 @@ internal fun ComposeAttachments(
     onDismissNotice: () -> Unit = {},
     onRemoveForwarded: (UInt) -> Unit = {},
 ) {
-    state.attachNotice?.let { AttachNotice(it, onDismissNotice) }
+    if (state.attachNotice != null || state.attachDropped > 0) {
+        AttachNotice(state.attachNotice.orEmpty(), state.attachDropped, onDismissNotice)
+    }
     if (state.readsPending) ReadingFiles(state.filesBeingRead.coerceAtLeast(1), closing = state.closeWhenRead)
     val forwarded = state.keptForwarded
     val forwardedUnknown = state.forwardAttachmentsOf != null && state.forwardedFiles == null
@@ -150,6 +152,7 @@ private fun AttachmentChip(
 @Composable
 private fun AttachNotice(
     refused: List<RefusedFile>,
+    dropped: Int,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -169,13 +172,20 @@ private fun AttachNotice(
                 .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
         ) {
             Text(
-                text = pluralStringResource(R.plurals.compose_attach_refused, refused.size, refused.size),
+                text = pluralStringResource(R.plurals.compose_attach_refused, refused.size + dropped, refused.size + dropped),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
             )
             refused.forEach { file ->
                 Text(
                     text = refusedLine(file, limit, context),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (dropped > 0) {
+                Text(
+                    text = pluralStringResource(R.plurals.compose_attach_dropped, dropped, dropped),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
