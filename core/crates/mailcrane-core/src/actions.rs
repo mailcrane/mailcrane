@@ -114,7 +114,8 @@ pub struct Applied {
 /// Applies `action` to `messages`, which must all be in one folder: changes
 /// the store, queues the action for the server and sends `MessagesChanged`.
 /// Messages already in the wanted state are skipped. On error nothing is
-/// changed.
+/// changed. More than [`MAX_BULK`] messages are refused before any is read
+/// ([`ActionError::TooMany`], #1942).
 pub fn apply_action(
     store: &Store,
     messages: &[MessageId],
@@ -142,7 +143,8 @@ pub fn undo_due(now_ms: i64) -> i64 {
 /// not sent by any replay before `due` (see [`undo_due`]), so Undo works for
 /// the whole window whichever path replays meanwhile (#640). Before, only
 /// the app's own delayed replay waited; the live session's sync, a refresh
-/// or a send could send the action at once.
+/// or a send could send the action at once. More than [`MAX_BULK`] messages
+/// are refused before any is read (#1942).
 pub fn apply_undoable_action(
     store: &Store,
     messages: &[MessageId],
@@ -162,6 +164,9 @@ fn apply_action_due(
     due: i64,
     listener: &dyn EventListener,
 ) -> Result<Option<Applied>, ActionError> {
+    if messages.len() > MAX_BULK {
+        return Err(ActionError::TooMany);
+    }
     let mut headers = Vec::with_capacity(messages.len());
     for id in messages {
         let header = store

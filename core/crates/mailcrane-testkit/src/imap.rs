@@ -1594,6 +1594,13 @@ async fn select_response(
         "* {count} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}]\r\n* OK [UIDNEXT {}]\r\n",
         mailbox.selected_uidnext(folder).await
     );
+    if quirks.contains(&Quirk::HugeFlagsLine) {
+        out.push_str("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft");
+        for i in 0..8_000 {
+            out.push_str(&format!(" $kw{i:08}"));
+        }
+        out.push_str(")\r\n");
+    }
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
     if quirks.contains(&Quirk::NoCustomKeywords)
         || quirks.contains(&Quirk::SessionOnlyKeywords)
