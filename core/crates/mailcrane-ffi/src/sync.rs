@@ -1001,22 +1001,19 @@ impl SyncEngine {
     /// notified (the app is on screen, notifications are off) (#1350): no
     /// take returns this mail again, even if its row was deleted or replaced
     /// since the take. Pass back what the take returned. Unknown mail is
-    /// ignored. A long list is acknowledged
-    /// [`MAX_BULK`] entries at a time, each batch in its own write
-    /// transaction, so no list holds the database's one writer for long
-    /// (#2843).
+    /// ignored. Only the first [`MAX_BULK`] entries are acknowledged, in one
+    /// write transaction, so no list holds the database's one writer for
+    /// long; the mail past it is returned again by the next take, and the app
+    /// acknowledges it then (#2843).
     pub fn ack_new_mail(&self, mail: Vec<NewMailNotification>) -> Result<(), SyncFailure> {
         let store = self.open_store()?;
-        for batch in mail.chunks(MAX_BULK) {
-            mailcrane_core::notify::ack_new_mail(
-                &store,
-                batch
-                    .iter()
-                    .map(|m| (mailcrane_store::AccountId(m.account_id), m.key.as_str())),
-            )
-            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
-        }
-        Ok(())
+        mailcrane_core::notify::ack_new_mail(
+            &store,
+            mail.iter()
+                .take(MAX_BULK)
+                .map(|m| (mailcrane_store::AccountId(m.account_id), m.key.as_str())),
+        )
+        .map_err(|_| failed(events::SyncErrorKind::Storage))
     }
 
     /// Of the new-mail notifications the app shows, the ones whose message

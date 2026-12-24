@@ -144,15 +144,15 @@ impl SyncEngine {
     /// Acknowledges "back from snooze" notices ([`WokenMessage::notice_id`])
     /// once they are posted, or deliberately not posted (#1350):
     /// [`Self::wake_due_snoozes`] doesn't return them again. Unknown ids
-    /// are ignored. A long list is acknowledged
-    /// [`MAX_BULK`] ids at a time, each batch in its own write transaction, so
-    /// no list holds the database's one writer for long (#2843).
+    /// are ignored. Only the first [`MAX_BULK`] ids are acknowledged, in one
+    /// write transaction, so no list holds the database's one writer for
+    /// long; the notices past it are returned again by the next wake, and the
+    /// app acknowledges them then (#2843). (Batches back to back would not
+    /// let another writer in: SQLite's busy handler sleeps through the gap.)
     pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
-        for batch in notice_ids.chunks(MAX_BULK) {
-            snooze::ack_woken(&store, batch).map_err(|_| SnoozeFailure::Storage)?;
-        }
-        Ok(())
+        let cut = notice_ids.len().min(MAX_BULK);
+        snooze::ack_woken(&store, &notice_ids[..cut]).map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The snooze of a message, if it has one.
@@ -362,10 +362,11 @@ mod tests {
         assert_eq!(engine.wake_due_snoozes(), Ok(Vec::new()));
     }
 
-    /// #2843: a list longer than `MAX_BULK` is acknowledged in batches, all of
-    /// it. Padding ids are unknown, so they fill a batch without a notice.
+    /// #2843: only the first `MAX_BULK` ids of a longer list are acknowledged;
+    /// the notice past the cap is delivered again. Padding ids are unknown, so
+    /// they fill the list without a notice.
     #[test]
-    fn ack_woken_snoozes_acknowledges_a_long_list_in_batches() {
+    fn ack_woken_snoozes_acknowledges_only_the_first_max_bulk() {
         let (dir, engine, _id) = setup(Some("lunch@example.net"));
         let store = Store::open(dir.path().join("m.db")).expect("store");
         let account = store.list_accounts().expect("accounts")[0].id;
@@ -397,17 +398,16 @@ mod tests {
         assert_eq!(all.len(), 3, "{all:?}");
         let (first, second, third) = (all[0], all[1], all[2]);
 
-        // MAX_BULK + 1 ids: the last one is in the second batch, and is
-        // acknowledged all the same.
+        // MAX_BULK + 1 ids: `first` is inside the cap, `second` is the one past
+        // it.
         let mut ids = vec![first];
         ids.extend(std::iter::repeat_n(-1, MAX_BULK - 1));
         ids.push(second);
         assert_eq!(ids.len(), MAX_BULK + 1);
         assert_eq!(engine.ack_woken_snoozes(ids), Ok(()));
-        // Empty: fine. (A notice is delivered at most 3 times, so this wake is
-        // the last one that can show `third`.)
+        // Empty: fine. The cut-off notice and the untouched one come again.
         assert_eq!(engine.ack_woken_snoozes(Vec::new()), Ok(()));
-        assert_eq!(notice_ids(&engine), vec![third]);
+        assert_eq!(notice_ids(&engine), vec![second, third]);
     }
 
     /// #1470: the background retry replays every account with server work,
