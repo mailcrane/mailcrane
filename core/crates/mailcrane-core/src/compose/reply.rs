@@ -524,11 +524,13 @@ fn quoted(text: &str, quote_header: &str) -> String {
 /// then its text.
 fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64) -> String {
     // The whole entry, address too: a quoted local part can hold a line
-    // separator as well (#2556).
+    // separator as well (#2556). A name that claims another address or
+    // organisation is left out (#2864): the forward's reader sees this block
+    // as plain text with no banner, so a faithful quote would mislead them.
     let list = |addrs: &[Address]| {
         addrs
             .iter()
-            .map(|a| mailcrane_mime::line_chars(&format_entry(a)))
+            .map(|a| mailcrane_mime::line_chars(&format_entry(&without_lookalike_name(a))))
             .collect::<Vec<_>>()
             .join(", ")
     };
