@@ -135,7 +135,7 @@ impl Mailbox {
     fn read(&self, origin: Option<FolderId>) -> Result<Vec<MessageId>, StoreError> {
         Ok(self
             .store
-            .thread_messages(self.thread, origin, u32::MAX)?
+            .thread_messages(self.thread, origin, u32::MAX, 0)?
             .iter()
             .map(|h| h.id)
             .collect())

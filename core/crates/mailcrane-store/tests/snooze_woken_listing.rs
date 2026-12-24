@@ -215,7 +215,7 @@ fn a_woken_message_is_listed_unread_in_the_inbox_before_its_move_back() -> R {
         [woken]
     );
     assert_eq!(
-        ids(&f.store.thread_messages(thread, None, u32::MAX)?),
+        ids(&f.store.thread_messages(thread, None, u32::MAX, 0)?),
         [woken]
     );
     assert!(f.store.list_threads(f.snoozed, 0, 10)?.is_empty());
@@ -242,9 +242,12 @@ fn a_woken_message_bound_for_spam_is_in_the_spam_conversation_only() -> R {
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].back_in, Some(spam), "Spam lists it now");
     assert_eq!(f.store.thread_message_ids_in_folder(spam, thread)?, [woken]);
-    assert!(f.store.thread_messages(thread, None, u32::MAX)?.is_empty());
+    assert!(f
+        .store
+        .thread_messages(thread, None, u32::MAX, 0)?
+        .is_empty());
     assert_eq!(
-        ids(&f.store.thread_messages(thread, Some(spam), u32::MAX)?),
+        ids(&f.store.thread_messages(thread, Some(spam), u32::MAX, 0)?),
         [woken]
     );
     Ok(())

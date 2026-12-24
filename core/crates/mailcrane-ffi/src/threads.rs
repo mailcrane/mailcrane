@@ -95,14 +95,24 @@ pub fn list_threads(
 /// thread with the same `References`, so it is never read in whole.
 const MAX_THREAD_MESSAGES: u32 = 500;
 
+/// Most unread messages older than the newest [`MAX_THREAD_MESSAGES`] a
+/// conversation read also returns (#2905 review): the row counts them, so
+/// they must be reachable, but a flood of unread ones still has a bound.
+/// Older unread ones past it are left out until older messages page in
+/// (#2931).
+const MAX_OLDER_UNREAD: u32 = 250;
+
 /// The newest [`MAX_THREAD_MESSAGES`] (500) messages of a conversation across
-/// folders (Sent included, Trash and Spam left out), oldest first. Opened from
-/// a conversation row of a Trash or Spam folder (`origin_folder_id`, #2150),
-/// that folder's messages of it instead, as the row counted them. No origin
-/// (the Unified Inbox, search), or one that isn't the thread account's Trash
-/// or Spam, reads as before. A list of exactly 500 may have left older ones
-/// out: the app says so. Actions on the conversation row still act on all of
-/// its messages (`apply_bulk_action`).
+/// folders (Sent included, Trash and Spam left out), with the newest
+/// [`MAX_OLDER_UNREAD`] (250) unread ones older than those, oldest first.
+/// Newest by arrival ([`MessageSummary::arrival`]), not by the `Date:` its
+/// sender wrote. Opened from a conversation row of a Trash or Spam folder
+/// (`origin_folder_id`, #2150), that folder's messages of it instead, as the
+/// row counted them. No origin (the Unified Inbox, search), or one that isn't
+/// the thread account's Trash or Spam, reads as before. A list of 500 or more
+/// may have left older read ones out, and one of 750 older unread ones too:
+/// the app says so. Actions on the conversation row still act on all of its
+/// messages (`apply_bulk_action`).
 #[uniffi::export]
 pub fn list_thread_messages(
     db_path: String,
@@ -123,6 +133,7 @@ pub fn list_thread_messages(
             ThreadId(thread_id),
             origin_folder_id.map(FolderId),
             MAX_THREAD_MESSAGES,
+            MAX_OLDER_UNREAD,
         )
         .map_err(storage)?;
     // Each message's account, from its folder (#571): a conversation's actions (move's folder
@@ -474,8 +485,9 @@ mod tests {
         assert_eq!(participant_labels(&pairs), ["Support", "Bob", "Cy"]);
     }
 
-    /// #2905: a conversation of `n` messages in one account's Inbox (dated
-    /// 1..=n, all with the same `References`), with a Trash folder; the
+    /// #2905: a conversation of `n` read messages in one account's Inbox
+    /// (dated and arrived 1..=n, all with the same `References`), with a
+    /// Trash folder; the
     /// database path, the Inbox, the thread and the ids oldest first.
     fn flood(dir: &tempfile::TempDir, n: u32) -> (String, FolderId, ThreadId, Vec<i64>) {
         let path = dir.path().join("m.db").to_string_lossy().into_owned();
@@ -525,6 +537,10 @@ mod tests {
                             "Re: Flood",
                         );
                         h.date = i64::from(uid);
+                        h.internal_date = h.date;
+                        // Read, so only the newest 500 come (#2905 review:
+                        // older unread ones would come too).
+                        h.flags.seen = true;
                         // No Message-ID: a row with one inserts slower the
                         // more the folder holds (minutes for 20,000 in debug).
                         h.message_id_header = None;
@@ -589,6 +605,50 @@ mod tests {
                 .is_empty(),
             "all went to Trash, which the read leaves out"
         );
+    }
+
+    /// #2905 review: each message crosses with when it arrived, the order the
+    /// read picks its newest by: the server's arrival time, else `Date:`.
+    #[test]
+    fn a_message_crosses_with_its_arrival() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, inbox, thread, _) = flood(&dir, 2);
+        let store = Store::open(&path).expect("store");
+        let mut h = header(
+            inbox,
+            10,
+            "late@example.org",
+            "[\"root@example.org\"]",
+            "Re: Flood",
+        );
+        h.date = 5;
+        h.internal_date = 9_000;
+        let dated_early = store.upsert_message_header(&h).expect("header");
+        store
+            .set_message_thread(dated_early, thread, "flood", 0, h.date)
+            .expect("thread");
+        let mut h = header(
+            inbox,
+            11,
+            "unknown@example.org",
+            "[\"root@example.org\"]",
+            "Re: Flood",
+        );
+        h.date = 7;
+        h.internal_date = 0;
+        let no_arrival = store.upsert_message_header(&h).expect("header");
+        store
+            .set_message_thread(no_arrival, thread, "flood", 0, h.date)
+            .expect("thread");
+        drop(store);
+        let read = list_thread_messages(path, thread.0, None).expect("messages");
+        let arrival = |id: mailcrane_store::MessageId| {
+            read.iter()
+                .find(|m| m.id == id.0)
+                .map(|m| (m.date, m.arrival))
+        };
+        assert_eq!(arrival(dated_early), Some((5, 9_000)));
+        assert_eq!(arrival(no_arrival), Some((7, 7)));
     }
 
     /// #2905: a 20,000-message conversation crosses the FFI as 500 rows.

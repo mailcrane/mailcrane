@@ -3,8 +3,9 @@
 //! whole could run a phone out of memory.
 //!
 //! Each expected list comes from the rows the test inserts (their dates and
-//! ids), never from the read under test. The cap is written as a number here,
-//! not imported.
+//! ids), never from the read under test. The bounds are written as numbers
+//! here, not imported. Rows are read (`\Seen`) unless a test says otherwise,
+//! so the second bound, on older unread ones, only shows where a test asks.
 
 use mailcrane_store::*;
 
@@ -12,6 +13,10 @@ type R = Result<(), Box<dyn std::error::Error>>;
 
 /// The cap the app reads with, as a number (the FFI's `MAX_THREAD_MESSAGES`).
 const CAP: u32 = 500;
+
+/// The unread messages older than those the app also reads, as a number (the
+/// FFI's `MAX_OLDER_UNREAD`, #2905 review).
+const OLDER_UNREAD: u32 = 250;
 
 fn new_folder(
     store: &Store,
@@ -41,6 +46,8 @@ struct Mailbox {
     trash: FolderId,
     all_mail: FolderId,
     next_uid: std::cell::Cell<u32>,
+    /// Whether the rows inserted next are read.
+    seen: std::cell::Cell<bool>,
 }
 
 impl Mailbox {
@@ -68,6 +75,7 @@ impl Mailbox {
             trash,
             all_mail,
             next_uid: std::cell::Cell::new(1),
+            seen: std::cell::Cell::new(true),
         })
     }
 
@@ -108,7 +116,10 @@ impl Mailbox {
             date,
             internal_date: arrived,
             size: 500,
-            flags: Flags::default(),
+            flags: Flags {
+                seen: self.seen.get(),
+                ..Flags::default()
+            },
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
@@ -142,7 +153,7 @@ impl Mailbox {
     fn read(&self, origin: Option<FolderId>) -> Result<Vec<MessageId>, StoreError> {
         Ok(self
             .store
-            .thread_messages(self.thread, origin, CAP)?
+            .thread_messages(self.thread, origin, CAP, OLDER_UNREAD)?
             .iter()
             .map(|h| h.id)
             .collect())
@@ -270,5 +281,115 @@ fn a_future_date_never_pushes_a_later_reply_out() -> R {
     // Still in date order: the reply first, then the flood its sender dated later.
     assert_eq!(read[0], reply);
     assert_eq!(read[1..], flood[1..]);
+    Ok(())
+}
+
+/// #2905 review: an early `Date:` (a wrong clock, 1970, a hostile sender)
+/// never keeps a reply that arrived last out of the read; the oldest arrival
+/// is left out instead. `Date:` still orders what is shown.
+#[test]
+fn an_early_date_never_keeps_a_new_reply_out() -> R {
+    let m = Mailbox::new()?;
+    const DAY: i64 = 86_400;
+    let now = 1_800_000_000;
+    let flood = m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.arrived(m.inbox, None, now + i, now + i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    m.seen.set(false);
+    let y2000 = 946_684_800;
+    let reply = m.arrived(m.inbox, None, y2000, now + DAY)?;
+    let zero = m.arrived(m.inbox, None, 0, now + 2 * DAY)?;
+
+    let read = m.read(None)?;
+    assert_eq!(read.len(), CAP as usize);
+    // Dated first, so shown first, though they arrived last.
+    assert_eq!(read[..2], [zero, reply]);
+    // The two that arrived first make room for them.
+    assert_eq!(read[2..], flood[2..]);
+    Ok(())
+}
+
+/// #2905 review: a message whose server arrival time isn't known (0) ranks by
+/// its `Date:`.
+#[test]
+fn no_arrival_time_ranks_by_date() -> R {
+    let m = Mailbox::new()?;
+    let ids = m.fill(m.inbox, 500, None)?;
+    let undated = m.arrived(m.inbox, None, 0, 0)?;
+    let late = m.arrived(m.inbox, None, 10_000, 0)?;
+    let read = m.read(None)?;
+    assert!(
+        !read.contains(&undated),
+        "dated 0 and no arrival: the oldest"
+    );
+    assert_eq!(read.last(), Some(&late));
+    assert_eq!(read[..499], ids[1..]);
+    Ok(())
+}
+
+/// #2905 review: unread messages older than the newest 500 are read too, so
+/// the ones the conversation row counts can be opened.
+#[test]
+fn older_unread_ones_are_read_with_the_newest() -> R {
+    let m = Mailbox::new()?;
+    let old = m.fill(m.inbox, 100, None)?;
+    m.seen.set(false);
+    let unread: Vec<MessageId> = (0..10)
+        .map(|i| m.row(m.inbox, None, 200 + i))
+        .collect::<Result<_, _>>()?;
+    m.seen.set(true);
+    let newest = m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.row(m.inbox, None, 1_000 + i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let read = m.read(None)?;
+    let mut expected = unread.clone();
+    expected.extend(&newest);
+    assert_eq!(
+        read, expected,
+        "the 10 older unread ones, then the newest 500"
+    );
+    assert!(
+        old.iter().all(|id| !read.contains(id)),
+        "older read ones stay out"
+    );
+    Ok(())
+}
+
+/// #2905 review: the older unread ones have a bound too: the newest 250 of
+/// them come, the oldest are left out.
+#[test]
+fn older_unread_ones_stop_at_their_bound() -> R {
+    let m = Mailbox::new()?;
+    m.seen.set(false);
+    let unread = m.fill(m.inbox, 400, None)?;
+    m.seen.set(true);
+    let newest = m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.row(m.inbox, None, 1_000 + i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let read = m.read(None)?;
+    assert_eq!(read.len(), (CAP + OLDER_UNREAD) as usize);
+    let mut expected = unread[unread.len() - OLDER_UNREAD as usize..].to_vec();
+    expected.extend(&newest);
+    assert_eq!(read, expected);
+    Ok(())
+}
+
+/// #2905 review: an unread message among the newest 500 counts toward them,
+/// not toward the older unread ones' bound.
+#[test]
+fn unread_ones_among_the_newest_count_once() -> R {
+    let m = Mailbox::new()?;
+    m.seen.set(false);
+    let ids = m.fill(m.inbox, 800, None)?;
+    let read = m.read(None)?;
+    assert_eq!(read, ids[800 - 750..], "500 newest, then 250 older unread");
     Ok(())
 }

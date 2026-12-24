@@ -110,6 +110,12 @@ pub struct MessageSummary {
     /// Its colour flags (#262), in Thunderbird's order.
     #[uniffi(default = [])]
     pub colour_flags: Vec<crate::actions::ColourFlag>,
+    /// When it arrived, unix seconds UTC: the server's arrival time when
+    /// known, else the header date. The order a conversation read picks its
+    /// newest by (#2905), so the app can tell a message that arrived from
+    /// one the read took in from the older end.
+    #[uniffi(default = 0)]
+    pub arrival: i64,
 }
 
 /// Colours for account markers.
@@ -293,9 +299,11 @@ fn display_filename(name: &str) -> String {
 
 impl From<MessageHeader> for MessageSummary {
     fn from(m: MessageHeader) -> Self {
+        let arrival = m.arrival();
         let d = m.details;
         Self {
             priority: m.priority.into(),
+            arrival,
             id: m.id.0,
             from_name: crate::sender::shown_sender_name(
                 d.from_name.as_deref().unwrap_or_default(),

@@ -351,6 +351,21 @@ pub struct MessageHeader {
     pub priority: Priority,
 }
 
+impl MessageHeader {
+    /// When the message arrived (#2905 review): the server's arrival time
+    /// (`internal_date`) when known, else the `Date:` header. The order a
+    /// conversation read picks its newest messages by
+    /// ([`crate::Store::thread_messages`]); the sender writes `Date:`, so it
+    /// only orders what is shown.
+    pub fn arrival(&self) -> i64 {
+        if self.details.internal_date > 0 {
+            self.details.internal_date
+        } else {
+            self.details.date
+        }
+    }
+}
+
 /// How urgent the sender marked a message (#264), as stored in `messages.priority`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Priority {

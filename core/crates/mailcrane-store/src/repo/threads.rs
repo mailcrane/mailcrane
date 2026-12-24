@@ -59,13 +59,14 @@ pub struct ThreadSummary {
     pub keywords_json: Vec<String>,
 }
 
-/// How new a message is when [`Store::thread_messages`] picks a conversation's
-/// newest (#2905 self-review): the `Date:` header, but never later than the
-/// server's arrival time when one is known, as the sender writes `Date:`.
-/// Ranked by the header alone, 500 messages dated 2099 would push every real
-/// reply out of the read.
-const NEWEST: &str = "CASE WHEN m.internal_date > 0 \
-    THEN min(m.date, m.internal_date) ELSE m.date END";
+/// When a message arrived, the order [`Store::thread_messages`] picks a
+/// conversation's newest by (#2905 review): the server's arrival time (IMAP
+/// `INTERNALDATE`), which no sender writes, or the `Date:` header when none is
+/// known. The sender writes `Date:`, so ranked by it a flood dated 2099 would
+/// push every real reply out of the read, and a reply dated 1970 would never
+/// get in. `Date:` only orders what is shown. [`MessageHeader::arrival`] is
+/// the same key in Rust.
+const ARRIVAL: &str = "CASE WHEN internal_date > 0 THEN internal_date ELSE date END";
 
 impl Store {
     /// Runs `f` in one transaction: committed if it returns `Ok`, rolled
@@ -386,15 +387,18 @@ impl Store {
     /// stale id never empties an open conversation (#785).
     ///
     /// At most the newest `limit` of those messages (#2905), so a conversation
-    /// of thousands never reads in whole; still oldest first. Newest by the
-    /// earlier of the `Date:` header and the server's arrival time
-    /// ([`NEWEST`]), then id. Copies are folded into one before the limit
-    /// counts, so it counts messages, not rows.
+    /// of thousands never reads in whole, and with them the newest
+    /// `older_unread` of the unread ones older than those, so an unread
+    /// message is never left out while fewer than that many are; still oldest
+    /// first by date. Newest by arrival ([`ARRIVAL`]), then id. Copies are
+    /// folded into one before the limits count, so they count messages, not
+    /// rows.
     pub fn thread_messages(
         &self,
         thread: ThreadId,
         origin: Option<FolderId>,
         limit: u32,
+        older_unread: u32,
     ) -> Result<Vec<MessageHeader>, StoreError> {
         let origin = match origin {
             Some(folder) => self.trash_or_spam_of_thread(folder, thread)?,
@@ -412,7 +416,7 @@ impl Store {
                        OR m.id IN (SELECT id FROM ({woken})))",
                     woken = woken_rows("w.dest = ?2", true),
                 ),
-                &format!("ORDER BY {NEWEST} DESC, m.id DESC LIMIT ?3"),
+                "",
             ),
             None => one_copy_each(
                 &format!(
@@ -428,17 +432,32 @@ impl Store {
                         true
                     ),
                 ),
-                &format!("ORDER BY {NEWEST} DESC, m.id DESC LIMIT ?2"),
+                "",
             ),
         };
-        // The newest `limit`, picked newest first with `id` breaking a tie,
-        // so two reads pick the same ones; then put oldest first by date.
-        let sql = format!("SELECT * FROM ({sql}) ORDER BY date, id");
-        let limit = i64::from(limit);
+        // `n` numbers the messages newest first by arrival, `id` breaking a
+        // tie so two reads pick the same ones; `u` numbers the unread ones
+        // past the newest `limit` among themselves, newest first. Then oldest
+        // first by date. The two extra columns come last, after the ones
+        // `from_row` reads.
+        let (limit_at, unread_at) = match origin {
+            Some(_) => ("?3", "?4"),
+            None => ("?2", "?3"),
+        };
+        let sql = format!(
+            "SELECT * FROM (\
+               SELECT r.*, ROW_NUMBER() OVER (\
+                 PARTITION BY r.n > {limit_at} AND r.seen = 0 ORDER BY r.n) AS u \
+               FROM (SELECT c.*, ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n \
+                     FROM ({sql}) c) r) \
+             WHERE n <= {limit_at} OR (seen = 0 AND u <= {unread_at}) \
+             ORDER BY date, id"
+        );
+        let (limit, older_unread) = (i64::from(limit), i64::from(older_unread));
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = match origin {
-            Some(folder) => stmt.query(params![thread.0, folder.0, limit])?,
-            None => stmt.query(params![thread.0, limit])?,
+            Some(folder) => stmt.query(params![thread.0, folder.0, limit, older_unread])?,
+            None => stmt.query(params![thread.0, limit, older_unread])?,
         };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
