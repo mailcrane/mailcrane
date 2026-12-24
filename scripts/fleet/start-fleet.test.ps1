@@ -1598,8 +1598,20 @@ if ($bash) {
         $o = $Stdin | & $bash.Source ($sh -replace '\\', '/')
         return @{ Code = $LASTEXITCODE; Out = ($o -join "`n") }
     }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-Hook $hookCmd '{}'
-    Check ($r.Code -eq 2) "a guard file that is missing (a swap in progress) blocks the command with exit 2 (got $($r.Code))"
+    $missingSecs = $clock.Elapsed.TotalSeconds
+    Check ($r.Code -eq 2) "a guard file that is missing for good blocks the command with exit 2 (got $($r.Code))"
+    Check ($missingSecs -ge 2.5) "and only after the retries, not at once (#2789; took $missingSecs s)"
+    # #2789: a guard that comes back about a second in (a swap's gap) runs, and its exit code is the result.
+    $lateGuard = Join-Path $hk 'fake-guard.ps1'
+    $lateTmp = Join-Path $hk 'late.tmp'
+    $lateCmd = "Start-Sleep -Milliseconds 500; [IO.File]::WriteAllText('$($lateTmp -replace "'", "''")', 'exit 7'); Move-Item -LiteralPath '$($lateTmp -replace "'", "''")' -Destination '$($lateGuard -replace "'", "''")'"
+    $lateProc = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $lateCmd -WindowStyle Hidden -PassThru
+    $r = Invoke-Hook $hookCmd '{}'
+    $lateProc.WaitForExit()
+    Check ($r.Code -eq 7) "a guard that is put back half a second after the hook starts runs, and its exit code (7) is the result (got $($r.Code), #2789)"
+    Remove-Item -LiteralPath $lateGuard -Force -ErrorAction SilentlyContinue
     # The swap's gap (#2710 review round 3): the call fails because the guard isn't there, but by the time the hook looks,
     # something is at its path again. A folder at the guard's path gives the same thing every time: the call finds no
     # command, yet Test-Path says yes. The hook must still block.

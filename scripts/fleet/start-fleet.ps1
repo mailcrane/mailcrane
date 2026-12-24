@@ -1432,10 +1432,12 @@ function Add-Guard($Settings, [string] $Script, [string] $Folder, [string] $Matc
     # inside it that doesn't exist, which throws the same exception) exits 1 as before. The exception's CommandName tells
     # the two apart, not Test-Path: in the gap between a swap's renames the call can fail and the new file be in place a moment later.
     # Exiting 1 there means a bad merge can't lock every seat out of the commands it would need to repair it.
+    # #2789: a missing guard is tried again every 250 ms, 12 times, before it blocks: the swap's gap between its two renames lasts
+    # a few milliseconds, so a seat's call waits for it instead of being refused. A guard that stays missing still exits 2.
     # No `$` in the line, so a shell doesn't expand it: the exception and the exit code are read through Get-Variable.
     $hook = [pscustomobject]@{
         type    = 'command'
-        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch [System.Management.Automation.CommandNotFoundException] { if ((Get-Variable _ -ValueOnly).Exception.CommandName -eq '$guard') { exit 2 } else { throw } }`""
+        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"1..12 | ForEach-Object { try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch [System.Management.Automation.CommandNotFoundException] { if ((Get-Variable _ -ValueOnly).Exception.CommandName -eq '$guard') { Start-Sleep -Milliseconds 250 } else { throw } } catch { exit 1 } }; exit 2`""
     }
     $group = [pscustomobject]@{ matcher = $Matcher; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
