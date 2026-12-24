@@ -41,7 +41,7 @@ $RemoteRoot = '/sdcard/Download/qa-share'
 # A remote path this helper may name: the folder itself, or one name directly under it. Anything else (another
 # folder, a parent, a `..`, a glob, a space or a shell character) stops the run before adb is called.
 function Assert-QaRemotePath([string] $Path) {
-    $ok = ($Path -ceq $RemoteRoot) -or ($Path -cmatch '^/sdcard/Download/qa-share/[A-Za-z0-9._-]+$' -and $Path -notmatch '\.\.')
+    $ok = ($Path -ceq $RemoteRoot) -or ($Path -cmatch '\A/sdcard/Download/qa-share/(?!\.+\z)[A-Za-z0-9._-]+\z')
     if (-not $ok) { Exit-Refused "remote path '$Path' is not under $RemoteRoot. Nothing was done." }
     return $Path
 }
@@ -116,9 +116,10 @@ function Get-QaFixtureBytes([string] $Kind, [int] $Index) {
     }
 }
 
-$work = Join-Path ([IO.Path]::GetTempPath()) "qa-push-files-$PID"
+$work = Join-Path ([IO.Path]::GetTempPath()) "qa-push-files-$([guid]::NewGuid().ToString('N'))"
 $local = Join-Path $work 'qa-share'
 try {
+    # A new folder every run: a killed run's files (or a reused PID) never reach the push.
     New-Item -ItemType Directory -Force $local | Out-Null
     for ($i = 1; $i -le $Count; $i++) {
         [IO.File]::WriteAllBytes((Join-Path $local ('qa-share-{0:000}.{1}' -f $i, $Kind)), (Get-QaFixtureBytes $Kind $i))

@@ -185,11 +185,15 @@ if ($fn) {
         $got = try { Assert-QaRemotePath $ok } catch { $null }
         Check ($got -eq $ok) "the guard accepts $ok"
     }
-    foreach ($bad in '/sdcard/Download', '/sdcard/Download/', '/sdcard', '/sdcard/', '/', '/sdcard/Download/qa-share/..', '/sdcard/Download/qa-share/../x', '/sdcard/Download/qa-share/a/b', '/sdcard/Download/qa-share2', '/sdcard/Download/qa-share/*', '/sdcard/Download/qa-share; rm -rf /', '/sdcard/Download/QA-SHARE', '/data/local/tmp', '', '/sdcard/DCIM/qa-share') {
+    foreach ($bad in '/sdcard/Download', '/sdcard/Download/', '/sdcard', '/sdcard/', '/', '/sdcard/Download/qa-share/..', '/sdcard/Download/qa-share/.', '/sdcard/Download/qa-share/...', "/sdcard/Download/qa-share/a`n", "/sdcard/Download/qa-share`n", '/sdcard/Download/qa-share/../x', '/sdcard/Download/qa-share/a/b', '/sdcard/Download/qa-share2', '/sdcard/Download/qa-share/*', '/sdcard/Download/qa-share; rm -rf /', '/sdcard/Download/QA-SHARE', '/data/local/tmp', '', '/sdcard/DCIM/qa-share') {
         $got = try { Assert-QaRemotePath $bad; 'accepted' } catch { 'refused' }
         Check ($got -eq 'refused') "the guard refuses '$bad'"
     }
 }
+
+# The local work folder is named by a GUID, not the PID: a killed run's files can't be pushed by a run that reuses its PID.
+$srcText = Get-Content -Raw -LiteralPath $src
+Check ($srcText -match 'qa-push-files-\$\(\[guid\]::NewGuid' -and $srcText -notmatch 'qa-push-files-\$PID') 'the local work folder is named by a GUID, not the PID'
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
