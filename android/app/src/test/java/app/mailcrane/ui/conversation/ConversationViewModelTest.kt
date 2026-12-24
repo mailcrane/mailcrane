@@ -395,16 +395,17 @@ class ConversationViewModelTest {
             assertFalse(vm.loadFailed.value)
         }
 
-    /** #2005: a list that was empty is put back as empty, and never counts as this visit's read. */
+    /** #2005: an empty list is not put back: a failed reread shows the error and Try again, never a blank screen. */
     @Test
-    fun anEmptyListPutBackIsNotThisVisitsRead() =
+    fun anEmptyListIsNotPutBackAfterAFailedReread() =
         runTest {
             val core = FakeThreadCore().apply { thread = emptyList() }
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.close()
             core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
             vm.shown()
-            assertEquals(emptyList<MessageSummary>(), vm.messages.value)
+            assertNull(vm.messages.value)
+            assertTrue(vm.loadFailed.value)
             assertFalse(vm.readThisVisit.value)
         }
 

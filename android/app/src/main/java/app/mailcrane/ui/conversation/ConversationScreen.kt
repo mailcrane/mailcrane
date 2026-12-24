@@ -341,7 +341,9 @@ class ConversationViewModel
                 expandedAtOpen = false
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
-                _messages.value?.let { lastRead = it }
+                // Only a non-empty list is put back after a failed reread: an empty one would show a blank
+                // screen with no error and no Try again.
+                lastRead = _messages.value?.takeIf { it.isNotEmpty() }
                 _messages.value = null
                 _loadFailed.value = false
                 reload()
