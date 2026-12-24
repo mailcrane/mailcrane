@@ -95,13 +95,17 @@ pub fn name_claims_other(name: &str, email: &str) -> bool {
     claims(name) || claims(&without_padding(name))
 }
 
-/// `name` with its non-spacing marks and default-ignorable characters (Hangul fillers, braille blank) dropped and each run of whitespace (NBSP and the other spaces too) made one
+/// `name` with its non-spacing marks and default-ignorable characters (Hangul fillers, braille blank) dropped (not the joiners ZWNJ and ZWJ) and each run of whitespace (NBSP and the other spaces too) made one
 /// space, trimmed: what is left of a name padded to fill [`MAX_NAME_CHARS`].
 fn without_padding(name: &str) -> String {
     let mut out = String::new();
     let mut gap = false;
     for c in name.chars().filter(|&c| {
-        !mailcrane_mime::is_non_spacing_mark(c) && !mailcrane_mime::is_default_ignorable(c)
+        // ZWNJ and ZWJ stay: a name that is the sender's own IDN address
+        // carries the joiners its script needs, and padding is not made of
+        // them (the claim check itself drops them from a Latin label, #2614).
+        !mailcrane_mime::is_non_spacing_mark(c)
+            && (c == '\u{200c}' || c == '\u{200d}' || !mailcrane_mime::is_default_ignorable(c))
     }) {
         if c.is_whitespace() {
             gap = !out.is_empty();
