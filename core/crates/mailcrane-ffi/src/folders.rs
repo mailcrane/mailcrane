@@ -67,20 +67,15 @@ pub(crate) fn folder_name_line(name: &str) -> String {
     without_final_joiner(one_line(&visible))
 }
 
-/// The name a deleted folder leaves on its rules (`missing_folder`), as
-/// [`folder_name_line`] shows it, unless it only reads like the name the
-/// apps show a folder with no name by ([`UNNAMED_NAMES`], #2871 review):
-/// cleaned, or a look-alike spelled differently, it's shown in modified
-/// UTF-7 instead, as the folder list shows it ([`tell_apart`]), so it can't
-/// pass for a deleted folder that had no name. So is a name that cleaning
-/// leaves blank, such as a lone zero-width space, where the folder list
-/// would show the server name instead (#2871 review); one of only spaces
-/// stays blank. Only the decoded name is kept, so it's encoded from that.
-pub(crate) fn missing_folder_line(name: &str) -> String {
+/// A deleted folder's name, as [`folder_name_line`] shows it, unless it only
+/// reads like the name the apps show a folder with no name by
+/// ([`UNNAMED_NAMES`], #2871 review): cleaned, or a look-alike spelled
+/// differently, it's shown in modified UTF-7 instead, as the folder list
+/// shows it ([`tell_apart`]), so it can't pass for a deleted folder that had
+/// no name. Only the decoded name is kept, so it's encoded from that. A name
+/// that shows nothing at all is the rules line's to spell out (#2750).
+pub(crate) fn shown_not_unnamed(name: &str) -> String {
     let shown = folder_name_line(name);
-    if shown.trim().is_empty() && name.chars().any(cleaned_away) {
-        return one_line(&mailcrane_imap::mutf7::encode(name));
-    }
     let key = look_key(&shown);
     let reads_unnamed = !key.is_empty()
         && UNNAMED_NAMES

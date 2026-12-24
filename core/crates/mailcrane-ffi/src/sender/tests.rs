@@ -223,6 +223,20 @@ fn a_very_long_look_alike_name_is_dropped() {
     assert_eq!(shown_sender_name(&hidden, REAL), "");
 }
 
+/// #2723 review: the reader and the reply share one rule, so a name padded in front of the claim with spaces, NBSP
+/// or combining marks past the check's cap is dropped here as it is from a reply's entries.
+#[test]
+fn a_look_alike_name_padded_with_blanks_or_marks_is_dropped() {
+    for pad in [" ", "\u{A0}", "\u{301}", "\u{301} "] {
+        let padded = format!("{}{LOOK_ALIKE}", pad.repeat(5_000));
+        assert!(
+            phishing::name_claims_other(&padded, REAL),
+            "padded with {pad:?}"
+        );
+        assert_eq!(shown_sender_name(&padded, REAL), "", "padded with {pad:?}");
+    }
+}
+
 /// #2575 review: an address padded past the shown line's cut, in a quoted
 /// local part, still has its domain checked.
 #[test]
@@ -1001,7 +1015,8 @@ fn the_readers_recipients_drop_a_look_alike_name() {
     );
     // Reply-all takes its recipients from the stored header, not from
     // `MessageDetail`: each look-alike entry is still addressed to its real
-    // address (#2718 paths).
+    // address (#2718 paths), as the address alone: the name is dropped by
+    // the same rule (#2723).
     let all = crate::compose::prepare_reply(
         path,
         id.0,
@@ -1016,8 +1031,28 @@ fn the_readers_recipients_drop_a_look_alike_name() {
         "z@attacker.example",
     ] {
         assert!(
-            addressed.iter().any(|e| e.contains(&format!("<{real}>"))),
+            addressed.iter().any(|e| e == real),
             "{real} in {addressed:?}"
+        );
+    }
+}
+
+/// #2723: the reader's names and the names a reply carries go by one rule,
+/// core's `phishing::name_claims_other`.
+#[test]
+fn the_shown_name_follows_the_rule_a_reply_uses() {
+    for (name, addr) in [
+        ("YourBank.Example.", "y@attacker.example"),
+        ("ceo@example.com", "z@attacker.example"),
+        ("security@yourbank.example", ""),
+        ("Ann Lee", "ann@example.com"),
+        ("Example Corp", "a@example.com"),
+        ("a@example.com", "a@example.com"),
+    ] {
+        assert_eq!(
+            shown_sender_name(name, addr).is_empty(),
+            phishing::name_claims_other(name, addr),
+            "{name} <{addr}>"
         );
     }
 }
