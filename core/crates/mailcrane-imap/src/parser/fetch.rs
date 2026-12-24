@@ -1023,7 +1023,11 @@ impl Cursor<'_> {
                 // RFC 7162 §3.1.4.1 and §7: `MODSEQ (<number>)`.
                 "MODSEQ" => {
                     self.expect(b'(')?;
-                    data.modseq = Some(self.number()?);
+                    // An out-of-range value is absent, as the server sent none; it
+                    // never erases an earlier valid one (#2596).
+                    if let Some(m) = valid_modseq(self.number()?) {
+                        data.modseq = Some(m);
+                    }
                     self.expect(b')')?;
                 }
                 k if k.starts_with("BODY[HEADER.FIELDS") && k.ends_with(']') => {
@@ -1369,6 +1373,12 @@ impl<'a> UidScan<'a> {
             }
         }
     }
+}
+
+/// RFC 7162 §7: a `mod-sequence-value` is a positive 63-bit integer, 1 to
+/// 9223372036854775807; zero and anything larger are not values (#2596).
+pub(crate) fn valid_modseq(n: u64) -> Option<u64> {
+    (n > 0 && i64::try_from(n).is_ok()).then_some(n)
 }
 
 /// An `nz-number` (RFC 9051 §9) that fits a `u32`: digits only, not 0.
