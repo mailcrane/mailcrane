@@ -728,7 +728,7 @@ internal fun MessageBodyContent(
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
     // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
-    if (CryptoUi.enabled) CryptoBanner(cryptoBannerOf(message.crypto, message.from.email.trim()))
+    if (CryptoUi.enabled) CryptoBanner(cryptoBannerFor(message))
     message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     receipt?.let { answering -> message.receiptRequest?.let { ReadReceiptBanner(it, answering) } }
     state.unsubscribe?.let {

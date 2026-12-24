@@ -595,6 +595,13 @@ pub struct MessageDetail {
     /// would also catch the real organisation's mail.
     #[uniffi(default = "")]
     pub rule_sender: String,
+    /// The address [`MessageDetail::crypto`]'s signature was checked
+    /// against, for its banner (#2702): the whole stored From address, even
+    /// where [`MessageDetail::from`] shows only its real domain, since a key
+    /// is on file for an address, not a domain. `""` when there is none or
+    /// the banner mustn't name it ([`crate::sender::crypto_addr`]).
+    #[uniffi(default = "")]
+    pub crypto_sender: String,
     /// The sender's name for a reply's quote line ("On <date>, <name>
     /// wrote:", #2717): the name the rows show
     /// ([`crate::sender::shown_sender_name`] on the stored From name and
@@ -1056,6 +1063,7 @@ pub(crate) fn read_message(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
+        crypto_sender: crate::sender::crypto_addr(d.from_addr.as_deref().unwrap_or_default()),
         quote_name: String::new(),
     };
     // A look-alike name stays only beside the banner that names it. With no
