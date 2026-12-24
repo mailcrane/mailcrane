@@ -245,7 +245,7 @@ $r = IpRun 'run6' @('-Run', '9') @{ FAKE_RUN_REPO = 'someone/else' }
 CheckRun $r ((Refused $r) -and $r.Out -match 'another repository') '-Run for a run of another repository is refused'
 $r = IpRun 'run7' @('-Run', '9') @{ FAKE_RUN_HEADREPO = 'null' }
 CheckRun $r (Refused $r) '-Run for a run whose head repository is null (a deleted fork) is refused'
-foreach ($bad in 'abc', '12x', '1; calc', '-5', '0x10', 'https://github.com/mailcrane/mailcrane/actions/runs/9', ' 5') {
+foreach ($bad in 'abc', '12x', '1; calc', "5`n", '-5', '0x10', 'https://github.com/mailcrane/mailcrane/actions/runs/9', ' 5') {
     $r = IpRun 'run8' @('-Run', $bad) @{}
     CheckRun $r ((Refused $r) -and @($r.Log | Where-Object { $_ -match '^gh ' }).Count -eq 0 -and $r.Out -match 'digits only') "-Run '$bad' is refused before any gh call"
 }

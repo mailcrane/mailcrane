@@ -25,7 +25,7 @@ $ErrorActionPreference = 'Stop'
 $QaName = 'qa/install-pr'
 . (Join-Path $PSScriptRoot 'common.ps1')
 # -Run is text a seat took from somewhere anyone can write: digits only, checked before anything else runs.
-if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+$') { Exit-Refused "-Run must be a run id (digits only), not '$Run'." }
+if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+\z') { Exit-Refused "-Run must be a run id (digits only), not '$Run'." }
 $Serial = Resolve-QaDevice $Serial $Config
 if (-not $ApkDir) { $ApkDir = Join-Path (Get-QaArtifactRoot) 'apk' }
 $ApkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkDir)
@@ -71,6 +71,7 @@ function Test-RunHasApk([string] $Id, [string] $Sha) {
 $sha = Get-PrHead
 $runId = $null
 $runEvent = $null
+$lastWhy = ''
 if ($PSBoundParameters.ContainsKey('Run')) {
     $runEvent = Test-RunIsForHead $Run $sha
     if (-not $runEvent) { Exit-Refused "-Run $Run refused: $script:why" }
@@ -87,10 +88,10 @@ if ($PSBoundParameters.ContainsKey('Run')) {
         # The run must be for this head, whatever the list was asked for.
         if ("$($row.headSha)" -ne $sha) { continue }
         $ev = Test-RunIsForHead "$($row.databaseId)" $sha
-        if (-not $ev) { continue }
+        if (-not $ev) { $lastWhy = $script:why; continue }
         if (Test-RunHasApk "$($row.databaseId)" $sha) { $runId = "$($row.databaseId)"; $runEvent = $ev; break }
     }
-    if (-not $runId) { Exit-Refused "no successful CI run of ci.yml (a pull_request or workflow_dispatch run) for the head $($sha.Substring(0, 7)) of PR #$Pr has an android-debug-apk (the PR moved on, or CI hasn't passed or built it yet)." }
+    if (-not $runId) { Exit-Refused "no successful CI run of ci.yml (a pull_request or workflow_dispatch run) for the head $($sha.Substring(0, 7)) of PR #$Pr has an android-debug-apk (the PR moved on, or CI hasn't passed or built it yet).$(if ($lastWhy) { " Last run refused: $lastWhy" })" }
 }
 
 New-Item -ItemType Directory -Force $ApkDir | Out-Null
