@@ -450,7 +450,7 @@ impl From<ComposeDraft> for core::ComposeDraft {
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             request_read_receipt: d.request_read_receipt,
-            security: d.security.map(Into::into).unwrap_or_default(),
+            security: d.security.map(Into::into),
             identity: d.identity.map(Into::into),
         }
     }
@@ -482,7 +482,7 @@ impl From<core::ComposeDraft> for ComposeDraft {
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             request_read_receipt: d.request_read_receipt,
-            security: d.security.any().then(|| d.security.into()),
+            security: d.security.map(Into::into),
             identity: d.identity.map(Into::into),
         }
     }

@@ -216,8 +216,8 @@ pub(crate) fn enqueue_core(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, core::SendError> {
-    if draft.security.any() {
-        let kw = send_key_wrap(draft.security.scheme)?;
+    if draft.protection().any() {
+        let kw = send_key_wrap(draft.protection().scheme)?;
         let keys = crate::smime_keys::installed();
         enqueue_protected_core(store, kw.as_ref(), &keys, draft, from, not_before, now)
     } else {
@@ -611,8 +611,8 @@ pub fn schedule_message(
 ) -> Result<i64, SendFailure> {
     let store = Store::open(&db_path).map_err(|_| SendFailure::Storage)?;
     let draft: core::ComposeDraft = draft.into();
-    let id = if draft.security.any() {
-        let kw = send_key_wrap(draft.security.scheme)?;
+    let id = if draft.protection().any() {
+        let kw = send_key_wrap(draft.protection().scheme)?;
         let keys = crate::smime_keys::installed();
         schedule_protected_core(&store, kw.as_ref(), &keys, &draft, send_at, now())?
     } else {

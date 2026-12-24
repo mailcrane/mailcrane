@@ -165,7 +165,7 @@ pub fn enqueue_from_draft(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, SendError> {
-    if draft.security.any() {
+    if draft.protection().any() {
         return Err(SendError::KeyUnavailable);
     }
     let built = build_for_sending(store, draft)?;

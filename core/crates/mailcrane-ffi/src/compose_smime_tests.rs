@@ -288,7 +288,7 @@ fn a_recipient_without_a_certificate_is_missing_keys_never_openpgp() {
         })
     );
     let mut allowed = d.clone();
-    allowed.security.allow_unencrypted = true;
+    allowed.security.as_mut().unwrap().allow_unencrypted = true;
     let raw = raw(&w, enqueue(&w, &w.keys, &allowed).unwrap());
     assert!(contains(&raw, "application/pkcs7-signature"));
     assert!(!contains(&raw, "application/pgp-signature"));

@@ -71,6 +71,11 @@ pub struct DraftFields {
 /// the outbox message so Undo and Edit bring it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DraftSecurity {
+    /// Whether the user made a choice, even all off (#2492): `false` is "no
+    /// choice", and the other fields are then their defaults. Without it a
+    /// deliberate "Encrypt off" with Sign off reads back as no choice, and
+    /// the Autocrypt recommendation turns Encrypt on again.
+    pub chosen: bool,
     pub sign: bool,
     pub encrypt: bool,
     /// Which scheme signs and encrypts (#668). The columns `sign` and
@@ -210,7 +215,7 @@ const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, i
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
     next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of, \
     pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded, request_read_receipt, \
-    security_scheme";
+    security_scheme, security_chosen";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -239,6 +244,7 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             // Read by `with_attachments`.
             attachments: Vec::new(),
             security: DraftSecurity {
+                chosen: r.get(28)?,
                 sign: r.get(21)?,
                 encrypt: r.get(22)?,
                 scheme: SecurityScheme::from_column(r.get(27)?)?,
@@ -462,9 +468,9 @@ pub(crate) fn insert_draft(
         "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
          in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
          priority, rich_json, forward_of, pgp_sign, pgp_encrypt, identity_id, identity_email, \
-         forward_excluded, request_read_receipt, security_scheme) \
+         forward_excluded, request_read_receipt, security_scheme, security_chosen) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
-         ?19, ?20)",
+         ?19, ?20, ?21)",
         params![
             account.0,
             join_lines(&fields.to),
@@ -485,7 +491,8 @@ pub(crate) fn insert_draft(
             fields.identity_email,
             excluded_to_column(&fields.forward_excluded),
             fields.request_read_receipt,
-            fields.security.scheme.to_column()
+            fields.security.scheme.to_column(),
+            fields.security.chosen
         ],
     )?;
     let id = DraftId(tx.last_insert_rowid());
@@ -622,7 +629,7 @@ impl Store {
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
              rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
              identity_id = ?15, identity_email = ?16, forward_excluded = ?17, retired_by_op = NULL, \
-             request_read_receipt = ?18, security_scheme = ?19 WHERE id = ?1",
+             request_read_receipt = ?18, security_scheme = ?19, security_chosen = ?20 WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -642,7 +649,8 @@ impl Store {
                 fields.identity_email,
                 excluded_to_column(&fields.forward_excluded),
                 fields.request_read_receipt,
-                fields.security.scheme.to_column()
+                fields.security.scheme.to_column(),
+                fields.security.chosen
             ],
         )?;
         // The new version's attachments replace the old ones, as many as fit.

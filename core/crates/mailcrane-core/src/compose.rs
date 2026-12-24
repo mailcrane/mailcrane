@@ -64,8 +64,11 @@ pub struct ComposeDraft {
     /// Ask for a read receipt (#264): sent with `Disposition-Notification-To`
     /// naming its From (RFC 8098 §2.1). A reply or forward starts without.
     pub request_read_receipt: bool,
-    /// Whether to sign or encrypt it with OpenPGP (#527).
-    pub security: ComposeSecurity,
+    /// Whether to sign or encrypt it, and with which scheme (#527, #668).
+    /// `None` is no choice made yet, which compose may fill from the
+    /// recipients' keys; `Some` with both off is a deliberate "off" that
+    /// stays off (#2492). Sending reads both as plain ([`Self::protection`]).
+    pub security: Option<ComposeSecurity>,
     /// The JMAP identity to send as (#1661, RFC 8621 §6): From, Reply-To
     /// and Bcc come from it, and the submission names it. `None`, and for
     /// IMAP accounts always: the account's own address.
@@ -90,6 +93,14 @@ pub struct ComposeSecurity {
     /// Which scheme signs and encrypts it (#668): kept with the draft, chosen by the user or
     /// by `crate::smime::choose_scheme`.
     pub scheme: Scheme,
+}
+
+impl ComposeDraft {
+    /// The protection sending applies: the choice, or none when there is no
+    /// choice (#2492), which sends plain as an all-off choice does.
+    pub fn protection(&self) -> ComposeSecurity {
+        self.security.unwrap_or_default()
+    }
 }
 
 impl ComposeSecurity {
@@ -661,10 +672,10 @@ pub(crate) fn build_protected(
 ) -> Result<ProtectedBuild, SendError> {
     let (message, envelope, message_id, identity_id) = outgoing(store, draft, None)?;
     let mut security = crate::pgp::Security {
-        sign: draft.security.sign,
-        encrypt: draft.security.encrypt,
+        sign: draft.protection().sign,
+        encrypt: draft.protection().encrypt,
     };
-    let protect = |security| match draft.security.scheme {
+    let protect = |security| match draft.protection().scheme {
         Scheme::OpenPgp => {
             crate::pgp::protect(store, kw, draft.account_id, &message, security, now)
                 .map_err(protect_error)
@@ -675,7 +686,7 @@ pub(crate) fn build_protected(
         }
     };
     let mut protected = protect(security);
-    if draft.security.allow_unencrypted && matches!(protected, Err(SendError::MissingKeys { .. })) {
+    if draft.protection().allow_unencrypted && matches!(protected, Err(SendError::MissingKeys { .. })) {
         security.encrypt = false;
         protected = protect(security);
     }
@@ -937,7 +948,7 @@ pub fn prepare_send(
 ) -> Result<PreparedSend, SendError> {
     // A signed or encrypted message goes through the outbox, which unlocks
     // the user's key and keeps no plaintext (#527).
-    if draft.security.any() {
+    if draft.protection().any() {
         return Err(SendError::Internal);
     }
     let built = build_for_sending(store, draft)?;

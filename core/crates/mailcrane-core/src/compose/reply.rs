@@ -272,8 +272,9 @@ fn prepare(
         // A reply to an encrypted message is encrypted by default (#527),
         // with the scheme it came in (#2443): the compose control says why
         // when it can't be, never sending it in the clear by itself.
-        draft.security.encrypt = true;
-        draft.security.scheme = scheme;
+        let security = draft.security.get_or_insert_default();
+        security.encrypt = true;
+        security.scheme = scheme;
     }
     if encrypted || opened_smime {
         // Its files are only readable decrypted (or, for an opaque signed
