@@ -1903,6 +1903,7 @@ impl<'a> JmapSyncer<'a> {
             }
         };
         // What it leaves out stays out: the paging goes on past it (#1912 spec).
+        // The rows a cut stored are dropped on purpose: paging counts no failures.
         self.store_into(folder, &mailbox, &page.ids, true)
             .await
             .map_err(|cut| cut.error)?;
