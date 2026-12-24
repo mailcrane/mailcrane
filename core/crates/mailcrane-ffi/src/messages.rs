@@ -595,6 +595,13 @@ pub struct MessageDetail {
     /// would also catch the real organisation's mail.
     #[uniffi(default = "")]
     pub rule_sender: String,
+    /// The address [`MessageDetail::crypto`]'s signature was checked
+    /// against, for its banner (#2702): the whole stored From address, even
+    /// where [`MessageDetail::from`] shows only its real domain, since a key
+    /// is on file for an address, not a domain. `""` when there is none or
+    /// the banner mustn't name it ([`crate::sender::crypto_addr`]).
+    #[uniffi(default = "")]
+    pub crypto_sender: String,
     /// The sender's name for a reply's quote line ("On <date>, <name>
     /// wrote:", #2717): the name the rows show
     /// ([`crate::sender::shown_sender_name`] on the stored From name and
@@ -994,15 +1001,17 @@ pub(crate) fn get_message_with(
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<MessageDetail, SyncFailure> {
-    read_message(db_path, message_id, allow_remote, kw).map(|(detail, _)| detail)
+    read_message(db_path, message_id, allow_remote, kw, true).map(|(detail, _)| detail)
 }
 
-/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]).
+/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]). The reader's open
+/// passes `record_gossip: true`; Print, which the open came before, passes `false` (#1833).
 pub(crate) fn read_message(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
+    record_gossip: bool,
 ) -> Result<(MessageDetail, PrintAddresses), SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
@@ -1054,6 +1063,7 @@ pub(crate) fn read_message(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
+        crypto_sender: crate::sender::crypto_addr(d.from_addr.as_deref().unwrap_or_default()),
         quote_name: String::new(),
     };
     // A look-alike name stays only beside the banner that names it. With no
@@ -1086,7 +1096,7 @@ pub(crate) fn read_message(
         d.from_addr.as_deref().unwrap_or_default(),
     );
     detail.crypto = opened.as_ref().map(|o| o.status.clone().into());
-    if let Some(opened) = opened.as_ref() {
+    if let Some(opened) = opened.as_ref().filter(|_| record_gossip) {
         crate::autocrypt::gossip_on_open(&store, d.folder_id, d.internal_date, &raw, opened);
     }
     let protected = Protected::of(opened.as_deref());
@@ -4238,6 +4248,25 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
                 .autocrypt_peer(account, "carol@example.org")
                 .expect("read"),
             None
+        );
+
+        // Print reads the message too, but the reader's open recorded the gossip, so it records none (#1833).
+        let labels = crate::share_print::PrintLabels {
+            subject: "Subject".into(),
+            from: "From".into(),
+            to: "To".into(),
+            cc: "Cc".into(),
+            date: "Date".into(),
+            date_text: "date".into(),
+        };
+        let printed = crate::share_print::print_document_with(&path, id, false, &labels, Some(&kw));
+        assert!(matches!(printed, Ok(Some(_))), "{printed:?}");
+        assert_eq!(
+            store
+                .autocrypt_peer(account, "carol@example.org")
+                .expect("read"),
+            None,
+            "Print records no gossip"
         );
 
         let m = get_message_with(&path, id, false, Some(&kw)).expect("message");
