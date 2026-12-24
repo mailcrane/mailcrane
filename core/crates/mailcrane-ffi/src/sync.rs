@@ -11,6 +11,7 @@ use std::time::Duration;
 pub(crate) use deadline::Deadline;
 
 use mailcrane_core::account::stored;
+use mailcrane_core::actions::MAX_BULK;
 use mailcrane_core::events::{self, EventListener};
 use mailcrane_core::secrets::SecretKey;
 use mailcrane_core::sync::follow::Located;
@@ -1000,12 +1001,16 @@ impl SyncEngine {
     /// notified (the app is on screen, notifications are off) (#1350): no
     /// take returns this mail again, even if its row was deleted or replaced
     /// since the take. Pass back what the take returned. Unknown mail is
-    /// ignored.
+    /// ignored. Only the first [`MAX_BULK`] entries are acknowledged, in one
+    /// write transaction, so no list holds the database's one writer for
+    /// long; the mail past it is returned again by the next take, and the app
+    /// acknowledges it then (#2843).
     pub fn ack_new_mail(&self, mail: Vec<NewMailNotification>) -> Result<(), SyncFailure> {
         let store = self.open_store()?;
         mailcrane_core::notify::ack_new_mail(
             &store,
             mail.iter()
+                .take(MAX_BULK)
                 .map(|m| (mailcrane_store::AccountId(m.account_id), m.key.as_str())),
         )
         .map_err(|_| failed(events::SyncErrorKind::Storage))
