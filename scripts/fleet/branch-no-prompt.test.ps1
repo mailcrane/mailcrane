@@ -104,7 +104,8 @@ try {
     # #2810: a local branch literally named origin/main (gh pr checkout of such a PR makes one) shadows the short name
     # (refs/heads is searched first), so the allow lines name refs/remotes/origin/main, which it can't shadow.
     $realMain = (Invoke-G @('rev-parse', 'refs/remotes/origin/main')).Out
-    $null = Invoke-G @('branch', 'origin/main', 'main')
+    $planted = (Invoke-G @('commit-tree', '-m', 'planted', '4b825dc642cb6eb9a060e54bf8d69288fbee4904')).Out
+$null = Invoke-G @('branch', 'origin/main', $planted)
     $plantedMain = (Invoke-G @('rev-parse', 'refs/heads/origin/main')).Out
     Check ($plantedMain -ne $realMain -and (Invoke-G @('rev-parse', 'origin/main')).Out -match "$plantedMain`$") 'shadow control: the short name origin/main resolves to the planted local branch'
     $null = Invoke-G @('switch', '-q', '--detach', 'refs/remotes/origin/main')
