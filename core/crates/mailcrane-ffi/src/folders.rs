@@ -269,13 +269,16 @@ struct Look {
     /// are ([`spelling_key`]); `inbox` for every standard Inbox.
     spelled: String,
     /// Whether cleaning changed the name shown ([`folder_name_line`]), or
-    /// left nothing to show, so the row shows its encoded name (#2653).
+    /// left nothing to show, so the row shows its encoded name (#2653) or,
+    /// for spaces only, open boxes (#2757).
     cleaned: bool,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
     /// shown or it holds a letter that looks like a Latin one
     /// ([`has_latin_lookalike`], #1446), or when it shows nothing and the
     /// row shows this already ([`shown_name`], #2653 review); `None` when
-    /// none of these.
+    /// none of these. For a name of spaces only it is `&` and the open
+    /// boxes, not modified UTF-7: the `&` lets [`tell_apart`] add rounds,
+    /// and keeps the row from reading as a sibling named with open boxes.
     encoded: Option<String>,
 }
 
@@ -325,7 +328,7 @@ impl Look {
                 if blanked {
                     // `&` first, so each round of [`tell_apart`] has one to
                     // turn into `&-`, and the row can't read as `␣␣`.
-                    format!("&{}", visible_blanks(&place.name))
+                    one_line(&format!("&{}", visible_blanks(&place.name)))
                 } else {
                     encoded_name(&place.name)
                 }
@@ -627,8 +630,9 @@ fn blank_only(name: &str) -> bool {
 
 /// A blank name's characters, each shown as U+2423 `␣` (OPEN BOX), cut to
 /// the shown length: `"  "` shows `␣␣` and `"   "` `␣␣␣`, so siblings tell
-/// apart by their counts (#2757, the helper #2750 can reuse). Characters
-/// cleaning removes stay removed.
+/// apart by their counts (#2757, the helper #2750 can reuse). Through
+/// [`blank_only`] it sees ASCII spaces only, but any whitespace or control
+/// character shows as `␣`, and characters cleaning removes stay removed.
 pub(crate) fn visible_blanks(name: &str) -> String {
     let shown: String = folder_name_line(name)
         .chars()
@@ -1813,6 +1817,11 @@ mod tests {
         assert!(shown[0].chars().count() <= mailcrane_mime::limits::MAX_SHOWN_CHARS);
         let twins = shown_for(&["Work/  ", "Work/  "]);
         assert!(twins.iter().all(|n| !n.trim().is_empty()));
+        // Two long ones that read alike stay within the limit.
+        let longs = shown_for(&[long.as_str(), long.as_str()]);
+        assert!(longs
+            .iter()
+            .all(|n| n.chars().count() <= mailcrane_mime::limits::MAX_SHOWN_CHARS));
     }
 
     fn shown_names(path: &str, account: AccountId) -> Vec<String> {
