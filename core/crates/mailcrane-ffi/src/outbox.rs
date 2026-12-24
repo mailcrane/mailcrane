@@ -322,7 +322,9 @@ async fn record_one(
     match outbox::record_attempt(&store, id, attempt, now()).await {
         Ok(outcome) => Ok(outcome),
         // Kept by core when the server had accepted it (#1996).
-        Err(_) => Err(match outbox::unrecorded_rejected(&scope, id) {
+        // What the server refused comes with the error, not from the kept set,
+        // which a pass running meanwhile may have recorded and emptied.
+        Err(not_recorded) => Err(match not_recorded.accepted {
             Some(rejected) => NotWritten::Accepted { rejected },
             None => NotWritten::Failed,
         }),

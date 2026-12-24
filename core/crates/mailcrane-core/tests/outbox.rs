@@ -3038,6 +3038,37 @@ async fn a_send_whose_record_always_fails_is_not_sent_again_after_a_recovery() {
     assert_eq!(s.smtp.sent().await.len(), 1, "sent once");
 }
 
+/// #2001 review: when every try to record an accepted send fails, the error
+/// carries what the server refused. A caller reads nothing from the shared
+/// kept set afterwards: a pass running meanwhile may have recorded the send
+/// and forgotten it (the FFI reported `Storage` for a send the server had
+/// accepted, and the user sent it twice).
+#[tokio::test]
+async fn a_send_that_could_not_be_recorded_reports_what_the_server_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = refusing_carol_in_file(&dir).await;
+    let id = enqueue(&s.store, &draft(&s, "Kept"), 0, NOW).expect("queued");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW)
+        .expect("prepare")
+        .expect("claimed");
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
+    fail_sent_writes(&dir, 3);
+    let error = record_attempt(&s.store, id, attempt, NOW)
+        .await
+        .expect_err("the store error");
+    let scope = s.store.cache_scope();
+    assert!(is_unrecorded(scope, id), "kept by core");
+
+    // The background pass records it and forgets it before the caller looks.
+    record_unrecorded(&s.store);
+    assert!(!is_unrecorded(scope, id));
+    assert_eq!(
+        error.accepted,
+        Some(vec!["carol@example.com".to_owned()]),
+        "from the failure itself"
+    );
+}
+
 /// #2001: the same for a hold: `send_due` hands it to the server, the
 /// record fails on every try, a recovery run later leaves it alone, and
 /// neither the next pass nor the message's time sends it again.

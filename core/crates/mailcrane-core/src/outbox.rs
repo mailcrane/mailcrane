@@ -419,20 +419,22 @@ pub struct AcceptedSend {
 /// that: nothing is sent again once it is recorded sent. When every try
 /// fails, the send is kept to record later ([`record_unrecorded`], which
 /// [`send_pass`] runs first; recovery leaves it alone meanwhile, #2001) and
-/// the error is returned.
+/// the error is returned with what the server refused ([`NotRecorded`]), so
+/// the caller never reads the shared kept set again: a pass running meanwhile
+/// may have recorded and forgotten it.
 pub async fn record_attempt(
     store: &Store,
     id: OutboxId,
     attempt: SendAttempt,
     now: i64,
-) -> Result<SendOutcome, StoreError> {
+) -> Result<SendOutcome, NotRecorded> {
     let marked = mark_bcc(store, id, &attempt);
     let epoch = attempt.epoch;
     let report = match attempt.result {
         Ok(report) => report,
         Err(error) => {
             marked?;
-            return record(store, id, Err(error), now, epoch);
+            return record(store, id, Err(error), now, epoch).map_err(NotRecorded::from);
         }
     };
     if marked.is_err() {
@@ -448,13 +450,33 @@ pub async fn record_attempt(
         Ok(true) => {}
         Ok(false) => tracing::info!("a sent message moved on before it was recorded"),
         Err(error) => {
+            let accepted = Some(sent.rejected.clone());
             unrecorded::keep_sent(store.cache_scope(), sent);
-            return Err(error);
+            return Err(NotRecorded { error, accepted });
         }
     }
     Ok(SendOutcome::Sent {
         rejected: sent.rejected,
     })
+}
+
+/// A [`record_attempt`] that couldn't write its answer to the store.
+#[derive(Debug)]
+pub struct NotRecorded {
+    pub error: StoreError,
+    /// The recipients the server refused, when it had accepted the send: core
+    /// keeps it to record later ([`keep_sent`]). `None`: nothing went, or
+    /// nothing is kept.
+    pub accepted: Option<Vec<String>>,
+}
+
+impl From<StoreError> for NotRecorded {
+    fn from(error: StoreError) -> Self {
+        Self {
+            error,
+            accepted: None,
+        }
+    }
 }
 
 fn mark_bcc(store: &Store, id: OutboxId, attempt: &SendAttempt) -> Result<(), StoreError> {
@@ -641,7 +663,10 @@ async fn send_one_with(
         mark_copy_done(store, id, position, delivered)
     })
     .await;
-    record_attempt(store, id, attempt, now()).await.map(Some)
+    record_attempt(store, id, attempt, now())
+        .await
+        .map(Some)
+        .map_err(|e| e.error)
 }
 
 /// What the app's sender adds to a [`send_pass`] (#1943): it marks, for
