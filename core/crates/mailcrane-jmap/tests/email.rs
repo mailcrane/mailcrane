@@ -87,6 +87,29 @@ async fn text_calls_over_a_kept_connection_share_one_connection() {
     assert_eq!(server.connections_accepted() - before, 1);
 }
 
+/// #2458 review: a kept connection idle for longer than the limit is not
+/// reused (the network may have dropped it without a word, and the next call
+/// would wait out the whole timeout on it); one used within it is.
+#[tokio::test]
+async fn a_kept_connection_idle_too_long_is_replaced() {
+    let (server, cfg, auth, session) = setup().await;
+    let ids = vec!["m1".to_owned()];
+    let conn = JmapConn::with_idle_limit(Duration::from_millis(400));
+    let before = server.connections_accepted();
+    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids)
+        .await
+        .expect("texts");
+    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids)
+        .await
+        .expect("texts");
+    assert_eq!(server.connections_accepted() - before, 1);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids)
+        .await
+        .expect("texts");
+    assert_eq!(server.connections_accepted() - before, 2);
+}
+
 /// #2548: a page can start right after an email (RFC 8620 §5.5 `anchor`,
 /// `anchorOffset` 1), and one not in the mailbox is `anchorNotFound`.
 #[tokio::test]
