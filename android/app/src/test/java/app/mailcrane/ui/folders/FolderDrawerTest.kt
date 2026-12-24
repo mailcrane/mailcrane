@@ -152,9 +152,10 @@ class FolderDrawerTest {
         compose.setContent {
             MailcraneTheme { FolderDrawer(folders = blank, selectedFolderId = 1, onSelect = {}) }
         }
-        compose.onNodeWithContentDescription("\u2068${res.getString(R.string.folder_inbox)}\u2069, 1 unread").assertExists()
+        val inbox = res.getString(R.string.folder_inbox)
+        compose.onNodeWithContentDescription("\u2068$inbox\u2069, 1 unread").assertExists()
         compose.onAllNodesWithContentDescription("\u2068$unnamed\u2069, 1 unread").assertCountEquals(2)
-        assertEquals(res.getString(R.string.folder_inbox), folderName(blank[0], res))
+        assertEquals(inbox, folderName(blank[0], res))
         assertEquals(unnamed, folderName(blank[1], res))
         assertEquals(unnamed, folderName(blank[2], res))
     }
