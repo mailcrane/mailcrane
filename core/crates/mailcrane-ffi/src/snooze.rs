@@ -7,6 +7,7 @@
 
 use crate::actions::now;
 use crate::sync::{ListenerAdapter, SyncEngine};
+use mailcrane_core::actions::MAX_BULK;
 use mailcrane_core::snooze::{self, SnoozeError};
 use mailcrane_store::{MessageId, Snooze, SnoozeState};
 
@@ -150,10 +151,14 @@ impl SyncEngine {
     /// Acknowledges "back from snooze" notices ([`WokenMessage::notice_id`])
     /// once they are posted, or deliberately not posted (#1350):
     /// [`Self::wake_due_snoozes`] doesn't return them again. Unknown ids
-    /// are ignored. Not capped, so a backlog of any size can be cleared.
+    /// are ignored. Only the first [`MAX_BULK`] ids are acknowledged, in one
+    /// write transaction, so no list holds the database's one writer for
+    /// long; the notices past it are returned again by the next wake, and the
+    /// app acknowledges them then (#2843).
     pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
-        snooze::ack_woken(&store, &notice_ids).map_err(|_| SnoozeFailure::Storage)
+        let cut = notice_ids.len().min(MAX_BULK);
+        snooze::ack_woken(&store, &notice_ids[..cut]).map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The snooze of a message, if it has one.
@@ -361,6 +366,54 @@ mod tests {
             Ok(())
         );
         assert_eq!(engine.wake_due_snoozes(), Ok(Vec::new()));
+    }
+
+    /// #2843: only the first `MAX_BULK` ids of a longer list are acknowledged;
+    /// the notice past the cap is delivered again. Padding ids are unknown, so
+    /// they fill the list without a notice.
+    #[test]
+    fn ack_woken_snoozes_acknowledges_only_the_first_max_bulk() {
+        let (dir, engine, _id) = setup(Some("lunch@example.net"));
+        let store = Store::open(dir.path().join("m.db")).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        for header in ["a@example.net", "b@example.net", "c@example.net"] {
+            let snooze = store
+                .snooze_message(&mailcrane_store::NewSnooze {
+                    account_id: account,
+                    message_id_header: header.into(),
+                    original_folder_id: None,
+                    hide_message: None,
+                    snapshot_from: None,
+                    wake_at: 1_000,
+                })
+                .expect("snooze")
+                .expect("not waking");
+            store.finish_snooze(snooze, true).expect("on the server");
+        }
+        let notice_ids = |engine: &SyncEngine| {
+            let mut ids: Vec<i64> = engine
+                .wake_due_snoozes()
+                .expect("wake")
+                .iter()
+                .map(|w| w.notice_id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let all = notice_ids(&engine);
+        assert_eq!(all.len(), 3, "{all:?}");
+        let (first, second, third) = (all[0], all[1], all[2]);
+
+        // MAX_BULK + 1 ids: `first` is inside the cap, `second` is the one past
+        // it.
+        let mut ids = vec![first];
+        ids.extend(std::iter::repeat_n(-1, MAX_BULK - 1));
+        ids.push(second);
+        assert_eq!(ids.len(), MAX_BULK + 1);
+        assert_eq!(engine.ack_woken_snoozes(ids), Ok(()));
+        // Empty: fine. The cut-off notice and the untouched one come again.
+        assert_eq!(engine.ack_woken_snoozes(Vec::new()), Ok(()));
+        assert_eq!(notice_ids(&engine), vec![second, third]);
     }
 
     /// #1470: the background retry replays every account with server work,
