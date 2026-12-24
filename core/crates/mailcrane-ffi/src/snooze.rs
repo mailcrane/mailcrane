@@ -150,11 +150,10 @@ impl SyncEngine {
     /// Acknowledges "back from snooze" notices ([`WokenMessage::notice_id`])
     /// once they are posted, or deliberately not posted (#1350):
     /// [`Self::wake_due_snoozes`] doesn't return them again. Unknown ids
-    /// are ignored. More than 10 000 ids are refused (`TooMany`).
+    /// are ignored. Not capped, so a backlog of any size can be cleared.
     pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
-        snooze::ack_woken(&store, &notice_ids)?;
-        Ok(())
+        snooze::ack_woken(&store, &notice_ids).map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The snooze of a message, if it has one.
@@ -737,11 +736,7 @@ mod tests {
             engine.snooze_messages(over.clone(), 4_000_000_000),
             Err(SnoozeFailure::TooMany)
         );
-        assert_eq!(
-            engine.unsnooze_messages(over.clone()),
-            Err(SnoozeFailure::TooMany)
-        );
-        assert_eq!(engine.ack_woken_snoozes(over), Err(SnoozeFailure::TooMany));
+        assert_eq!(engine.unsnooze_messages(over), Err(SnoozeFailure::TooMany));
         assert_eq!(engine.snooze_info(id), Ok(None), "nothing was snoozed");
     }
 }

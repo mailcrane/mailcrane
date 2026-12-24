@@ -305,6 +305,9 @@ impl SyncEngine {
     /// Returns the account id whose queue to replay with
     /// [`SyncEngine::replay_actions`], or `None` if nothing needed to change.
     /// Doesn't wait for a running sync.
+    ///
+    /// More than `MAX_BULK` (10,000) ids are refused with `TooMany` before
+    /// any is looked up (#1942).
     pub fn apply_action(
         &self,
         message_ids: Vec<i64>,
@@ -322,6 +325,9 @@ impl SyncEngine {
     /// 6 s because the queue keeps whole seconds), whichever path replays
     /// meanwhile: the live session, a refresh, a send (#640). Replay it with
     /// [`SyncEngine::replay_actions`] after the window.
+    ///
+    /// More than `MAX_BULK` (10,000) ids are refused with `TooMany` before
+    /// any is looked up (#1942).
     pub fn apply_undoable_action(
         &self,
         message_ids: Vec<i64>,
@@ -385,6 +391,9 @@ impl SyncEngine {
     /// selection that is all waking fails with `Waking`. Delete moves to each account's Trash, or deletes for good in
     /// Trash or without one. A move needs messages of one account
     /// (`MixedAccounts` otherwise). Doesn't wait for a running sync.
+    ///
+    /// More than `MAX_BULK` (10,000) ids are refused with `TooMany` before
+    /// any is looked up (#1942).
     pub fn apply_bulk_action(
         &self,
         selection: BulkSelection,
@@ -406,6 +415,9 @@ impl SyncEngine {
     /// How many messages in `selection` a Delete would delete for good
     /// (already in Trash, or in an account without one), so the app can
     /// ask first. Changes nothing.
+    ///
+    /// More than `MAX_BULK` (10,000) ids are refused with `TooMany` before
+    /// any is looked up (#1942).
     pub fn count_deleted_for_good(&self, selection: BulkSelection) -> Result<u32, ActionFailure> {
         let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
         let ids = expand(&store, selection)?;
@@ -414,6 +426,9 @@ impl SyncEngine {
 
     /// Undo for [`SyncEngine::apply_bulk_action`]: puts back every one of
     /// `message_ids` whose action hasn't reached the server yet.
+    ///
+    /// More than `MAX_BULK` (10,000) ids are refused with `TooMany` before
+    /// any is looked up (#1942).
     pub fn undo_bulk_action(&self, message_ids: Vec<i64>) -> Result<BulkUndo, ActionFailure> {
         let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
         let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();

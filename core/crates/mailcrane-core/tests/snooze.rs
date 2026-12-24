@@ -401,10 +401,8 @@ fn more_than_the_cap_is_refused_before_anything_is_read() {
         unsnooze(&store, &over, WAKE, &Quiet),
         Err(SnoozeError::TooMany)
     ));
-    assert!(matches!(
-        ack_woken(&store, &vec![7; mailcrane_core::actions::MAX_BULK + 1]),
-        Err(SnoozeError::TooMany)
-    ));
+    // Acknowledging is not capped: a backlog of any size must clear.
+    ack_woken(&store, &vec![7; mailcrane_core::actions::MAX_BULK + 1]).expect("ack");
     // At the cap the size is no reason to refuse (the ids are unknown).
     let at_cap = vec![MessageId(42); mailcrane_core::actions::MAX_BULK];
     assert!(matches!(

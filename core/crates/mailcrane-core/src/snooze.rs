@@ -50,7 +50,7 @@ pub enum SnoozeError {
     /// (#431). Nothing was changed.
     #[error("the message is being woken")]
     Waking,
-    /// More than [`crate::actions::MAX_BULK`] messages (or notices) in one
+    /// More than [`crate::actions::MAX_BULK`] messages in one
     /// call (#1942). Nothing was changed.
     #[error("too many messages")]
     TooMany,
@@ -393,12 +393,11 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
 
 /// Acknowledges "back from snooze" notices the app has posted, or decided
 /// not to (#1350): [`wake_due`] doesn't return them again. Unknown ids are
-/// ignored. More than [`crate::actions::MAX_BULK`] ids are refused
-/// ([`SnoozeError::TooMany`], #1942).
-pub fn ack_woken(store: &Store, notice_ids: &[i64]) -> Result<(), SnoozeError> {
-    too_many(notice_ids.len())?;
-    store.ack_snooze_notices(notice_ids)?;
-    Ok(())
+/// ignored. Not capped: [`wake_due`] can return more than
+/// [`crate::actions::MAX_BULK`] notices, and refusing their ids would leave
+/// them unacknowledged for good (#1942).
+pub fn ack_woken(store: &Store, notice_ids: &[i64]) -> Result<(), StoreError> {
+    store.ack_snooze_notices(notice_ids).map(|_| ())
 }
 
 /// Refuses a list longer than [`crate::actions::MAX_BULK`], before any of it
