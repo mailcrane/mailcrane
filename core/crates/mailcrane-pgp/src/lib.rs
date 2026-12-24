@@ -82,9 +82,11 @@ pub const MAX_PROTECTED_PARTS_PER_KEY: usize = 16;
 /// The most passphrase-protected parts all the keys of one file may hold
 /// together (#2117): a keyring of several of the user's keys goes past one
 /// key's cap. An iterated-and-salted S2K part, which the Argon2 work cap
-/// doesn't count, hashes up to 65 MB, about 0.15 s of SHA-256 on a desktop
-/// (a phone is a few times slower), so 64 parts is a bounded wait of seconds,
-/// and [`MAX_PROTECTED_PARTS_PER_KEY`] stops one hostile key using it all.
+/// doesn't count, hashes up to 65 MB, measured at 0.16 s of SHA-256 on a
+/// desktop (a phone is a few times slower), so 64 parts is a bounded wait of
+/// about 10 s on a desktop and tens of seconds on a phone, the worst case of
+/// a hostile file; [`MAX_PROTECTED_PARTS_PER_KEY`] stops one hostile key
+/// using it all.
 pub const MAX_PROTECTED_PARTS_PER_FILE: usize = 64;
 
 /// The most Argon2 work, in KiB times passes, one file's protected parts may
@@ -515,15 +517,15 @@ pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
         let mut in_key = 0usize;
         for s2k in protected_parts(secret) {
             in_key += 1;
+            if in_key > MAX_PROTECTED_PARTS_PER_KEY {
+                return Err(KeyError::Unsupported {
+                    what: "this many passphrase-protected keys in one file",
+                });
+            }
             parts += 1;
             if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
                 work = work.saturating_add((1u64 << m_enc) * u64::from(*t));
             }
-        }
-        if in_key > MAX_PROTECTED_PARTS_PER_KEY {
-            return Err(KeyError::Unsupported {
-                what: "this many passphrase-protected keys in one file",
-            });
         }
     }
     if parts > MAX_PROTECTED_PARTS_PER_FILE {
