@@ -11,6 +11,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -274,6 +275,7 @@ fun MailHome(
             },
         )
         // Just above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
+        // navigationBarsPadding first: imePadding then pads only what the keyboard adds beyond the bar (#1982).
         UndoSendSnackbarHost(
             snackbar = undoSnackbar,
             offer = undoable,
@@ -281,6 +283,7 @@ fun MailHome(
             modifier =
                 Modifier
                     .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
                     .imePadding()
                     .padding(bottom = if (composing) 8.dp else 88.dp),
         )
