@@ -277,6 +277,33 @@ impl AccountGate {
         self.write_lock.blocking_lock()
     }
 
+    /// Lets others have the lock between two server calls of one background
+    /// batch (#2458): drops `held`, waits while a call the user waits for
+    /// is announced (it takes the lock first; so does anyone already
+    /// queued, the lock being fair), then takes the lock again, and shows
+    /// `received` as the bytes the holder has heard. Answers whether the
+    /// batch goes on: `false` once `stop` says so, which it is asked
+    /// before the wait, during it and after the lock is back. The lock is
+    /// held again on return in every case, so what the batch has read is
+    /// written under it. No database transaction or pooled connection may
+    /// be held across it (lock order: this lock first).
+    pub(super) async fn between_calls<'a>(
+        &'a self,
+        held: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
+        received: &Arc<AtomicU64>,
+        stop: impl Fn() -> bool,
+    ) -> bool {
+        drop(held.take());
+        while self.foreground_waiting() && !stop() {
+            tokio::time::sleep(GIVE_WAY_POLL).await;
+        }
+        super::pool::check_lock_order();
+        let guard = self.write_lock.lock().await;
+        self.write_lock.show_heard(Some(received.clone()));
+        *held = Some(guard);
+        !stop()
+    }
+
     /// Whether a call the user waits for wants the lock.
     pub(super) fn foreground_waiting(&self) -> bool {
         self.waiting.load(Ordering::SeqCst) > 0
@@ -713,6 +740,7 @@ impl Link<'_> {
         store: &Store,
         batch: &[Candidate],
         received: &Arc<AtomicU64>,
+        between: &mut impl AsyncFnMut() -> bool,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
         let (remote_name, uidvalidity) = match self {
             Link::Imap {
@@ -722,7 +750,7 @@ impl Link<'_> {
             Link::Jmap(syncer, _) => {
                 return runtime.block_on(mailcrane_jmap::counting_reads(
                     received.clone(),
-                    syncer.text_batch(batch),
+                    syncer.text_batch_between(batch, between),
                 ));
             }
         };
@@ -866,7 +894,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         }
         // Lock order: WriteLock here, then the pooled connection in
         // `Link::batch`.
-        let guard = job.gate.lock_background();
+        let mut guard = Some(job.gate.lock_background());
         if job.gate.foreground_waiting() {
             drop(guard);
             continue;
@@ -917,7 +945,16 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             Link::Imap { .. } => None,
         };
         let result = if text {
-            open.text_batch(&runtime, job, &store, batch, &received)
+            // The text pass's JMAP calls each take the lock for one call:
+            // between two, a call the user waits for gets it (#2458).
+            let mut between = async || {
+                job.gate
+                    .between_calls(&mut guard, &received, || {
+                        cancel.load(Ordering::SeqCst) || !prefetcher.allows()
+                    })
+                    .await
+            };
+            open.text_batch(&runtime, job, &store, batch, &received, &mut between)
         } else {
             open.batch(&runtime, job, &store, batch, limits.max_size, &received)
         };
