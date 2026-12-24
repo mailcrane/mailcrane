@@ -86,7 +86,34 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
 /// domain is another organisation's.
 pub fn name_claims_other(name: &str, email: &str) -> bool {
     let email = mailcrane_mime::address_chars(email);
-    display_name_warning(name, &email).is_some() || unbacked_claim(name, &email).is_some()
+    let claims = |name: &str| {
+        display_name_warning(name, &email).is_some() || unbacked_claim(name, &email).is_some()
+    };
+    // Also the name as it reads once padding is gone (#2723 review): `normalise` counts spaces, NBSP and combining
+    // marks towards its cap, so 5,000 of them in front of `ceo@example.com` fill it before the claim, which the
+    // entry a reply writes (parsed back trimmed and collapsed) and the reader's cut line both show.
+    claims(name) || claims(&without_padding(name))
+}
+
+/// `name` with its non-spacing marks and default-ignorable characters (Hangul fillers, braille blank) dropped and each run of whitespace (NBSP and the other spaces too) made one
+/// space, trimmed: what is left of a name padded to fill [`MAX_NAME_CHARS`].
+fn without_padding(name: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for c in name.chars().filter(|&c| {
+        !mailcrane_mime::is_non_spacing_mark(c) && !mailcrane_mime::is_default_ignorable(c)
+    }) {
+        if c.is_whitespace() {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The address a message is really from, as the claims are compared with.

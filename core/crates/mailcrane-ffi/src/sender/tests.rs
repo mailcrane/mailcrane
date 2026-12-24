@@ -223,6 +223,20 @@ fn a_very_long_look_alike_name_is_dropped() {
     assert_eq!(shown_sender_name(&hidden, REAL), "");
 }
 
+/// #2723 review: the reader and the reply share one rule, so a name padded in front of the claim with spaces, NBSP
+/// or combining marks past the check's cap is dropped here as it is from a reply's entries.
+#[test]
+fn a_look_alike_name_padded_with_blanks_or_marks_is_dropped() {
+    for pad in [" ", "\u{A0}", "\u{301}", "\u{301} "] {
+        let padded = format!("{}{LOOK_ALIKE}", pad.repeat(5_000));
+        assert!(
+            phishing::name_claims_other(&padded, REAL),
+            "padded with {pad:?}"
+        );
+        assert_eq!(shown_sender_name(&padded, REAL), "", "padded with {pad:?}");
+    }
+}
+
 /// #2575 review: an address padded past the shown line's cut, in a quoted
 /// local part, still has its domain checked.
 #[test]

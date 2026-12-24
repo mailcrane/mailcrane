@@ -630,6 +630,34 @@ fn a_look_alike_name_hidden_behind_controls_or_padding_is_dropped() {
     assert!(all.cc[2].ends_with("<dana@example.com>"));
 }
 
+/// #2723 review: a name padded with spaces, NBSP or combining marks past the check's cap, in front of or in
+/// the middle of the claim, is dropped from the reply's entries (the chip and the sent Cc) as the reader's row is.
+#[test]
+fn a_look_alike_name_padded_with_blanks_or_marks_is_dropped() {
+    let mut o = original();
+    let names = [
+        format!("{}ceo@example.com", " ".repeat(5000)),
+        format!("{}ceo@example.com", "\u{A0}".repeat(5000)),
+        format!("Ann{}ceo@example.com", " ".repeat(5000)),
+        format!("{}ceo@example.com", "\u{301}".repeat(5000)),
+        format!("{}security@yourbank.example", "\u{301} ".repeat(3000)),
+        format!("{}ceo@example.com", "\u{3164}".repeat(5000)),
+    ];
+    o.cc = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| addr(Some(n), &format!("p{i}@attacker.example")))
+        .collect();
+    let all = draft(&o, ReplyKind::ReplyAll);
+    let want: Vec<String> = (0..names.len())
+        .map(|i| format!("p{i}@attacker.example"))
+        .collect();
+    assert_eq!(all.cc, want);
+    // A plain reply to a padded sender or Reply-To too.
+    o.reply_to = vec![addr(Some(&names[1]), "r@attacker.example")];
+    assert_eq!(draft(&o, ReplyKind::Reply).to, ["r@attacker.example"]);
+}
+
 /// #2723: the quoted "wrote" header shows the original as it was; only the
 /// entries the user will send to change.
 #[test]
