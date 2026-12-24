@@ -353,7 +353,11 @@ fn organiser_sender(
     // organisation by itself shows only its real domain (self-review).
     let shown = crate::sender::reader_addr(from);
     if address.and_then(address_organisation).as_deref() != Some(from_org.as_str()) {
-        return Some(if address.is_some_and(shared_calendar) {
+        // A failed check is evidence against the From (self-review): no
+        // claim of the sender's softens the warning then.
+        return Some(if check_failed {
+            OrganiserSender::OtherOrganisation { from: shown }
+        } else if address.is_some_and(shared_calendar) {
             OrganiserSender::SharedCalendar { from: shown }
         } else if organiser
             .and_then(|o| o.sent_by.as_deref())
@@ -377,23 +381,18 @@ const SHARED_CALENDAR_DOMAINS: [&str; 2] =
     ["group.calendar.google.com", "resource.calendar.google.com"];
 
 /// `address` is a shared calendar's: its domain is one of
-/// [`SHARED_CALENDAR_DOMAINS`] or a subdomain of one, in any ASCII case,
-/// with or without the root's `.`. Never a substring
-/// (`evilgroup.calendar.google.com`, `group.calendar.google.com.example`).
+/// [`SHARED_CALENDAR_DOMAINS`], in any ASCII case, with or without the
+/// root's `.`. Exactly: Google gives these calendars no subdomain, and a
+/// substring or a longer domain (`evilgroup.calendar.google.com`,
+/// `group.calendar.google.com.example`) is anyone's.
 fn shared_calendar(address: &str) -> bool {
     let Some((_, domain)) = address.trim().rsplit_once('@') else {
         return false;
     };
-    let domain = domain
-        .strip_suffix('.')
-        .unwrap_or(domain)
-        .to_ascii_lowercase();
-    SHARED_CALENDAR_DOMAINS.iter().any(|d| {
-        domain == *d
-            || domain
-                .strip_suffix(d)
-                .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.'))
-    })
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    SHARED_CALENDAR_DOMAINS
+        .iter()
+        .any(|d| domain.eq_ignore_ascii_case(d))
 }
 
 /// One address (#2670, criterion 4): the local part exactly as written (RFC

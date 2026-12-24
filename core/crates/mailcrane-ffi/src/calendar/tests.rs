@@ -798,7 +798,7 @@ fn a_shared_calendar_organiser_is_named_neutrally() {
         (2, "abc123@group.calendar.google.com", true),
         (3, "room1@resource.calendar.google.com", true),
         (4, "abc@GROUP.Calendar.Google.com.", true),
-        (5, "abc@eu.group.calendar.google.com", true),
+        (5, "abc@eu.group.calendar.google.com", false),
         (6, "x@group.calendar.google.com.evil.example", false),
         (7, "x@evilgroup.calendar.google.com", false),
         (8, "x@calendar.google.com", false),
@@ -905,6 +905,32 @@ fn a_failed_sender_check_on_the_organisers_own_address_is_named() {
             from: "cfo@company.example".into()
         })
     );
+}
+
+/// #2675 self-review: a failed sender check keeps another organisation's
+/// warning, though the organiser is a shared calendar or names the From as
+/// its `SENT-BY`.
+#[test]
+fn a_failed_check_keeps_the_warning_whatever_the_sender_claims() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let fail = "Authentication-Results: mx1.example.org; spf=fail smtp.mailfrom=corp.example; \
+                dkim=none; dmarc=fail header.from=corp.example\r\n\
+                Received: from out.attacker.example by mx2.example.org with ESMTPS; \
+                Mon, 21 Dec 2026 09:00:01 +0000\r\n";
+    for (uid, organizer) in [
+        (1, "ORGANIZER:mailto:abc123@group.calendar.google.com"),
+        (
+            2,
+            "ORGANIZER;SENT-BY=\"mailto:assistant@corp.example\":mailto:boss@company.example",
+        ),
+    ] {
+        let raw = String::from_utf8(invite_from("REQUEST", "assistant@corp.example", organizer))
+            .expect("text");
+        let m = deliver(&path, folder, uid, format!("{fail}{raw}").as_bytes());
+        let c = card(&path, m);
+        assert_eq!(warned(&c), Some("assistant@corp.example"), "{organizer}");
+        assert!(c.can_reply);
+    }
 }
 
 /// #2675, criteria 5 and 6: another organisation with nothing declared keeps
