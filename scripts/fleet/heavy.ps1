@@ -94,6 +94,9 @@ argument (`powershell -Command "cd android; ./gradlew ..."`) is not seen as Grad
 switch doesn't reach it (#1971). The server's log: SCCACHE_ERROR_LOG is set to sccache-server.log in the
 cache folder (SCCACHE_DIR, else <main checkout>\.worktrees\sccache) and SCCACHE_LOG=warn, each unless the
 seat set it; the log is emptied at a start when over 4 MB, and sits inside disk-sweep's sccache cap (#1850).
+For `cargo clippy` it also probes the form clippy calls (`sccache clippy-driver.exe rustc.exe -vV`, the sysroot's own files,
+same time limit) once the slot is held; no answer, that job runs without the cache and says so (#1799), and the
+server isn't restarted.
 
 Two other ways to call it, instead of a command:
 - heavy.ps1 -Cancel stops this seat's own running heavy job(s) (and, for Gradle, its daemons) and frees the
@@ -1598,6 +1601,33 @@ try {
         } finally {
             if ($idle) { $restartMutex.ReleaseMutex() }
             $restartMutex.Dispose()
+        }
+    }
+
+    # Clippy (#1799): a server that answers `sccache rustc -vV` can still turn away the form clippy
+    # calls, `sccache clippy-driver rustc ...` ("Compiler not supported"). Probe that form once the slot
+    # is held; no answer, this job runs without the cache. The shared server is left alone: it is not
+    # broken for the other jobs. Without a sysroot or a clippy-driver there is nothing to probe.
+    if ($usesSccache -and $sccacheExe -and $isCargo) {
+        $sub = @($arguments | Where-Object { $_ -notmatch '^[-+]' } | Select-Object -First 1)
+        if ($sub -and $sub[0] -eq 'clippy') {
+            $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue | Select-Object -First 1
+            $sysroot = $null
+            if ($rustcCmd) { try { $sysroot = (@(& $rustcCmd.Source --print sysroot 2>$null) | Select-Object -First 1) } catch {} }
+            $binDir = if ($sysroot) { Join-Path "$sysroot".Trim() 'bin' } else { $null }
+            $driver = if ($binDir) { Join-Path $binDir 'clippy-driver.exe' } else { $null }
+            $realRustc = if ($binDir) { Join-Path $binDir 'rustc.exe' } else { $null }
+            if ($driver -and (Test-Path -LiteralPath $driver) -and (Test-Path -LiteralPath $realRustc)) {
+                $clippyProbe = Invoke-Sccache $sccacheExe @("`"$driver`"", "`"$realRustc`"", '-vV')
+                if (-not $clippyProbe.Ok) {
+                    Write-Host "heavy: sccache didn't answer for clippy ($($clippyProbe.Line)); running this job without it."
+                    Remove-SccacheWrapper
+                    $usesSccache = $false
+                    Write-Records
+                }
+            } else {
+                Write-Host "heavy: couldn't find clippy-driver in the rustc sysroot, so sccache wasn't probed for clippy."
+            }
         }
     }
 
