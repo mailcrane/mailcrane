@@ -319,9 +319,14 @@ async fn move_rows(
                 else {
                     continue;
                 };
-                // A snooze past step 0 has a copy on the server: undoing it
-                // here would leave that behind, so it keeps waiting.
-                if give_up_due(&fresh, now) && (s.state == SnoozeState::ToWake || cur.step == 0) {
+                // From step 2 on a copy is surely on the server (a wake's in its
+                // destination, a snooze's in Snoozed). A give-up would show the
+                // message twice, and removing the copy needs the very answers
+                // the server is not giving, so the row keeps waiting: a message
+                // twice is worse than one that is late. Step 1 only means the
+                // COPY was started, and a refused COPY is the common case of a
+                // transient refusal there, so it is still given up.
+                if give_up_due(&fresh, now) && cur.step <= STEP_COPY_STARTED {
                     tracing::warn!(snooze = s.id.0, state = ?s.state, "transient refusals given up");
                     if s.state == SnoozeState::ToWake {
                         let outcome =

@@ -513,3 +513,31 @@ async fn an_unanswered_row_does_not_defer_the_rest() {
     assert_eq!(rows[0].attempts, 1);
     assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
 }
+
+/// #1932: a wake whose COPY went through (step 2) and then gets no search
+/// answer for a day is not given up: the copy is in the destination, and a
+/// give-up would leave the message there and in Snoozed, twice.
+#[tokio::test]
+async fn an_unanswered_wake_after_the_copy_is_not_given_up() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let id = row(&store, account).id;
+    store
+        .set_snooze_step(id, STEP_COPIED, Some(1))
+        .expect("step");
+    let silent = degraded(
+        &imap,
+        &[
+            mailcrane_testkit::Quirk::SearchWithoutAnswer,
+            mailcrane_testkit::Quirk::Imap4Rev2Only,
+        ],
+        Vec::new(),
+    )
+    .await;
+    let first = WAKE + 120;
+    for run in 0..6 {
+        Box::pin(run_on(&silent, &store, account, first + run * 6 * 3600)).await;
+    }
+    let r = row(&store, account);
+    assert_eq!((r.state, r.step), (SnoozeState::ToWake, STEP_COPIED));
+    assert!(r.attempts >= 6, "still counting: {}", r.attempts);
+}
