@@ -50,7 +50,8 @@ $tmp = Join-Path $ApkDir "dl-main-$($sha.Substring(0, 7))"
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
-    Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
+    $dl = Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', 'android-debug-apk', '-D', $tmp)
+    if ($null -eq $dl) { Exit-Refused "gh failed downloading run $runId's android-debug-apk." }
     $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
     if (-not $apk) { Exit-Refused "run $runId's android-debug-apk couldn't be downloaded." }
     $path = Join-Path $ApkDir "main-$sha.apk"
