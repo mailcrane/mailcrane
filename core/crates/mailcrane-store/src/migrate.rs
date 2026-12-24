@@ -81,6 +81,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0073_snooze_kept_dots.sql"),
     include_str!("../migrations/0074_leftover_unread_spacing.sql"),
     include_str!("../migrations/0075_draft_upload_field_hashes.sql"),
+    include_str!("../migrations/0076_text_budget.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -408,7 +409,7 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668).
+        // (#1973), 0060's (#264), 0061's (#2052), 0076's (#2124), 0062's (#2030), 0068's (#668).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
@@ -438,6 +439,11 @@ mod tests {
             )
             .replace(
                 ", text_state INTEGER NOT NULL DEFAULT 0 CHECK (text_state IN (0, 1, 2, 3))",
+                "",
+            )
+            .replace(", text_bytes INTEGER NOT NULL DEFAULT 0", "")
+            .replace(
+                ", text_dropped INTEGER NOT NULL DEFAULT 0 CHECK (text_dropped IN (0, 1))",
                 "",
             )
             .replace(
@@ -1525,6 +1531,42 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(named, 10_000);
+        Ok(())
+    }
+
+    #[test]
+    fn the_text_budget_upgrade_counts_the_bytes_of_every_rows_text() -> R {
+        // #2124: the oracle is the table in the spec, bytes (not characters)
+        // of what messages_fts holds: a downloaded body with multi-byte text,
+        // a text part, and a row with no text. Nothing starts as dropped.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v76")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name, role) \
+             VALUES (1, 1, 'INBOX', 'Inbox', 'inbox'); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size, \
+             from_addr, body_state, text_state) VALUES \
+             (10, 1, 1, 'Fetched', 1, 1, 1, 'bob@example.com', 'fetched', 1), \
+             (11, 1, 2, 'Part', 1, 1, 1, 'bob@example.com', 'none', 2), \
+             (12, 1, 3, 'Headers only', 1, 1, 1, 'bob@example.com', 'none', 0); \
+             UPDATE messages_fts SET body_text = '\u{4f1a}\u{8b70} caf\u{e9} \u{1f600}' \
+             WHERE rowid = 10; \
+             UPDATE messages_fts SET body_text = 'plain words' WHERE rowid = 11;",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        let rows: Vec<(i64, i64, i64)> = conn
+            .prepare("SELECT id, text_bytes, text_dropped FROM messages ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        // 3 + 3 + 1 + 3 + 2 + 1 + 4 bytes; 11 bytes; none.
+        assert_eq!(rows, [(10, 17, 0), (11, 11, 0), (12, 0, 0)]);
+        // Only 0 and 1 can be stored as the flag.
+        assert!(conn
+            .execute("UPDATE messages SET text_dropped = 2 WHERE id = 10", [])
+            .is_err());
         Ok(())
     }
 

@@ -861,6 +861,35 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             let wanted = u32::try_from(batch_size).unwrap_or(u32::MAX).min(left);
             todo = text_index::candidates(&store, job.folder, wanted, &texts_tried);
         }
+        // Past the account's byte budget the oldest text is not fetched
+        // at all (#2124): the rest of the run, newest first, goes on.
+        if text {
+            if let Ok(batch) = &todo {
+                let batch = batch.get(..batch.len().min(batch_size)).unwrap_or_default();
+                match text_index::within_budget(
+                    &store,
+                    job.account,
+                    job.folder,
+                    limits.text_budget,
+                    batch,
+                ) {
+                    Ok((take, skipped)) => {
+                        texts_tried.extend(skipped.iter().copied());
+                        if take.is_empty() && !skipped.is_empty() {
+                            // Nothing to fetch: the left-out messages end
+                            // "still indexing"; ask for the next ones.
+                            drop(guard);
+                            listener.on_event(events::CoreEvent::MessagesChanged {
+                                folder_id: job.folder,
+                            });
+                            continue;
+                        }
+                        todo = Ok(take);
+                    }
+                    Err(e) => todo = Err(e),
+                }
+            }
+        }
         let todo = match todo {
             Ok(todo) => todo,
             Err(e) => {
@@ -900,7 +929,9 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         };
         drop(guard);
         // Some bodies may be saved even when a later one failed.
-        let changed = !matches!(&result, Ok(o) if o.saved == 0);
+        let mut changed = !matches!(&result, Ok(o) if o.saved == 0);
+        // Past the budget the oldest text goes before anyone is told (#2124).
+        changed |= enforce(&store, job.account, limits.text_budget);
         if changed {
             listener.on_event(events::CoreEvent::MessagesChanged {
                 folder_id: job.folder,
@@ -918,6 +949,25 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
                 log_failure("prefetch", &e, None);
                 break;
             }
+        }
+    }
+    // However the run ended, the account ends within its budget (#2124).
+    if enforce(&store, job.account, limits.text_budget) {
+        listener.on_event(events::CoreEvent::MessagesChanged {
+            folder_id: job.folder,
+        });
+    }
+}
+
+/// Drops the oldest search text of `account` while it is over `budget`
+/// bytes (#2124). Whether it dropped any; a failure is logged and counts as
+/// none, since the next batch or run repairs it.
+fn enforce(store: &Store, account: AccountId, budget: u64) -> bool {
+    match store.enforce_text_budget(account, budget) {
+        Ok(dropped) => dropped > 0,
+        Err(e) => {
+            log_failure("prefetch", &CoreSyncError::from(e), None);
+            false
         }
     }
 }

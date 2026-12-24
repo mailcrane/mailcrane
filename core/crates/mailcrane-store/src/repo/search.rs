@@ -3,6 +3,7 @@
 
 use super::messages::{from_row, one_copy_each, COLS};
 use super::narrow;
+use super::text_budget::set_text_bytes;
 use crate::{
     AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, RowIdentity, Store,
     StoreError, TextState,
@@ -94,10 +95,15 @@ impl Store {
     /// Indexes a message's body text for search (plain text, or text from
     /// its HTML). Returns whether the message exists.
     pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<bool, StoreError> {
-        let n = self.conn.execute(
+        let tx = self.write_tx()?;
+        let n = tx.execute(
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        if n > 0 {
+            set_text_bytes(&tx, id, text.len())?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -130,6 +136,7 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        set_text_bytes(&tx, id, text.len())?;
         tx.commit()?;
         Ok(true)
     }
@@ -188,6 +195,7 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        set_text_bytes(&tx, id, text.len())?;
         tx.commit()?;
         Ok(true)
     }

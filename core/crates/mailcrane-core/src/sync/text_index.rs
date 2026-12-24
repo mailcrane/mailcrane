@@ -17,6 +17,20 @@
 //! values (RFC 8621 §4.2, [`jmap_text`] and
 //! [`super::JmapSyncer::text_batch`]): no blob is downloaded.
 //!
+//! The text kept for search has a byte budget per account (#2124):
+//! [`BODY_TEXT_BUDGET_BYTES`]. Newest first: [`budget_gate`] leaves a
+//! candidate out, with no fetch, when the account's text is full and the
+//! candidate is older than all of it, and the job calls
+//! [`mailcrane_store::Store::enforce_text_budget`] after each batch and when
+//! a run ends, which blanks the text of the oldest messages past the budget.
+//! A dropped message keeps its sender, recipients, subject and attachment
+//! names in the index and its downloaded body; `messages.text_dropped` says
+//! its text is missing. Opening a message indexes its whole body again at
+//! once, and the next run's enforcement may drop it again if it is old: a
+//! full-body save never waits on a drop. Nothing is indexed again behind the
+//! user's back to fill room freed by a deletion: a dropped row stays dropped
+//! until its message is opened or its bodies are forgotten.
+//!
 //! Each row is written in one store transaction, only while it still holds
 //! the message asked for (#503), so a cancelled run leaves no half-indexed
 //! row and the next run carries on with the rest.
@@ -25,12 +39,82 @@ use super::initial::{is_encrypted, parse_body, SyncError, ARMOR_MESSAGE};
 use super::prefetch::{BatchOutcome, Candidate};
 use crate::events::FolderId;
 use mailcrane_imap::{PartText, Session, TextLocation, TextPart};
-use mailcrane_store::{MessageId, RowIdentity, Store, TextState};
+use mailcrane_store::{AccountId, MessageId, RowIdentity, Store, TextState};
 use std::collections::HashSet;
 
 /// At most this many messages of a folder are indexed in one run, newest
 /// first.
 pub const MAX_PER_RUN: u32 = 1000;
+
+/// The most bytes of body text kept in the search index per account (#2124):
+/// the UTF-8 bytes of `messages_fts.body_text` over all its folders, from
+/// downloaded bodies and text parts alike. Past it the oldest messages by
+/// `internal_date` keep only their headers in the index. The figure comes
+/// from the measurement in `docs/search-index-size.md`.
+pub const BODY_TEXT_BUDGET_BYTES: u64 = 200 * 1024 * 1024;
+
+/// What to do with a text candidate (#2124).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Fetch its text: there is room, or it will push out an older message.
+    Take,
+    /// Leave it out: the account's text is full of newer mail.
+    Skip,
+}
+
+/// Whether a message with `candidate_date` (`internal_date`) may have its
+/// text indexed while `account` holds at most `budget` bytes of text:
+/// [`Gate::Take`] when there is room for a worst-case text part
+/// ([`mailcrane_imap::TEXT_PART_MAX_OCTETS`]), or when the candidate is newer
+/// than the oldest message indexed (it will evict an older one, newest
+/// first); otherwise [`Gate::Skip`].
+pub fn budget_gate(
+    store: &Store,
+    account: AccountId,
+    budget: u64,
+    candidate_date: i64,
+) -> Result<Gate, SyncError> {
+    let indexed = store.indexed_text_bytes(account)?;
+    let worst = u64::from(mailcrane_imap::TEXT_PART_MAX_OCTETS);
+    if indexed.saturating_add(worst) <= budget {
+        return Ok(Gate::Take);
+    }
+    Ok(match store.oldest_indexed_date(account)? {
+        Some(oldest) if candidate_date <= oldest => Gate::Skip,
+        _ => Gate::Take,
+    })
+}
+
+/// Applies [`budget_gate`] to `batch` of `folder`: the candidates to fetch,
+/// and how many were left out. A left-out message is marked
+/// (`Store::mark_text_over_budget`, so no run tries it again) and returned in
+/// the second list, to count as tried in this run.
+pub fn within_budget(
+    store: &Store,
+    account: AccountId,
+    folder: FolderId,
+    budget: u64,
+    batch: &[Candidate],
+) -> Result<(Vec<Candidate>, Vec<MessageId>), SyncError> {
+    let ids: Vec<MessageId> = batch.iter().map(|c| c.id).collect();
+    let dates: std::collections::HashMap<MessageId, i64> =
+        store.internal_dates(&ids)?.into_iter().collect();
+    let mut take = Vec::new();
+    let mut skip = Vec::new();
+    for candidate in batch {
+        // A row gone meanwhile has no date: let the batch find it missing.
+        let Some(date) = dates.get(&candidate.id) else {
+            take.push(*candidate);
+            continue;
+        };
+        match budget_gate(store, account, budget, *date)? {
+            Gate::Take => take.push(*candidate),
+            Gate::Skip => skip.push(candidate.id),
+        }
+    }
+    store.mark_text_over_budget(folder, &skip)?;
+    Ok((take, skip))
+}
 
 /// Up to `limit` messages of `folder` whose text was never searched, newest
 /// first, leaving out those in `skip` (already tried in this run).
