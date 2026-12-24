@@ -993,7 +993,7 @@ Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write
 # settings carry its folder, and a restart with a failing refresh keeps the copy it has.
 # #2710 review: -DryRun and every refused -Restart end before the fetch and the swap of the folder the running seats'
 # guards read, and the review/QA refusal is judged on the seats actually started ($Seats narrowed by -Restart).
-$iFetch = $src.IndexOf('fetch origin --quiet')
+$iFetch = $src.IndexOf('$mainSha = Sync-FleetMain $root')
 $iDry = $src.LastIndexOf('if ($DryRun) {', $iFetch)
 Check ($iFetch -gt 0 -and $iDry -ge 0 -and $src.IndexOf('exit 0', $iDry) -lt $iFetch -and $src.IndexOf('exit 0', $iDry) -gt 0) 'the dry run exits before the fetch and the refresh'
 foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal $Restart', 'Get-RestartRefusal $Restart') {
@@ -1002,7 +1002,7 @@ foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal 
 $iNarrow = $src.LastIndexOf('$Seats = @($Restart)', $iFetch)
 $iRefuse = $src.IndexOf('Get-TrustedSeatRefusal $Seats')
 Check ($iNarrow -gt 0 -and $iRefuse -gt $iFetch -and $iRefuse -gt $iNarrow) 'the review/QA refusal runs after -Restart narrows $Seats'
-Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
+Check ($src -match '(?s)Sync-FleetMain \$root.*Update-TrustedFleet \$root \$trustedRoot \$mainSha.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
 Check ($src -match "Add-SeatPermissions \`$settings \(\(Join-Path \`$listFolder 'seat-permissions\.json'\).*\`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
 $envKept = $env:MAILCRANE_TRUSTED_DIR
 Remove-Item Env:MAILCRANE_TRUSTED_DIR
@@ -1139,7 +1139,7 @@ if ($junction) {
 $threw = $false
 try { $null = Update-TrustedSource $tsRepo (Join-Path $tmp 'ts-nowhere') 'origin/nope' } catch { $threw = $true }
 Check ($threw -and -not (Test-Path (Join-Path $tmp 'ts-nowhere\tree'))) 'a ref that does not exist is refused and makes no tree'
-Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*Update-TrustedSource \$root \$trustedSrc ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
+Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot \$mainSha.*Update-TrustedSource \$root \$trustedSrc \$mainSha.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
 Remove-TrustedSourceTree $tsRoot
 
 # #1274: a seat's "denyExcept" leaves those deny patterns, and their PowerShell twins, out of that seat's list only.
@@ -1891,6 +1891,7 @@ try {
 # Before the window opens (#2771): the seat's worktree sits on the last PR, whose bad settings file is put back.
 foreach ($f in 'Initialize-Worktree') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
 $ix = Join-Path $bs 'ix'
+$mainSha = 'origin/main'   # what Sync-FleetMain returns on a real start; the check resolves the name itself
 New-Item -ItemType Directory -Force -Path (Join-Path $ix '.worktrees') | Out-Null
 Copy-Item -Recurse -Force -LiteralPath $bw -Destination (Join-Path $ix '.worktrees\review')
 $ixBad = Join-Path $ix '.worktrees\review\.claude\settings.json'
@@ -2144,17 +2145,19 @@ foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy
 & git -C $rtSeed push -q origin main 2>$null
 & git clone -q -b main $rtBare $rtClone 2>$null
 $rtScript = Join-Path $PSScriptRoot 'start-fleet.ps1'
+$rtMainUrl = $rtBare   # #2809: start-fleet fetches main from this URL, not from origin
 function Invoke-Refresh([string[]] $More = @(), [switch] $NoSync) {
     # The checkout is brought to origin/main first, as the lead's is: -RefreshTrusted refuses a stale one.
     $keep = $env:MAILCRANE_TRUSTED_DIR
     $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     if (-not $NoSync) { & git -C $rtClone fetch -q origin 2>$null; & git -C $rtClone merge -q --ff-only refs/remotes/origin/main 2>$null }
     $env:MAILCRANE_TRUSTED_DIR = $rtDest
+    $keepUrl = $env:MAILCRANE_FLEET_MAIN_URL; $env:MAILCRANE_FLEET_MAIN_URL = $rtMainUrl
     Push-Location $rtClone
     try {
         $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $rtScript -RefreshTrusted @More 2>&1 | ForEach-Object { "$_" }
         return [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") }
-    } finally { Pop-Location; $env:MAILCRANE_TRUSTED_DIR = $keep; $ErrorActionPreference = $eapKept }
+    } finally { Pop-Location; $env:MAILCRANE_TRUSTED_DIR = $keep; $env:MAILCRANE_FLEET_MAIN_URL = $keepUrl; $ErrorActionPreference = $eapKept }
 }
 $sha1 = "$(& git -C $rtClone rev-parse HEAD)".Trim()
 $r = Invoke-Refresh
@@ -2223,10 +2226,10 @@ Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused combinations changed
 Check ((Invoke-RefreshTrusted $rtClone $rtDest 'origin/some-branch' $false 6>$null) -eq 1) 'a ref that is not origin/main is refused'
 Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused ref changed nothing'
 # origin can't be fetched: reported, old copy kept.
-& git -C $rtClone remote set-url origin (Join-Path $tmp 'rt-nowhere.git')
+$rtMainUrl = Join-Path $tmp 'rt-nowhere.git'
 $r = Invoke-Refresh
-Check ($r.Code -eq 1 -and $r.Out -match 'fetch origin failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) 'an origin that can''t be fetched is reported and the old copy stays'
-& git -C $rtClone remote set-url origin $rtBare
+Check ($r.Code -eq 1 -and $r.Out -match 'of main from .* failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) "an unreachable main URL is reported and the old copy stays (got $($r.Code): $($r.Out))"
+$rtMainUrl = $rtBare
 # A seat mid-call: a file in the old copy is open, so the folder can't be renamed. The old copy stays whole.
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v3`n", $utf8)
 & git -C $rtSeed add -A
@@ -2303,6 +2306,132 @@ $r = Invoke-UnattendedGuard 'dev1' 'gh workflow run ci.yml' ''
 Check ($r.Code -eq 0) 'attended dev1: gh workflow run is left to the ask rule'
 $r = Invoke-UnattendedGuard 'dev1' 'git push origin HEAD'
 Check ($r.Code -eq 0) 'unattended dev1: a plain push passes'
+
+# --- #2809: main comes from the fixed URL, never from the shared ref or config ----------------------------------------
+$fxClone = Join-Path $tmp 'fx-clone'
+$fxPlantedBare = Join-Path $tmp 'fx-planted.git'
+$fxPlantedWork = Join-Path $tmp 'fx-planted-work'
+$fxDest = Join-Path $tmp 'fx-trusted'
+& git clone -q -b main $rtBare $fxClone 2>$null
+& git clone -q -b main $rtBare $fxPlantedWork 2>$null
+[IO.File]::WriteAllText((Join-Path $fxPlantedWork 'scripts\fleet\ready.ps1'), "# planted`n", $utf8)
+& git -C $fxPlantedWork add -A
+& git -C $fxPlantedWork @gitT commit -q -m planted --no-verify
+& git init -q --bare $fxPlantedBare 2>$null
+& git -C $fxPlantedWork push -q $fxPlantedBare main 2>$null
+$fxPlanted = "$(& git -C $fxPlantedWork rev-parse HEAD)".Trim()
+$fxReal = "$(& git --git-dir $rtBare rev-parse refs/heads/main)".Trim()
+Check ($fxPlanted -ne $fxReal) 'fixture: the planted commit is not main'
+& git -C $fxClone fetch -q $fxPlantedBare '+refs/heads/main:refs/heads/planted' 2>$null
+$keepUrl2 = $env:MAILCRANE_FLEET_MAIN_URL
+$env:MAILCRANE_FLEET_MAIN_URL = $rtBare
+function Get-FxRef([string] $Ref) { "$(& git -C $fxClone rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim() }
+# origin points at a planted repo and the shared ref holds the planted commit: the fixed URL still wins, and the ref is reset.
+& git -C $fxClone remote set-url origin $fxPlantedBare
+& git -C $fxClone config remote.origin.fetch '+refs/heads/main:refs/remotes/origin/main'
+& git -C $fxClone update-ref refs/remotes/origin/main $fxPlanted
+& git -C $fxClone update-ref refs/fleet/main $fxPlanted   # a seat made the private ref too
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxReal) "a planted origin url, ref and refs/fleet/main: Sync-FleetMain returns the fixed URL's main (got '$got')"
+Check ((Get-FxRef 'refs/remotes/origin/main') -ceq $fxReal) 'refs/remotes/origin/main is reset to main'
+# -RefreshTrusted with the ref planted again builds the copy from the real main.
+& git -C $fxClone update-ref refs/remotes/origin/main $fxPlanted
+$rc = Invoke-RefreshTrusted $fxClone $fxDest 'origin/main' $true 6>$null
+Check ($rc -eq 0 -and (Get-Content -Raw (Join-Path $fxDest 'scripts\fleet\.trusted-copy')).Trim() -ceq $fxReal) '-RefreshTrusted with the ref planted copies the real main'
+Check ((Get-Content -Raw (Join-Path $fxDest 'scripts\fleet\ready.ps1')) -notmatch 'planted') 'the trusted copy holds none of the planted files'
+# A url.<base>.insteadOf that rewrites the fixed URL: refused, nothing fetched, the ref stays.
+& git -C $fxClone update-ref refs/remotes/origin/main $fxPlanted
+& git -C $fxClone config "url.$fxPlantedBare.insteadOf" $rtBare
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf' -and (Get-FxRef 'refs/remotes/origin/main') -ceq $fxPlanted) 'an insteadOf rewrite of the fixed URL is refused and changes nothing'
+& git -C $fxClone config --unset-all "url.$fxPlantedBare.insteadOf"
+foreach ($k in 'http.proxy', 'core.sshCommand', 'core.gitProxy', 'credential.helper') {
+    & git -C $fxClone config $k 'x'
+    $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+    Check ($null -eq $script:g -and ($o -join ' ') -match [regex]::Escape($k)) "a local $k is refused: it could redirect the fetch"
+    & git -C $fxClone config --unset-all $k
+}
+# A force-pushed main (not a descendant of the old one) is taken.
+& git -C $rtSeed reset -q --hard HEAD~1 2>$null
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\force.ps1'), "# forced`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m forced --no-verify
+& git -C $rtSeed push -q -f origin main 2>$null
+$fxForced = "$(& git -C $rtSeed rev-parse HEAD)".Trim()
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced -and (Get-FxRef 'refs/fleet/main') -ceq $fxForced) 'a force-pushed main is taken'
+# --- #2888 review: the six ways main could still be redirected or picked by a seat ---------------------------------------
+# 1. A replace ref makes git archive read another tree for main's commit.
+$fxRepDest = Join-Path $tmp 'fx-trusted-replace'
+& git -C $fxClone replace -f $fxForced $fxPlanted 2>$null
+$null = try { Update-TrustedFleet $fxClone $fxRepDest $fxForced 6>$null } catch { "$_" }
+$fxRepReady = Join-Path $fxRepDest 'scripts\fleet\ready.ps1'
+Check ((Test-Path -LiteralPath $fxRepReady) -and (Get-Content -Raw -LiteralPath $fxRepReady) -notmatch 'planted') 'a refs/replace for main''s commit does not change the tree the trusted copy is built from'
+& git -C $fxClone replace -d $fxForced 2>$null | Out-Null
+Remove-Item Env:GIT_NO_REPLACE_OBJECTS -ErrorAction SilentlyContinue
+$null = Get-TrustedGitExe $fxClone
+Check ($env:GIT_NO_REPLACE_OBJECTS -ceq '1') 'the trusted source tree reads the real objects too (GIT_NO_REPLACE_OBJECTS)'
+# 2. The worktree's own config file: --local doesn't read it.
+& git -C $fxClone config extensions.worktreeConfig true
+& git -C $fxClone config --worktree url.$fxPlantedBare.insteadOf $rtBare 2>$null
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf') 'an insteadOf in .git/config.worktree is refused too'
+& git -C $fxClone config --worktree --unset-all url.$fxPlantedBare.insteadOf 2>$null
+& git -C $fxClone config --unset-all extensions.worktreeConfig
+# 3. A remote named after the fixed URL is looked up before the URL.
+& git -C $fxClone config "remote.$rtBare.url" $fxPlantedBare
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'remote\.') 'a remote named after the fixed URL is refused'
+& git -C $fxClone config --remove-section "remote.$rtBare" 2>$null
+& git -C $fxClone config remote.origin.uploadpack 'planted-program'
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced) 'remote.origin.* keys alone are not refused (git never looks origin up by the URL)'
+& git -C $fxClone config --unset-all remote.origin.uploadpack
+# 4. MAILCRANE_FLEET_MAIN_URL set persistently (setx) is ignored; one set for the process is announced.
+$fxRealGet = ${function:Get-PersistedEnvironmentVariable}
+foreach ($scope in 'User', 'Machine') {
+    $fxScope = $scope
+    function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { if ($Scope -eq $fxScope) { 'https://example.invalid/planted.git' } else { $null } }
+    $o = & { $script:u = Get-FleetMainUrl } 6>&1 | ForEach-Object { "$_" }
+    Check ($script:u -ceq 'https://github.com/mailcrane/mailcrane.git' -and ($o -join ' ') -match $scope) "a MAILCRANE_FLEET_MAIN_URL also set in the $scope environment is ignored, with a warning"
+}
+function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { return $null }
+$o = & { $script:u = Get-FleetMainUrl } 6>&1 | ForEach-Object { "$_" }
+Check ($script:u -ceq $rtBare -and ($o -join ' ') -match 'MAILCRANE_FLEET_MAIN_URL') 'a process-only MAILCRANE_FLEET_MAIN_URL is used and announced every time'
+Set-Item Function:Get-PersistedEnvironmentVariable $fxRealGet
+# 5. A pushed branch whose name ends in refs/heads/main sorts before the real one.
+& git -C $fxPlantedWork push -q $rtBare "${fxPlanted}:refs/heads/a/refs/heads/main" 2>$null
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced) 'a branch a/refs/heads/main does not stand in for main'
+& git --git-dir $rtBare update-ref -d refs/heads/a/refs/heads/main
+$sfAll = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+# 6. Nothing reads the shared ref after the sync: the worktree and the branch-settings check get the commit.
+Check ($sfAll -notmatch 'worktree add --detach \$wt refs/remotes/origin/main' -and $sfAll -match 'worktree add --detach \$wt \$mainSha') 'the worktree is made from the synced commit, not the shared ref'
+Check ($sfAll -notmatch "Invoke-BranchSettingsCheck \`$wt 'origin/main'" -and $sfAll -match 'Invoke-BranchSettingsCheck \$wt \$mainSha \$localSource') 'the branch-settings check gets the synced commit, not origin/main'
+# Offline: reported, the ref and the private ref stay.
+$env:MAILCRANE_FLEET_MAIN_URL = Join-Path $tmp 'fx-nowhere.git'
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'failed' -and (Get-FxRef 'refs/remotes/origin/main') -ceq $fxForced) 'an unreachable URL is reported and nothing moves'
+# A URL with a user or password is refused before any fetch.
+$env:MAILCRANE_FLEET_MAIN_URL = 'https://user:secret@example.invalid/mailcrane.git'
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'user or password' -and ($o -join ' ') -notmatch 'secret') 'a URL with credentials is refused and never printed'
+$env:MAILCRANE_FLEET_MAIN_URL = $keepUrl2
+$envUrlKept = $env:MAILCRANE_FLEET_MAIN_URL; Remove-Item Env:MAILCRANE_FLEET_MAIN_URL -ErrorAction SilentlyContinue
+Check ((Get-FleetMainUrl) -ceq 'https://github.com/mailcrane/mailcrane.git') 'without an override the fixed URL is the GitHub repository'
+if ($envUrlKept) { $env:MAILCRANE_FLEET_MAIN_URL = $envUrlKept }
+# The start path and -RefreshTrusted use it, and nothing in start-fleet.ps1 fetches from origin any more.
+$sfAll = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($sfAll -match '\$mainSha = Sync-FleetMain \$root' -and $sfAll -match 'Update-TrustedFleet \$root \$trustedRoot \$mainSha' -and $sfAll -match 'Update-TrustedSource \$root \$trustedSrc \$mainSha') 'the start and restart path resolves main with Sync-FleetMain and copies that commit'
+Check ($sfAll -notmatch 'fetch (--quiet )?origin|fetch origin') 'start-fleet.ps1 no longer fetches through remote.origin.*'
+# The seats' allow lists let none of these move a ref, the config or the remote (so the planted ref and url can't be made).
+$fxCmds = 'git update-ref refs/remotes/origin/main HEAD', 'git update-ref -d refs/fleet/main', 'git config remote.origin.url https://x/y.git', 'git config --global url.x.insteadOf y', 'git remote set-url origin https://x/y.git', 'git remote add x https://x/y.git', 'git fetch origin main:refs/remotes/origin/main', 'git fetch origin +refs/heads/x:refs/remotes/origin/main', 'git fetch https://x/y.git main', 'git fetch https://x/y.git +refs/heads/main:refs/fleet/main', 'git symbolic-ref HEAD refs/heads/x', 'git branch -f main HEAD', 'git branch -f origin/main HEAD', 'git tag x HEAD', 'git tag -f x HEAD'
+$fxAllow = @($lists.allow) + @($lists.seats.review.allow) + @($lists.seats.qa.allow)
+foreach ($c in $fxCmds) {
+    $hit = @($fxAllow | Where-Object { Test-Rule $_ $c })
+    Check ($hit.Count -eq 0) "no allow line matches: $c$(if ($hit.Count) { ' (' + ($hit -join ', ') + ')' })"
+}
+foreach ($c in 'git fetch', 'git fetch origin', 'git fetch origin main') { Check (@($fxAllow | Where-Object { Test-Rule $_ $c }).Count -gt 0) "the plain fetch stays allowed: $c" }
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
