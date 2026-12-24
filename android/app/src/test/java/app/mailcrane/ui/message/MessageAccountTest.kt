@@ -177,7 +177,8 @@ class MessageAccountTest {
     @Test
     fun movedToFolderOfAnotherAccountIsFoundInThatAccountsFolders() {
         val failed = MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, boLists.id, 2)
-        assertEquals(boLists, movedToFolder(failed, screenAccount, listOf(annInbox, annProjects), listOf(boInbox, boLists)))
+        val screenFolders = listOf(annInbox, annProjects)
+        assertEquals(boLists, movedToFolder(failed, screenAccount, screenFolders, listOf(boInbox, boLists)))
         // Its folders not read yet, or the folder gone: the generic error shows.
         assertNull(movedToFolder(failed, screenAccount, listOf(annInbox, annProjects), null))
         assertNull(movedToFolder(failed, screenAccount, listOf(annInbox, annProjects), listOf(boInbox)))
@@ -196,4 +197,3 @@ class MessageAccountTest {
         assertNull(movedToFolder(MessageState.Failed(SyncErrorKind.NETWORK), screenAccount, listOf(annInbox), null))
     }
 }
-

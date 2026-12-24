@@ -213,7 +213,7 @@ class AccountsViewModel
             folderId: Long,
         ) {
             if (_state.value.accounts?.any { it.id == accountId } != true) return
-            _state.update { it.copy(currentId = accountId, startFolderId = folderId) }
+            _state.update { it.copy(currentId = accountId, startFolderId = folderId, startInUnified = false) }
             viewModelScope.launch { settings.setLastAccountId(accountId) }
         }
 

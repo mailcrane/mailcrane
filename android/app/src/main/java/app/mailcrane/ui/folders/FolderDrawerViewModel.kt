@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -205,7 +206,7 @@ class FolderDrawerViewModel
                     .filter { it !is CoreEvent.SyncError }
                     .conflate()
                     .collect { readFolders(accountId)?.let { folders -> emit(folders) } }
-            }
+            }.distinctUntilChanged()
 
         private suspend fun readFolders(accountId: Long): List<FolderSummary>? =
             try {

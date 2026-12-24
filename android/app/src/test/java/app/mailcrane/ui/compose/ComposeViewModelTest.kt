@@ -2179,7 +2179,11 @@ class ComposeViewModelTest {
         // the message's account (#1785); it starts From that account, with its default identity, not the screen's.
         val core =
             FakeCore(
-                accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo")),
+                accounts =
+                    listOf(
+                        AccountSummary(1, "ann@example.org", "Ann"),
+                        AccountSummary(2, "bo@example.net", "Bo"),
+                    ),
             ).apply {
                 defaultIdentities = mapOf(1L to annId, 2L to boId)
             }
