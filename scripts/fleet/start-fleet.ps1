@@ -1383,7 +1383,8 @@ function Get-SeatChannels([string] $Seat) {
     return "code,build,tasks,alerts,$Seat"
 }
 
-# The values dev_msg_history's `channel` takes (#1343): one per call, never a list.
+# The values dev_msg_history's `channel` takes (#1343): one per call, never a list. Add a channel here too when
+# it is added to $seatChannels, or an unattended seat drops it (with a warning) from its prompt.
 $historyChannels = @('code', 'build', 'qa', 'reports', 'tasks', 'alerts', 'lead', 'dev1', 'dev2', 'dev3', 'review', 'windows', 'coach', 'spec', 'docs', 'all', 'direct')
 
 # Appended to an unattended seat's /loop prompt, so every wake-up carries it (#984, #1343): the seat reads
