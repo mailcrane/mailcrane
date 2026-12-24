@@ -3,16 +3,20 @@
 Installs a PR's debug APK, from the CI run for the PR's current head, on the emulator (#722).
 
 .DESCRIPTION
-    scripts/fleet/qa/install-pr.ps1 -Pr <n> [-Serial <adb serial>] [-ApkDir <folder>]
+    scripts/fleet/qa/install-pr.ps1 -Pr <n> [-Run <run id>] [-Serial <adb serial>] [-ApkDir <folder>]
 
 After the emulator check it reads the PR's head SHA, and refuses a PR from a fork. It takes the newest
-successful pull_request run of ci.yml for that SHA that still has the android-debug-apk artifact, and
-refuses any run whose own head SHA isn't the PR's current one. It downloads the artifact, reads the PR's head
-again (a push meanwhile means a refusal), and runs `adb install -r` (replace only, never an uninstall first).
-It prints the SHA installed. Exits 0, or 2 with the reason.
+successful run of .github/workflows/ci.yml on that SHA, from a pull_request or a workflow_dispatch event, in
+this repo, that still has the android-debug-apk artifact, or the run `-Run <id>` names (#2934). Either way
+the run goes through the same check (Test-RunIsForHead): the workflow file's path, the run's head SHA, a
+completed success, this repo as both repository and head repository, and the two accepted events. The artifact
+must also say it came from a run on that SHA. It downloads the artifact, reads the PR's head again (a push
+meanwhile means a refusal), and runs `adb install -r` (replace only, never an uninstall first). It prints the
+SHA installed, the run and its event. Exits 0, or 2 with the reason.
 #>
 param(
     [Parameter(Mandatory)] [int] $Pr,
+    [string] $Run,
     [string] $Serial,
     [string] $ApkDir,
     [string] $Config
@@ -20,6 +24,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $QaName = 'qa/install-pr'
 . (Join-Path $PSScriptRoot 'common.ps1')
+# -Run is text a seat took from somewhere anyone can write: digits only, checked before anything else runs.
+if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+$') { Exit-Refused "-Run must be a run id (digits only), not '$Run'." }
 $Serial = Resolve-QaDevice $Serial $Config
 if (-not $ApkDir) { $ApkDir = Join-Path (Get-QaArtifactRoot) 'apk' }
 $ApkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkDir)
@@ -35,21 +41,57 @@ function Get-PrHead {
     return "$($o.headRefOid)"
 }
 
-$sha = Get-PrHead
-$rows = Invoke-GhLines @('run', 'list', '--repo', $QaRepo, '--workflow', 'ci.yml', '--commit', $sha, '--event', 'pull_request',
-    '--status', 'success', '--limit', '10', '--json', 'databaseId,headSha')
-if ($null -eq $rows) { Exit-Refused "can't list CI runs for $($sha.Substring(0, 7))." }
-try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { Exit-Refused "can't read the CI runs." }
-$runId = $null
-foreach ($run in $runs) {
-    if ("$($run.databaseId)" -notmatch '^\d+$') { continue }
-    # The run must be for this head, whatever the list was asked for.
-    if ("$($run.headSha)" -ne $sha) { continue }
-    $names = Invoke-GhLines @('api', "repos/$QaRepo/actions/runs/$($run.databaseId)/artifacts", '--jq', '.artifacts[] | select(.expired | not) | .name')
-    if ($null -eq $names) { Exit-Refused "can't list run $($run.databaseId)'s artifacts (gh failed)." }
-    if (@($names | Where-Object { "$_".Trim() -eq 'android-debug-apk' }).Count -gt 0) { $runId = "$($run.databaseId)"; break }
+# One check for a listed run and for -Run. Returns the run's event, or sets $script:why and returns $null.
+function Test-RunIsForHead([string] $Id, [string] $Sha) {
+    $script:why = ''
+    $raw = Invoke-GhLines @('api', "repos/$QaRepo/actions/runs/$Id")
+    if ($null -eq $raw) { $script:why = "can't read run $Id (gh failed)."; return $null }
+    try { $o = ($raw -join "`n") | ConvertFrom-Json } catch { $o = $null }
+    if ($null -eq $o) { $script:why = "can't read run $Id."; return $null }
+    if ("$($o.path)" -ne '.github/workflows/ci.yml') { $script:why = "run $Id is not a run of .github/workflows/ci.yml."; return $null }
+    if ("$($o.head_sha)".ToLowerInvariant() -ne $Sha) { $script:why = "run $Id is not for the PR's head $($Sha.Substring(0, 7))."; return $null }
+    if ("$($o.status)" -ne 'completed' -or "$($o.conclusion)" -ne 'success') { $script:why = "run $Id is not a completed success (status '$($o.status)', conclusion '$($o.conclusion)')."; return $null }
+    if ("$($o.repository.full_name)" -ne $QaRepo -or "$($o.head_repository.full_name)" -ne $QaRepo) { $script:why = "run $Id is not from $QaRepo itself (a fork or another repository)."; return $null }
+    if (@('pull_request', 'workflow_dispatch') -cnotcontains "$($o.event)") { $script:why = "run $Id has the event '$($o.event)': only pull_request and workflow_dispatch runs are installed."; return $null }
+    return "$($o.event)"
 }
-if (-not $runId) { Exit-Refused "no successful CI run for the head $($sha.Substring(0, 7)) of PR #$Pr has an android-debug-apk (the PR moved on, or CI hasn't passed or built it yet)." }
+
+# Whether the run still has an android-debug-apk that says it came from a run on this SHA.
+function Test-RunHasApk([string] $Id, [string] $Sha) {
+    $raw = Invoke-GhLines @('api', "repos/$QaRepo/actions/runs/$Id/artifacts")
+    if ($null -eq $raw) { Exit-Refused "can't list run $Id's artifacts (gh failed)." }
+    try { $o = ($raw -join "`n") | ConvertFrom-Json } catch { return $false }
+    if ($null -eq $o -or $null -eq $o.artifacts) { return $false }
+    foreach ($a in @($o.artifacts)) {
+        if ("$($a.name)" -eq 'android-debug-apk' -and $a.expired -ne $true -and "$($a.workflow_run.head_sha)".ToLowerInvariant() -eq $Sha) { return $true }
+    }
+    return $false
+}
+
+$sha = Get-PrHead
+$runId = $null
+$runEvent = $null
+if ($PSBoundParameters.ContainsKey('Run')) {
+    $runEvent = Test-RunIsForHead $Run $sha
+    if (-not $runEvent) { Exit-Refused "-Run $Run refused: $script:why" }
+    if (-not (Test-RunHasApk $Run $sha)) { Exit-Refused "run $Run has no unexpired android-debug-apk for the head $($sha.Substring(0, 7))." }
+    $runId = $Run
+} else {
+    # Any event: a pull_request run or a dispatched one. Test-RunIsForHead keeps out push, schedule and merge_group.
+    $rows = Invoke-GhLines @('run', 'list', '--repo', $QaRepo, '--workflow', 'ci.yml', '--commit', $sha,
+        '--status', 'success', '--limit', '20', '--json', 'databaseId,headSha')
+    if ($null -eq $rows) { Exit-Refused "can't list CI runs for $($sha.Substring(0, 7))." }
+    try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { Exit-Refused "can't read the CI runs." }
+    foreach ($row in $runs) {
+        if ("$($row.databaseId)" -notmatch '^\d+$') { continue }
+        # The run must be for this head, whatever the list was asked for.
+        if ("$($row.headSha)" -ne $sha) { continue }
+        $ev = Test-RunIsForHead "$($row.databaseId)" $sha
+        if (-not $ev) { continue }
+        if (Test-RunHasApk "$($row.databaseId)" $sha) { $runId = "$($row.databaseId)"; $runEvent = $ev; break }
+    }
+    if (-not $runId) { Exit-Refused "no successful CI run of ci.yml (a pull_request or workflow_dispatch run) for the head $($sha.Substring(0, 7)) of PR #$Pr has an android-debug-apk (the PR moved on, or CI hasn't passed or built it yet)." }
+}
 
 New-Item -ItemType Directory -Force $ApkDir | Out-Null
 $tmp = Join-Path $ApkDir "dl-$Pr-$($sha.Substring(0, 7))"
@@ -68,5 +110,5 @@ finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyCon
 if ((Get-PrHead) -ne $sha) { Exit-Refused "PR #$Pr got a new head while its APK downloaded: run this again." }
 $i = Invoke-Adb $Serial @('install', '-r', $path) -KeepErr
 if ($i.Code -ne 0 -or $i.Out -notmatch '(?m)^Success\s*$') { Exit-Refused "adb install failed: $($i.Out)" }
-Write-Output "qa/install-pr: installed PR #$Pr at $sha (run $runId) on $Serial"
+Write-Output "qa/install-pr: installed PR #$Pr at $sha (run $runId, $runEvent) on $Serial"
 exit 0
