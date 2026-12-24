@@ -79,6 +79,18 @@ impl Mailbox {
         message_id: Option<&str>,
         date: i64,
     ) -> Result<MessageId, StoreError> {
+        self.arrived(folder, message_id, date, date)
+    }
+
+    /// [`Mailbox::row`], dated `date` by its sender, which reached the server
+    /// at `arrived`.
+    fn arrived(
+        &self,
+        folder: FolderId,
+        message_id: Option<&str>,
+        date: i64,
+        arrived: i64,
+    ) -> Result<MessageId, StoreError> {
         let uid = self.next_uid.get();
         self.next_uid.set(uid + 1);
         let id = self.store.upsert_message_header(&NewMessageHeader {
@@ -94,7 +106,7 @@ impl Mailbox {
             to_json: "[]".into(),
             cc_json: "[]".into(),
             date,
-            internal_date: date,
+            internal_date: arrived,
             size: 500,
             flags: Flags::default(),
             keywords_json: "[]".into(),
@@ -232,5 +244,31 @@ fn a_20000_message_conversation_reads_500_quickly() -> R {
         took < std::time::Duration::from_secs(1),
         "read took {took:?}"
     );
+    Ok(())
+}
+
+/// #2905 self-review: the sender writes `Date:`. 500 messages dated far in
+/// the future never push out a reply that reached the server after them.
+#[test]
+fn a_future_date_never_pushes_a_later_reply_out() -> R {
+    let m = Mailbox::new()?;
+    const DAY: i64 = 86_400;
+    const Y2099: i64 = 4_070_908_800;
+    let now = 1_800_000_000;
+    let earlier = m.arrived(m.inbox, None, now - DAY, now - DAY)?;
+    let flood = m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.arrived(m.inbox, None, Y2099 + i, now + i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let reply = m.arrived(m.inbox, None, now + DAY, now + DAY)?;
+
+    let read = m.read(None)?;
+    assert_eq!(read.len(), CAP as usize);
+    assert!(read.contains(&reply), "the reply that arrived last shows");
+    assert!(!read.contains(&earlier), "the oldest arrival is left out");
+    // Still in date order: the reply first, then the flood its sender dated later.
+    assert_eq!(read[0], reply);
+    assert_eq!(read[1..], flood[1..]);
     Ok(())
 }

@@ -59,6 +59,14 @@ pub struct ThreadSummary {
     pub keywords_json: Vec<String>,
 }
 
+/// How new a message is when [`Store::thread_messages`] picks a conversation's
+/// newest (#2905 self-review): the `Date:` header, but never later than the
+/// server's arrival time when one is known, as the sender writes `Date:`.
+/// Ranked by the header alone, 500 messages dated 2099 would push every real
+/// reply out of the read.
+const NEWEST: &str = "CASE WHEN m.internal_date > 0 \
+    THEN min(m.date, m.internal_date) ELSE m.date END";
+
 impl Store {
     /// Runs `f` in one transaction: committed if it returns `Ok`, rolled
     /// back otherwise. The threading functions below don't open their own
@@ -377,10 +385,11 @@ impl Store {
     /// the thread's account (removed by a sync, say), reads as with none, so a
     /// stale id never empties an open conversation (#785).
     ///
-    /// At most the newest `limit` of those messages (#2905), by date and then
-    /// id, so a conversation of thousands never reads in whole; still oldest
-    /// first. Copies are folded into one before the limit counts, so it counts
-    /// messages, not rows.
+    /// At most the newest `limit` of those messages (#2905), so a conversation
+    /// of thousands never reads in whole; still oldest first. Newest by the
+    /// earlier of the `Date:` header and the server's arrival time
+    /// ([`NEWEST`]), then id. Copies are folded into one before the limit
+    /// counts, so it counts messages, not rows.
     pub fn thread_messages(
         &self,
         thread: ThreadId,
@@ -403,7 +412,7 @@ impl Store {
                        OR m.id IN (SELECT id FROM ({woken})))",
                     woken = woken_rows("w.dest = ?2", true),
                 ),
-                "ORDER BY m.date DESC, m.id DESC LIMIT ?3",
+                &format!("ORDER BY {NEWEST} DESC, m.id DESC LIMIT ?3"),
             ),
             None => one_copy_each(
                 &format!(
@@ -419,11 +428,11 @@ impl Store {
                         true
                     ),
                 ),
-                "ORDER BY m.date DESC, m.id DESC LIMIT ?2",
+                &format!("ORDER BY {NEWEST} DESC, m.id DESC LIMIT ?2"),
             ),
         };
-        // The newest `limit`, picked newest first with `id` breaking a tie of
-        // dates, so two reads pick the same ones; then put oldest first.
+        // The newest `limit`, picked newest first with `id` breaking a tie,
+        // so two reads pick the same ones; then put oldest first by date.
         let sql = format!("SELECT * FROM ({sql}) ORDER BY date, id");
         let limit = i64::from(limit);
         let mut stmt = self.conn.prepare(&sql)?;
