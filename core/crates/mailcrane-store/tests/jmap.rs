@@ -577,6 +577,7 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
              ALTER TABLE drafts DROP COLUMN upload_uidnext;
              ALTER TABLE drafts DROP COLUMN upload_version;
              ALTER TABLE drafts DROP COLUMN upload_hashes;
+             DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
              ALTER TABLE pending_ops DROP COLUMN target_uidnext;
              ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
