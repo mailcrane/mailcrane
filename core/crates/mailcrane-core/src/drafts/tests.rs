@@ -2751,7 +2751,13 @@ async fn a_leftover_unread_on_every_pass_is_forgotten_after_five() {
         for pass in 1..=UNREAD_PASSES_MAX {
             let store = Store::open(&path).expect("reopened");
             let before = server.received_commands().await.len();
-            upload(&server, &store, account, LATER + i64::from(pass)).await;
+            upload(
+                &server,
+                &store,
+                account,
+                LATER + i64::from(pass) * UNREAD_PASS_SPACING,
+            )
+            .await;
             let received = server.received_commands().await;
             let this_pass = &received[before..];
             assert_eq!(
@@ -2794,6 +2800,63 @@ async fn a_leftover_unread_on_every_pass_is_forgotten_after_five() {
             &received[before..]
         );
     }
+}
+
+/// #2517: 50 passes within one hour, the copy unread each time, count once:
+/// a short outage doesn't use up the limit. A pass a spacing later counts
+/// again; one with the clock gone back never does. The window is kept in the
+/// store, read back from the row.
+#[tokio::test]
+async fn passes_within_the_spacing_count_once() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    imap.mailbox().set_nil_body("Drafts", copy, true).await;
+    for minute in 0..50 {
+        upload(&imap, &store, account, LATER + minute).await;
+    }
+    assert_eq!(
+        unread_passes(&store, account),
+        vec![1],
+        "50 passes in an hour"
+    );
+    assert_eq!(live_drafts(&imap).await.len(), 1, "still there");
+
+    // Exactly the spacing after the counted pass (LATER): counts.
+    upload(&imap, &store, account, LATER + UNREAD_PASS_SPACING).await;
+    assert_eq!(unread_passes(&store, account), vec![2]);
+    // One second short of the next spacing: no.
+    upload(&imap, &store, account, LATER + 2 * UNREAD_PASS_SPACING - 1).await;
+    assert_eq!(unread_passes(&store, account), vec![2]);
+    // The clock went back: no count, no panic.
+    upload(&imap, &store, account, LATER - 10_000).await;
+    assert_eq!(unread_passes(&store, account), vec![2], "clock back");
+}
+
+/// #2517: five passes each 61 minutes apart forget the leftover at the
+/// fifth, not the fourth.
+#[tokio::test]
+async fn five_passes_an_hour_apart_forget_at_the_fifth() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
+    imap.mailbox().set_nil_body("Drafts", copy, true).await;
+    for pass in 0..4 {
+        upload(&imap, &store, account, LATER + pass * 61 * 60).await;
+    }
+    assert_eq!(
+        unread_passes(&store, account),
+        vec![4],
+        "still there at the fourth"
+    );
+    upload(&imap, &store, account, LATER + 4 * 61 * 60).await;
+    assert!(
+        unread_passes(&store, account).is_empty(),
+        "forgotten at the fifth"
+    );
+    assert_eq!(live_drafts(&imap).await.len(), 1, "its copy stays");
 }
 
 /// A live draft's own leftover unread on every pass (#2478 review): no
@@ -2852,11 +2915,11 @@ async fn a_leftover_read_again_on_pass_three_is_deleted() {
     let copy = leftover_of_a_deleted_draft(&imap, &store, account).await;
     imap.mailbox().set_nil_body("Drafts", copy, true).await;
     upload(&imap, &store, account, LATER).await;
-    upload(&imap, &store, account, LATER + 1).await;
+    upload(&imap, &store, account, LATER + UNREAD_PASS_SPACING).await;
     assert_eq!(unread_passes(&store, account), vec![2]);
 
     imap.mailbox().set_nil_body("Drafts", copy, false).await;
-    upload(&imap, &store, account, LATER + 2).await;
+    upload(&imap, &store, account, LATER + 2 * UNREAD_PASS_SPACING).await;
     assert!(unread_passes(&store, account).is_empty());
     assert!(live_drafts(&imap).await.is_empty(), "deleted: it was ours");
 }
