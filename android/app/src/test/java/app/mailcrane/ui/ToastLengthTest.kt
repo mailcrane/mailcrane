@@ -1,8 +1,8 @@
 package app.mailcrane.ui
 
-import java.io.File
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * #1982: from Android 12 (API 31) a text toast shows at most two lines, so a long sentence is cut off at large font
