@@ -795,7 +795,10 @@ class SearchViewModel
         }
 
         /** How many rows of [query]'s results are read now: what a search again compares to see a page added (#2135). */
-        private fun readFor(query: String): Int = _state.value.localRead.takeIf { _state.value.resultsQuery == query } ?: 0
+        private fun readFor(query: String): Int {
+            val now = _state.value
+            return if (now.resultsQuery == query) now.localRead else 0
+        }
 
         /**
          * The index of the last row on screen (#2176), drafts and server matches counted too, so a bound that errs
@@ -1377,7 +1380,9 @@ private fun Results(
     val shown by rememberUpdatedState(onShown)
     LaunchedEffect(listState) {
         // Nothing is reported while the list has no laid-out rows (first frame, rebuild): that is not "at the top".
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }.filterNotNull().collect { shown(it) }
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull() }
+            .filterNotNull()
+            .collect { shown(it.index) }
     }
     // Asks again after each page arrives, in case the new end is still on screen.
     LaunchedEffect(nearEnd, results.size, more) {
