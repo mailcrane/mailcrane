@@ -1016,9 +1016,10 @@ function Test-SessionNamed([string] $Path, [string] $Name) {
 # counts only a file that is not in the snapshot and carries that name, so on a fresh start a second session started in
 # the same folder during the wait (`-Restart lead` shares the repo root) is not taken for this seat's. Two new files with the name are
 # ambiguous: not confirmed, with a warning once, and none is picked.
-# Only the fresh start is covered. Known limit: the resume path (a $OwnId, or a resume that forks into a new file) and the
-# retry's refusal check that passes the resume id still count any new session file in the folder, so a second session
-# started there during the wait can confirm a resumed seat (#2785).
+# #2785: with a resume id the same snapshot and name rule applies to every file but the resumed session's own
+# <$OwnId>.jsonl, which always counts: a resume that forks into a new file counts only when that file is new, not in the
+# snapshot, and carries the seat's name. Called without $Snapshot or $SeatName, a resume keeps the old rule (any file
+# created after the launch counts).
 # $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
 # the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
 # read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
@@ -1033,9 +1034,11 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
     $files = @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object {
         $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
     })
-    if (-not $ownName -and $null -ne $Snapshot -and $SeatName) {
+    if ($null -ne $Snapshot -and $SeatName) {
         # A file seen with the name keeps it for the watch ($State), so a poll never rereads a growing file to find it.
+        $own = @($files | Where-Object { $ownName -and $_.Name -ieq $ownName })
         $named = @($files | Where-Object {
+            if ($ownName -and $_.Name -ieq $ownName) { return $false }
             if ($Snapshot -contains $_.Name) { return $false }
             if ($State["named:$($_.FullName)"]) { return $true }
             $is = Test-SessionNamed $_.FullName $SeatName
@@ -1043,10 +1046,12 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
             $is
         })
         if ($named.Count -gt 1) {
-            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them" }
-            return $false
+            # Warned once per watch, with or without the resumed session's own file (#2792 review).
+            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them$(if ($own.Count) { ' but the resumed session''s own file' })" }
+            if ($own.Count -eq 0) { return $false }
         }
-        $files = $named
+        # Two or more new named files are ambiguous, but the resumed session's own file still decides (#2785).
+        $files = if ($named.Count -gt 1) { @($own) } else { @($own) + @($named) }
     }
     foreach ($f in $files) {
         $rec = $State[$f.FullName]
@@ -1863,7 +1868,7 @@ if ($Restart -and $baselineRead) {
             try {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
                 $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
-                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState } { param($seat) Close-SeatWindowOnly $seat } `
+                    { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState -Snapshot $snapshots[$Restart] -SeatName "mailbot.$Restart" } { param($seat) Close-SeatWindowOnly $seat } `
                     { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; $script:freshSnapshot = Get-SessionSnapshot $promptDir; Start-SeatWindow $seat '' } `
                     { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
                     { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState -Snapshot $script:freshSnapshot -SeatName "mailbot.$Restart" } } `
