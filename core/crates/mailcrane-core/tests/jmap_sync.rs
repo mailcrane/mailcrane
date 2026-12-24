@@ -3284,6 +3284,31 @@ async fn a_cut_first_sync_counts_what_it_stored() {
     }
 }
 
+/// #1934 review: a first sync with no state kept stores its batch, then the
+/// read of a held email's state fails with a lasting error. The batch it
+/// stored is progress, so the failure resets the count rather than adds to
+/// it. Before the fix the failure arrived with nothing stored and was
+/// counted.
+#[tokio::test]
+async fn a_failed_state_read_after_a_stored_batch_is_progress() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    let inbox = half_synced_inbox(&s).await;
+    s.server.accept_api();
+    s.store.bump_first_sync_failures(inbox).expect("bump");
+    // The empty get (refused) and the batch of m1 are answered; the state read of m2 then fails (500).
+    s.server.fail_email_get_after(2);
+    let mut j = syncer(&s).await;
+    assert!(j.sync_folder(inbox).await.is_err(), "the state read fails");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(
+        s.store.first_sync_failures(inbox).expect("count"),
+        0,
+        "the stored batch was progress"
+    );
+}
+
 /// #1934: a first sync that stored nothing before a lasting failure is
 /// counted, and the third marks the folder synced (#1347).
 #[tokio::test]

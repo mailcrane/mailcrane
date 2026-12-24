@@ -1665,7 +1665,9 @@ impl<'a> JmapSyncer<'a> {
                     }),
                 // Still no state: the next sync runs the first sync again (#1901).
                 Ok(false) => Ok(stored),
-                Err(e) => Err(e.into()),
+                // What the batches before stored is progress all the same: a
+                // run that stored rows then failed here is not a run with none.
+                Err(error) => Err(Cut { stored, error }),
             };
         }
         if let Some(mark) = mark {
