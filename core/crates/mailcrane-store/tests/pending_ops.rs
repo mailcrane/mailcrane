@@ -2925,6 +2925,12 @@ fn a_colour_set_is_seen_by_the_scanner_whatever_the_list_holds() -> R {
     // A clear drops every copy, in any case and spelling.
     let m = with_keywords(&f, 15, r#"["$label3","x","$LABEL3","$label3"]"#)?;
     assert_eq!(colour_op(&f, m, l3, false)?, r#"["x"]"#);
+    // Other element types survive the rebuild as they were.
+    let m = with_keywords(&f, 18, r#"["a",{"x":1},null,2]"#)?;
+    assert_eq!(
+        colour_op(&f, m, l3, true)?,
+        r#"["$label3","a",{"x":1},null,2]"#
+    );
     // Unreadable JSON is no keywords.
     let m = with_keywords(&f, 16, "not json")?;
     assert_eq!(colour_op(&f, m, l3, true)?, r#"["$label3"]"#);

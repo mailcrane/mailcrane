@@ -657,8 +657,8 @@ fn json_list_with(column: &str, add: bool, colour: Option<ColourLabel>) -> Strin
         let bit = colour_bit(label);
         return format!(
             "CASE WHEN colour_mask({column}) & {bit} <> 0 THEN {column} ELSE \
-             (SELECT json_group_array(v) FROM (SELECT ?4 AS v, -1 AS k UNION ALL \
-               SELECT value, key FROM json_each({list}) ORDER BY k)) END"
+             '[' || json_quote(?4) || CASE WHEN json_array_length({list}) > 0 THEN ',' ELSE '' END \
+             || substr(json({list}), 2) END"
         );
     }
     if add {
