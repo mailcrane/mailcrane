@@ -34,6 +34,7 @@ on:
   # Main's Gradle dependencies entries were evicted by the 10 GB limit between two 6-hourly runs, so a merge group
   # downloaded the jars again and met Maven Central's 429s; pruning right after the push that saved a new build-cache
   # entry keeps the superseded 4 GB one from pushing them out. The workflow runs from main's own copy of this file.
+  # zizmor: ignore[dangerous-triggers] only a finished CI run of a push to main (branches: [main]); the checkout is main's own scripts/ci and the job reads and deletes only cache entries, no PR code runs.
   workflow_run:
     workflows: ["CI"]
     types: [completed]
