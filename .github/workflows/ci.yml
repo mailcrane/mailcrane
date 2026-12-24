@@ -287,6 +287,8 @@ jobs:
                   if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
                   ;;
                 android/*) android=true ;;
+                # cargo-net-retry.test.ps1 reads both cargo config files (#2839).
+                .cargo/* | core/.cargo/*) core=true; fleet_reads=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
                 scripts/fleet/fixtures/actionlint/*) actionlint=true ;;
