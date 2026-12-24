@@ -245,6 +245,18 @@ fn an_unread_pass_counts_only_a_spacing_after_the_last() -> R {
         store.note_draft_upload_leftover_unread(id, i64::MAX, 3600)?,
         3
     );
+    // The last time is now far in the future: it is taken as now, so the
+    // count isn't frozen until the clock catches up.
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 20_000, 3600)?,
+        3,
+        "the future time becomes now, no count"
+    );
+    assert_eq!(
+        store.note_draft_upload_leftover_unread(id, 23_600, 3600)?,
+        4,
+        "counts a spacing later"
+    );
     Ok(())
 }
 
