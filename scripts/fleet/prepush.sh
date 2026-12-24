@@ -86,7 +86,8 @@ EOF
                             ;;
                     esac
                     echo "prepush: $branch's last CI run is still $qstatus ($qurl): cancelling it, the push would anyway (rule 130)."
-                    "$gh_cmd" run cancel "$qid" --repo mailcrane/mailcrane >/dev/null 2>&1 || true
+                    "$gh_cmd" run cancel "$qid" --repo mailcrane/mailcrane >/dev/null 2>&1 ||
+                        echo "prepush: gh run cancel $qid failed: waiting anyway, the run may start meanwhile."
                     {
                         gcd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gcd=""
                         case "$gcd" in */.git) clog="${gcd%/.git}/.worktrees/prepush-cancel.log" ;; *) clog="" ;; esac

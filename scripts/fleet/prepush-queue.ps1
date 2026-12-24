@@ -117,6 +117,7 @@ if ($run -and "$($run.status)" -in $queued) {
     }
     Write-Host "prepush: $Branch's last CI run is still $($run.status) ($($run.url)): cancelling it, the push would anyway (rule 130)."
     & $gh run cancel $id --repo $Repo 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host "prepush: gh run cancel $id failed (exit $LASTEXITCODE): waiting anyway, the run may start meanwhile." }
     Add-CancelLog $id
     $start = [datetime]::UtcNow
     $forced = $false
