@@ -25,11 +25,11 @@
 //! a run ends, which blanks the text of the oldest messages past the budget.
 //! A dropped message keeps its sender, recipients, subject and attachment
 //! names in the index and its downloaded body; `messages.text_dropped` says
-//! its text is missing. Opening a message indexes its whole body again at
-//! once, and the next run's enforcement may drop it again if it is old: a
+//! its text is missing. A body fetched for a message (on opening it, when it is not stored yet)
+//! indexes its whole text again at once, and the next run's enforcement may drop it again if it is old: a
 //! full-body save never waits on a drop. Nothing is indexed again behind the
 //! user's back to fill room freed by a deletion: a dropped row stays dropped
-//! until its message is opened or its bodies are forgotten.
+//! until its body is fetched again or its bodies are forgotten.
 //!
 //! Each row is written in one store transaction, only while it still holds
 //! the message asked for (#503), so a cancelled run leaves no half-indexed

@@ -55,6 +55,7 @@ mailbox's headers are not capped by this. The testkit's ignored test at
 - Blanking text frees pages inside the database file but doesn't shrink the
   file: SQLite reuses the pages, and a `VACUUM` is not run.
 - A dropped message is not indexed again to fill room freed by a deletion: it
-  stays dropped until it is opened (its whole body is indexed again at once) or
-  its bodies are forgotten.
+  stays dropped until its body is fetched again (the whole text is then indexed
+  at once) or its bodies are forgotten. A dropped message whose body is already
+  stored is not indexed again when opened.
 - IMAP and JMAP share the gate in the background text job.
