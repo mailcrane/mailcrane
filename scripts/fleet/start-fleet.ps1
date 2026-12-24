@@ -752,6 +752,12 @@ function Get-RepoTopLevel {
 # Get-TrustedFleetRoot, Assert-TrustedFolder and the trusted source tree dev-mail builds from (#2618).
 . (Join-Path $PSScriptRoot 'trusted-src.ps1')
 
+# Same path as branch-settings-check.ps1's Get-SeatLocalSourcePath, defined here because an older trusted checker (a restart
+# whose refresh failed) lacks it (#2776).
+function Get-SeatLocalCopyPath([string] $TrustedRoot, [string] $Seat) {
+    return ([IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\') + "-local\$Seat.settings.local.json")
+}
+
 # The folder the allow lines name: the copy's scripts\fleet, forward slashes.
 function Get-TrustedFleetScripts([string] $TrustedRoot = (Get-TrustedFleetRoot)) {
     return ((Join-Path $TrustedRoot 'scripts\fleet') -replace '\\', '/')
@@ -1784,7 +1790,19 @@ function Initialize-Worktree([string] $Seat) {
     # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
     # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
     if ($Seat -in 'review', 'qa' -and $script:checkFile) {
-        $r = Invoke-BranchSettingsCheck $wt 'origin/main'
+        # The filtered settings.local.json is kept outside every worktree too (#2776): a branch that tracks the file replaces
+        # the one just written, and the hook (and this check) write this copy back over it. Same text, same bytes.
+        $localSource = Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat
+        New-Item -ItemType Directory -Force -Path (Split-Path $localSource -Parent) | Out-Null
+        $localTmp = "$localSource.tmp-$PID"
+        try {
+            [IO.File]::WriteAllText($localTmp, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
+            Move-Item -LiteralPath $localTmp -Destination $localSource -Force -ErrorAction Stop
+        } catch { Stop-Fleet "could not write mailbot.${Seat}'s filtered settings copy $localSource ($($_.Exception.Message)); no window was opened." }
+        finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
+        # A -Restart whose trusted refresh failed keeps the older checker, which has no LocalSource parameter (#2776).
+        $r = if ((Get-Command Invoke-BranchSettingsCheck).Parameters.ContainsKey('LocalSource')) { Invoke-BranchSettingsCheck $wt 'origin/main' $localSource }
+             else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt 'origin/main' }
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
         if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
