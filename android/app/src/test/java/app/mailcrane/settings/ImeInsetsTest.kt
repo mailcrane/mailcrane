@@ -6,11 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -32,15 +33,19 @@ class ImeInsetsTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** A window-tall scroll with a spacer of [boxHeight] dp above a 48 dp box tagged "box"; returns the view. */
-    private fun scrollWithBox(spacer: Int): View {
+    /**
+     * A window-tall column shrunk for the keyboard, as the settings pages are, that clips to its bounds as a scroll does
+     * (its edge is the keyboard's top) but never scrolls the focus into view, as the unfixed rule editor didn't. A
+     * [spacer] dp one above a 48 dp text field tagged "box"; returns the view.
+     */
+    private fun clippedColumnWithBox(spacer: Int): View {
         lateinit var view: View
         compose.setContent {
             view = LocalView.current
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                Column(Modifier.fillMaxSize().imePadding().clipToBounds()) {
                     Spacer(Modifier.height(spacer.dp))
-                    BasicTextField(value = "", onValueChange = {}, modifier = Modifier.testTag("box").height(BOX.dp))
+                    BasicTextField(value = "", onValueChange = {}, modifier = Modifier.testTag("box").requiredHeight(BOX.dp))
                 }
             }
         }
@@ -49,8 +54,8 @@ class ImeInsetsTest {
 
     @Test
     fun aFieldEndingJustAboveTheKeyboardPasses() {
-        // Window 480 dp, keyboard top at 288 dp: the box ends at 288.
-        val view = scrollWithBox(288 - BOX)
+        // Window 480 dp, keyboard top at KEYBOARD_TOP dp: the box ends at KEYBOARD_TOP.
+        val view = clippedColumnWithBox(KEYBOARD_TOP - BOX)
         val keyboardTop = compose.showKeyboard(view)
         compose.assertAboveKeyboard("the box", compose.onNodeWithTag("box"), keyboardTop)
     }
@@ -58,7 +63,7 @@ class ImeInsetsTest {
     @Test
     fun aFieldLaidOutUnderTheKeyboardInsideAScrollFails() {
         // Ends at 304 dp, 16 dp under the keyboard's top; the scroll's clip hides that from getBoundsInRoot.
-        val view = scrollWithBox(288 + 16 - BOX)
+        val view = clippedColumnWithBox(KEYBOARD_TOP + 16 - BOX)
         val keyboardTop = compose.showKeyboard(view)
         assertThrows(AssertionError::class.java) {
             compose.assertAboveKeyboard("the box", compose.onNodeWithTag("box"), keyboardTop)
@@ -67,7 +72,7 @@ class ImeInsetsTest {
 
     @Test
     fun theSlackLetsAnExplicitOverlapPassAndNothingMore() {
-        val view = scrollWithBox(288 + 1 - BOX)
+        val view = clippedColumnWithBox(KEYBOARD_TOP + 1 - BOX)
         val keyboardTop = compose.showKeyboard(view)
         compose.assertAboveKeyboard("the box", compose.onNodeWithTag("box"), keyboardTop, slack = 1.dp)
         assertThrows(AssertionError::class.java) {
@@ -77,5 +82,8 @@ class ImeInsetsTest {
 
     private companion object {
         const val BOX = 48
+
+        // The window is 480 dp tall (the @Config), the keyboard KEYBOARD_SHARE of it.
+        val KEYBOARD_TOP = (480 * (1 - KEYBOARD_SHARE)).toInt()
     }
 }
