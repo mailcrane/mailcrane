@@ -2091,17 +2091,45 @@ async fn a_stored_span_adds_at_most_the_held_cap() {
     assert_eq!(sent(&written).lines().count(), windows);
 }
 
-/// #2694 self-review: a keyed search passes the window cap, since its empty
-/// windows are answers and an old match is reached only by asking them all.
+/// #2699: a hostile `EXISTS` of 4,294,967,295 with every window of a keyed
+/// search answered empty costs the window cap's round trips, not a million.
+/// The scan says the windows below weren't asked (`unanswered`), and that
+/// every one it asked was answered (`capped`), so what it found above them,
+/// or nothing, is an answer for the newer messages only.
 #[tokio::test]
-async fn a_keyed_search_reads_past_the_window_cap() {
+async fn a_keyed_search_stops_at_the_window_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
+    let mut answers = vec!["* SEARCH 4294967295\r\n"];
+    answers.resize(windows + 1, "* SEARCH\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan(u32::MAX, 1, u32::MAX, &[crate::SearchKey::Unseen], 10)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered && scan.capped);
+    assert_eq!(scan.uids, vec![u32::MAX]);
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #2694 self-review, #2699: a keyed search of a folder its caller holds
+/// gets the held windows too, so a real folder it has read is still
+/// searched to its end.
+#[tokio::test]
+async fn a_keyed_search_of_a_held_folder_reads_to_its_end() {
     let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
     let mut answers = vec!["* SEARCH\r\n"; windows];
     answers.push("* SEARCH 5\r\n");
     let (mut session, written) = scan_script(&answers);
     let exists = u32::try_from((windows + 1) * 4096).expect("fits");
     let scan = session
-        .uid_search_newest_scan(exists, 1, u32::MAX, &[crate::SearchKey::Unseen], 10)
+        .uid_search_newest_scan_held(
+            exists,
+            1,
+            u32::MAX,
+            &[crate::SearchKey::Unseen],
+            10,
+            usize::try_from(exists).expect("fits"),
+        )
         .await
         .expect("scanned");
     assert!(!scan.unanswered);

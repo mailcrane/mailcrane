@@ -170,6 +170,10 @@ impl JmapSyncer<'_> {
             asked: true,
             stored,
             matches,
+            // `Email/query` pages by match, not by message: it stops once
+            // MAX_NEW are found or the server lists no more, short of that
+            // only at MAX_PAGES of a server repeating ids (#2699 is IMAP's).
+            incomplete: false,
         })
     }
 

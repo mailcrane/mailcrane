@@ -35,6 +35,13 @@ pub struct ServerSearch {
     /// query's filters the server can't do (dates, attachments) keep.
     /// Newest first, as the local search orders them.
     pub matches: Vec<MessageId>,
+    /// Whether the server's answer covers only the folder's newer messages
+    /// (#2699): the search stopped at its cap on round trips (a folder far
+    /// larger than this phone holds, or a hostile message count), or at a
+    /// window the server didn't answer below what it found. `matches` are
+    /// real, but older messages weren't searched, so an app mustn't say the
+    /// server has nothing more.
+    pub incomplete: bool,
 }
 
 impl ServerSearch {
@@ -104,8 +111,9 @@ impl FolderSyncer<'_> {
             return Ok(ServerSearch::default());
         }
         let (_, info, _) = self.select(folder).await?;
-        let known: std::collections::HashSet<u32> =
-            self.store.list_uids(folder)?.into_iter().collect();
+        let stored_uids = self.store.list_uids(folder)?;
+        let span = super::initial::uid_span(&stored_uids);
+        let known: std::collections::HashSet<u32> = stored_uids.into_iter().collect();
         // Among the newest MAX_NEW + known matches there are MAX_NEW not
         // stored yet, if there are that many at all.
         let want = MAX_NEW.saturating_add(known.len());
@@ -125,22 +133,25 @@ impl FolderSyncer<'_> {
         if high == 0 {
             return Ok(ServerSearch::asked_nothing_found());
         }
-        // A keyed search reads every window, past the cap on a scan with no
-        // keys (#2694 self-review).
+        // At most the cap's round trips, plus a window per SEARCH_WINDOW
+        // UIDs the stored mail spans, so a folder this phone holds is
+        // searched to its end and a hostile `EXISTS` costs no million round
+        // trips (#2699). Past it the answer covers newer messages only.
         let scan = self
             .session
-            .uid_search_newest_scan(info.exists, 1, high, keys, want)
+            .uid_search_newest_scan_held(info.exists, 1, high, keys, want, span)
             .await?;
         // A window with no answer and nothing found: the server may have
         // matches, so this is an error, never "asked, nothing found"
-        // (#1923). What was found above such a window is still shown. A
-        // scan stopped at its round cap was answered: nothing found. One
-        // with no keys stopped at the sequence window cap wasn't (#2694
-        // review).
+        // (#1923). What was found above such a window is still shown, as
+        // incomplete. A scan stopped at its round or window cap was
+        // answered: nothing found among the newer messages, also incomplete
+        // (#2699).
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             tracing::warn!("server search got no answer");
             return Err(SyncError::SearchUnanswered);
         }
+        let incomplete = scan.unanswered;
         let mut found = scan.uids;
         // Newest first: higher UIDs are newer.
         found.sort_unstable_by(|a, b| b.cmp(a));
@@ -169,6 +180,7 @@ impl FolderSyncer<'_> {
             asked: true,
             stored,
             matches,
+            incomplete,
         })
     }
 
