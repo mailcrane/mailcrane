@@ -122,11 +122,15 @@ impl FolderSyncer<'_> {
         // modseq was stored, the stored matches are read again below, up to a cap.
         let by_condstore =
             refresh && self.session.supports_condstore() && self.has_modseq(folder)?;
+        let mut synced = by_condstore;
         if by_condstore {
             // Best effort (#1124): a failed sync is logged, and the search goes on with what
-            // is stored. A session that broke fails the next command, which ends the search.
+            // is stored, reading the stored matches again below as a server without CONDSTORE
+            // would (review of #2901). A session that broke fails the next command, which
+            // ends the search.
             if let Err(e) = self.sync_changes_inner(folder).await {
                 tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+                synced = false;
             }
         }
         let (_, info, _) = self.select(folder).await?;
@@ -172,18 +176,22 @@ impl FolderSyncer<'_> {
         found.sort_unstable_by(|a, b| b.cmp(a));
         found.dedup();
         let mut refreshed_partly = false;
-        if refresh && !by_condstore {
+        if refresh && !synced {
             // The stored messages the server found (an addition made elsewhere) and those the
             // local search would return for the flag terms (a removal made elsewhere: the
             // server no longer lists them, #1124), the newest MAX_REFRESHED of both, newest by
             // date as the search lists them. Best effort: a failure is logged and the local
             // search runs on what is stored.
-            let wanted: Vec<u32> = found
+            // The server's own matches keep their refresh whatever the local candidates are:
+            // the newest MAX_NEW of them, as before #1124 (review of #2901).
+            let mut wanted: Vec<u32> = found
                 .iter()
                 .copied()
                 .filter(|uid| known.contains(uid))
                 .collect();
-            match self.refresh_candidates(folder, query, &wanted, MAX_REFRESHED) {
+            let wanted_cut = wanted.len() > MAX_NEW;
+            wanted.truncate(MAX_NEW);
+            match self.refresh_candidates(folder, query, &wanted, wanted_cut, MAX_REFRESHED) {
                 Ok((uids, partly)) => {
                     refreshed_partly = partly;
                     if let Err(e) = self.refresh_flags_of(folder, &uids).await {
@@ -222,19 +230,24 @@ impl FolderSyncer<'_> {
             .is_some_and(|m| m > 0))
     }
 
-    /// The UIDs to read the flags of again (#1124): `found_known` (stored UIDs the server
-    /// found) and the stored messages the local search would return for `query`'s flag terms
-    /// alone, the newest `cap` of both in the order the search lists them (by date, then row id,
-    /// both newest first), and whether more were left out.
+    /// The UIDs to read the flags of again (#1124): all of `found_known` (stored UIDs the server
+    /// found, already cut to the newest few, so they are never crowded out), then the stored
+    /// messages the local search would return for `query`'s flag terms alone, newest first by
+    /// date and then row id, up to `cap` UIDs in all; and whether more were left out
+    /// (`found_cut`: `found_known` was cut before this).
     fn refresh_candidates(
         &self,
         folder: FolderId,
         query: &SearchQuery,
         found_known: &[u32],
+        found_cut: bool,
         cap: usize,
     ) -> Result<(Vec<u32>, bool), SyncError> {
-        let limit = u32::try_from(cap.saturating_add(1)).unwrap_or(u32::MAX);
-        let mut all = self.store.search_messages(&SearchFilter {
+        let room = cap.saturating_sub(found_known.len());
+        // One more than fits, to know whether any were left out.
+        let limit = u32::try_from(room.saturating_add(found_known.len()).saturating_add(1))
+            .unwrap_or(u32::MAX);
+        let local = self.store.search_messages(&SearchFilter {
             account: Some(self.account),
             account_name: None,
             folder: Some(folder),
@@ -249,18 +262,22 @@ impl FolderSyncer<'_> {
             before: None,
             limit,
         })?;
-        let ids: Vec<MessageId> = self
-            .store
-            .message_ids_for_uids(folder, found_known)?
-            .into_iter()
-            .map(|(_, id)| id)
-            .collect();
-        all.extend(self.store.headers_by_ids(self.account, &ids)?);
-        all.sort_by_key(|h| std::cmp::Reverse((h.details.date, h.id.0)));
-        all.dedup_by_key(|h| h.id);
-        let partly = all.len() > cap;
-        all.truncate(cap);
-        Ok((all.into_iter().map(|h| h.details.uid).collect(), partly))
+        let mut uids: Vec<u32> = found_known.to_vec();
+        let mut partly = found_cut;
+        let mut taken = 0;
+        for h in local {
+            let uid = h.details.uid;
+            if found_known.contains(&uid) {
+                continue;
+            }
+            if taken >= room {
+                partly = true;
+                break;
+            }
+            uids.push(uid);
+            taken += 1;
+        }
+        Ok((uids, partly))
     }
 
     /// The newest MAX_NEW of `found` (UIDs, newest first) that have a row

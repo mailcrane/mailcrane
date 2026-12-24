@@ -585,6 +585,16 @@ async fn server_dated(
     condstore: bool,
     date_secs: impl Fn(usize) -> usize,
 ) -> FakeImap {
+    server_dated_with(count, condstore, date_secs, None).await
+}
+
+/// [`server_dated`], with a `fault` the server injects, if any.
+async fn server_dated_with(
+    count: usize,
+    condstore: bool,
+    date_secs: impl Fn(usize) -> usize,
+    fault: Option<Fault>,
+) -> FakeImap {
     // Dates a second apart, so "newest" means the same by date and by UID.
     let messages = (1..=count)
         .map(|i| {
@@ -605,6 +615,9 @@ async fn server_dated(
         .folder("INBOX", messages);
     if !condstore {
         builder = builder.quirk(Quirk::NoCondstore);
+    }
+    if let Some(fault) = fault {
+        builder = builder.fault(fault);
     }
     builder.start().await.expect("imap")
 }
@@ -707,7 +720,16 @@ async fn removals_made_elsewhere_are_not_listed_without_condstore() {
 /// `date_secs`; the unflagged messages (UIDs) a flag search still lists afterwards, and whether
 /// it said it stopped at the cap, on a server without CONDSTORE.
 async fn still_listed_after_the_cap(date_secs: impl Fn(usize) -> usize) -> (Vec<u32>, bool) {
-    let imap = server_dated(1_500, false, date_secs).await;
+    still_listed_after_the_cap_on(false, None, date_secs).await
+}
+
+/// [`still_listed_after_the_cap`] on a server with or without CONDSTORE, with a `fault`.
+async fn still_listed_after_the_cap_on(
+    condstore: bool,
+    fault: Option<Fault>,
+    date_secs: impl Fn(usize) -> usize,
+) -> (Vec<u32>, bool) {
+    let imap = server_dated_with(1_500, condstore, date_secs, fault).await;
     imap.mailbox()
         .store_flag("INBOX", |_| true, "\\Flagged", true)
         .await;
@@ -717,6 +739,15 @@ async fn still_listed_after_the_cap(date_secs: impl Fn(usize) -> usize) -> (Vec<
         ..SyncConfig::default()
     };
     let (account, inbox) = setup_with(&imap, &store, config).await;
+    if condstore {
+        // The first sync stores no HIGHESTMODSEQ; a second one does, so the next search syncs by it.
+        let mut session = connect(&imap).await;
+        FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default())
+            .sync_folder(inbox)
+            .await
+            .expect("second sync");
+        session.logout().await;
+    }
     imap.mailbox()
         .store_flag("INBOX", |_| true, "\\Flagged", false)
         .await;
@@ -806,4 +837,80 @@ async fn a_refused_refresh_does_not_fail_the_search_with_condstore() {
 #[tokio::test]
 async fn a_refused_refresh_does_not_fail_the_search_without_condstore() {
     a_refused_refresh_does_not_fail_the_search(false).await;
+}
+
+/// #1124 review of #2901: a failed CONDSTORE sync (here the QRESYNC SELECT is refused) falls
+/// back to reading the stored matches again, up to the cap, and says it stopped there. Without
+/// the fallback nothing was read again and the result claimed it was complete.
+#[tokio::test]
+async fn a_failed_condstore_sync_falls_back_to_the_capped_refresh() {
+    let fault = Fault::RefuseCommand {
+        folder: None,
+        text: "(QRESYNC".into(),
+    };
+    let (left, partly) = still_listed_after_the_cap_on(true, Some(fault), |i| i / 2).await;
+    assert!(
+        partly,
+        "the refresh stopped at the cap, so the result says so"
+    );
+    assert_eq!(
+        left.len(),
+        500,
+        "the newest 1,000 were read again: {left:?}"
+    );
+}
+
+/// #1124 review of #2901: more than the cap of newer messages that only match the flag terms
+/// (unread here, and only the server's text term tells them apart) must not crowd out the
+/// server's own match, an older message that was marked unread elsewhere: main always read the
+/// newest of the server's matches again.
+#[tokio::test]
+async fn flag_only_candidates_do_not_crowd_out_the_servers_own_match() {
+    let messages: Vec<Vec<u8>> = (1..=1_100)
+        .map(|i| {
+            let subject = if i == 1 {
+                "Needle".to_owned()
+            } else {
+                format!("Msg {i}")
+            };
+            let secs = i;
+            let mut m = format!(
+                "Date: Mon, 01 Jan 2024 {:02}:{:02}:{:02} +0000\r\n",
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60
+            )
+            .into_bytes();
+            m.extend(raw(&subject, "x"));
+            m
+        })
+        .collect();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", messages)
+        .quirk(Quirk::NoCondstore)
+        .start()
+        .await
+        .expect("imap");
+    // Read on the server when stored; every newer message stays unread.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "\\Seen", true)
+        .await;
+    let store = Store::open_in_memory().expect("store");
+    let config = SyncConfig {
+        initial_count: 2_000,
+        ..SyncConfig::default()
+    };
+    let (account, inbox) = setup_with(&imap, &store, config).await;
+    // Another client marks the old message unread.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "\\Seen", false)
+        .await;
+    let outcome = server_search(&imap, &store, account, inbox, "is:unread Needle").await;
+    assert_eq!(outcome.matches.len(), 1, "the server's match is listed");
+    let (_, old) = store
+        .message_ids_for_uids(inbox, &[1])
+        .expect("ids")
+        .remove(0);
+    assert_eq!(outcome.matches[0], old);
 }
