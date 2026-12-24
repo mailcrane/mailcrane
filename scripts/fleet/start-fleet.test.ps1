@@ -1922,6 +1922,63 @@ try {
     Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $false
     Check $stoppedRo 'a start-time restore that fails stops the start before any window opens'
 } finally { $script:root = $rootKept8; Set-Item function:Stop-Fleet $stopKept8 }
+# #2778: the user-settings gaps (command wrappers, hook arguments), a link the branch made, and non-ASCII text in main's file.
+foreach ($l in 'Bash(timeout *)', 'Bash(nohup *)', 'Bash(nice *)', 'Bash(exec *)', 'Bash(source x)', 'Bash(. x)', 'Bash(command *)', 'Bash(start *)', 'Bash(call *)', 'Bash(stdbuf *)', 'Bash(time *)', 'Bash(FOO=1 ./build.sh)', 'Bash(FOO=1 timeout 5 x)', 'Bash(sh build)') {
+    Check ([bool](Get-UnsafeAllowReason $l)) "an allow line is refused: $l (#2778)"
+}
+foreach ($l in 'Bash(git status)', 'Bash(python -V)', 'Bash(ls *)', 'PowerShell(Get-ChildItem *)') {
+    Check (-not (Get-UnsafeAllowReason $l)) "an allow line stays fine: $l (#2778)"
+}
+foreach ($c in 'python hooks/check.py', 'node tools/h.js', 'sh hook.sh', 'powershell -File hook.ps1', 'bash "hooks/a b.sh"') {
+    Check ([bool](Get-UnsafeHookReason $c $false)) "a user hook is refused: $c (#2778)"
+}
+foreach ($c in 'echo hi', 'node C:/Users/x/h.js', 'powershell -NoProfile -File C:\Users\x\h.ps1') {
+    Check (-not (Get-UnsafeHookReason $c $false)) "a user hook with only rooted paths stays fine: $c (#2778)"
+}
+$ln = Join-Path $bs 'repo2778'
+New-Item -ItemType Directory -Force -Path (Join-Path $ln '.claude\agents') | Out-Null
+$lnMain = '{"permissions":{"allow":["Bash(git status)"]},"note":"caf' + [char]0xe9 + ' ' + [char]0x4e2d + '"}' + "`n"
+[IO.File]::WriteAllText((Join-Path $ln '.claude\settings.json'), $lnMain, $utf8)
+[IO.File]::WriteAllText((Join-Path $ln '.claude\agents\a.md'), "---`nname: a`n---`nmain`n", $utf8)
+& git -C $ln init -q 2>$null
+& git -C $ln -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -A 2>$null
+& git -C $ln -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m main --no-verify
+& git -C $ln update-ref refs/remotes/origin/main HEAD
+$lnWant = [IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))
+$r = Invoke-BranchSettingsCheck $ln 'origin/main'
+Check (-not $r.Restored -and -not $r.Failed) 'main''s non-ASCII settings.json counts as equal to itself (#2778)'
+[IO.File]::WriteAllText((Join-Path $ln '.claude\settings.json'), '{"hooks":{}}', $utf8)
+$r = Invoke-BranchSettingsCheck $ln 'origin/main'
+Check ($r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))) $lnWant -SyncWindow 0) -eq $null)) 'a differing file gets main''s non-ASCII text back byte for byte, not mangled (#2778)'
+$lnOut = Join-Path $bs 'out2778'
+function Reset-LnOut { if (Test-Path $lnOut) { Remove-Item -Recurse -Force $lnOut }; New-Item -ItemType Directory -Force -Path (Join-Path $lnOut 'agents') | Out-Null; [IO.File]::WriteAllText((Join-Path $lnOut 'settings.json'), '{"hooks":{"x":1}}', $utf8); [IO.File]::WriteAllText((Join-Path $lnOut 'agents\a.md'), 'target', $utf8) }
+function Get-LnOutState { (Get-ChildItem -LiteralPath $lnOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
+function Test-LnPlain { param($rel) $i = Get-Item -LiteralPath (Join-Path $ln $rel) -Force -ErrorAction SilentlyContinue; [bool]($i -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+# The whole .claude folder is a junction to a folder outside.
+Reset-LnOut; $lnBefore = Get-LnOutState
+Remove-TreeNoFollow (Join-Path $ln '.claude')
+New-Item -ItemType Junction -Path (Join-Path $ln '.claude') -Target $lnOut | Out-Null
+$r = Invoke-BranchSettingsCheck $ln 'origin/main'
+Check ((Get-LnOutState) -ceq $lnBefore) 'a .claude junction: the target folder is never written (#2778)'
+Check ($r.Restored -and -not $r.Failed -and (Test-LnPlain '.claude') -and (Test-LnPlain '.claude\settings.json') -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))) $lnWant -SyncWindow 0) -eq $null) -and (Test-LnPlain '.claude\agents\a.md')) 'a .claude junction is replaced by a real folder with main''s files (#2778)'
+# agents is a junction.
+Reset-LnOut; $lnBefore = Get-LnOutState
+Remove-TreeNoFollow (Join-Path $ln '.claude\agents')
+New-Item -ItemType Junction -Path (Join-Path $ln '.claude\agents') -Target (Join-Path $lnOut 'agents') | Out-Null
+$r = Invoke-BranchSettingsCheck $ln 'origin/main'
+Check ((Get-LnOutState) -ceq $lnBefore) 'an agents junction: the target folder is never written (#2778)'
+Check ($r.Restored -and -not $r.Failed -and (Test-LnPlain '.claude\agents') -and (Test-LnPlain '.claude\agents\a.md')) 'an agents junction is replaced by main''s real folder (#2778)'
+# settings.json is a symlink (skipped on a machine that refuses one).
+Reset-LnOut; $lnBefore = Get-LnOutState
+Remove-Item -LiteralPath (Join-Path $ln '.claude\settings.json') -Force
+$symOk = $true
+try { New-Item -ItemType SymbolicLink -Path (Join-Path $ln '.claude\settings.json') -Target (Join-Path $lnOut 'settings.json') -ErrorAction Stop | Out-Null } catch { $symOk = $false }
+if ($symOk) {
+    $r = Invoke-BranchSettingsCheck $ln 'origin/main'
+    Check ((Get-LnOutState) -ceq $lnBefore) 'a settings.json symlink: the target file is never written (#2778)'
+    Check ($r.Restored -and (Test-LnPlain '.claude\settings.json') -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))) $lnWant -SyncWindow 0) -eq $null)) 'a settings.json symlink is replaced by main''s file (#2778)'
+} else { Write-Host 'skipped: this machine refuses a symlink (the junction cases above ran)' }
+
 # #2771 review: an unreadable ref touches nothing (it isn't "main has no file"), and the hook uses the project dir, not the cwd.
 $bw3 = Join-Path $bs 'repo3'
 New-Item -ItemType Directory -Force -Path (Join-Path $bw3 '.claude') | Out-Null

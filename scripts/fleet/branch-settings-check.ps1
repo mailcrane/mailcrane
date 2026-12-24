@@ -38,6 +38,8 @@ param([string] $Worktree = '', [string] $Ref = 'refs/remotes/origin/main', [stri
 $ErrorActionPreference = 'Stop'
 
 $script:InterpreterPattern = '(?i)^(powershell|pwsh|bash|sh|zsh|cmd|python3?|py|node|deno|bun|perl|ruby|php|env|xargs|wsl|cscript|wscript|mshta|pwsh-preview)$'
+# Wrappers: they run whatever command follows, so an allow line for one allows any command (#2778).
+$script:WrapperPattern = '(?i)^(timeout|nohup|nice|ionice|exec|source|\.|command|builtin|start|call|stdbuf|time|setsid|sudo|runas|chroot|unbuffer|watch|script|busybox|env|xargs)$'
 # Build tools: whatever the arguments, they run the branch's package.json, Makefile, build.gradle or build.rs.
 $script:BuildRunnerPattern = '(?i)^(npm|npx|pnpm|yarn|make|gmake|cmake|dotnet|cargo|gradle|gradlew|mvn|flutter|dart|pip|pipx|uv|just|xtask)$'
 $script:ScriptArgPattern = '(?i)\*|(^|\s)-(File|Command|EncodedCommand|c|e|ExecutionPolicy)\b|\.(ps1|sh|py|js|bat|cmd|rb|pl)\b|[/\\]'
@@ -54,15 +56,21 @@ function Get-UnsafeAllowReason([string] $Line) {
     $norm = $body -replace '\\', '/'
     if ($norm -match '(?i)scripts/+(fleet|\*)|(^|[/\s])fleet/|\*+/fleet') { return 'names scripts/fleet' }
     if ($norm -match '(^|[/\s])\.\.([/\s]|$)') { return 'has a .. path' }
+    # Leading VAR=value words are skipped (#2778): `FOO=1 ./build.sh` runs ./build.sh.
+    while ($body -match '^[A-Za-z_][A-Za-z0-9_]*=\S*\s+(?=\S)') { $body = $body.Substring($Matches[0].Length) }
     $first = ($body -split '\s+')[0]
     if ($first.Contains('*')) { return 'has a wildcard in the command word' }
     $firstNorm = $first -replace '\\', '/'
     if ($firstNorm.Contains('/')) { return 'runs a path' }
     if ($firstNorm -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl)$') { return 'runs a script file' }
     $leaf = $firstNorm -replace '(?i)\.exe$', ''
+    if ($leaf -match $script:WrapperPattern) { return "lets $leaf run any command" }
     if ($leaf -match $script:BuildRunnerPattern) { return "lets $leaf run the branch's own build scripts" }
-    if ($leaf -match $script:InterpreterPattern -and $body.Length -gt $first.Length -and $body.Substring($first.Length) -match $script:ScriptArgPattern) {
-        return "lets $leaf run a script or a wildcard"
+    if ($leaf -match $script:InterpreterPattern -and $body.Length -gt $first.Length) {
+        $rest = $body.Substring($first.Length)
+        if ($rest -match $script:ScriptArgPattern) { return "lets $leaf run a script or a wildcard" }
+        # `sh build` runs the file named build: any word that is not an option is a file or a command for the interpreter (#2778).
+        if ($rest -match '(^|\s)[^-\s]') { return "lets $leaf run a file or a command word" }
     }
     return $null
 }
@@ -72,6 +80,13 @@ function Get-UnsafeHookReason([string] $Command, [bool] $Branch) {
     if ($Branch) { return "is a hook in the branch's own file ($Command)" }
     $norm = $Command -replace '\\', '/'
     if ($norm -match '(?i)scripts/+(fleet|\*)|[/\s]fleet/|CLAUDE_PROJECT_DIR|(^|\s)\.{1,2}/|(^|\s|")scripts/') { return "runs a relative or fleet path ($Command)" }
+    # Any argument that resolves against the cwd (#2778): a relative path (a slash, not rooted) or a script file name, such as
+    # `python hooks/check.py`, `node tools/h.js`, `sh hook.sh` or `powershell -File hook.ps1`. A rooted path is the user's own.
+    foreach ($w in ($norm -split '\s+')) {
+        $w = $w.Trim('"', "'")
+        if ($w -eq '' -or $w -match '^(/|~|[A-Za-z]:|\$|%)') { continue }
+        if ($w.Contains('/') -or $w -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl|js|mjs|cjs|ts|php)$') { return "runs a relative path or script file ($Command)" }
+    }
     return $null
 }
 
@@ -225,11 +240,43 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
         $label = 'origin/main'
     }
     $file = Join-Path $Worktree '.claude\settings.json'
+    # #2778: a branch can make .claude, a file in it or a folder of agents a link (core.symlinks). A write goes through a link
+    # into its target, so each link is deleted first (the link only, never the target) and what it stood for is put back below.
+    $isLink = { param($p) $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; [bool]($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+    $claudeDir = Join-Path $Worktree '.claude'
+    $linksCut = [System.Collections.Generic.List[string]]::new()
+    try {
+        if (& $isLink $claudeDir) { (Get-Item -LiteralPath $claudeDir -Force).Delete(); New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null; $linksCut.Add('.claude') }
+        if (Test-Path -LiteralPath $claudeDir -PathType Container) {
+            foreach ($rel in '.claude\settings.json', '.claude\agents', '.claude\skills', '.claude\commands') {
+                $pp = Join-Path $Worktree $rel
+                if (& $isLink $pp) { (Get-Item -LiteralPath $pp -Force).Delete(); $linksCut.Add(($rel -replace '\\', '/')) }
+            }
+            foreach ($sub in 'agents', 'skills', 'commands') {
+                $sd = Join-Path $claudeDir $sub
+                if (Test-Path -LiteralPath $sd -PathType Container) {
+                    foreach ($it in @(Get-ChildItem -LiteralPath $sd -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
+                        if (Test-Path -LiteralPath $it.FullName) { $it.Delete(); $linksCut.Add(".claude/$sub/" + $it.Name) }
+                    }
+                }
+            }
+        }
+    } catch { $failed = $true; $notes.Add("could not remove a link under .claude: $($_.Exception.Message)") }
+    if ($linksCut.Count -gt 0) {
+        $restored = $true
+        $problems = @($problems) + "the branch made $($linksCut -join ', ') a link"
+        $notes.Add("removed the branch's link(s) $($linksCut -join ', ') (never written through)")
+    }
     # A ref that can't be read is not 'main has no file': nothing is touched then, and the caller is told (no .claude, no matter).
     & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath (Join-Path $Worktree '.claude'))) {
         $notes.Add("$label can't be read in $Worktree, so its .claude files aren't checked")
         return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
+    }
+    if (-not (Test-Path -LiteralPath $file) -and ($linksCut -contains '.claude' -or $linksCut -contains '.claude/settings.json')) {
+        # What the link stood for: main's copy when main has one (the check below then finds it equal).
+        & git -C $Worktree rev-parse --verify --quiet "${Ref}^{commit}" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { & git -C $Worktree -c core.autocrlf=false restore --source=$Ref --worktree -- .claude/settings.json 2>$null }
     }
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         try { $text = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) } catch { $text = '' }
@@ -239,8 +286,25 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
             $notes.Add("$label can't be read in $Worktree, so its .claude/settings.json isn't checked")
             return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
         }
-        $mainText = & git -C $Worktree show "${Ref}:.claude/settings.json" 2>$null
-        $mainOk = ($LASTEXITCODE -eq 0)
+        # The blob goes to a file and is decoded as UTF-8 (#2778): `git show` text is decoded with the console code page under
+        # powershell.exe 5.1, so a non-ASCII character in main's file would always look different and be written mangled.
+        $mainText = $null
+        $mainOk = $false
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = 'git'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        # One quoted string: Windows PowerShell 5.1 (.NET Framework) has no ArgumentList.
+        $psi.Arguments = ('-C "{0}" cat-file blob "{1}:.claude/settings.json"' -f $Worktree.TrimEnd('\'), $Ref)
+        try {
+            $proc = [Diagnostics.Process]::Start($psi)
+            $ms = New-Object IO.MemoryStream
+            $proc.StandardOutput.BaseStream.CopyTo($ms)
+            $null = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            if ($proc.ExitCode -eq 0) { $mainOk = $true; $mainText = (New-Object Text.UTF8Encoding $false).GetString($ms.ToArray()).TrimEnd("`r", "`n") }
+        } catch { $mainOk = $false }
         # Whatever differs from main's copy is replaced (main's has no allow line and no hook, and no pattern list can know
         # every command that runs branch code: find -exec, git -c, rg --pre, a marketplace). Line endings and a BOM don't count.
         $norm = { param($s) ("$s" -replace "^\uFEFF", '' -replace "`r`n", "`n").TrimEnd() }
