@@ -69,7 +69,7 @@ never by process name.
 scripts/fleet/start-fleet.ps1 -Restart dev1 -Unattended
 Brings back a seat that crashed or vanished, with no keypress (#984), for when the maintainer is away.
 No development-channels flag (its prompt can't be skipped), so the seat polls dev_msg_history at every
-wake-up instead of getting live pushes. A per-seat --settings file pre-approves the project's synapse
+wake-up (its own channels and direct, one call each) instead of getting live pushes. A per-seat --settings file pre-approves the project's synapse
 MCP server. It resumes, by ID, the newest session named mailbot.<seat> (the one that crashed), or starts
 a fresh one if there's none; an ID never opens the session picker. It closes the crashed seat's leftover
 window first. It refuses for the lead, while the seat is running (any claude process with
@@ -188,8 +188,6 @@ function Stop-Fleet([string] $Message) {
 }
 
 $loop = '/loop Follow your role instructions and the docs/fleet.md sections your role lists: do one wake-up now, then pace yourself with ScheduleWakeup.'
-# Appended to an unattended seat's /loop prompt, so every wake-up carries it (#984).
-$unattendedNote = ' Unattended restart (#984): this window has no live Synapse channel, so read dev_msg_history at every wake-up and keep a wake-up scheduled at most 600 s apart.'
 # Unattended restarts per seat, at most one an hour (#984): a seat that keeps crashing goes to the
 # maintainer, not into a restart loop.
 $unattendedMinutes = 60
@@ -1385,6 +1383,33 @@ function Get-SeatChannels([string] $Seat) {
     return "code,build,tasks,alerts,$Seat"
 }
 
+# The values dev_msg_history's `channel` takes (#1343): one per call, never a list.
+$historyChannels = @('code', 'build', 'qa', 'reports', 'tasks', 'alerts', 'lead', 'dev1', 'dev2', 'dev3', 'review', 'windows', 'coach', 'spec', 'docs', 'all', 'direct')
+
+# Appended to an unattended seat's /loop prompt, so every wake-up carries it (#984, #1343): the seat reads
+# history for its own channels (Get-SeatChannels) and its direct messages, one call each, and never without a
+# channel, which would return every channel. Only the lead and coach, whose list is 'all', read everything.
+# A channel outside the tool's enum is dropped with a warning, never put in the prompt.
+function Get-UnattendedNote {
+    [CmdletBinding()]
+    param([string] $Seat)
+    $head = ' Unattended restart (#984): this window has no live Synapse channel, so at every wake-up read dev_msg_history'
+    $tail = ' Keep a wake-up scheduled at most 600 s apart.'
+    $since = 'each time with since set to your last wake-up and compact: true (on your first wake-up, with no last wake-up, read the last 20 messages instead).'
+    $list = Get-SeatChannels $Seat
+    if ($list -eq 'all') {
+        return "$head for everything: $since$tail"
+    }
+    $names = @()
+    foreach ($c in ($list -split ',')) {
+        if ($historyChannels -contains $c -and $c -ne 'all') { $names += $c }
+        else { Write-Warning "seat $Seat lists channel '$c', which dev_msg_history doesn't take: left out of its unattended prompt" }
+    }
+    $names += 'direct'
+    $calls = ($names | ForEach-Object { "channel: $_" }) -join ', '
+    return "$head once for each of these, one call per channel (${calls}), $since Never call it without a channel (that returns every channel).$tail"
+}
+
 # A seat's own MCP config (#1299), passed with --strict-mcp-config. The project's .mcp.json stays as it
 # is, so claude started by hand still hears every channel.
 function Get-SeatMcpPath([string] $Seat, [string] $Base = $env:LOCALAPPDATA) {
@@ -1737,7 +1762,7 @@ if ($Restart -and $Unattended) {
         Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath) $projectSettings $true)"
         Write-Host "  would write $seatMcp with the synapse server and --channels $(Get-SeatChannels $Restart)"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
-        Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
+        Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + (Get-UnattendedNote $Restart)))"
         exit 0
     }
 } elseif ($Restart) {
@@ -1946,7 +1971,7 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     New-Item -ItemType Directory -Force (Split-Path $seatMcp -Parent) | Out-Null
     [IO.File]::WriteAllText($seatMcp, (Get-SeatMcpConfig $seat $projectMcp), (New-Object Text.UTF8Encoding $false))
     $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $ResumeId $isUnattended $seatMcp
-    $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
+    $prompt = if ($isUnattended) { $loop + (Get-UnattendedNote $seat) } else { $loop }
     $trustedUsable = Get-UsableTrustedScripts
     $trustedLine = if ($trustedUsable) { " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable): run ready.ps1, emu.ps1, record-goldens.ps1 and clear.ps1 as $trustedUsable/<name>.ps1, typed out as that literal path, never through a variable or a relative path, for no prompt. Review and QA seats run heavy.ps1 the same way ($trustedUsable/heavy.ps1): the guard refuses their relative scripts/fleet/heavy.ps1. lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." } else { '' }
     # An unattended seat gets one instruction, not two (#2770): the powershell -NoProfile -File form, and for review and QA no heavy.ps1.
@@ -1991,7 +2016,7 @@ if ($isUnattended) {
         Write-Host "  mailbot.$Restart was unresponsive for at least $([math]::Round(($now - $firstWake).TotalMinutes)) min (since the first wake)."
     }
     Write-Host ''
-    Write-Host "mailbot.$Restart started unattended ($resumeText): no prompts, and it polls dev_msg_history instead of live pushes."
+    Write-Host "mailbot.$Restart started unattended ($resumeText): no prompts, and it polls dev_msg_history (its own channels and direct) instead of live pushes."
     Write-Host 'With the maintainer present, -Restart -Confirm brings back live delivery.'
 } else {
     Write-Host ''
