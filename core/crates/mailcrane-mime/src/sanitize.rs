@@ -1595,8 +1595,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// One number and unit in pixels, a lower
-/// bound (a 16 px font, a 400 px phone), right for "is this tiny?". The reach
+/// One number and unit in pixels at the root's 16 px font, a lower bound (a
+/// 400 px phone), right for "is this tiny?". The reach
 /// cap wants an upper bound and uses [`reach_px`] (#1123).
 fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
     dimension_px_at(d, ancestors::Context::ROOT.font_px)
@@ -1756,7 +1756,7 @@ fn size_or_visibility(attrs: &[(&str, &str)], parent: ancestors::Context) -> Opt
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
     // The image's own font, for its `em` sizes: its `font-size` is relative to the parent's.
-    let font_px = ancestors::context_of(attrs, parent).font_px;
+    let font_px = ancestors::context_of("img", attrs, parent).font_px;
     // `width="100%"` is a share of the nearest ancestor's definite width or height.
     let tiny = |axis: &str, v: &str| match html_dimension(v) {
         Some((n, false)) => n <= max,
@@ -1853,7 +1853,7 @@ fn process_images(
         pos = tag.end;
         if !tag.name.eq_ignore_ascii_case("img") {
             out.push_str(whole);
-            let context = ancestors::context_of(&tag.attrs, open.top());
+            let context = ancestors::context_of(&tag.name, &tag.attrs, open.top());
             open.open(tag.name, context);
             continue;
         }

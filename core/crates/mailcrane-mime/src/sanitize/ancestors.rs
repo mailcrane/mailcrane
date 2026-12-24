@@ -126,7 +126,7 @@ fn winner<T>(
 }
 
 /// The context of an element with these attributes inside `parent`.
-pub(super) fn context_of(attrs: &[(&str, &str)], parent: Context) -> Context {
+pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) -> Context {
     let attr = |name: &str| {
         attrs
             .iter()
@@ -176,7 +176,28 @@ pub(super) fn context_of(attrs: &[(&str, &str)], parent: Context) -> Context {
         dimension_px_at(&d, font_px)
     };
     // An HTML `width`/`height` attribute, which a style overrides.
+    // Only the elements whose `width` and `height` HTML maps to a size
+    // (HTML §15.3.3 and §15.4.2): on a `div` the attribute does nothing.
+    let sized_by_attribute = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "img"
+            | "table"
+            | "td"
+            | "th"
+            | "col"
+            | "colgroup"
+            | "video"
+            | "canvas"
+            | "iframe"
+            | "embed"
+            | "object"
+            | "svg"
+            | "input"
+    );
     let attribute = |name: &str, of: Option<f32>| -> Option<f32> {
+        if !sized_by_attribute {
+            return None;
+        }
         let (n, percent) = html_dimension(&attr(name)?)?;
         if percent {
             of.map(|p| css_number::saturate(n * p / 100.0))
@@ -273,7 +294,7 @@ mod tests {
     use super::*;
 
     fn ctx(style: &str, parent: Context) -> Context {
-        context_of(&[("style", style)], parent)
+        context_of("div", &[("style", style)], parent)
     }
 
     /// Hand-computed: 16 px root; `em` and `%` are shares of the parent's font.
@@ -343,10 +364,13 @@ mod tests {
         );
         assert_eq!(ctx("font-size:10px;width:0.1em", root).width_px, Some(1.0));
         // An HTML attribute, overridden by a style.
-        let table = context_of(&[("width", "2"), ("height", "2")], root);
+        let table = context_of("table", &[("width", "2"), ("height", "2")], root);
         assert_eq!((table.width_px, table.height_px), (Some(2.0), Some(2.0)));
-        let styled = context_of(&[("width", "2"), ("style", "width:9px")], root);
+        let styled = context_of("table", &[("width", "2"), ("style", "width:9px")], root);
         assert_eq!(styled.width_px, Some(9.0));
+        // On a `div` the attribute is not a size.
+        let div = context_of("div", &[("width", "2")], root);
+        assert_eq!(div.width_px, None);
     }
 
     /// A stray close tag never underflows, and one for another element is ignored.
