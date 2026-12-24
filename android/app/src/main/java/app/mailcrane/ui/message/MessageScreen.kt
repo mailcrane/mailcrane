@@ -1395,7 +1395,13 @@ private const val SPOKEN_EXTENSION_MAX = 10
 private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
 
 /** Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. */
-private val BIDI_CONTROLS = Regex("[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+internal val BIDI_CONTROLS = Regex("[$BIDI_CHARS]")
+
+/**
+ * The characters of [BIDI_CONTROLS] as the inside of a character class, so [LINK] ends a link at one
+ * and [oneLine] and the link preview drop it, from one definition (#1964).
+ */
+private const val BIDI_CHARS = "\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF"
 
 /** [name] on one line, as it is shown and read: "invoice\u202Etxt.exe" can't pass for "invoiceexe.txt". */
 internal fun oneLine(name: String): String = name.replace(BIDI_CONTROLS, "").replace(LINE_BREAKERS, " ").trim()
@@ -1692,7 +1698,7 @@ internal fun formatFullDate(
 // wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """\b(?i:https?://|www\.)[^\s<>"]+""" +
+        """\b(?i:https?://|www\.)[^\s<>"$BIDI_CHARS]+""" +
             """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
             """\.[A-Za-z]{2,}\b""",
     ).toPattern()
