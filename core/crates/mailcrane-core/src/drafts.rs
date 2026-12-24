@@ -1366,13 +1366,20 @@ async fn upload_one(
     // with that copy goes once the op is done; one edited since (no longer
     // marked, but still held) stays dirty and uploads once the op is done or
     // undone, as before the APPEND (#1638 review).
-    if held {
+    // Read again: the op may have been queued while the APPEND ran, and
+    // `held` above is from before it. Then a rewritten copy may be the old
+    // copy the op holds, so those stay too (#2799 review).
+    let held_now = held
+        || store
+            .held_drafts(draft.account_id)
+            .map_err(store_error)?
+            .contains(&draft.id);
+    if held_now {
         // Our own leftovers go too, not only the copy just added (#2205),
         // but never the old copy, which is left to the op.
         let ours_now: Vec<u32> = new_uid
             .into_iter()
             .chain(leftovers.iter().copied())
-            .chain(rewritten.iter().copied())
             .filter(|uid| Some(*uid) != ours)
             .collect::<BTreeSet<u32>>()
             .into_iter()

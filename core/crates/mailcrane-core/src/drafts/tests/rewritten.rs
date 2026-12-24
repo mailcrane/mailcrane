@@ -228,3 +228,40 @@ async fn a_rewritten_copy_after_a_known_one_is_ours() {
     assert_eq!(live.len(), 1, "{live:?}");
     assert!(live[0].1.contains("Café two"), "{live:?}");
 }
+
+/// A delete queued while the APPEND runs holds the draft's old copy by the
+/// time the upload settles it: that copy is left to the op, as when the op
+/// was queued before the upload (#2799 review).
+#[tokio::test]
+async fn a_delete_queued_during_the_append_keeps_the_old_copy_for_the_op() {
+    let (imap, store, account, message, id) = opened_from_drafts(true).await;
+    let mut fields = store.get_draft(id).expect("read").expect("kept").fields;
+    fields.body = "Edited here".into();
+    save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+    let hold = mailcrane_testkit::Hold::new();
+    let slow = flaky(
+        &imap,
+        &[Fault::HoldOnce {
+            text: "APPEND".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let uploading = upload(&slow, &store, account, NOW + 3);
+    let deleting = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the APPEND");
+        act(&store, message, crate::actions::Action::Delete);
+        hold.release();
+    };
+    let (_, ()) = tokio::join!(uploading, deleting);
+
+    let live = copies_in(&imap, "Drafts").await;
+    assert!(
+        live.iter().any(|t| t.contains("From another device")),
+        "the old copy is still there for the delete: {live:?}"
+    );
+    replay_and_upload(&imap, &store, account, NOW + 10).await;
+    assert!(copies_in(&imap, "Trash").await.len() == 1, "the op ran");
+}
