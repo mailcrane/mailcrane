@@ -3969,16 +3969,14 @@ mod tests {
         use std::time::Instant;
         let row = "<tr><td>cell one</td><td>cell two</td></tr>";
         let shapes: Vec<(&str, String)> = vec![
-            ("<br> x400000", "<br>".repeat(400_000)),
-            ("</b> x400000", "</b>".repeat(400_000)),
-            ("<table> x400000", "<table>".repeat(400_000)),
+            ("<br> x590000", "<br>".repeat(590_000)),
+            ("</b> x590000", "</b>".repeat(590_000)),
+            ("<table> x295000", "<table>".repeat(295_000)),
+            ("<br> in open <a> x295000", format!("<a href=\"https://example.org/\">{}", "<br>".repeat(295_000))),
+            ("<span>t</span> in open <a> x147000", format!("<a href=\"https://example.org/\">{}", "<span>t</span>".repeat(147_000))),
             (
-                "<p>x</p> x200000 after <font>",
-                format!("<font>{}", "<p>x</p>".repeat(200_000)),
-            ),
-            (
-                "open <a> text x200000",
-                format!("<a href=\"https://example.org/\">{}", "<span>t</span>".repeat(200_000)),
+                "<p>x</p> x290000 after <font>",
+                format!("<font>{}", "<p>x</p>".repeat(290_000)),
             ),
             ("flat table 70000 rows", format!("<table>{}</table>", row.repeat(70_000))),
             ("flat table 35000 rows", format!("<table>{}</table>", row.repeat(35_000))),
