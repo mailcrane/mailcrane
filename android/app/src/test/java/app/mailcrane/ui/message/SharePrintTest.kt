@@ -5,6 +5,11 @@ import android.content.ActivityNotFoundException
 import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.print.CountingAdapter
+import android.print.PrintAttributes
+import android.print.RecordingLayoutCallback
+import android.print.RecordingWriteCallback
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
@@ -19,6 +24,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit
 
 /** #1407: the share sheet's intent, the print job's name, and the print web view's lock-down. */
 @RunWith(RobolectricTestRunner::class)
@@ -81,6 +88,7 @@ class SharePrintTest {
     private fun print(allowRemote: Boolean): WebView =
         printMessage(context, "<p>Hello</p>", "Lunch", allowRemote, inlinePart = { null }) { view, name ->
             started += view to name
+            null
         }
 
     @Test
@@ -129,7 +137,7 @@ class SharePrintTest {
                 } else {
                     null
                 }
-            }) { _, _ -> }
+            }) { _, _ -> null }
         val client = view.webViewClient as SafeWebViewClient
         val served = client.intercept(Uri.parse("$CID_SCHEME://part/logo"))!!
         assertEquals(200, served.statusCode)
@@ -172,6 +180,7 @@ class SharePrintTest {
                 onNotStarted = { notStarted++ },
             ) { loaded, name ->
                 started += loaded to name
+                null
             }
         activity.destroy()
         view.webViewClient.onPageFinished(view, null)
@@ -208,10 +217,92 @@ class SharePrintTest {
                 stillWanted = { false },
             ) { loaded, name ->
                 started += loaded to name
+                null
             }
         view.webViewClient.onPageFinished(view, null)
         assertTrue(started.isEmpty())
         assertEquals(1, notStarted)
+    }
+
+    /**
+     * #1833 item 3, #2904: the job running, a dying renderer neither destroys the view nor frees the guard; it tells the job once
+     * the job, once, which is what releases the view (the adapter's onFinish).
+     */
+    @Test
+    fun aRendererThatDiesAfterTheJobStartedTellsTheJobOnce() {
+        var notStarted = 0
+        var onStarted = 0
+        var told = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+                onStarted = { onStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+                val tell: () -> Unit = { told++ }
+                tell
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(1, onStarted)
+        assertEquals(0, told)
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        assertEquals(1, told)
+        // A second report tells it nothing more.
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        assertEquals(1, told)
+        assertEquals(0, notStarted)
+        assertEquals(1, started.size)
+    }
+
+    /** #2904: a job whose notice throws doesn't take the app down with the renderer. */
+    @Test
+    fun aNoticeThatThrowsDoesNotCrashTheApp() {
+        val view =
+            printMessage(context, "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { loaded, name ->
+                started += loaded to name
+                val tell: () -> Unit = { throw IllegalStateException("notice failed") }
+                tell
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+    }
+
+    /** #2904: a renderer that dies before the job started has no job to tell. */
+    @Test
+    fun aRendererThatDiesBeforeTheJobStartedTellsNothing() {
+        var told = 0
+        val view =
+            printMessage(context, "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { _, _ ->
+                val tell: () -> Unit = { told++ }
+                tell
+            }
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(0, told)
+    }
+
+    /** #1833 item 3: before the job started, a dying renderer still drops the print and says so. */
+    @Test
+    fun aJobThatCannotStartDoesNotSayItStarted() {
+        var onStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onStarted = { onStarted++ },
+            ) { _, _ ->
+                throw IllegalStateException("no activity")
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals(0, onStarted)
     }
 
     /** #1407 review: a renderer that dies drops the print, without taking the app down. */
@@ -228,10 +319,119 @@ class SharePrintTest {
                 onNotStarted = { notStarted++ },
             ) { loaded, name ->
                 started += loaded to name
+                null
             }
         assertTrue(view.webViewClient.onRenderProcessGone(view, null))
         view.webViewClient.onPageFinished(view, null)
         assertTrue(started.isEmpty())
         assertEquals(1, notStarted)
+    }
+
+    /** #1833 review: a page that never finishes is dropped after the deadline, so Print and Share take a tap again. */
+    @Test
+    fun aPageThatNeverFinishesIsDroppedAtTheDeadline() {
+        var notStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+                null
+            }
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS - 1, TimeUnit.MILLISECONDS)
+        assertEquals("not yet", 0, notStarted)
+        ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS)
+        assertEquals(1, notStarted)
+        // The late finish starts nothing.
+        view.webViewClient.onPageFinished(view, null)
+        assertTrue(started.isEmpty())
+        assertEquals(1, notStarted)
+    }
+
+    /** A page that finished in time is not dropped by the deadline. */
+    @Test
+    fun aPageThatFinishedInTimeIsLeftAloneByTheDeadline() {
+        var notStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+                null
+            }
+        view.webViewClient.onPageFinished(view, null)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS * 2, TimeUnit.MILLISECONDS)
+        assertEquals(1, started.size)
+        assertEquals(0, notStarted)
+    }
+
+    private fun target(): ParcelFileDescriptor {
+        val file = java.io.File.createTempFile("print", ".pdf")
+        file.deleteOnExit()
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE)
+    }
+
+    private fun releasing(
+        adapter: CountingAdapter,
+        done: () -> Unit = {},
+    ) = ReleasingAdapter(adapter, done)
+
+    /** #2904: a live adapter passes layout and write through to the web view's own adapter. */
+    @Test
+    fun anAdapterWhoseRendererLivesPassesLayoutAndWriteOn() {
+        val inner = CountingAdapter()
+        val adapter = releasing(inner)
+        val layout = RecordingLayoutCallback()
+        val write = RecordingWriteCallback()
+        adapter.onLayout(null, PrintAttributes.Builder().build(), null, layout, null)
+        adapter.onWrite(emptyArray(), target(), null, write)
+        assertEquals(1, inner.layouts)
+        assertEquals(1, inner.writes)
+        assertEquals(1, layout.finished)
+        assertEquals(1, write.finished)
+    }
+
+    /** #2904: once the renderer is gone the web view's adapter is not called again; layout and write fail cleanly. */
+    @Test
+    fun anAdapterWhoseRendererIsGoneFailsLayoutAndWriteWithoutTouchingTheView() {
+        val inner = CountingAdapter()
+        var done = 0
+        val adapter = releasing(inner) { done++ }
+        adapter.rendererGone = true
+        val layout = RecordingLayoutCallback()
+        val write = RecordingWriteCallback()
+        adapter.onLayout(null, PrintAttributes.Builder().build(), null, layout, null)
+        adapter.onWrite(emptyArray(), target(), null, write)
+        assertEquals(0, inner.layouts)
+        assertEquals(0, inner.writes)
+        assertEquals(1, layout.failed)
+        assertEquals(1, write.failed)
+        // The job still ends the usual way: the view is released once.
+        adapter.onFinish()
+        assertEquals("a dead renderer's adapter isn't told", 0, inner.finishes)
+        assertEquals(1, done)
+    }
+
+    /** #2904: the notice never undoes a document already written: what finished stays finished, only later asks fail. */
+    @Test
+    fun aRendererThatDiesAfterTheDocumentWasWrittenKeepsItWritten() {
+        val inner = CountingAdapter()
+        val adapter = releasing(inner)
+        val write = RecordingWriteCallback()
+        adapter.onWrite(emptyArray(), target(), null, write)
+        adapter.rendererGone = true
+        assertEquals(1, write.finished)
+        assertEquals(0, write.failed)
+        assertEquals(1, inner.writes)
     }
 }

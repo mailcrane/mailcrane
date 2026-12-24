@@ -46,6 +46,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -153,6 +155,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -1011,6 +1014,44 @@ fun ConversationContent(
             rememberSaveable(saver = LazyListState.Saver) {
                 LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
             }
+        // A held card has no height: the list goes back to where it was when the card does (#2870). By the held ids, a
+        // message's key, not by the rows: a read may drop a held row for a while, and its anchor stays until the hold
+        // ends (review of #2909).
+        val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
+        val currentHeldKeys by rememberUpdatedState(heldKeys)
+        val currentRows by rememberUpdatedState(rows)
+        val heldAnchor = remember(listState) { HeldAnchor() }
+        LaunchedEffect(listState) {
+            launch {
+                snapshotFlow {
+                    listState.layoutInfo.visibleItemsInfo
+                        .firstOrNull()
+                        ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                }.collect { first ->
+                    if (first != null) {
+                        heldAnchor.seen(first.first, first.second, currentHeldKeys, listState.isScrollInProgress)
+                    }
+                }
+            }
+            launch {
+                snapshotFlow { listState.isScrollInProgress }.collect {
+                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                }
+            }
+            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
+                if (none) {
+                    // After the card has its height again, so the first visible item is the one that settled. A new
+                    // hold in that frame cancels this (review of #2909).
+                    withFrameNanos {}
+                    val first =
+                        listState.layoutInfo.visibleItemsInfo
+                            .firstOrNull()
+                            ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
+                    if (at != null) listState.scrollToItem(at.first, at.second)
+                }
+            }
+        }
         // How far each expanded card on screen has its body's own height (#2225 QA, #2272), by key: pending while it
         // loads or its page isn't drawn, timed out once that took too long. A card that never says counts as laid out.
         val laidOut = remember { mutableStateMapOf<Any, LaidOut>() }
