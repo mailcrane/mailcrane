@@ -586,10 +586,12 @@ fn signed_in_tokens(
 /// with the reply's padding, the token lower in the same block: that is
 /// the shape that failed on a Linux runner. The core's own block for such a
 /// reply is exactly the limit and starts with the body's `{`; so a block over
-/// the limit that does not start with `{` is the connection's.
+/// the limit that starts with the padding (`p`, as the reply here is built)
+/// is the connection's. A block over the limit that starts any other way,
+/// such as a regrown copy of the body, is still reported.
 fn connection_buffer(block: &Freed) -> bool {
     const REPLY_LIMIT: usize = 64 * 1024;
-    if block.size > REPLY_LIMIT && block.kept.first() != Some(&b'{') {
+    if block.size > REPLY_LIMIT && block.kept.first() == Some(&b'p') {
         return true;
     }
     let chunk_size_line = {
@@ -1083,6 +1085,18 @@ fn only_a_block_over_the_limit_that_is_not_the_core_s_is_the_connection_s() {
         kept: b"{\"access_token\":\"x\"".to_vec(),
     };
     assert!(!connection_buffer(&core));
+    // Exactly the limit, even when it starts with padding: the core's shape.
+    let at_limit = Freed {
+        size: 64 * 1024,
+        kept: b"pppppppp".to_vec(),
+    };
+    assert!(!connection_buffer(&at_limit));
+    // hyper's block that still starts with the status line.
+    let with_status = Freed {
+        size: 122_880,
+        kept: b"HTTP/1.1 200 Reply\r\n".to_vec(),
+    };
+    assert!(connection_buffer(&with_status));
     // A copy of the body that grew past the limit would still be reported.
     let grown = Freed {
         size: 122_880,
