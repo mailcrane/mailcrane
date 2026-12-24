@@ -3966,10 +3966,12 @@ class ComposeViewModelTest {
         assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
         assertFalse(vm.state.value.closeWhenRead)
         assertNull(vm.state.value.sharedFiles)
-        assertTrue("the draft has no files", core.drafts.values.single().attachments.isEmpty())
+        val draft = core.drafts.values.single()
+        assertTrue("the draft has no files", draft.attachments.isEmpty())
         // The read ends late: its result is ignored.
         vm.sharedFilesRead(links, picked(sharedFile()))
-        assertTrue(vm.state.value.attachments.isEmpty())
+        val attached = vm.state.value.attachments
+        assertTrue(attached.isEmpty())
         assertEquals(1, core.drafts.size)
     }
 
@@ -3983,7 +3985,8 @@ class ComposeViewModelTest {
         assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
         assertNull(vm.state.value.pickedFiles)
         vm.pickedFilesRead(listOf(link), picked(pickedFile()))
-        assertTrue(vm.state.value.attachments.isEmpty())
+        val attached = vm.state.value.attachments
+        assertTrue(attached.isEmpty())
     }
 
     @Test

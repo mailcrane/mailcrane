@@ -2340,25 +2340,23 @@ class ComposeViewModel
                     }
                 // Ended meanwhile: the state is the next message's.
                 if (generation != saveGeneration) return@launch
+                val closedResult = if (withoutFiles) ComposeResult.LeftWithoutFiles(false) else ComposeResult.Closed
+                val savedResult = if (withoutFiles) ComposeResult.LeftWithoutFiles(true) else ComposeResult.SavedDraft
                 _state.update {
                     when {
                         // Sent or discarded while a save still running held this one up (#1352).
                         it.sending || it.result != null -> it
-                        saved == null -> it.copy(result = if (withoutFiles) leftWithout(false) else ComposeResult.Closed)
-                        saved -> it.copy(result = if (withoutFiles) leftWithout(true) else ComposeResult.SavedDraft)
+                        saved == null -> it.copy(result = closedResult)
+                        saved -> it.copy(result = savedResult)
                         else -> it.copy(confirmingDiscard = true)
                     }
                 }
                 // On the server soon, not at some later sync (#1471); autosaves wait for this, so each pause in
                 // typing doesn't upload a version. The accounts it moved off too, so their copies go as soon (#1254).
                 val closed = _state.value
-                if (closed.result == ComposeResult.SavedDraft || closed.result == ComposeResult.LeftWithoutFiles(true)) {
-                    pushMovedOff(closed.fromAccountId)
-                }
+                if (closed.result == savedResult) pushMovedOff(closed.fromAccountId)
             }
         }
-
-        private fun leftWithout(draftSaved: Boolean) = ComposeResult.LeftWithoutFiles(draftSaved)
 
         /** The Discard button: asks first when there is anything to lose. */
         fun requestDiscard() {
