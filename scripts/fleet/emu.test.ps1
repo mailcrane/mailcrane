@@ -140,6 +140,7 @@ Set-TestEnv
 Set-TestEnv
 $r = Run @('capture', 'on')
 $adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb -s *' })
+CheckRun $r ($adb -contains 'adb -s 127.0.0.1:5557 shell run-as app.mailcrane.debug mkdir -p files') 'capture on makes files/ first, for a fresh install'
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'capture on for app\.mailcrane\.debug on 127\.0\.0\.1:5557') 'capture on works on an emulator'
 CheckRun $r ($adb[-2] -ceq 'adb -s 127.0.0.1:5557 shell run-as app.mailcrane.debug touch files/qa-capture' -and $adb[-1] -ceq 'adb -s 127.0.0.1:5557 shell am force-stop app.mailcrane.debug') 'capture on is exactly run-as touch, then force-stop, on the debug app id'
 $r = Run @('capture', 'off')
@@ -150,6 +151,11 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'capture is on for' -and $r.Log -m
 $env:FAKE_LS_EXIT = '1'
 $r = Run @('capture', 'status')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'capture is off for') 'capture status says off with no file'
+$env:FAKE_LS_EXIT = '1'
+$env:FAKE_LS_OUT = 'run-as: package not debuggable: app.mailcrane.debug'
+$r = Run @('capture', 'status')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the capture flag") 'capture status with run-as failing is an error, not off'
+Remove-Item Env:\FAKE_LS_OUT
 Remove-Item Env:\FAKE_LS_EXIT
 foreach ($v in 'EMPTY', '0') {
     $env:FAKE_KERNEL = $v
@@ -172,7 +178,7 @@ foreach ($bad in 'sideways', 'on; id') {
 $r = Run @('capture')
 CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'run-as')) 'capture with no action is refused, nothing written'
 $src = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'emu.ps1')
-CheckRun $r ($src -notmatch "run-as app\.mailcrane[ '`"]") 'no run-as on the release app id appears in emu.ps1'
+CheckRun (Run @('capture')) ($src -notmatch "run-as app\.mailcrane[ '`"]") 'no run-as on the release app id appears in emu.ps1'
 
 # ---- dev-mail
 

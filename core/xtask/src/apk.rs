@@ -511,15 +511,15 @@ pub(crate) mod tests {
 
     // Raw deflate streams made by zlib (Python, wbits -15), one per block type, so the decoder is checked against
     // a real compressor and not against itself.
-    /// ''
+    /// A dynamic-Huffman block: `DYNAMIC_TEXT`.
     pub(crate) const DYNAMIC: &str = concat!(
         "4dcfc10983401805e156b681e0be6734112b106c62897b14d66020e57bf39fdbdc3e66abff94fb21",
         "1de5f129edfc7d6b5a4b6bdd72d63dcf772ad2917de43372881c235f91efc8090439780228880229",
         "98022aa8022bb8866b7ec2355cc3355cc3355cc3f5345f",
     );
-    /// ''
+    /// A fixed-Huffman block: `abcabcabc qa-capture abcabcabc`.
     const FIXED: &str = "4b4c4a4e042385c244dde4c48292d2a2548544982000";
-    /// ''
+    /// A stored block: `stored qa-capture`.
     const STORED_BLOCK: &str = "011100eeff73746f7265642071612d63617074757265";
 
     const DYNAMIC_TEXT: &str = "dex 035 qa-capture Lapp/Item0;Lapp/Item1;Lapp/Item2;Lapp/Item3;Lapp/Item4;Lapp/Item5;Lapp/Item6;Lapp/Item7;Lapp/Item8;Lapp/Item9;Lapp/Item10;Lapp/Item11;Lapp/Item12;Lapp/Item13;Lapp/Item14;Lapp/Item15;Lapp/Item16;Lapp/Item17;Lapp/Item18;Lapp/Item19;Lapp/Item20;Lapp/Item21;Lapp/Item22;Lapp/Item23;Lapp/Item24;Lapp/Item25;Lapp/Item26;Lapp/Item27;Lapp/Item28;Lapp/Item29;";

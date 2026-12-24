@@ -463,6 +463,8 @@ function Invoke-Capture {
     $runAs = @('shell', 'run-as', $DebugAppId)
     switch ($Action) {
         'on' {
+            # files/ is made by the app's first run; a fixed mkdir first, so a fresh install works.
+            $null = Invoke-Adb $serial ($runAs + @('mkdir', '-p', 'files')) -KeepErr
             $r = Invoke-Adb $serial ($runAs + @('touch', $CaptureFlag)) -KeepErr
             if ($r.Code -ne 0) { Exit-Refused "capture on failed on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
             # The app reads the file once, at a cold start.
@@ -477,7 +479,9 @@ function Invoke-Capture {
         }
         'status' {
             $r = Invoke-Adb $serial ($runAs + @('ls', $CaptureFlag)) -KeepErr
-            $state = if ($r.Code -eq 0) { 'on' } else { 'off' }
+            # Only a plain missing file is "off": run-as failing (app not installed, not debuggable) is an error.
+            $state = if ($r.Code -eq 0) { 'on' } elseif ($r.Out -match 'No such file or directory') { 'off' } else { $null }
+            if (-not $state) { Exit-Refused "can't read the capture flag on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
             Write-Output "emu: capture is $state for $DebugAppId on $serial."
         }
     }
