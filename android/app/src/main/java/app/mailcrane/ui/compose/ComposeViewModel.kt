@@ -2160,7 +2160,9 @@ class ComposeViewModel
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
                 }
                 val sentResult =
-                    outcome.getOrNull()?.let { if (it.queued) ComposeResult.Queued else ComposeResult.Sent(it.rejected) }
+                    outcome.getOrNull()?.let {
+                        if (it.queued) ComposeResult.Queued else ComposeResult.Sent(it.rejected)
+                    }
                 if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved, sentResult)) {
                     return@launch
                 }
