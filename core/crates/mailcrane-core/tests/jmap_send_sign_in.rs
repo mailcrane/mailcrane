@@ -35,6 +35,69 @@ fn draft(account: AccountId) -> ComposeDraft {
     }
 }
 
+/// What the app does with a prepared send (the FFI's `send_with`): send it,
+/// then settle a rejected login against the sign-in it read the password
+/// under (#1873).
+async fn finish(
+    store: &Store,
+    account: AccountId,
+    prepared: mailcrane_core::compose::PreparedSend,
+) -> Result<(), SendError> {
+    let epoch = prepared.sign_in_epoch();
+    mailcrane_core::compose::send_prepared(prepared)
+        .await
+        .map(|_| ())
+        .map_err(|e| mailcrane_core::compose::settle_sign_out(store, account, epoch, e))
+}
+
+/// #1873: a 401 for a password the user has replaced since the send read it
+/// signs neither scope out, and the send is temporary.
+#[tokio::test]
+async fn a_jmap_rejection_after_signing_in_again_signs_nothing_out() {
+    use mailcrane_core::compose::prepare_send;
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "pw")
+        .start()
+        .await
+        .expect("server");
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    let secrets = MemorySecretStore::new();
+    secrets
+        .put(
+            &SecretKey::account_password(account.0),
+            &Secret::from_string("pw".into()),
+        )
+        .expect("password");
+    let options = SendOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    server.revoke_password();
+    let prepared = prepare_send(&store, &secrets, &draft(account), &options).expect("prepared");
+    store.clear_sign_in_needed(account).expect("signed in");
+    let sent = finish(&store, account, prepared).await;
+    assert!(matches!(sent, Err(SendError::CannotConnect)), "{sent:?}");
+    for scope in [SignInScope::Sending, SignInScope::Receiving] {
+        assert!(!store.needs_sign_in_for(account, scope).expect("read"));
+    }
+}
+
 #[tokio::test]
 async fn a_rejected_password_on_a_jmap_send_signs_the_account_out_for_sending() {
     let server = FakeJmap::builder()
