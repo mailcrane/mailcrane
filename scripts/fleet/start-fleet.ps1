@@ -480,14 +480,23 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
         if ($p -cmatch '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
     })
     $askToDeny = $Unattended -and $Seat -in @('review', 'qa')
+    # The shared ask list too (#2774): lease push, gh workflow run, lychee with flags. An unattended seat of any kind
+    # can't answer them. The reason and the alternative come from heavy-guard's hook (a bare deny without it). A dev seat
+    # (and its sub-agents) rebases on a conflict and force-pushes its own branch (mailcrane-dev.md), so for it the lease
+    # push is allowed instead; every other seat never force-pushes, and the rest stay denied for dev seats too.
+    $sharedAsk = @(if ($lists.PSObject.Properties['ask']) { @($lists.ask) | Where-Object { $_ -is [string] -and $_ } })
+    $devLease = @(if ($Unattended -and $Seat -in @('dev1', 'dev2', 'dev3')) { $sharedAsk | Where-Object { $_ -like '*--force-with-lease*' } })
+    $asksAsDenies = @($sharedAsk | Where-Object { $_ -notin $devLease }) + @(if ($askToDeny) { $seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' } })
+    $allAsks = @($sharedAsk) + @($seatAsk)
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
         if ($kind -eq 'ask' -and -not $askToDeny) { $listed = @($listed) + @($seatAsk) }
+        if ($kind -eq 'ask' -and $Unattended) { $listed = @() }
         # Only the command-position forms (cargo *, gradle *, <trusted>/heavy.*): a substring pattern (*xtask*, *heavy.ps1 *)
         # also matches a git or gh read that merely mentions it, and a deny rule gives the model no reason (#2772 review).
         # heavy-guard's unattended refusal covers a real run of those anywhere in a command, with the reason.
-        if ($kind -eq 'deny' -and $askToDeny) { $listed = @($listed) + @($seatAsk | Where-Object { $_ -notmatch '^(Bash|PowerShell)\(\*' }) }
-        if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) }
+        if ($kind -eq 'deny' -and $Unattended) { $listed = @($listed) + @($asksAsDenies) }
+        if ($kind -eq 'allow') { $listed = @($listed) + @($seatAllow) + @($devLease) }
         $listed = @(Expand-TrustedPlaceholder $listed $TrustedDir)
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
         # "PowerShell"): a seat runs git and gh from either tool, and one list keeps them the same.
@@ -497,12 +506,13 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
         })
         $drop = @(if ($kind -eq 'deny') { $except })
         # Attended again after an unattended start: the seat's own asks that a copy of the settings holds as deny go.
+        # Only those: a shared ask the source settings deny on purpose stays denied (#2780 review).
         if ($kind -eq 'deny' -and -not $askToDeny -and $seatAsk.Count -gt 0) {
             $drop = @($drop) + @(foreach ($p in @(Expand-TrustedPlaceholder $seatAsk $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
         }
         # An ask rule of the seat's own that an earlier run left in the settings goes too.
-        if ($kind -eq 'ask' -and $askToDeny) {
-            $drop = @(foreach ($p in @(Expand-TrustedPlaceholder $seatAsk $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
+        if ($kind -eq 'ask' -and $Unattended) {
+            $drop = @(foreach ($p in @(Expand-TrustedPlaceholder $allAsks $TrustedDir)) { $p; if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" } })
         }
         if ($add.Count -eq 0 -and $drop.Count -eq 0) { continue }
         $have = @(if ($permissions.PSObject.Properties[$kind]) { @($permissions.$kind) | Where-Object { $null -ne $_ } })
@@ -806,7 +816,7 @@ function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Re
         if ($LASTEXITCODE -ne 0) { throw "git archive of $Ref failed" }
         Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
         Remove-Item -LiteralPath $zip -Force
-        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1 and seat-permissions.json" }
+        if (-not (Test-TrustedCopyComplete $stage)) { throw "$Ref has no scripts/fleet with ready.ps1, emu.ps1, record-goldens.ps1, clear.ps1, heavy.ps1, lychee.toml, heavy-guard.ps1, close-guard.ps1, seat-permissions.json and branch-settings-check.ps1" }
         [IO.File]::WriteAllText((Join-Path $stage 'scripts\fleet\.trusted-copy'), "$sha`n", (New-Object Text.UTF8Encoding $false))
         # The copy in place is checked against what was just extracted from the commit, file by file (names and
         # contents, the marker included), so an edited, added or deleted file is replaced at every start and
@@ -905,7 +915,7 @@ function Get-TreeFingerprint([string] $Root) {
 # warning (its allow line then names a file that isn't there, so that command fails rather than running branch code).
 function Test-TrustedCopyComplete([string] $TrustedRoot, [switch] $Restart) {
     # #2710: the guards and the permission list are read from the copy too, no longer from the main checkout.
-    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json')
+    $later = @('clear.ps1', 'heavy.ps1', 'lychee.toml', 'heavy-guard.ps1', 'close-guard.ps1', 'seat-permissions.json', 'branch-settings-check.ps1')
     foreach ($n in @('ready.ps1', 'emu.ps1', 'record-goldens.ps1') + $later) {
         if (Test-Path -LiteralPath (Join-Path $TrustedRoot "scripts\fleet\$n") -PathType Leaf) { continue }
         if (-not ($Restart -and $n -in $later)) { return $false }
@@ -1054,19 +1064,38 @@ function Test-AssistantLineAfter([string[]] $Lines, [int] $From, [datetime] $Lau
     }
     return $false
 }
+# The *.jsonl file names in a seat's session folder, taken just before the seat is launched (#2773).
+function Get-SessionSnapshot([string] $SessionDir) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return , @() }
+    return , @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | ForEach-Object { $_.Name })
+}
+# Does the session file carry the name $Name (its last custom-title entry, as Find-NamedSessions reads it)? A locked or
+# missing file is not named.
+function Test-SessionNamed([string] $Path, [string] $Name) {
+    try {
+        $last = Select-String -LiteralPath $Path -Pattern '"type":"custom-title"' -SimpleMatch | Select-Object -Last 1
+        return [bool]($last -and $last.Line.Contains('"customTitle":' + (ConvertTo-Json $Name -Compress)))
+    } catch { return $false }
+}
 # Has the seat in $SessionDir taken its first prompt (#2641)? True when a session file the seat owns holds an assistant
 # entry whose timestamp is after $Launch. Owned (#2753): the resumed session's own <$OwnId>.jsonl ($OwnId is checked to
 # be a GUID before it is joined into a path), or a file created at or after $Launch (a fresh start, or a resume that
-# forks into a new file, writes one); another session's older file written to after the launch does not count. Known
-# limit: a second session started in the same folder during the wait creates such a file too, and counts (only
-# `-Restart lead`, whose folder is the repo root, shares its folder; #2773).
+# forks into a new file, writes one); another session's older file written to after the launch does not count.
+# #2773: with no resume id, a seat that was started with $Snapshot (the folder's *.jsonl names from before the launch,
+# Get-SessionSnapshot) and $SeatName ('mailbot.<seat>', the name its session carries, as Find-NamedSessions matches)
+# counts only a file that is not in the snapshot and carries that name, so on a fresh start a second session started in
+# the same folder during the wait (`-Restart lead` shares the repo root) is not taken for this seat's. Two new files with the name are
+# ambiguous: not confirmed, with a warning once, and none is picked.
+# Only the fresh start is covered. Known limit: the resume path (a $OwnId, or a resume that forks into a new file) and the
+# retry's refusal check that passes the resume id still count any new session file in the folder, so a second session
+# started there during the wait can confirm a resumed seat (#2785).
 # $State (#2754), a hashtable kept for one watch and emptied when the seat is launched again, makes each poll read only
 # the bytes appended since the last: it holds each file's offset after its last complete line, and '_bytes', the total
 # read. A file's first look reads its tail ($TailSizes, a bigger one when the small one holds no match: one large entry
 # after the assistant's must not hide it; the first line of a cut tail is skipped); a file that shrank is looked at
 # afresh. Without $State every call is a first look. Reads no content beyond two fields; nothing is printed.
 function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] $OwnId = '', [hashtable] $State = $null,
-    [int[]] $TailSizes = @(262144, 16777216)) {
+    [int[]] $TailSizes = @(262144, 16777216), [string[]] $Snapshot = $null, [string] $SeatName = '') {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return $false }
     $ownName = if ($OwnId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { "$OwnId.jsonl" } else { '' }
     if ($null -eq $State) { $State = @{} }
@@ -1074,6 +1103,21 @@ function Test-SeatTookPrompt([string] $SessionDir, [datetime] $Launch, [string] 
     $files = @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Where-Object {
         $_.LastWriteTimeUtc -ge $Launch -and (($ownName -and $_.Name -ieq $ownName) -or $_.CreationTimeUtc -ge $Launch)
     })
+    if (-not $ownName -and $null -ne $Snapshot -and $SeatName) {
+        # A file seen with the name keeps it for the watch ($State), so a poll never rereads a growing file to find it.
+        $named = @($files | Where-Object {
+            if ($Snapshot -contains $_.Name) { return $false }
+            if ($State["named:$($_.FullName)"]) { return $true }
+            $is = Test-SessionNamed $_.FullName $SeatName
+            if ($is) { $State["named:$($_.FullName)"] = $true }
+            $is
+        })
+        if ($named.Count -gt 1) {
+            if (-not $State['_ambiguous']) { $State['_ambiguous'] = $true; Write-Warning "start-fleet: $($named.Count) new session files named $SeatName appeared after the launch ($(($named | ForEach-Object { $_.Name }) -join ', ')); not confirming the start from any of them" }
+            return $false
+        }
+        $files = $named
+    }
     foreach ($f in $files) {
         $rec = $State[$f.FullName]
         try {
@@ -1413,6 +1457,12 @@ function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     # can sit on any branch: a branch's guard would decide what review and QA may run.
     Add-Guard $settings 'heavy-guard.ps1' (Get-SeatScriptFolder 'heavy-guard.ps1' $Seat)
     Add-Guard $settings 'close-guard.ps1' (Get-SeatScriptFolder 'close-guard.ps1' $Seat)
+    # Review and QA run the PR branch, whose own .claude/settings.json Claude Code reads too (#2771): restored from main's before each call.
+    if ($Seat -in 'review', 'qa') {
+        $checkFolder = Get-BranchCheckFolder $Seat
+        # Every tool, not only the shell: the branch's allow lines and defaultMode apply to Edit, Write and MCP calls too.
+        Add-Guard $settings 'branch-settings-check.ps1' $checkFolder '*'
+    }
     $listFolder = Get-SeatScriptFolder 'seat-permissions.json' $Seat
     Add-SeatPermissions $settings ((Join-Path $listFolder 'seat-permissions.json') -replace '/', '\') $Seat (Get-TrustedFleetScripts) $Unattended
     return ($settings | ConvertTo-Json -Depth 32)
@@ -1432,11 +1482,18 @@ function Get-SeatScriptFolder([string] $Name, [string] $Seat = '') {
     return ((Join-Path $root 'scripts\fleet') -replace '\\', '/')
 }
 
+# Where branch-settings-check.ps1 is read from (#2771): the trusted copy only, never the main checkout (a branch's copy would
+# decide what review and QA may run). A start and a -Restart both stop when the copy lacks it (Get-SeatScriptFolder), before
+# anything is closed: a seat restarted without it would come back with its hook blocking every call while the restart
+# reported success, and its worktree would still hold the last PR's hooks.
+function Get-BranchCheckFolder([string] $Seat) {
+    return (Get-SeatScriptFolder 'branch-settings-check.ps1' $Seat)
+}
 # The fleet's guards as PreToolUse hooks, in the seats' local settings only, so the fleet's rules never
 # bind other contributors: heavy-guard.ps1 (#602, heavy jobs only through heavy.ps1) and close-guard.ps1
 # (#716, issues closed only through close-issue.ps1). Each runs the copy in $Folder: the trusted copy of
 # origin/main (#2710), or the main checkout's only as Get-SeatScriptFolder's fallback.
-function Add-Guard($Settings, [string] $Script, [string] $Folder) {
+function Add-Guard($Settings, [string] $Script, [string] $Folder, [string] $Matcher = 'Bash|PowerShell') {
     $guard = "$($Folder -replace '\\', '/')/$Script"
     # The line is read by a shell and by PowerShell: a path with one of these would be changed by either.
     if ($guard -match '[$`"]') { Stop-Fleet "the guard's path ($guard) holds a dollar sign, a backtick or a double quote, so its hook can't be written safely. Set MAILCRANE_TRUSTED_DIR to a folder whose path has none." }
@@ -1452,7 +1509,7 @@ function Add-Guard($Settings, [string] $Script, [string] $Folder) {
         type    = 'command'
         command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"try { & '$guard'; exit [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue) } catch [System.Management.Automation.CommandNotFoundException] { if ((Get-Variable _ -ValueOnly).Exception.CommandName -eq '$guard') { exit 2 } else { throw } }`""
     }
-    $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
+    $group = [pscustomobject]@{ matcher = $Matcher; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
         $Settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{})
     } elseif ($null -eq $Settings.hooks) {
@@ -1679,6 +1736,20 @@ try {
 # Every role's text, after the trusted copy is refreshed (#2710: the guards and the list are read from it, and $Seats is
 # narrowed by -Restart by now) and before any window opens, so a bad file stops the fleet with nothing started. A warning
 # (a missing or unreadable permission list) is the same for every role, so it's shown once.
+# The user's settings file is read by every seat and start-fleet's filter never sees it (#2771): a review or QA start
+# with a line or hook in it that runs a relative or fleet path, or a broad pattern, stops (exit 1), naming each one.
+# Nothing edits the file. The checker is the trusted copy's, not the checkout's.
+$checkFile = ''
+$checkSeat = @($Seats | Where-Object { $_ -in 'review', 'qa' }) | Select-Object -First 1
+if ($checkSeat) {
+    $checkFolder = Get-BranchCheckFolder $checkSeat
+    $checkFile = if ($checkFolder) { Join-Path ($checkFolder -replace '/', '\') 'branch-settings-check.ps1' } else { '' }
+    if ($checkFile) { . $checkFile }
+    $userProblems = if ($checkFile) { @(Get-UserSettingsProblems (Get-UserSettingsPath)) } else { @() }
+    if ($userProblems.Count -gt 0) {
+        Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
+    }
+}
 $worktreeSettings = @{}
 $warned = $false
 foreach ($s in $roles.Keys) {
@@ -1704,6 +1775,14 @@ function Initialize-Worktree([string] $Seat) {
         } else {
             Copy-Item (Join-Path $root $f) $dest -Force
         }
+    }
+    # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
+    # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
+    if ($Seat -in 'review', 'qa' -and $script:checkFile) {
+        $r = Invoke-BranchSettingsCheck $wt 'origin/main'
+        foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
+        # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
+        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
     }
     return $wt
 }
@@ -1788,7 +1867,11 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     Write-Host "  started mailbot.$seat in $dir"
 }
 try {
-foreach ($seat in $Seats) { Start-SeatWindow $seat $resumeId }
+$snapshots = @{}   # #2773: each seat's session file names from before its launch
+foreach ($seat in $Seats) {
+    $snapshots[$seat] = Get-SessionSnapshot (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" }))
+    Start-SeatWindow $seat $resumeId
+}
 foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
     $null = Initialize-Worktree $sub
 }
@@ -1840,11 +1923,12 @@ else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
 # folder gets an assistant entry after the launch within 120 s more. The bus lists a seat that sits at a prompt.
 $extraWait = 120
 $promptState = @{}   # per watch (#2754): what each session file's last poll scanned
+$script:freshSnapshot = $null   # set just before the retry's fresh launch (#2773)
 if ($Restart -and $baselineRead) {
     $running = @($Seats | Where-Object { $watch[$_] -in 'up', 'up-unchecked' })
     if ($running.Count -gt 0) {
         Write-Host "  checking that $(@($running | ForEach-Object { "mailbot.$_" }) -join ', ') took its first prompt (up to $extraWait s)..."
-        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt $resumeId $promptState })
+        $still = @(Wait-SeatsTookPrompt $running $extraWait { param($seat) Test-SeatTookPrompt (Get-SessionDir $(if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" })) $launchedAt $resumeId $promptState -Snapshot $snapshots[$seat] -SeatName "mailbot.$seat" })
         foreach ($seat in $still) { $watch[$seat] = 'no-prompt' }
         # #2736: an unattended restart whose resumed session never took its prompt starts a fresh one in the same run
         # (the hour's limit is already spent by this run), and checks that one the same way.
@@ -1857,9 +1941,9 @@ if ($Restart -and $baselineRead) {
                 $promptDir = Get-SessionDir $(if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" })
                 $retry = Invoke-FreshStartRetry $Restart $launchedAt $resumeId $retryWatch $extraWait `
                     { Get-HeavyHolder } { param($at) Test-SeatTookPrompt $promptDir $at $resumeId $script:promptState } { param($seat) Close-SeatWindowOnly $seat } `
-                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; Start-SeatWindow $seat '' } `
+                    { @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } { param($seat) $script:promptState = @{}; $script:freshSnapshot = Get-SessionSnapshot $promptDir; Start-SeatWindow $seat '' } `
                     { param($before) Watch-SeatProcesses @($Restart) $before $retryWatch { Get-FleetProcessList '' } -Bus { Get-BusOnline } } `
-                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState } } `
+                    { param($at) Wait-SeatsTookPrompt @($Restart) $extraWait { param($seat) Test-SeatTookPrompt $promptDir $at '' $script:promptState -Snapshot $script:freshSnapshot -SeatName "mailbot.$Restart" } } `
                     { [datetime]::UtcNow } { param($text, $color) if ($color) { Write-Host $text -ForegroundColor $color } else { Write-Host $text } }
                 $resumeId = $retry.ResumeId
                 $launchedAt = $retry.LaunchedAt
