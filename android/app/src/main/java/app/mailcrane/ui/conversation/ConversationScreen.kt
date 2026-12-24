@@ -750,7 +750,16 @@ class ConversationViewModel
                     _expanded.value = initialExpanded(read)
                 } else {
                     val newest = read.lastOrNull()?.id
-                    val arrived = read.filter { it.id !in seen && (!it.isSeen || it.id == newest) }
+                    // A read at the cap (#2905) refills from the older end when one leaves: those were never
+                    // shown, but didn't arrive, so only what follows the first message already seen counts.
+                    val from =
+                        if (read.size < CONVERSATION_READ_CAP) {
+                            0
+                        } else {
+                            read.indexOfFirst { it.id in seen }.coerceAtLeast(0)
+                        }
+                    val arrived =
+                        read.drop(from).filter { it.id !in seen && (!it.isSeen || it.id == newest) }
                     if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
                 }
                 read.forEach { seen += it.id }

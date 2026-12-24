@@ -499,6 +499,30 @@ class ConversationViewModelTest {
             assertEquals("2 comes back collapsed, as it was", setOf(1L, 4L, 6L), vm.expanded.value)
         }
 
+    /**
+     * #2905 self-review: in a conversation read at the cap, one leaving lets an older, unread message into the
+     * read. It never showed, but it didn't arrive, so it isn't expanded; a reply that does arrive still is.
+     */
+    @Test
+    fun aReadAtTheCapExpandsNoOlderMessageItRefillsWith() =
+        runTest {
+            val core = FakeThreadCore()
+            core.thread = (101L..600L).map { threadMessage(it) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val atOpen = vm.expanded.value
+
+            // 550 is deleted; the read refills with 100, older than everything shown, and unread.
+            core.thread = listOf(threadMessage(100).copy(isSeen = false)) + core.thread.filter { it.id != 550L }
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
+            assertEquals("nothing arrived", atOpen, vm.expanded.value)
+
+            // A reply arrives; the read drops 100 again to stay at 500.
+            core.thread = core.thread.drop(1) + threadMessage(601).copy(isSeen = false)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(atOpen + 601L, vm.expanded.value)
+        }
+
     @Test
     fun aRevealedFoldAndACollapsedMessageStayRevealed() =
         runTest {
