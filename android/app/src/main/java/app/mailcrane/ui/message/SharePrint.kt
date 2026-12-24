@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.print.PageRange
 import android.print.PrintAttributes
@@ -87,6 +89,9 @@ private tailrec fun Context.findActivity(): Activity? =
         else -> null
     }
 
+/** How long a print's page may load before the print is dropped (#1833 review). */
+internal const val PRINT_LOAD_DEADLINE_MS = 30_000L
+
 /** The web views a print is loading or printing from, kept until their job ends (main thread only). */
 private val printing = mutableSetOf<WebView>()
 
@@ -99,7 +104,9 @@ private val printing = mutableSetOf<WebView>()
  * and a print still loading then is dropped with it (#1407 review: else the web view, and the activity it holds,
  * would stay in [printing] for good). The dialog opens only if [stillWanted] says so once the page has loaded (#1407
  * review: not over another screen once the reader was left). [onNotStarted] runs if the print dialog wasn't asked
- * for, whatever the reason (#1407 QA: Print then takes a tap again). Returns the web view, for tests.
+ * for, whatever the reason (#1407 QA: Print then takes a tap again). [onStarted] runs once [startJob] has returned
+ * (#1833). From then on a dead renderer leaves the view alone: the job fails by itself and the adapter releases it, as
+ * when it ends, so the guard isn't freed under a print dialog that's still up. Returns the web view, for tests.
  */
 internal fun printMessage(
     context: Context,
@@ -108,6 +115,7 @@ internal fun printMessage(
     allowRemote: Boolean,
     inlinePart: (contentId: String) -> InlinePart?,
     onNotStarted: () -> Unit = {},
+    onStarted: () -> Unit = {},
     stillWanted: () -> Boolean = { true },
     startJob: (WebView, String) -> Unit = ::startPrintJob,
 ): WebView {
@@ -118,9 +126,26 @@ internal fun printMessage(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) view.settings.isAlgorithmicDarkeningAllowed = false
     view.setBackgroundColor(Color.WHITE)
     val owner = activity as? LifecycleOwner
+    var started = false
+    // True from the load to the page's end, or the renderer's (#1833 review).
+    var loading = true
+    val handler = Handler(Looper.getMainLooper())
+    val deadline =
+        Runnable {
+            // A page that never finishes (an image server holding the connection open): stop it, so Print and Share
+            // take a tap again instead of staying held for the whole visit.
+            if (loading && view in printing) {
+                loading = false
+                view.stopLoading()
+                release(view)
+                onNotStarted()
+            }
+        }
     val dropIfLoading =
         LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_DESTROY && view in printing) {
+                loading = false
+                handler.removeCallbacks(deadline)
                 release(view)
                 onNotStarted()
             }
@@ -131,13 +156,17 @@ internal fun printMessage(
             onGone = { gone ->
                 // The renderer died (killed for memory, or crashed on the page): nothing to print from.
                 owner?.lifecycle?.removeObserver(dropIfLoading)
-                if (gone in printing) {
+                loading = false
+                handler.removeCallbacks(deadline)
+                if (!started && gone in printing) {
                     release(gone)
                     onNotStarted()
                 }
             },
         ) { loaded ->
             owner?.lifecycle?.removeObserver(dropIfLoading)
+            loading = false
+            handler.removeCallbacks(deadline)
             // Released already: the activity went while the page loaded.
             if (loaded !in printing) return@PrintWebViewClient
             if (!stillWanted()) {
@@ -151,10 +180,15 @@ internal fun printMessage(
                 // The activity went (a rotation) or printing isn't available: nothing to print with.
                 release(loaded)
                 onNotStarted()
+                return@PrintWebViewClient
             }
+            // Outside the try: a failing callback must not tear down a job that is already running.
+            started = true
+            onStarted()
         }.also { it.allowRemote = allowRemote }
     printing += view
     owner?.lifecycle?.addObserver(dropIfLoading)
+    handler.postDelayed(deadline, PRINT_LOAD_DEADLINE_MS)
     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
     view.loadDataWithBaseURL(null, document, "text/html", "utf-8", null)
     return view

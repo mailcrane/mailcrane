@@ -591,6 +591,70 @@ async fn a_server_with_futurerelease_holds_a_scheduled_message() {
     assert_eq!(s.smtp.sent().await.len(), 1, "never handed over twice");
 }
 
+/// #1943: the app's pass runs every step of core's one pass. Leave any out
+/// of `send_pass` and one of these fails: purge (the old deletion is still
+/// held), decide (the scheduled message stays undecided), the due loop
+/// (nothing due reaches the server).
+#[tokio::test]
+async fn the_app_s_send_pass_runs_every_step() {
+    let s = setup_with(&[], &[Quirk::FutureRelease]).await;
+    s.smtp.set_down(true);
+    let mut queued = Vec::new();
+    for subject in ["Gone", "Due", "Later"] {
+        send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, subject), &options(&s))
+            .await
+            .expect("queued");
+        let list = list_outbox(s.db_path.clone(), s.account).expect("list");
+        queued.push(list.last().expect("queued").id);
+    }
+    let [gone, due, later]: [_; 3] = queued.try_into().expect("three queued");
+    let store = Store::open(&s.db_path).expect("store");
+    // Deleted an hour ago: its Undo hold has long ended.
+    let deleted_at = now() - 3_600;
+    store
+        .hold_outbox(OutboxId(gone), deleted_at)
+        .expect("held")
+        .expect("there");
+    store
+        .outbox_retry_at(OutboxId(due), 1, 0, "network")
+        .expect("due");
+    store
+        .outbox_retry_at(OutboxId(later), 1, now() + 86_400, "network")
+        .expect("tomorrow");
+    let send_at = now() + 3_600;
+    let scheduled = schedule_in(&s, s.account, "Held", send_at);
+    s.smtp.set_down(false);
+
+    let status = pass(&s, s.account).await;
+
+    // Purged: straight from the store, as `list_outbox` purges by itself.
+    assert!(
+        !store
+            .restore_outbox(OutboxId(gone), deleted_at, outbox::DELETE_HOLD_SECS)
+            .expect("restore"),
+        "the ended hold was purged"
+    );
+    // Decided: the server holds it.
+    assert_eq!(
+        mode_and_state(&s, scheduled),
+        (ScheduleMode::Server, OutboxState::Sent)
+    );
+    // Sent: the due message reached the server once, with the hold.
+    let sent = s.smtp.sent().await;
+    let subjects = |subject: &str| {
+        sent.iter()
+            .filter(|m| String::from_utf8_lossy(&m.data).contains(&format!("Subject: {subject}")))
+            .count()
+    };
+    assert_eq!((subjects("Due"), subjects("Held")), (1, 1));
+    assert_eq!(sent.len(), 2);
+    assert_eq!(stored(&s, due).state, OutboxState::Sent);
+    // What is left: the one for tomorrow.
+    assert_eq!(status.remaining, 1);
+    assert_eq!(status.held, 0);
+    assert_eq!(stored(&s, later).state, OutboxState::Queued);
+}
+
 /// #1974: an account whose sent message's copy is due now is listed for
 /// the background sender to save; one saved already is not.
 #[tokio::test]
