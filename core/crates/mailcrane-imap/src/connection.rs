@@ -298,8 +298,12 @@ impl Connection {
     /// command timeout can fire even when everything is already buffered.
     /// A timeout leaves the read part in the buffer, which does no harm: it
     /// poisons the connection, so the buffer is never read again. How much
-    /// it reads isn't capped: the bodies a command refused are read past so
-    /// the session goes on (#1285 review), and the timeout bounds the time.
+    /// it reads isn't capped for literals: the bodies a command refused are
+    /// read past so the session goes on (#1285 review), and the timeout
+    /// bounds the time. Short lines are capped: together they may add up to
+    /// twice `max_command_bytes` (a count of their own, not the command's budget
+    /// the answer ran out of), then it is [`ImapError::ResponseTooLarge`]
+    /// with the connection poisoned (#1917).
     /// A FETCH line of `max_line` bytes or more (as in `frame_resume`), such
     /// as an ENVELOPE with thousands of addresses (#1751), is read past
     /// too, up to [`LONG_LINE_MAX`] bytes, keeping only its last bytes for a literal that may end it; its
@@ -351,6 +355,10 @@ impl Connection {
         // How much news was read past.
         let mut news = 0usize;
         let known = self.known_exists;
+        // What short lines may add up to (#1917): the skip restarts at the
+        // front of the answer, so what the framer read is read again, then as
+        // much again.
+        let mut short_left = self.limits.max_command_bytes.saturating_mul(2);
         loop {
             let rest = self.buf.get(pos..).unwrap_or_default();
             if literal > 0 {
@@ -475,10 +483,15 @@ impl Connection {
                 }
             }
             // A short line counts too, so an endless run of them (`a {0}`
-            // over and over) ends at the budget, not at the command
-            // timeout (#1917). The bytes of a literal still count only in
-            // a response with an over-long line.
-            self.spend(next.saturating_sub(pos))?;
+            // over and over) ends at twice `max_command_bytes`, not at the
+            // command timeout (#1917). They count against a budget of
+            // their own: the command's is what the answer just ran out of,
+            // and an over-budget answer of small lines must still be read
+            // past in step. The bytes of a literal still count only in a
+            // response with an over-long line.
+            short_left = short_left
+                .checked_sub(next.saturating_sub(pos))
+                .ok_or(ImapError::ResponseTooLarge)?;
             pos = next;
             lines = lines.wrapping_add(1);
             if lines.is_multiple_of(SKIP_YIELD_LINES) {
