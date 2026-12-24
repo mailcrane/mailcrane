@@ -267,3 +267,100 @@ pub(super) fn font_shorthand_size(value: &str, parent_px: f32) -> Option<f32> {
                 .find_map(|t| keyword_px(&t.to_ascii_lowercase()))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(style: &str, parent: Context) -> Context {
+        context_of(&[("style", style)], parent)
+    }
+
+    /// Hand-computed: 16 px root; `em` and `%` are shares of the parent's font.
+    #[test]
+    fn the_font_size_is_resolved_down_the_stack() {
+        let root = Context::ROOT;
+        assert_eq!(ctx("", root).font_px, 16.0);
+        assert_eq!(ctx("font-size:0", root).font_px, 0.0);
+        assert_eq!(ctx("font-size:10px", root).font_px, 10.0);
+        assert_eq!(ctx("font-size:0.5em", root).font_px, 8.0);
+        assert_eq!(ctx("font-size:50%", root).font_px, 8.0);
+        let ten = ctx("font-size:10px", root);
+        assert_eq!(ctx("font-size:2em", ten).font_px, 20.0);
+        // An em chain under a zero font stays zero.
+        let zero = ctx("font-size:0", root);
+        assert_eq!(ctx("font-size:2em", zero).font_px, 0.0);
+        assert_eq!(ctx("font-size:1e30em", zero).font_px, 0.0);
+        // The last valid one wins; an invalid one and a global keyword leave the parent's.
+        assert_eq!(ctx("font-size:0;font-size:12px", root).font_px, 12.0);
+        assert_eq!(ctx("font-size:12px;font-size:-1px", root).font_px, 12.0);
+        assert_eq!(ctx("font-size:abc", ten).font_px, 10.0);
+        assert_eq!(ctx("font-size:inherit", ten).font_px, 10.0);
+        assert_eq!(ctx("font-size:calc(1px)", ten).font_px, 10.0);
+        // `!important` beats a later plain one.
+        assert_eq!(
+            ctx("font-size:0 !important;font-size:12px", root).font_px,
+            0.0
+        );
+        assert_eq!(ctx("FONT-SIZE : 0", root).font_px, 0.0);
+        assert_eq!(ctx("font-size:large", root).font_px, 18.0);
+        // The shorthand: the size before the `/`, not the weight or family.
+        assert_eq!(ctx("font:bold 12px/1.5 serif", root).font_px, 12.0);
+        assert_eq!(ctx("font:0px serif", root).font_px, 0.0);
+        assert_eq!(ctx("font:700 italic 20px 'a/b'", root).font_px, 20.0);
+    }
+
+    /// Hand-computed definite sizes: a `%` of a `%`, an auto box passing the
+    /// width on and stopping the height, `min-` and `max-`.
+    #[test]
+    fn the_definite_size_is_resolved_down_the_stack() {
+        let root = Context::ROOT;
+        let two = ctx("width:2px;height:2px", root);
+        assert_eq!((two.width_px, two.height_px), (Some(2.0), Some(2.0)));
+        let half = ctx("width:50%;height:50%", two);
+        assert_eq!((half.width_px, half.height_px), (Some(1.0), Some(1.0)));
+        // An auto box passes the width on and ends the height.
+        let auto = ctx("", two);
+        assert_eq!((auto.width_px, auto.height_px), (Some(2.0), None));
+        // Nothing definite at the top: nothing below it is.
+        let pct = ctx("width:100%;height:100%", root);
+        assert_eq!((pct.width_px, pct.height_px), (None, None));
+        // `max-width` caps the width; alone it is the bound.
+        assert_eq!(ctx("width:600px;max-width:2px", root).width_px, Some(2.0));
+        assert_eq!(ctx("max-width:2px", root).width_px, Some(2.0));
+        assert_eq!(
+            ctx("max-width:2px", ctx("width:1px", root)).width_px,
+            Some(1.0)
+        );
+        // A `min-` that holds it open makes it not definite; a negative size is ignored.
+        assert_eq!(ctx("width:2px;min-width:300px", root).width_px, None);
+        assert_eq!(ctx("width:-2px", root).width_px, None);
+        // Other units, `!important`, and em of the element's own font.
+        assert_eq!(ctx("width:1pt", root).width_px, Some(4.0 / 3.0));
+        assert_eq!(
+            ctx("width:1in !important;width:2px", root).width_px,
+            Some(96.0)
+        );
+        assert_eq!(ctx("font-size:10px;width:0.1em", root).width_px, Some(1.0));
+        // An HTML attribute, overridden by a style.
+        let table = context_of(&[("width", "2"), ("height", "2")], root);
+        assert_eq!((table.width_px, table.height_px), (Some(2.0), Some(2.0)));
+        let styled = context_of(&[("width", "2"), ("style", "width:9px")], root);
+        assert_eq!(styled.width_px, Some(9.0));
+    }
+
+    /// A stray close tag never underflows, and one for another element is ignored.
+    #[test]
+    fn a_stray_close_tag_pops_nothing() {
+        let mut stack = Stack::default();
+        stack.close("div");
+        assert_eq!(stack.top(), Context::ROOT);
+        let two = ctx("width:2px", Context::ROOT);
+        stack.open("div", two);
+        stack.open("br", Context::ROOT);
+        stack.close("span");
+        assert_eq!(stack.top(), two);
+        stack.close("DIV");
+        assert_eq!(stack.top(), Context::ROOT);
+    }
+}
