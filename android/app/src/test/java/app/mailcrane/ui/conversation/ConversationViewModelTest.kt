@@ -540,6 +540,7 @@ class ConversationViewModelTest {
         runTest {
             val y2099 = 4_070_908_800L
             val now = 1_800_000_000L
+
             fun flood(id: Long) = threadMessage(id).copy(date = y2099 + id, arrival = now + id)
             val core = FakeThreadCore()
             core.thread = (101L..600L).map(::flood)
@@ -557,7 +558,8 @@ class ConversationViewModelTest {
             val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1)
             core.thread = core.thread.filter { it.id != 300L } + refill
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
-            assertEquals(99L, vm.messages.value?.last()?.id)
+            val listed = vm.messages.value.orEmpty()
+            assertEquals(99L, listed.last().id)
             assertEquals("99 didn't arrive", atOpen + 601L, vm.expanded.value)
         }
 
@@ -570,7 +572,8 @@ class ConversationViewModelTest {
         runTest {
             val core = FakeThreadCore()
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
-            val shown = vm.messages.value?.map { it.id }?.toSet()
+            val listed = vm.messages.value.orEmpty()
+            val shown = listed.map { it.id }.toSet()
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             assertEquals(listOf(emptyList<Long>()), core.keepsAsked.take(1))
             assertEquals(shown, core.keepsAsked[1].toSet())
