@@ -27,7 +27,9 @@ param(
     [string] $Unicode = '',
     [string] $CodePoints = '',
     [string] $User = 'test@example.org',
-    [int] $Port = 1993
+    [int] $Port = 1993,
+    # dev-mail's CA certificate (DER or PEM); by default the one in dev-mail's state folder (see Get-DevCaPath).
+    [string] $CaFile = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -91,13 +93,58 @@ function Invoke-ImapCreate([IO.Stream] $Stream, [string] $UserName, [string] $Pa
             if ($l.StartsWith("$t ")) { return $l }
         }
     }
-    $login = & $send "LOGIN `"$UserName`" `"$Password`""
+    # Atoms, not quoted strings: dev-mail's testkit keeps a token's quotes and compares the account name's bytes (#2824), so
+    # `"test@example.org"` would never match. The name and the password are dev-mail's own, with nothing in them to quote.
+    $login = & $send "LOGIN $UserName $Password"
     if ($login -notmatch '^a\d+ OK') { return @{ Ok = $false; Existed = $false; Message = "login refused: $login" } }
     $create = & $send "CREATE `"$Wire`""
     $null = & $send 'LOGOUT'
     if ($create -match '^a\d+ OK') { return @{ Ok = $true; Existed = $false; Message = $create } }
     if ($create -match '\[ALREADYEXISTS\]') { return @{ Ok = $true; Existed = $true; Message = $create } }
     return @{ Ok = $false; Existed = $false; Message = $create }
+}
+
+# dev-mail's CA file: the state folder `cargo xtask dev-mail` keeps inside the git directory every worktree shares
+# (<git common dir>/mailcrane-dev-mail/), else the checkout's own .dev-mail/ (core/xtask/src/devmail.rs state_dir).
+function Get-DevCaPath {
+    $common = "$(& git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() -replace '\\', '/'
+    if ($LASTEXITCODE -eq 0 -and $common) {
+        $shared = Join-Path $common 'mailcrane-dev-mail/mailcrane-dev-ca.crt'
+        if (Test-Path -LiteralPath $shared -PathType Leaf) { return $shared }
+    }
+    $top = "$(& git -C $PSScriptRoot rev-parse --show-toplevel 2>$null)".Trim()
+    if ($top) { return (Join-Path $top '.dev-mail/mailcrane-dev-ca.crt') }
+    return ''
+}
+
+# True when $Cert chains to $Ca and to nothing else, for the name 127.0.0.1 (#2824, AGENTS.md rule 5): the chain is built
+# with the CA as the only extra certificate, no revocation lookup, and the one tolerated status is "root not trusted by the
+# system" (the CA is ours, not Windows'); then the chain's root must be $Ca itself. Expiry, a bad signature, a wrong name
+# or any other chain error is a no.
+function Test-DevServerCert([Security.Cryptography.X509Certificates.X509Certificate2] $Cert, [Security.Cryptography.X509Certificates.X509Certificate2] $Ca) {
+    try {
+        $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+        $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+        $chain.ChainPolicy.VerificationFlags = [Security.Cryptography.X509Certificates.X509VerificationFlags]::AllowUnknownCertificateAuthority
+        [void]$chain.ChainPolicy.ExtraStore.Add($Ca)
+        [void]$chain.Build($Cert)
+        foreach ($st in $chain.ChainStatus) { if ($st.Status -ne [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot) { return $false } }
+        $n = $chain.ChainElements.Count
+        if ($n -lt 2) { return $false }
+        if ($chain.ChainElements[$n - 1].Certificate.Thumbprint -ne $Ca.Thumbprint) { return $false }
+        $now = [datetime]::Now
+        if ($Cert.NotBefore -gt $now -or $Cert.NotAfter -lt $now) { return $false }
+        $san = $Cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
+        if (-not $san -or $san.Format($false) -notmatch '(^|,\s*)(IP Address|IP)[=:]127\.0\.0\.1(,|$)') { return $false }
+        return $true
+    } catch { return $false }
+}
+
+# TLS 1.2, and 1.3 where this .NET knows it: Windows PowerShell 5.1 can default to TLS 1.0 (#2824).
+function Get-TlsProtocols {
+    $p = [Security.Authentication.SslProtocols]::Tls12
+    if ([Enum]::GetNames([Security.Authentication.SslProtocols]) -contains 'Tls13') { $p = $p -bor [Security.Authentication.SslProtocols]::Tls13 }
+    return $p
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -118,10 +165,13 @@ try {
         $client.EndConnect($iar)
         $client.ReceiveTimeout = 15000
         $client.SendTimeout = 15000
-        # dev-mail's certificate is its own CA's, for 127.0.0.1 only. Nothing checks it: the host is fixed, so the only thing a wrong certificate could
-        # show is the dev password to a local process on that port.
-        $ssl = [Net.Security.SslStream]::new($client.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $true }))
-        $ssl.AuthenticateAsClient('127.0.0.1')
+        # dev-mail's certificate is signed by its own CA, which the xtask keeps in its state folder: the chain must end at that file's
+        # certificate and the name must be 127.0.0.1 (AGENTS.md rule 5), so another process on the port can't be handed the password.
+        if (-not $CaFile) { $CaFile = Get-DevCaPath }
+        if (-not $CaFile -or -not (Test-Path -LiteralPath $CaFile -PathType Leaf)) { throw "dev-mail's CA file isn't there ($CaFile); start dev-mail once with <trusted>/emu.ps1 dev-mail start, which makes it" }
+        $script:CaCert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($CaFile)
+        $ssl = [Net.Security.SslStream]::new($client.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $c -ne $null -and (Test-DevServerCert ([Security.Cryptography.X509Certificates.X509Certificate2]::new($c)) $script:CaCert) }))
+        $ssl.AuthenticateAsClient('127.0.0.1', $null, (Get-TlsProtocols), $false)
         $r = Invoke-ImapCreate $ssl $User 'password' $wire
     } finally { $client.Close() }
     if (-not $r.Ok) { throw "dev-mail refused: $($r.Message)" }

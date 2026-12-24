@@ -195,11 +195,11 @@ CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'install failed') 'install-pr.ps1 
 
 # ---- lock.ps1 (#2819)
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set')
-CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set sets the fixed PIN 1234'
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set tries --old 1234 first and stops when that works'
 $r = Run 'lock.ps1' @('-Serial', $S, '-Clear')
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings clear --old 1234") -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear clears it with --old 1234'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin 1234$' }
-CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234")) 'lock.ps1 -Set on a device that has a PIN retries with --old'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin --old' }
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set on a device with no PIN falls back to the plain set-pin'
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'set-pin failed') 'lock.ps1 -Set exits 1 when the lock command fails'
 $r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_FAIL = 'locksettings clear' }
@@ -214,7 +214,7 @@ foreach ($a in @(@(), @('-Set', '-Clear'))) {
     CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "lock.ps1 with '$($a -join ' ')' is refused before any adb call"
 }
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set', '-Pin', '9999')
-CheckRun $r (-not ($r.Log -match '9999') -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 has no PIN parameter: another PIN is never sent'
+CheckRun $r (-not ($r.Log -match '9999') -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234")) 'lock.ps1 has no PIN parameter: another PIN is never sent'
 
 # ---- teardown.ps1
 $r = Run 'teardown.ps1' @('-Serial', 'emulator-5554')

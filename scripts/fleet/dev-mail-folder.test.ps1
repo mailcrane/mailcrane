@@ -60,7 +60,9 @@ function Start-FakeImap([string] $Log) {
             Add-Content -LiteralPath $log -Value $line
             $tag, $cmd, $rest = $line -split ' ', 3
             switch ($cmd) {
-                'LOGIN' { if ($rest -like '"nope@example.org"*') { $w.WriteLine("$tag NO [AUTHENTICATIONFAILED] bad login") } else { $w.WriteLine("$tag OK LOGIN completed") } }
+                # Like dev-mail's testkit (imap.rs split_command, account_index): tokens keep their quotes and the account name and
+                # password are compared as raw bytes, so a quoted `"test@example.org"` is an unknown account (#2824).
+                'LOGIN' { $tok = @($rest -split ' '); if ($tok.Count -eq 2 -and $tok[0] -cin 'test@example.org', 'test2@example.org' -and $tok[1] -ceq 'password') { $w.WriteLine("$tag OK LOGIN completed") } else { $w.WriteLine("$tag NO [AUTHENTICATIONFAILED] bad login") } }
                 'CREATE' { if ($rest -eq '"Dup"') { $w.WriteLine("$tag NO [ALREADYEXISTS] folder exists") } elseif ($rest -eq '"Bad"') { $w.WriteLine("$tag NO [CANNOT] no") } else { $w.WriteLine("$tag OK CREATE completed") } }
                 'LOGOUT' { $w.WriteLine('* BYE'); $w.WriteLine("$tag OK LOGOUT completed"); break }
                 default { $w.WriteLine("$tag BAD unknown") }
@@ -87,7 +89,7 @@ function Invoke-Case([string] $Name, [string] $User, [string] $Wire) {
 try {
     $c = Invoke-Case 'create' 'test@example.org' '&AwEDAQ-'
     Check ($c.R.Ok -and -not $c.R.Existed) "a new folder is created (got $($c.R.Message))"
-    Check ($c.Lines.Count -eq 3 -and $c.Lines[0] -ceq 'a1 LOGIN "test@example.org" "password"' -and $c.Lines[1] -ceq 'a2 CREATE "&AwEDAQ-"' -and $c.Lines[2] -ceq 'a3 LOGOUT') "the server got LOGIN, CREATE with the quoted name, LOGOUT (got $($c.Lines -join ' | '))"
+    Check ($c.Lines.Count -eq 3 -and $c.Lines[0] -ceq 'a1 LOGIN test@example.org password' -and $c.Lines[1] -ceq 'a2 CREATE "&AwEDAQ-"' -and $c.Lines[2] -ceq 'a3 LOGOUT') "the server got LOGIN with atoms, CREATE with the quoted name, LOGOUT (got $($c.Lines -join ' | '))"
     $c = Invoke-Case 'dup' 'test@example.org' 'Dup'
     Check ($c.R.Ok -and $c.R.Existed) 'an existing folder is not an error'
     $c = Invoke-Case 'login' 'nope@example.org' 'Zeta'
@@ -95,6 +97,43 @@ try {
     $c = Invoke-Case 'no' 'test@example.org' 'Bad'
     Check (-not $c.R.Ok -and $c.R.Message -match 'CANNOT') 'a NO that is not ALREADYEXISTS is a failure'
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# TLS versions: 1.2 always, never anything older (PS 5.1 may default to TLS 1.0).
+$tls = Get-TlsProtocols
+Check (($tls -band [Security.Authentication.SslProtocols]::Tls12) -ne 0) 'TLS 1.2 is asked for'
+Check (($tls -band ([Security.Authentication.SslProtocols]::Tls -bor [Security.Authentication.SslProtocols]::Tls11 -bor [Security.Authentication.SslProtocols]::Ssl3)) -eq 0) 'TLS 1.0, 1.1 and SSL 3 are never asked for'
+if ([Enum]::GetNames([Security.Authentication.SslProtocols]) -contains 'Tls13') { Check (($tls -band [Security.Authentication.SslProtocols]::Tls13) -ne 0) 'TLS 1.3 is asked for where this .NET knows it' }
+
+# The server certificate is checked against dev-mail's CA file: the chain must end at that CA, for 127.0.0.1, in date.
+function New-TestCert([string] $Subject, $Issuer, [string[]] $Ip, [int] $Days = 365, [bool] $IsCa = $false) {
+    $rsa = [Security.Cryptography.RSA]::Create(2048)
+    $req = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$Subject", $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $req.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($IsCa, $false, 0, $true))
+    if ($Ip) {
+        $b = [Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+        foreach ($i in $Ip) { $b.AddIpAddress([Net.IPAddress]::Parse($i)) }
+        $req.CertificateExtensions.Add($b.Build())
+    }
+    $from = [datetimeoffset]::Now.AddDays(-1); $to = [datetimeoffset]::Now.AddDays($Days)
+    if ($null -eq $Issuer) { return $req.CreateSelfSigned($from, $to) }
+    $serial = [byte[]](1..8 | ForEach-Object { Get-Random -Maximum 255 }); $serial[0] = 1
+    $signed = $req.Create($Issuer, $from, $to, $serial)
+    [Security.Cryptography.X509Certificates.X509Certificate2]::new($signed.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+}
+try {
+    $ca = New-TestCert 'test dev ca' $null $null 3650 $true
+    $otherCa = New-TestCert 'other ca' $null $null 3650 $true
+    $good = New-TestCert 'srv' $ca @('127.0.0.1')
+    Check (Test-DevServerCert $good $ca) 'a certificate signed by the CA for 127.0.0.1 is accepted'
+    Check (-not (Test-DevServerCert $good $otherCa)) 'the same certificate against another CA is refused'
+    Check (-not (Test-DevServerCert (New-TestCert 'srv' $otherCa @('127.0.0.1')) $ca)) 'a certificate signed by another CA is refused'
+    Check (-not (Test-DevServerCert (New-TestCert 'self' $null @('127.0.0.1')) $ca)) 'a self-signed certificate is refused'
+    Check (-not (Test-DevServerCert (New-TestCert 'srv' $ca @('10.9.9.9')) $ca)) 'a certificate for another address is refused'
+    Check (-not (Test-DevServerCert (New-TestCert 'srv' $ca @('127.0.0.1') -1) $ca)) 'an expired certificate is refused'
+    Check (-not (Test-DevServerCert $ca $ca)) 'the CA itself is not a server certificate'
+    # The CA file path comes from the shared state folder, else the checkout's own .dev-mail.
+    Check ((Get-DevCaPath) -match 'mailcrane-dev-ca\.crt$') "the CA path names mailcrane-dev-ca.crt (got $(Get-DevCaPath))"
+} catch { Check $false "the certificate checks ran: $($_.Exception.Message)" }
 
 # The script itself: arguments are checked before any connection (exit 1 and a message, nothing listens here).
 function Invoke-Script([string[]] $Arguments) {
@@ -120,6 +159,14 @@ Check ($r.Code -eq 1 -and $r.Out -match 'not a hexadecimal') 'a bad code point i
 $free = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $free.Start(); $freePort = $free.LocalEndpoint.Port; $free.Stop()
 $r = Invoke-Script @('-Name', 'Zeta', '-Port', "$freePort")
 Check ($r.Code -eq 1 -and $r.Out -match 'dev-mail is not answering on 127\.0\.0\.1') "dev-mail not running: exit 1 and how to start it (got $($r.Code): $($r.Out))"
+
+# No CA file: refused with a message, nothing is sent (a listener that would take the connection is fake enough: the CA is read first).
+$tmpCa = Join-Path ([IO.Path]::GetTempPath()) ("dev-mail-ca-" + [guid]::NewGuid().ToString('N'))
+$keep = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $keep.Start(); $keepPort = $keep.LocalEndpoint.Port
+try {
+    $r = Invoke-Script @('-Name', 'Zeta', '-Port', "$keepPort", '-CaFile', "$tmpCa.missing")
+    Check ($r.Code -eq 1 -and $r.Out -match "CA file isn't there") "no CA file: exit 1 and where it comes from (got $($r.Code): $($r.Out))"
+} finally { $keep.Stop() }
 
 # The host is fixed: no parameter can name another one, and nothing in the script reads a host from outside.
 $text = [IO.File]::ReadAllText($script)
