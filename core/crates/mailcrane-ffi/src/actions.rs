@@ -251,7 +251,9 @@ pub struct BulkUndo {
 }
 
 /// The messages a selection stands for: its message rows, plus each
-/// conversation row's visible messages in the selection's folder.
+/// conversation row's visible messages in the selection's folder. More than
+/// [`actions::MAX_BULK`] of them, counted after the conversations are
+/// expanded, are refused (#1942).
 fn expand(
     store: &mailcrane_store::Store,
     selection: BulkSelection,
@@ -270,6 +272,11 @@ fn expand(
             .thread_message_ids_in_folder(FolderId(selection.folder_id), ThreadId(thread))
             .map_err(|_| ActionFailure::Storage)?;
         ids.extend(in_folder);
+        // Conversations stand for many messages each: stop at the first one
+        // that crosses the cap rather than collecting them all (#1942).
+        if ids.len() > actions::MAX_BULK {
+            return Err(ActionFailure::TooMany);
+        }
     }
     Ok(ids)
 }

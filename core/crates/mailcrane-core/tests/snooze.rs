@@ -387,6 +387,47 @@ fn a_message_without_message_id_cannot_be_snoozed() {
     assert!(matches!(err, SnoozeError::UnknownMessage));
 }
 
+/// #1942: a list over `MAX_BULK` is refused before any id is read, whatever
+/// the store holds.
+#[test]
+fn more_than_the_cap_is_refused_before_anything_is_read() {
+    let store = Store::open_in_memory().expect("store");
+    let over = vec![MessageId(42); mailcrane_core::actions::MAX_BULK + 1];
+    assert!(matches!(
+        snooze(&store, &over, WAKE, &Quiet),
+        Err(SnoozeError::TooMany)
+    ));
+    assert!(matches!(
+        unsnooze(&store, &over, WAKE, &Quiet),
+        Err(SnoozeError::TooMany)
+    ));
+    assert!(matches!(
+        ack_woken(&store, &vec![7; mailcrane_core::actions::MAX_BULK + 1]),
+        Err(SnoozeError::TooMany)
+    ));
+    // At the cap the size is no reason to refuse (the ids are unknown).
+    let at_cap = vec![MessageId(42); mailcrane_core::actions::MAX_BULK];
+    assert!(matches!(
+        snooze(&store, &at_cap, WAKE, &Quiet),
+        Err(SnoozeError::UnknownMessage)
+    ));
+}
+
+#[test]
+fn more_than_the_cap_of_ids_is_refused_by_the_action_entry_points() {
+    use mailcrane_core::actions::{apply_action, apply_undoable_action, Action, ActionError};
+    let store = Store::open_in_memory().expect("store");
+    let over = vec![MessageId(42); mailcrane_core::actions::MAX_BULK + 1];
+    assert!(matches!(
+        apply_action(&store, &over, Action::Flag, 1_000, &Quiet),
+        Err(ActionError::TooMany)
+    ));
+    assert!(matches!(
+        apply_undoable_action(&store, &over, Action::Flag, 1_000, 1_006, &Quiet),
+        Err(ActionError::TooMany)
+    ));
+}
+
 // --- #423: servers without MOVE (COPY + \Deleted + UID EXPUNGE) ---------
 
 /// A server without MOVE, with one Inbox message, and `faults`.
