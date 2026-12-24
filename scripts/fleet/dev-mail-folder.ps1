@@ -107,13 +107,21 @@ function Invoke-ImapCreate([IO.Stream] $Stream, [string] $UserName, [string] $Pa
 # dev-mail's CA file: the state folder `cargo xtask dev-mail` keeps inside the git directory every worktree shares
 # (<git common dir>/mailcrane-dev-mail/), else the checkout's own .dev-mail/ (core/xtask/src/devmail.rs state_dir).
 function Get-DevCaPath {
-    $common = "$(& git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() -replace '\\', '/'
-    if ($LASTEXITCODE -eq 0 -and $common) {
-        $shared = Join-Path $common 'mailcrane-dev-mail/mailcrane-dev-ca.crt'
-        if (Test-Path -LiteralPath $shared -PathType Leaf) { return $shared }
-    }
-    $top = "$(& git -C $PSScriptRoot rev-parse --show-toplevel 2>$null)".Trim()
-    if ($top) { return (Join-Path $top '.dev-mail/mailcrane-dev-ca.crt') }
+    # From the trusted copy (start-fleet puts a .trusted-copy marker in it) the script's folder is no checkout, so the
+    # repository is the caller's, found from the working directory, as emu.ps1 does (#2594). Otherwise: this script's own checkout.
+    $base = $PSScriptRoot
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.trusted-copy') -PathType Leaf) { $base = (Get-Location).ProviderPath }
+    $oldPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $common = "$(& git -C $base rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() -replace '\\', '/'
+        if ($LASTEXITCODE -eq 0 -and $common) {
+            $shared = Join-Path $common 'mailcrane-dev-mail/mailcrane-dev-ca.crt'
+            if (Test-Path -LiteralPath $shared -PathType Leaf) { return $shared }
+        }
+        $top = "$(& git -C $base rev-parse --show-toplevel 2>$null)".Trim()
+        if ($top) { return (Join-Path $top '.dev-mail/mailcrane-dev-ca.crt') }
+    } finally { $ErrorActionPreference = $oldPref }
     return ''
 }
 

@@ -133,6 +133,18 @@ try {
     Check (-not (Test-DevServerCert $ca $ca)) 'the CA itself is not a server certificate'
     # The CA file path comes from the shared state folder, else the checkout's own .dev-mail.
     Check ((Get-DevCaPath) -match 'mailcrane-dev-ca\.crt$') "the CA path names mailcrane-dev-ca.crt (got $(Get-DevCaPath))"
+    # From the trusted copy (a folder with .trusted-copy that is no checkout) the repository is the working directory's, not the script's.
+    $tc = Join-Path ([IO.Path]::GetTempPath()) ("dmf-trusted-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tc | Out-Null
+    try {
+        Copy-Item -LiteralPath $script -Destination (Join-Path $tc 'dev-mail-folder.ps1')
+        [IO.File]::WriteAllText((Join-Path $tc '.trusted-copy'), 'x')
+        $mine = (Get-DevCaPath)
+        Push-Location $PSScriptRoot
+        try { $viaTrusted = & { . (Join-Path $tc 'dev-mail-folder.ps1'); Get-DevCaPath } } finally { Pop-Location }
+        Check ($viaTrusted -and $viaTrusted -match 'mailcrane-dev-ca\.crt$') "from a trusted-copy-shaped folder the CA path is found from the working directory (got '$viaTrusted')"
+        Check ("$viaTrusted" -replace '\\', '/' -ceq ("$mine" -replace '\\', '/')) "the trusted copy and the checkout find the same CA path (got '$viaTrusted' vs '$mine')"
+    } finally { Remove-Item -LiteralPath $tc -Recurse -Force -ErrorAction SilentlyContinue }
 } catch { Check $false "the certificate checks ran: $($_.Exception.Message)" }
 
 # The script itself: arguments are checked before any connection (exit 1 and a message, nothing listens here).
