@@ -182,6 +182,12 @@ pub fn intake(
     if from == own || from.len() < 3 || from.len() > mailcrane_pgp::MAX_ADDR_BYTES {
         return Ok(None);
     }
+    // An address that claims another organisation by itself (#2672) is no sender to keep a key
+    // for: a later signed message from it would read as signed by the key on file for its
+    // sender (#2862).
+    if crate::phishing::self_claim(&from).is_some() {
+        return Ok(None);
+    }
     let effective = effective_date(fields.date, received);
     // Keys are checked at the current time, not at receipt: a sender's clock a little ahead of
     // the server's mustn't make a fresh key look not yet valid.
