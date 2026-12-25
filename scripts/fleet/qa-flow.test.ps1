@@ -58,7 +58,7 @@ elseif ($j -eq 'shell input keyevent KEYCODE_HOME' -and $env:FAKE_APP) {
     $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
     if ($st -eq 'running' -and -not $env:FAKE_FOCUS_STUCK) { Set-Content $c 'background' } elseif (-not (Test-Path $c)) { Set-Content $c $st }
 }
-elseif ($j -eq 'shell pidof app.mailcrane.debug') {
+elseif ($j -eq 'shell pidof app.mailcrane.debug' -and $env:FAKE_APP) {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
     $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
     if ($st -eq 'dead') { exit 1 } else { '4242' }
@@ -329,7 +329,7 @@ Check ($h -ge 0 -and $k -gt $h -and $m -gt $k) 'HOME comes before am kill, and t
 Check ($r.Log -match 'pidof app.mailcrane.debug' -and ([regex]::Matches($r.Log, 'am kill')).Count -eq 1) 'pidof confirms the process is gone; am kill runs once'
 Check (@($r.Log -split "`n" | Where-Object { $_ -match '\bam kill' -and $_ -notmatch 'am kill app\.mailcrane\.debug\s*$' }).Count -eq 0) 'am kill only ever names the debug package'
 $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '1' }
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds a process') 'a process pidof still finds after am kill fails the step'
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds the process') 'a process pidof still finds after am kill fails the step'
 $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_FOCUS_STUCK = '1'; QA_FLOW_KILL_S = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still has the focus after HOME' -and $r.Log -notmatch 'am kill') 'an app that keeps the focus after HOME is never killed'
 $r = Run "kill-app" @{ FAKE_APP = 'dead' }

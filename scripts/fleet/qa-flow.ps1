@@ -44,7 +44,7 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                kills a background process, which is why HOME comes first. Saved state stays on disk.
   relaunch                     starts the debug app again (`monkey -p app.mailcrane.debug -c LAUNCHER 1`) and polls
                                until it has the focus (up to 20 s, QA_FLOW_LAUNCH_S), so it restores its saved state
-                               after a kill-app. Fails when it never comes up.
+                               after a kill-app. Fails when it never comes up; waits until the screen settles.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
                                -large.png; light and 1.0 are put back afterwards, even after a failure.
@@ -268,6 +268,9 @@ if ($env:QA_FLOW_LAUNCH_S -match '^\d+$') { $launchSeconds = [int]$env:QA_FLOW_L
 # Whether the debug app holds the window focus, from `dumpsys window` (mCurrentFocus=Window{... u0 app.mailcrane.debug/...}).
 function Test-AppFocused {
     $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
+    # A failed call or a transient mCurrentFocus=null is "unknown", not "left the app": a caller waiting for the app to
+    # go away keeps polling on $null.
+    if ($r.Code -ne 0 -or $r.Out -match 'mCurrentFocus=null' -or $r.Out -notmatch 'mCurrentFocus=') { return $null }
     return [bool]($r.Out -match ('mCurrentFocus=[^\r\n]*\b' + [regex]::Escape($debugPackage) + '/'))
 }
 # The debug app's process id, or $null: `pidof` prints the ids and exits 1 when there is none.
@@ -279,24 +282,27 @@ function Get-AppPid {
 function Stop-AppProcess {
     Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_HOME')
     $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
-    while (Test-AppFocused) {
+    while ($null -eq ($f = Test-AppFocused) -or $f) {
         if ([DateTime]::UtcNow -ge $deadline) { throw "timeout after $killSeconds s: $debugPackage still has the focus after HOME" }
         Start-Sleep -Milliseconds $pollMs
     }
-    if (-not (Get-AppPid)) { throw "$debugPackage is not running, so there is no process to kill (start it first)" }
+    $oldPid = Get-AppPid
+    if (-not $oldPid) { throw "$debugPackage is not running, so there is no process to kill (start it first)" }
     Invoke-Step @('shell', 'am', 'kill', $debugPackage)
     $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
     do {
-        if (-not (Get-AppPid)) { return }
+        $now = Get-AppPid
+        # Gone, or only a new process (the system restarted it): the one that was running is dead.
+        if (-not $now -or $now -ne $oldPid) { return }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "timeout after $killSeconds s: pidof still finds a process of $debugPackage after am kill"
+    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill (am kill spares a process with a foreground service or a visible window)"
 }
 function Start-AppAgain {
     Invoke-Step @('shell', 'monkey', '-p', $debugPackage, '-c', 'android.intent.category.LAUNCHER', '1')
     $deadline = [DateTime]::UtcNow.AddSeconds($launchSeconds)
     do {
-        if (Test-AppFocused) { return }
+        if (Test-AppFocused) { Wait-Settled; return }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "timeout after $launchSeconds s: $debugPackage never got the focus after the relaunch"
