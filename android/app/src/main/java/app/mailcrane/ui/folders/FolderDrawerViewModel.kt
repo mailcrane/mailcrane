@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -204,13 +206,15 @@ class FolderDrawerViewModel
          * account's folders.
          */
         fun foldersFlow(accountId: Long): Flow<List<FolderSummary>> =
-            flow {
-                readFolders(accountId)?.let { emit(it) }
-                core.events
-                    .filter { it !is CoreEvent.SyncError }
-                    .conflate()
-                    .collect { readFolders(accountId)?.let { folders -> emit(folders) } }
-            }.distinctUntilChanged()
+            // Subscribed before the first read (review of #2844): an event sent while that read runs is kept, and
+            // starts one more read, rather than being lost until the next unrelated event.
+            core.events
+                .filter { it !is CoreEvent.SyncError }
+                .map { }
+                .onStart { emit(Unit) }
+                .conflate()
+                .mapNotNull { readFolders(accountId) }
+                .distinctUntilChanged()
 
         private suspend fun readFolders(accountId: Long): List<FolderSummary>? =
             try {
