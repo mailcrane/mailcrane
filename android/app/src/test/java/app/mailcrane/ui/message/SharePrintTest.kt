@@ -353,6 +353,111 @@ class SharePrintTest {
         assertEquals(1, notStarted)
     }
 
+    /** Print, in an activity (a lifecycle owner) at the given controller, counting the callbacks. */
+    private class Prints {
+        var notStarted = 0
+        var timedOut = 0
+        var started = 0
+    }
+
+    private fun printIn(
+        activity: ComponentActivity,
+        counts: Prints,
+    ) = printMessage(
+        activity,
+        "<p>Hello</p>",
+        "Lunch",
+        false,
+        inlinePart = { null },
+        onNotStarted = { counts.notStarted++ },
+        onTimedOut = { counts.timedOut++ },
+        onStarted = { counts.started++ },
+    ) { _, _ -> null }
+
+    /** #2908 item 1: the deadline says so (once), after freeing the guard; a drop for another reason does not. */
+    @Test
+    fun aPrintDroppedAtTheDeadlineSaysSoOnce() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val counts = Prints()
+        printIn(controller.get(), counts)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS, TimeUnit.MILLISECONDS)
+        assertEquals(1, counts.notStarted)
+        assertEquals(1, counts.timedOut)
+        // The activity going afterwards is no second drop.
+        controller.pause().stop().destroy()
+        assertEquals(1, counts.notStarted)
+        assertEquals(1, counts.timedOut)
+    }
+
+    /** #2908: a renderer that dies, or an activity that is destroyed, drops the print without the timeout notice. */
+    @Test
+    fun aDropForAnotherReasonIsNotATimeout() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val counts = Prints()
+        printIn(controller.get(), counts)
+        controller.pause().stop().destroy()
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS * 2, TimeUnit.MILLISECONDS)
+        assertEquals(1, counts.notStarted)
+        assertEquals(0, counts.timedOut)
+    }
+
+    /** #2908 item 3: once the deadline has fired the activity's lifecycle holds no observer of the print. */
+    @Test
+    fun theLifecycleObserverIsRemovedWhenTheDeadlineFires() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val lifecycle = controller.get().lifecycle as androidx.lifecycle.LifecycleRegistry
+        val before = lifecycle.observerCount
+        printIn(controller.get(), Prints())
+        assertEquals(before + 1, lifecycle.observerCount)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS, TimeUnit.MILLISECONDS)
+        assertEquals(before, lifecycle.observerCount)
+    }
+
+    /** #2908 item 2: the time the activity is stopped does not count; on return the page gets the full time again. */
+    @Test
+    fun theDeadlineWaitsWhileTheActivityIsStopped() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val counts = Prints()
+        printIn(controller.get(), counts)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS - 1_000, TimeUnit.MILLISECONDS)
+        controller.pause().stop()
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS * 3, TimeUnit.MILLISECONDS)
+        assertEquals("not dropped while stopped", 0, counts.notStarted)
+        controller.start().resume()
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS - 1, TimeUnit.MILLISECONDS)
+        assertEquals("the full time again", 0, counts.notStarted)
+        ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS)
+        assertEquals("a page that never progresses is still dropped", 1, counts.notStarted)
+        assertEquals(1, counts.timedOut)
+    }
+
+    /** #2943 review: a page that finishes in the background must not open a print dialog over another app. */
+    @Test
+    fun aPageThatFinishesWhileTheActivityIsStoppedOpensNoDialog() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val counts = Prints()
+        val view = printIn(controller.get(), counts)
+        controller.pause().stop()
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals("no dialog", 0, counts.started)
+        assertEquals(1, counts.notStarted)
+        assertEquals(0, counts.timedOut)
+    }
+
+    /** The deadline and the page's end in the same frame: one wins, and the other does nothing. */
+    @Test
+    fun aPageThatFinishesJustBeforeTheDeadlineIsNotTimedOut() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val counts = Prints()
+        val view = printIn(controller.get(), counts)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS - 1, TimeUnit.MILLISECONDS)
+        view.webViewClient.onPageFinished(view, null)
+        ShadowLooper.idleMainLooper(PRINT_LOAD_DEADLINE_MS, TimeUnit.MILLISECONDS)
+        assertEquals(1, counts.started)
+        assertEquals(0, counts.notStarted)
+        assertEquals(0, counts.timedOut)
+    }
+
     /** A page that finished in time is not dropped by the deadline. */
     @Test
     fun aPageThatFinishedInTimeIsLeftAloneByTheDeadline() {

@@ -251,7 +251,19 @@
         "Bash(powershell -NoProfile -File {trusted}/qa/teardown.ps1)",
         "Bash(powershell -NoProfile -File {trusted}/qa/teardown.ps1 *)",
         "Bash(pwsh -NoProfile -File {trusted}/qa/teardown.ps1 *)",
-        "Bash(powershell.exe -NoProfile -File {trusted}/qa/teardown.ps1 *)"
+        "Bash(powershell.exe -NoProfile -File {trusted}/qa/teardown.ps1 *)",
+        "Bash({trusted}/qa/lock.ps1)",
+        "Bash({trusted}/qa/lock.ps1 *)",
+        "Bash(powershell -NoProfile -File {trusted}/qa/lock.ps1)",
+        "Bash(powershell -NoProfile -File {trusted}/qa/lock.ps1 *)",
+        "Bash(pwsh -NoProfile -File {trusted}/qa/lock.ps1 *)",
+        "Bash(powershell.exe -NoProfile -File {trusted}/qa/lock.ps1 *)",
+        "Bash({trusted}/dev-mail-folder.ps1)",
+        "Bash({trusted}/dev-mail-folder.ps1 *)",
+        "Bash(powershell -NoProfile -File {trusted}/dev-mail-folder.ps1)",
+        "Bash(powershell -NoProfile -File {trusted}/dev-mail-folder.ps1 *)",
+        "Bash(pwsh -NoProfile -File {trusted}/dev-mail-folder.ps1 *)",
+        "Bash(powershell.exe -NoProfile -File {trusted}/dev-mail-folder.ps1 *)"
       ],
       "ask": [
         "Bash(cargo *)",
