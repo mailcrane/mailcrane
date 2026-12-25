@@ -1609,10 +1609,25 @@ try {
     # is held; no answer, this job runs without the cache. The shared server is left alone: it is not
     # broken for the other jobs. Without a sysroot or a clippy-driver the form is unverified, so it counts as not answering.
     if ($usesSccache -and $sccacheExe -and $isCargo) {
-        # `clippy` anywhere before a `--` (a global option with a value, `--manifest-path x clippy`, may precede it).
-        $stop = [Array]::IndexOf(@($arguments), '--')
-        $head = if ($stop -ge 0) { @($arguments | Select-Object -First $stop) } else { @($arguments) }
-        if ($head -contains 'clippy') {
+        # The subcommand is the first argument that is no option, after an optional `+toolchain`; a global option that takes
+        # a value (`--manifest-path x clippy`) is skipped with its value. Clippy runs for `cargo clippy` and for the xtask
+        # commands that run it themselves: `xtask ci` and `xtask lint` (core/xtask/src/main.rs, `lint`), whose clippy
+        # calls use sccache the same way. `cargo test clippy`, `-p clippy` or `--features clippy` are not clippy runs.
+        $toolchain = $null
+        $positional = New-Object System.Collections.Generic.List[string]
+        $valueOptions = @('--manifest-path', '--config', '--color', '--target-dir', '--target', '-Z', '-C', '--package', '-p', '--features', '-F', '--profile')
+        $argList = @($arguments)
+        for ($ai = 0; $ai -lt $argList.Count; $ai++) {
+            $a = [string]$argList[$ai]
+            if ($a -ceq '--') { break }
+            if ($ai -eq 0 -and $a -cmatch '\A\+[A-Za-z0-9._-]+\z') { $toolchain = $a; continue }
+            if ($a.StartsWith('-')) { if (($valueOptions -ccontains $a)) { $ai++ }; continue }
+            $positional.Add($a)
+            if ($positional.Count -ge 2) { break }
+        }
+        $sub = if ($positional.Count -ge 1) { $positional[0] } else { '' }
+        $runsClippy = ($sub -ceq 'clippy') -or ($sub -ceq 'xtask' -and $positional.Count -ge 2 -and ($positional[1] -ceq 'ci' -or $positional[1] -ceq 'lint'))
+        if ($runsClippy) {
             $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue | Select-Object -First 1
             $sysroot = $null
             if ($rustcCmd) {
@@ -1620,7 +1635,8 @@ try {
                 try {
                     $psi = New-Object System.Diagnostics.ProcessStartInfo
                     $psi.FileName = $rustcCmd.Source
-                    $psi.Arguments = '--print sysroot'
+                    # The toolchain of the cargo being run: a `+toolchain` argument goes to rustc's proxy too.
+                    $psi.Arguments = if ($toolchain) { "$toolchain --print sysroot" } else { '--print sysroot' }
                     $psi.UseShellExecute = $false
                     $psi.CreateNoWindow = $true
                     $psi.RedirectStandardOutput = $true

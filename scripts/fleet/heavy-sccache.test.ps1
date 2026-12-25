@@ -463,6 +463,22 @@ try {
         # 9d2. A global option with a value before the subcommand: still clippy.
         $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, '--manifest-path', 'x\Cargo.toml', 'clippy')
         Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper) 'clippy after a global option with a value: probed, runs without the wrapper' (Format-Case $r)
+        # 9d3. (review of #2885) xtask commands that run clippy themselves: `xtask ci` and `xtask lint` are probed, `xtask test` is not.
+        foreach ($x in @(@('xtask', 'ci'), @('xtask', 'lint'), @('xtask', 'ci', '--strict'))) {
+            $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } (@($fakeCargo) + $x)
+            Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match "didn't answer for clippy") "cargo $($x -join ' '): the clippy form is probed, the job runs without the wrapper" (Format-Case $r)
+        }
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, 'xtask', 'test')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper -and -not ($r.Sccache | Where-Object { & $isDriverCall $_ })) 'cargo xtask test: no clippy probe' (Format-Case $r)
+        # 9d4. The word clippy as an argument of another subcommand is not a clippy run.
+        foreach ($x in @(@('test', 'clippy'), @('test', '-p', 'clippy'), @('build', '--features', 'clippy'), @('test', '--', 'clippy'))) {
+            $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } (@($fakeCargo) + $x)
+            Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper -and -not ($r.Sccache | Where-Object { & $isDriverCall $_ })) "cargo $($x -join ' '): no clippy probe, the wrapper is kept" (Format-Case $r)
+        }
+        # 9d5. A +toolchain before the subcommand is still clippy, and the sysroot comes from that toolchain: a toolchain that is not
+        # installed gives no sysroot, so the probe says it found no clippy-driver (the default toolchain's would have been found).
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, '+mailcrane-no-such-toolchain', 'clippy')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match "couldn't find clippy-driver") 'cargo +toolchain clippy: the sysroot is asked of that toolchain, not the default one' (Format-Case $r)
         # 9e. Without the wrapper (sccache not used), nothing is probed.
         $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'clippy')
         Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0) 'clippy with the switch: sccache is never called' (Format-Case $r)
