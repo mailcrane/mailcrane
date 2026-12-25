@@ -286,21 +286,34 @@ private fun otherScript(
             inWord = true
             words++
         }
-        when (Character.getDirectionality(codePoint)) {
-            Character.DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE,
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE,
-            Character.DIRECTIONALITY_FIRST_STRONG_ISOLATE,
-            -> isolates++
-            Character.DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE -> if (isolates > 0) isolates--
-            Character.DIRECTIONALITY_LEFT_TO_RIGHT,
-            Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
-            Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
-            -> if (isolates == 0) if (rtl) other = true else return false
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
-            -> if (isolates == 0) if (rtl) return false else other = true
+        val strong =
+            when (Character.getDirectionality(codePoint)) {
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE,
+                Character.DIRECTIONALITY_FIRST_STRONG_ISOLATE,
+                -> {
+                    isolates++
+                    null
+                }
+                Character.DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE -> {
+                    if (isolates > 0) isolates--
+                    null
+                }
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
+                Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
+                -> false
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
+                -> true
+                else -> null
+            }
+        if (strong != null && isolates == 0) {
+            // One strong character of the block's direction is enough to keep the line in it.
+            if (strong == rtl) return false
+            other = true
         }
         at += Character.charCount(codePoint)
     }
