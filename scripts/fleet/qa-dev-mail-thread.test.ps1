@@ -107,7 +107,8 @@ function New-TestCert([string] $Subject, $Issuer, [string[]] $Ip, [bool] $IsCa =
         foreach ($i in $Ip) { $b.AddIpAddress([Net.IPAddress]::Parse($i)) }
         $req.CertificateExtensions.Add($b.Build())
     }
-    $from = [datetimeoffset]::Now.AddDays(-1); $to = [datetimeoffset]::Now.AddDays(30)
+    # A leaf must end before its issuer: a CA made a moment earlier ends a moment earlier.
+    $from = [datetimeoffset]::Now.AddDays(-1); $to = [datetimeoffset]::Now.AddDays($(if ($IsCa) { 30 } else { 20 }))
     if ($null -eq $Issuer) { return $req.CreateSelfSigned($from, $to) }
     $serial = [byte[]](1..8 | ForEach-Object { Get-Random -Maximum 255 }); $serial[0] = 1
     $signed = $req.Create($Issuer, $from, $to, $serial)
