@@ -3602,6 +3602,49 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #1726: an inline encrypted block in the HTML part of a `multipart/related`, beside a
+    /// `cid:` image that HTML shows. Only a `text/plain` root's block is the message's own
+    /// (#526, the decryption-oracle rule), so it's never decrypted: with alice's key or
+    /// without, the reader shows the outer HTML, which shows the image, and lists nothing.
+    /// The paperclip stored through sync's own path (`save_body`, via `import_fixtures`)
+    /// agrees.
+    #[cfg(feature = "debug-fixtures")]
+    #[test]
+    fn inline_pgp_in_html_lists_what_the_stored_paperclip_says() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let kw = with_alice_key(&path, true);
+        let store = Store::open(&path).expect("store");
+        let name = "pgp/inline-encrypted-html-related.eml";
+        let files = [mailcrane_core::fixtures::FixtureFile {
+            path: name.into(),
+            bytes: fixture("pgp", "inline-encrypted-html-related.eml"),
+        }];
+        let report =
+            mailcrane_core::fixtures::import_fixtures(&store, &files, 1_000_000).expect("import");
+        let rows = store.list_messages(report.inbox, 10, 0).expect("list");
+        let [row] = rows.as_slice() else {
+            panic!("one message: {rows:?}");
+        };
+        assert!(!row.details.has_attachments, "the HTML shows the image");
+        for key in [Some(&kw), None] {
+            let m = get_message_with(&path, row.id.0, false, key).expect("message");
+            assert_eq!(m.crypto, None, "not opened, key: {}", key.is_some());
+            let MessageBody::Html { html, .. } = &m.body else {
+                panic!("the outer HTML: {:?}", m.body);
+            };
+            assert!(html.contains(&cid_url("logo@example.org")), "{html}");
+            assert!(!html.contains("canary-"), "never decrypted: {html}");
+            assert_eq!(
+                row.details.has_attachments,
+                !m.attachments.is_empty(),
+                "key: {}, {:?}",
+                key.is_some(),
+                m.attachments
+            );
+        }
+    }
+
     /// Before #1427 a body was stored with rows for PGP/MIME's own parts (the control part and
     /// the ciphertext), and no migration removed them. Once decrypted, such a message lists
     /// only its own files; without a key it still lists the stored rows.
