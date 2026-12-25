@@ -259,7 +259,9 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
     // Read as the visible-text check reads it (#2945): `<font size>`, then the
     // style's `font-size` and `font`, which win over it.
     let font_px = match winning(&decls, |d| font_set(&d.prop, d.value)) {
-        Some(FontSet::Size(size)) => css_number::saturate(size.px(parent.font_px)),
+        Some(FontSet::Size(size) | FontSet::AtLeast(size)) => {
+            css_number::saturate(size.px(parent.font_px))
+        }
         Some(FontSet::Parent) => parent.font_px,
         // Declared and not readable: the root's, as the check read it before.
         Some(FontSet::Unknown) => Context::ROOT.font_px,

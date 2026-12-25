@@ -3671,11 +3671,22 @@ fn the_tracker_check_reads_fonts_as_the_visible_text_check_does() {
         // A size no browser reads is dropped: the zero before it stands (#2945 review).
         (format!("<div style=\"font-size:0\"><div style=\"font-size:-1px\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
         (format!("<div style=\"font-size:0\"><div style=\"font-size:12\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        // A shorthand whose size can't be read is dropped from the output, so the
+        // zero before it is what the browser draws (#2945 review).
+        (format!("<div style=\"font-size:0;font:calc(1em) serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:2lh serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
         // A style on `<font>` beats its size.
         (format!("<font size=\"7\" style=\"font-size:0\"><img src=\"{PIXEL}\" style=\"width:1em\"></font>"), 1),
     ];
     for (html, want) in &cases {
         assert_trackers(&[(html.as_str(), *want)]);
+    }
+    for value in ["calc(1em)", "2lh"] {
+        let out = run(
+            &format!("<div style=\"font-size:0;font:{value} serif\">x</div>"),
+            true,
+        );
+        assert!(!out.html.contains("serif"), "{}", out.html);
     }
 }
 

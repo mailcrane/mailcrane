@@ -260,6 +260,12 @@ pub(super) enum FontSet {
     Size(FontSize),
     /// Takes the parent's: `inherit`, `unset`, `revert`, `math`.
     Parent,
+    /// Sets one at least this big, by the tracker check's lower bounds:
+    /// `cap` and `ic` at half an `em`, `rcap`, `ric`, `rex` and `rch` at half
+    /// the 16 px root. Right for "is this image tiny?", wrong for "is this
+    /// text too small to read?" (`0.5ic` is about 8 px, not 4), so the
+    /// visible-text check leaves the size as it was (#2945 review).
+    AtLeast(FontSize),
     /// Sets one this can't read but a browser may: `calc()`, `var()`, a
     /// non-zero length in a unit with no price here (`2lh`), a system font
     /// (`font:caption`).
@@ -294,7 +300,10 @@ pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
         None => match read(&value) {
             Some(size) => FontSet::Size(size),
             None if name == "font-size" && invalid_font_size(&value) => return None,
-            None => FontSet::Unknown,
+            None => match font_size_bound(&value) {
+                Some(size) if name == "font-size" => FontSet::AtLeast(size),
+                _ => FontSet::Unknown,
+            },
         },
     })
 }
@@ -316,10 +325,8 @@ fn invalid_font_size(value: &str) -> bool {
 }
 
 /// A `font-size` value. Percentages go through `parse_len` like every other
-/// length (#1096): `1 %` and `5.%` aren't sizes. Units the visible-text
-/// table lacks are priced as the tracker check prices them (#2945): `cap`
-/// and `ic` at half an `em`, the root units at the 16 px root, and a zero in
-/// any length unit (`0lh`, `0svw`) is 0.
+/// length (#1096): `1 %` and `5.%` aren't sizes. A zero in any length unit
+/// the tracker check knows (`0lh`, `0svw`, `0cap`) is 0 (#2945).
 fn parse_font_size(v: &str) -> Option<FontSize> {
     let v = trim_css(v);
     let keyword = match v {
@@ -345,16 +352,31 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
                 Len::Em(e) => FontSize::Times(e),
                 Len::Percent(p) => FontSize::Times(p / 100.0),
             })
-            .or_else(|| match d.unit.as_str() {
-                // A unitless non-zero size is invalid.
-                "" => None,
-                "cap" | "ic" => Some(FontSize::Times(saturate(d.value / 2.0))),
-                _ => super::dimension_px_at(&d, DEFAULT_FONT_PX).map(FontSize::Px),
+            .or_else(|| {
+                (d.value == 0.0 && super::dimension_px_at(&d, DEFAULT_FONT_PX).is_some())
+                    .then_some(FontSize::Px(0.0))
             })
             .filter(|s| match s {
                 FontSize::Px(n) | FontSize::Times(n) => *n >= 0.0,
             })
     })
+}
+
+/// A lower bound for a `font-size` in a unit [`parse_font_size`] has no
+/// exact price for, as the tracker check prices it ([`FontSet::AtLeast`]).
+fn font_size_bound(v: &str) -> Option<FontSize> {
+    let d = super::css_number::single(v)?;
+    let size = match d.unit.as_str() {
+        "cap" | "ic" => FontSize::Times(saturate(d.value / 2.0)),
+        "rcap" | "ric" | "rex" | "rch" => {
+            FontSize::Px(super::dimension_px_at(&d, DEFAULT_FONT_PX)?)
+        }
+        _ => return None,
+    };
+    match size {
+        FontSize::Px(n) | FontSize::Times(n) if n >= 0.0 => Some(size),
+        _ => None,
+    }
 }
 
 /// `font-size` or `font` set to a global keyword (#1748 review): the
@@ -1270,7 +1292,7 @@ impl Frame {
         match font_set(name, value) {
             Some(FontSet::Size(size)) => self.font = Some(size),
             Some(FontSet::Parent) => self.font = None,
-            Some(FontSet::Unknown) | None => {}
+            Some(FontSet::AtLeast(_) | FontSet::Unknown) | None => {}
         }
         match name {
             // A valid colour replaces the earlier one even when this can't
@@ -2199,7 +2221,8 @@ mod tests {
             ("div", "", "font-size:inherit"),
             ("div", "", "font-size:unset"),
             ("div", "", "font-size:2ex"),
-            ("div", "", "font-size:2cap"),
+            ("div", "", "font-size:0cap"),
+            ("div", "", "font-size:0lh"),
             ("div", "", "font-size:1rem"),
             ("div", "", "font-size:1in"),
             ("div", "", "font:bold 12px/1.5 serif"),
@@ -2240,6 +2263,31 @@ mod tests {
                 v.font_px(),
                 ancestors,
                 "{name} size={size:?} style={style:?}"
+            );
+        }
+    }
+
+    /// #2945 review: a size only a lower bound is known for sets the tracker
+    /// check's font, not the visible-text check's: `0.5ic` is drawn at about
+    /// 8 px, so text in it isn't too small to read.
+    #[test]
+    fn a_lower_bound_font_is_the_tracker_checks_only() {
+        use super::super::ancestors::{context_of, Context};
+        let parent = context_of("div", &[("style", "font-size:10px")], Context::ROOT);
+        for (style, tracker_px) in [
+            ("font-size:0.5ic", 2.5),
+            ("font-size:2cap", 10.0),
+            ("font-size:0.5ric", 4.0),
+            ("font-size:1rex", 8.0),
+        ] {
+            let mut v = Visibility::default();
+            v.open("div", &[("style", "font-size:10px".to_owned())]);
+            v.open("span", &[("style", style.to_owned())]);
+            assert_eq!(v.font_px(), 10.0, "{style}");
+            assert_eq!(
+                context_of("span", &[("style", style)], parent).font_px,
+                tracker_px,
+                "{style}"
             );
         }
     }
