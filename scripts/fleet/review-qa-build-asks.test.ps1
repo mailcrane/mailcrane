@@ -275,7 +275,7 @@ $roleScripts = @{
     qa = @('wake-gate.ps1 -Seat qa', 'merge-check.ps1 -Pr 1 -ReviewedHead abc', 'qa-pass.ps1 -Pr 1 -Sha abc -Level verified',
         'qa-shots.ps1 -Pr 1 -Sha abc', 'qa/device.ps1', 'qa/foreground.ps1 -Serial 127.0.0.1:5557', 'qa/phone-sync.ps1 -Pr 1',
         'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/push-files.ps1 -Count 60', 'qa/teardown.ps1 -Gradle',
-        'qa/lock.ps1 -Set', 'qa/lock.ps1 -Clear', 'dev-mail-folder.ps1 -Name Zeta', "dev-mail-folder.ps1 -Name '&AwEDAQ-' -User test2@example.org", 'dev-mail-folder.ps1 -CodePoints 0301,0301')
+        'qa/lock.ps1 -Set', 'qa/lock.ps1 -Clear', 'dev-mail-folder.ps1 -Name Zeta', "dev-mail-folder.ps1 -Name '&AwEDAQ-' -User test2@example.org", 'dev-mail-folder.ps1 -CodePoints 0301,0301', 'qa/deliver.ps1 -Pr 1 -Path tests/fixtures/invites -Folder INBOX')
 }
 foreach ($seat in 'review', 'qa') {
     $s = Get-SeatPermissionSettings $seat
