@@ -407,6 +407,9 @@ class MessageViewModel
         /** Closing the screen, or explaining a refused action; held until the screen has acted on it (#1149). */
         val effects = PendingEvents<MessageEffect>()
 
+        /** The reader's save-as writes, which a recreate doesn't cut short (#1871 review). */
+        val saveAs = SaveAsWriter(viewModelScope)
+
         private val _pendingOpen = MutableStateFlow<PendingOpen?>(null)
 
         /** The saved attachment waiting for the user's yes or no in the "Open this file?" dialog (#1264). */

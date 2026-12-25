@@ -15,7 +15,10 @@ import androidx.core.app.ActivityOptionsCompat
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.AttachmentInfo
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -76,16 +79,23 @@ class AttachmentSaveRestoreTest {
         dir.deleteRecursively()
     }
 
-    /** While set, writing a part's file never ends, as a slow core write cut short by a recreate. */
-    private var stuck = false
+    /** Writing a part's file waits for this, as a slow core write a recreate or a second save comes in on. */
+    private var gate: CompletableDeferred<Unit>? = null
+
+    /** Each card's view model's writer, which outlives each composition the restorer tears down. */
+    private val writers = List(2) { SaveAsWriter(CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
 
     @Composable
-    private fun Card(gone: Set<String> = emptySet()) {
+    private fun Card(
+        writer: SaveAsWriter,
+        gone: Set<String> = emptySet(),
+    ) {
         val save =
             rememberSaveAs(
+                writer = writer,
                 file = { partId ->
                     asked += partId
-                    if (stuck) awaitCancellation()
+                    gate?.await()
                     if (partId in gone) null else File(dir, partId).apply { writeBytes(bytesOf(partId)) }
                 },
                 copy = { file, uri ->
@@ -105,7 +115,7 @@ class AttachmentSaveRestoreTest {
         val restorer = StateRestorationTester(compose)
         restorer.setContent {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
-                repeat(cards) { Card(gone) }
+                repeat(cards) { Card(writers[it], gone) }
             }
         }
         return restorer
@@ -180,23 +190,37 @@ class AttachmentSaveRestoreTest {
     }
 
     @Test
-    fun aRecreateDuringTheWriteStartsItAgain() {
+    fun aRecreateDuringTheWriteNeitherStopsItNorStartsItAgain() {
         val restorer = show()
-        compose.runOnIdle {
-            stuck = true
-            saves.last()("2", attachment("2"))
-        }
+        val held = CompletableDeferred<Unit>().also { gate = it }
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
         pick(target)
-        compose.runOnIdle {
-            assertEquals(listOf("2"), asked)
-            assertEquals(0, written.size)
-            stuck = false
-        }
+        compose.runOnIdle { assertEquals(listOf("2"), asked) }
         restore(restorer)
+        compose.runOnIdle { held.complete(Unit) }
+        compose.waitForIdle()
         assertEquals(app.getString(R.string.attachment_saved), awaitShown())
-        assertEquals(listOf("2", "2"), asked)
+        assertEquals(listOf("2"), asked)
         assertArrayEquals(bytesOf("2"), written.single().first)
         assertEquals(target, written.single().second)
+    }
+
+    @Test
+    fun aSecondSaveDuringTheFirstsWriteWritesBoth() {
+        show(cards = 2)
+        val held = CompletableDeferred<Unit>().also { gate = it }
+        val other = Uri.parse("content://downloads/other")
+        compose.runOnIdle { saves.first()("1", attachment("1")) }
+        pick(target)
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
+        pick(other)
+        compose.runOnIdle { held.complete(Unit) }
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { written.size == 2 }
+        assertEquals(
+            setOf(target to "part 1 bytes", other to "part 2 bytes"),
+            written.map { (bytes, uri) -> uri to String(bytes) }.toSet(),
+        )
     }
 
     @Test

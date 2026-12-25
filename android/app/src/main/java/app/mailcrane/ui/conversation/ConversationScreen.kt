@@ -119,6 +119,7 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
+import app.mailcrane.ui.message.SaveAsWriter
 import app.mailcrane.ui.message.actionRefusalText
 import app.mailcrane.ui.message.attachmentCacheDir
 import app.mailcrane.ui.message.copyToDocument
@@ -277,6 +278,13 @@ class ConversationViewModel
          * a message archived while expanded comes back expanded after an Undo.
          */
         val expanded: StateFlow<Set<Long>> = _expanded.asStateFlow()
+
+        /**
+         * The expanded cards' files and the save-as writes (#1871 review): here, not in the screen, so a write a
+         * recreate didn't stop still finds the cards composed again.
+         */
+        internal val cardFiles = CardFiles()
+        val saveAs = SaveAsWriter(viewModelScope)
 
         /**
          * A plain (not decrypted) attachment's file, written into [dir] with no card (#1871 review): a save-as
@@ -875,10 +883,12 @@ fun ConversationScreen(
     val resources = LocalResources.current
     // One save-as picker for every card, so a result after a process death that left its card collapsed still
     // ends in a message (#1871 review).
-    val cardFiles = remember { CardFiles() }
-    val saveContext = LocalContext.current
+    val cardFiles = viewModel.cardFiles
+    // The application's context: the write may outlast this activity.
+    val saveContext = LocalContext.current.applicationContext
     val saveAs =
         rememberSaveAs(
+            writer = viewModel.saveAs,
             file = { target ->
                 cardFiles.file(
                     target,
@@ -1507,8 +1517,10 @@ private fun LoadedMessageBody(
             composeTo = composeTo,
         )
     }
+    // The application's context: a save-as write may run on after this activity (#1871 review).
+    val app = context.applicationContext
     val cardFile: suspend (String) -> java.io.File? =
-        remember(viewModel) { { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(context)) } }
+        remember(viewModel) { { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app)) } }
     DisposableEffect(cardFiles, message.id, cardFile) {
         cardFiles.register(message.id, cardFile)
         onDispose { cardFiles.unregister(message.id, cardFile) }

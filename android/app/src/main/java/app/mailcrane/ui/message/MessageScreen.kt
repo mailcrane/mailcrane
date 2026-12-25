@@ -1891,10 +1891,13 @@ internal fun rememberAttachmentHandlers(
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
     val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
+    // The application's context: the write may outlast this activity (#1871 review).
+    val app = context.applicationContext
     val saveHere =
         save ?: rememberSaveAs(
-            file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(context)) },
-            copy = { file, uri -> copyToDocument(context, file, uri) },
+            writer = viewModel.saveAs,
+            file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app)) },
+            copy = { file, uri -> copyToDocument(app, file, uri) },
             snackbar = snackbar,
         ).let { saveAs -> { a: AttachmentInfo -> saveAs(a.partId, a) } }
     // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
@@ -1938,10 +1941,12 @@ internal fun rememberAttachmentHandlers(
  * and the snackbar says which. The target (the reader's part id, or a conversation's message and part) is kept
  * in saved state, so a recreate while the picker is open (rotation, theme, process death) still writes it when
  * the result comes back (#1871). Only that string is kept: an `AttachmentInfo` isn't Parcelable, and its name is
- * only needed at launch.
+ * only needed at launch. The write runs in [writer], so a recreate during it doesn't cut it short; [file] and
+ * [copy] may outlast this composition, so they hold no activity.
  */
 @Composable
 internal fun rememberSaveAs(
+    writer: SaveAsWriter,
     file: suspend (target: String) -> java.io.File?,
     copy: suspend (java.io.File, android.net.Uri) -> Boolean,
     snackbar: SnackbarHostState,
@@ -1949,36 +1954,27 @@ internal fun rememberSaveAs(
     suggestedName: (AttachmentInfo) -> String = { sanitizeFilename(it.name.ifBlank { "attachment" }) },
 ): (target: String, AttachmentInfo) -> Unit {
     val resources = LocalResources.current
-    val scope = rememberCoroutineScope()
     // Saveable: a plain remember is gone after a recreate, so the result wrote nothing (#1871).
     var saving by rememberSaveable { mutableStateOf<String?>(null) }
-    // The picked document, kept until the copy ends: a recreate during it starts it again (#1871 review).
-    var savingTo by rememberSaveable { mutableStateOf<String?>(null) }
     val currentFile by rememberUpdatedState(file)
     val currentCopy by rememberUpdatedState(copy)
     val createDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            // A result with no save waiting (a second one, or one for a save already done) writes nothing.
-            if (saving == null) return@rememberLauncherForActivityResult
-            if (uri == null) saving = null else savingTo = uri.toString()
+            val target = saving
+            saving = null
+            if (uri != null && target != null) {
+                val write = currentFile
+                val copyTo = currentCopy
+                writer.write { write(target)?.let { copyTo(it, uri) } ?: false }
+            }
         }
-    LaunchedEffect(saving, savingTo) {
-        val target = saving ?: return@LaunchedEffect
-        val to = savingTo ?: return@LaunchedEffect
-        val written = currentFile(target)
-        val ok = written != null && currentCopy(written, android.net.Uri.parse(to))
-        saving = null
-        savingTo = null
-        // Its own scope: clearing the keys above ends this effect, and the snackbar waits until dismissed.
-        scope.launch {
-            snackbar.showSnackbar(
-                resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
-            )
-        }
+    CollectPending(writer.done) { ok ->
+        snackbar.showSnackbar(
+            resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
+        )
     }
     return { target, a ->
         saving = target
-        savingTo = null
         createDocument.launch(suggestedName(a))
     }
 }
