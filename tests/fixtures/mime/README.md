@@ -50,8 +50,9 @@ English paragraph whose second line starts with an Arabic word (#1867). The
 reader shows every line of each paragraph in that paragraph's direction.
 
 `rtl-wrapped-qa/` holds the other device cases of #1867's QA recipe, one
-plain-text message each, to `test@example.org`, delivered as a folder with
-`scripts/fleet/qa/deliver.ps1`. Each line keeps its own direction:
+plain-text message each, to `test@example.org`, for QA to deliver as a
+folder with `scripts/fleet/qa/deliver.ps1` once #2964 adds it. Each line
+keeps its own direction:
 
 - `case3-ordinary-english.eml`, "1867 case 3: ordinary English": a short
   English note, laid out exactly as before.
