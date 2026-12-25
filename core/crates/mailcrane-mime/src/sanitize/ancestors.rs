@@ -44,14 +44,14 @@ impl Context {
         height_px: None,
     };
 
-    /// Ancestors the reader can't be sure of: a huge font and no definite
-    /// size, so only a size that is tiny whatever the ancestors are prices as
-    /// tiny. The quote split prices images in it once its rough stack may
-    /// differ from html5ever's (#2953 review).
+    /// Ancestors the reader can't be sure of: a huge font and a huge box, so
+    /// only a size that is tiny whatever the ancestors are prices as tiny
+    /// (an `em` or a `%` never does). The quote split prices images in it
+    /// once its rough stack may differ from html5ever's (#2953 review).
     pub(crate) const UNSURE: Self = Self {
         font_px: 1.0e6,
-        width_px: None,
-        height_px: None,
+        width_px: Some(1.0e6),
+        height_px: Some(1.0e6),
     };
 }
 

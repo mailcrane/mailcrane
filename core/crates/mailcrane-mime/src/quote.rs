@@ -217,8 +217,8 @@ struct Tree {
 
 /// Elements with no end tag.
 const VOID: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param",
-    "source", "track", "wbr",
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
 ];
 /// Elements whose content is text up to their end tag.
 const RAW_TEXT: &[&str] = &[
@@ -591,12 +591,12 @@ impl Tree {
                 }
                 // `</h1>` closes an open `<h2>`; `</br>` and `</p>` end foreign content.
                 let top = stack.last().map(|&s| &tree.nodes[s]);
-                diverged |= top.is_some_and(|t| {
-                    (HEADINGS.contains(&tag.name.as_str())
-                        && HEADINGS.contains(&t.name.as_str())
-                        && t.name != tag.name)
-                        || (t.foreign && matches!(tag.name.as_str(), "br" | "p"))
-                });
+                let other_heading_open = HEADINGS.contains(&tag.name.as_str())
+                    && HEADINGS
+                        .iter()
+                        .any(|&h| h != tag.name && open.get(h).is_some_and(|&c| c > 0));
+                diverged |= other_heading_open
+                    || top.is_some_and(|t| t.foreign && matches!(tag.name.as_str(), "br" | "p"));
                 continue;
             }
             diverged |= start_diverges(&tag.name, &tree, &stack, &open);
@@ -604,7 +604,15 @@ impl Tree {
                 // Transparent: their content is the document's.
                 "html" | "body" => {
                     // Their own sizes aren't read here: html5ever applies them.
-                    diverged |= !tag.sizing.is_empty();
+                    // A style that sets no size (`margin:0`) is no matter.
+                    diverged |= tag.sizing.iter().any(|(attr, value)| {
+                        attr != "style" || {
+                            let v = value.to_ascii_lowercase();
+                            ["font", "width", "height", "zoom"]
+                                .iter()
+                                .any(|k| v.contains(k))
+                        }
+                    });
                     // `<body>` ends an open `<head>`; another one inside the content is ignored.
                     if tag.name == "body" {
                         if let [n] = stack[..] {

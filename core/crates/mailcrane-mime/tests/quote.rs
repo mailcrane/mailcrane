@@ -371,7 +371,12 @@ fn where_the_split_cant_follow_html5ever_it_never_folds_a_kept_image() -> R {
             format!("<div style=\"font-size:0\"><span style=\"font-size:20px\"><div></span>{IMG}"),
             false,
         ),
-        (format!("<div style=\"width:1000px\"><p>x</body>{PCT}"), false),
+        (format!("<div style=\"width:1000px\"><p></body>{PCT}"), false),
+        (
+            format!("<h2 style=\"font-size:0\"><span></h1>{IMG}"),
+            false,
+        ),
+        (format!("<basefont style=\"font-size:0\">{IMG}"), false),
         (
             format!("<div style=\"font-size:0\"><table><tr><td>x</td></tr>{IMG}</table></div>"),
             false,
@@ -407,6 +412,13 @@ fn where_the_split_cant_follow_html5ever_it_never_folds_a_kept_image() -> R {
             assert!(removed && folds, "a tiny image: {snippet}");
         }
     }
+    // A body style that sets no size changes nothing: an `em` tracker in a
+    // `font-size:0` wrapper still folds the quote (#2953 self-review).
+    let message = unsanitised(&format!(
+        "<body style=\"margin:0;padding:0\"><p>Thanks</p><blockquote>q</blockquote>\
+         <div style=\"font-size:0\">{IMG}</div>"
+    ))?;
+    assert!(split_html_quote(&message).1.is_some());
     Ok(())
 }
 
