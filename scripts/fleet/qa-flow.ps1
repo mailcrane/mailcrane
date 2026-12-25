@@ -33,12 +33,15 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                file and out of every message: only the name is printed); it takes the same
                                characters as text, and fails when NAME is unset or has others. The value is on the adb
                                command line while it is typed, so use it for the public dev-mail password only
-  rotate portrait|landscape    turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
+  rotate portrait|landscape [seconds]
+                               turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
                                then user_rotation 0 (portrait) or 1 (landscape), then polls `dumpsys window` until it
-                               reports that rotation; fails after 10 s (QA_FLOW_ROTATE_S for tests). Portrait is put
+                               reports that rotation; fails after the timeout: 10 s, or the 1 to 10
+                               seconds given (QA_FLOW_ROTATE_S sets the default for tests). The number only shortens the
+                               timeout; the step returns as soon as dumpsys shows the turn. Add `sleep` to hold it. Portrait is put
                                back, and auto-rotate as it was, when the flow ends, even after a failure.
   kill-app                     process death (#2974): HOME, polls `dumpsys window` until the debug app has no focus, then
-                               `am kill app.mailcrane.debug` (that package only, fixed in the script: no argument, and
+                               `am kill app.mailcrane.debug` (sent once more if the process survives; that package only, fixed in the script: no argument, and
                                nothing from the flow file reaches it), then polls `pidof` until the process is gone.
                                Fails when it is still there after 10 s (QA_FLOW_KILL_S for tests). `am kill` only
                                kills a background process, which is why HOME comes first. Saved state stays on disk.
@@ -114,7 +117,10 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'tap-text-if needs "<text>" [seconds]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
-        'rotate' { if ($rest -cnotmatch '^(portrait|landscape)$') { $bad = "rotate needs portrait or landscape (got '$rest')" } else { $arg = $rest } }
+        'rotate' {
+            if ($rest -cnotmatch '^(portrait|landscape)(?: ([1-9]|10))?$') { $bad = "rotate needs portrait or landscape and optionally seconds, 1 to 10 (got '$rest')" }
+            else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { $null })) }
+        }
         'kill-app' { if ($rest) { $bad = 'kill-app takes no argument' } else { $arg = '' } }
         'relaunch' { if ($rest) { $bad = 'relaunch takes no argument' } else { $arg = '' } }
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
@@ -271,12 +277,15 @@ function Test-AppFocused {
     # A failed call or a transient mCurrentFocus=null is "unknown", not "left the app": a caller waiting for the app to
     # go away keeps polling on $null.
     if ($r.Code -ne 0 -or $r.Out -match 'mCurrentFocus=null' -or $r.Out -notmatch 'mCurrentFocus=') { return $null }
-    return [bool]($r.Out -match ('mCurrentFocus=[^\r\n]*\b' + [regex]::Escape($debugPackage) + '/'))
+    # The same match as qa/common.ps1's Test-Foreground: an activity window is `pkg/Activity`, a dialog or popup is `pkg}` (#2976 review).
+    return [bool]($r.Out -match ('mCurrentFocus=[^\r\n]*[ /{]' + [regex]::Escape($debugPackage) + '[/}]'))
 }
-# The debug app's process id, or $null: `pidof` prints the ids and exits 1 when there is none.
+# The debug app's process id; '' when there is none (`pidof` exits 1 with no output); $null when it can't be told, such as an adb
+# transport error or any other exit code (#2976 review): unknown is never read as "gone".
 function Get-AppPid {
     $r = Invoke-Adb $Serial @('shell', 'pidof', $debugPackage)
     if ($r.Code -eq 0 -and $r.Out -match '^\d+(\s+\d+)*$') { return $r.Out }
+    if ($r.Code -eq 1 -and -not $r.Out) { return '' }
     return $null
 }
 function Stop-AppProcess {
@@ -287,15 +296,25 @@ function Stop-AppProcess {
         Start-Sleep -Milliseconds $pollMs
     }
     $oldPid = Get-AppPid
+    if ($null -eq $oldPid) { throw "could not tell whether $debugPackage is running: pidof failed (adb error)" }
     if (-not $oldPid) { throw "$debugPackage is not running, so there is no process to kill (start it first)" }
     Invoke-Step @('shell', 'am', 'kill', $debugPackage)
     $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
+    $retried = $false
+    $unknown = 0
     do {
         $now = Get-AppPid
-        # Gone, or only a new process (the system restarted it): the one that was running is dead.
-        if (-not $now -or $now -ne $oldPid) { return }
+        if ($null -eq $now) { $unknown++ }
+        # Gone, or only a new process (the system restarted it): the one that was running is dead. An unknown reading is neither.
+        elseif ($now -eq '' -or $now -ne $oldPid) { return }
+        elseif (-not $retried) {
+            # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
+            $retried = $true
+            Invoke-Step @('shell', 'am', 'kill', $debugPackage)
+        }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
+    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone" }
     throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill (am kill spares a process with a foreground service or a visible window)"
 }
 function Start-AppAgain {
@@ -346,7 +365,7 @@ try {
                         $was = (Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'accelerometer_rotation')).Out.Trim()
                         if ($was -match '^[01]$') { $autoRotateWas = $was } else { $autoRotateUnknown = $true }
                     }
-                    Set-Rotation $(if ($s.Arg -eq 'landscape') { 1 } else { 0 }) $rotateSeconds
+                    Set-Rotation $(if ($s.Arg[0] -eq 'landscape') { 1 } else { 0 }) $(if ($s.Arg[1]) { $s.Arg[1] } else { $rotateSeconds })
                     Wait-Settled
                 }
                 'kill-app' { Stop-AppProcess }

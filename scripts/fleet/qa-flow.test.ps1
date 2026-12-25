@@ -51,7 +51,8 @@ elseif ($j -eq 'shell dumpsys window' -and $env:FAKE_APP) {
     # The app's state lives in app.txt once FAKE_APP seeds it: running (focused), background, dead. FAKE_FOCUS_STUCK keeps the focus after HOME.
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
     $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
-    if ($st -eq 'running') { '  mCurrentFocus=Window{1a u0 app.mailcrane.debug/app.mailcrane.MainActivity}' } else { '  mCurrentFocus=Window{2b u0 com.android.launcher3/com.android.launcher3.Launcher}' }
+    if ($st -eq 'running' -and $env:FAKE_DIALOG) { '  mCurrentFocus=Window{3c u0 app.mailcrane.debug}' }
+    elseif ($st -eq 'running') { '  mCurrentFocus=Window{1a u0 app.mailcrane.debug/app.mailcrane.MainActivity}' } else { '  mCurrentFocus=Window{2b u0 com.android.launcher3/com.android.launcher3.Launcher}' }
 }
 elseif ($j -eq 'shell input keyevent KEYCODE_HOME' -and $env:FAKE_APP) {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
@@ -61,9 +62,17 @@ elseif ($j -eq 'shell input keyevent KEYCODE_HOME' -and $env:FAKE_APP) {
 elseif ($j -eq 'shell pidof app.mailcrane.debug' -and $env:FAKE_APP) {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
     $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
+    if ($env:FAKE_PIDOF_ERR -eq 'always' -or ($env:FAKE_PIDOF_ERR -eq 'after' -and (Test-Path (Join-Path (Split-Path $env:FAKE_LOG) 'killed.txt')))) { exit 255 }
     if ($st -eq 'dead') { exit 1 } else { '4242' }
 }
-elseif ($j -eq 'shell am kill app.mailcrane.debug') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if (-not $env:FAKE_KILL_FAILS) { Set-Content $c 'dead' } }
+elseif ($j -eq 'shell am kill app.mailcrane.debug') {
+    $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
+    $k = Join-Path (Split-Path $env:FAKE_LOG) 'killed.txt'
+    $n = if (Test-Path $k) { [int](Get-Content $k) } else { 0 }
+    Set-Content $k ($n + 1)
+    # FAKE_KILL_FIRST_NOOP: the first kill does nothing (the activity had not stopped yet), a second one works.
+    if (-not $env:FAKE_KILL_FAILS -and -not ($env:FAKE_KILL_FIRST_NOOP -and $n -eq 0)) { Set-Content $c 'dead' }
+}
 elseif ($j -like 'shell monkey -p app.mailcrane.debug*') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if (-not $env:FAKE_LAUNCH_FAILS) { Set-Content $c 'running' } }
 elseif ($j -eq 'shell dumpsys window') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt'
@@ -95,7 +104,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'FAKE_DIALOG', 'FAKE_PIDOF_ERR', 'FAKE_KILL_FIRST_NOOP', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -305,7 +314,7 @@ Check ($r.Log.TrimEnd().EndsWith('accelerometer_rotation 1')) 'auto-rotate is pu
 $r = Run "rotate landscape`nkey BACK"
 Check ($r.Log -match 'user_rotation 1[\s\S]*user_rotation 0[\s\S]*accelerometer_rotation 1\s*$') 'a flow that ends in landscape gets portrait back, then auto-rotate'
 $r = Run "rotate sideways" 
-CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate needs portrait or landscape \(got ''sideways''\)' -and $r.Log -notmatch 'user_rotation') 'an unknown rotate value is refused before any setting'
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate needs portrait or landscape and optionally seconds, 1 to 10 \(got ''sideways''\)' -and $r.Log -notmatch 'user_rotation') 'an unknown rotate value is refused before any setting'
 $r = Run "rotate" 
 Check ($r.Code -eq 2) 'rotate with no value is refused'
 $r = Run "rotate landscape" @{ FAKE_PHONE = '1' }
@@ -321,7 +330,19 @@ foreach ($fmt in 'mRotation', 'number') {
 $r = Run "rotate landscape" @{ FAKE_ACCEL_NULL = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read accelerometer_rotation' -and $r.Log -notmatch 'accelerometer_rotation (null|1)\s*$') 'an unreadable auto-rotate setting is warned about, not guessed'
 
-# 13. kill-app and relaunch (#2974)
+# 13. rotate with its own timeout (#2957)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run "rotate landscape 5`nrotate portrait 5"
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 2 steps') 'rotate takes optional seconds'
+Check ($sw.Elapsed.TotalSeconds -lt 20) 'a rotation that shows at once returns without waiting for the full seconds'
+foreach ($bad in 'rotate landscape 0', 'rotate landscape 11') {
+    $r = Run $bad
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate' -and $r.Log -notmatch 'user_rotation') "'$bad' is refused before any setting"
+}
+$r = Run "rotate landscape 2" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '60' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'timeout after 2 s: dumpsys window never reported rotation 1') 'the seconds given, not the default, bound the wait'
+
+# 14. kill-app and relaunch (#2974)
 $r = Run "kill-app`nrelaunch" @{ FAKE_APP = 'running' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'qa-flow: ok, 2 steps') "kill-app then relaunch runs (got $($r.Code))"
 $h = $r.Log.IndexOf('keyevent KEYCODE_HOME'); $k = $r.Log.IndexOf('am kill app.mailcrane.debug'); $m = $r.Log.IndexOf('monkey -p app.mailcrane.debug')
@@ -336,6 +357,17 @@ $r = Run "kill-app" @{ FAKE_APP = 'dead' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not running' -and $r.Log -notmatch 'am kill') 'kill-app on an app that is not running fails and kills nothing'
 $r = Run "relaunch" @{ FAKE_APP = 'dead'; FAKE_LAUNCH_FAILS = '1'; QA_FLOW_LAUNCH_S = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'never got the focus after the relaunch') 'a relaunch that never gets the focus fails'
+# #2976 review: an adb failure is never "the process is gone"; a dialog has the focus; the first am kill can be a no-op.
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_PIDOF_ERR = 'always'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'pidof failed' -and $r.Log -notmatch 'am kill') 'pidof failing before the kill fails the step and kills nothing'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_PIDOF_ERR = 'after'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'pidof failed \d+ time' -and $r.Out -match 'could not be confirmed gone') 'pidof failing after the kill (exit 255) is unknown, not gone: the step fails'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FIRST_NOOP = '1' }
+CheckRun $r ($r.Code -eq 0 -and ([regex]::Matches($r.Log, 'am kill')).Count -eq 2) 'a first am kill that did nothing is sent once more and the step passes'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '2' }
+Check (([regex]::Matches($r.Log, 'am kill')).Count -eq 2) 'the kill is retried once, not on every poll'
+$r = Run "relaunch" @{ FAKE_APP = 'dead'; FAKE_DIALOG = '1' }
+CheckRun $r ($r.Code -eq 0) 'a relaunch whose focus is a dialog (pkg}) counts as the app having the focus'
 foreach ($bad in 'kill-app app.other', 'kill-app --user 0', 'relaunch x') {
     $r = Run $bad @{ FAKE_APP = 'running' }
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'takes no argument' -and $r.Log -notmatch 'am kill|monkey') "an argument is refused at parse time: $bad"
