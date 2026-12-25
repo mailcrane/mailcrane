@@ -40,7 +40,8 @@ elseif ($j -eq 'exec-out uiautomator dump /dev/tty') { Get-Content -Raw -Literal
 exit 0
 '@
 Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value "@echo off`r`npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"%~dp0adb.ps1`" %*`r`nexit /b %ERRORLEVEL%"
-$env:QA_ADB = Join-Path $dir 'adb.cmd'
+# The fake is the .ps1 itself (#2969): a .cmd shim started a powershell for every adb call, about 1 s each, and the helper runs `& $adb`, which runs a script in process.
+$env:QA_ADB = Join-Path $dir 'adb.ps1'
 $env:QA_SETTLE_MS = '0'
 $env:QA_FLOW_POLL_MS = '20'
 $env:QA_FLOW_CLEAR_MS = '20'

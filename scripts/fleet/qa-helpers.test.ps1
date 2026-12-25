@@ -116,8 +116,9 @@ Set-Content -LiteralPath (Join-Path $dir 'gradlew.cmd') -Encoding ascii -Value @
 echo gradlew %*>>"%FAKE_LOG%"
 exit /b 0
 "@
-$env:QA_ADB = Join-Path $dir 'adb.cmd'
-$env:QA_GH = Join-Path $dir 'gh.cmd'
+# The fakes are the .ps1 files (#2969): the .cmd shims started a second powershell for every adb and gh call.
+$env:QA_ADB = Join-Path $dir 'adb.ps1'
+$env:QA_GH = Join-Path $dir 'gh.ps1'
 $env:QA_SETTLE_MS = '0'
 
 $n = 0
