@@ -712,6 +712,7 @@ class ComposeViewModel
             if (prefill != null && _state.value.prefilledWith != prefill) {
                 // A save of an earlier message still running must not give it its draftId back (#1989).
                 endSaves().forEach(core::uploadDraftsSoon)
+                dropAttachmentCheck()
                 _state.update {
                     it
                         .withOutsideBody(prefill.body)
@@ -947,6 +948,7 @@ class ComposeViewModel
 
         /** Fills the screen from a saved draft (opening a Drafts folder message first if needed). */
         private fun openDraft(request: DraftRequest) {
+            dropAttachmentCheck()
             _state.update { it.copy(openedDraft = request, signatureAdded = true) }
             startLoad(ComposeError.DRAFT_UNAVAILABLE) { loadDraft(request) }
         }
@@ -1464,6 +1466,7 @@ class ComposeViewModel
             // A reply is a message of its own (#1989): it never saves into another message's draft, nor does a save of
             // one still running give it its draftId back. Its In-Reply-To and References come with the load.
             endSaves().forEach(core::uploadDraftsSoon)
+            dropAttachmentCheck()
             _state.update {
                 it.copy(
                     prefilledFor = reply,
@@ -2008,9 +2011,23 @@ class ComposeViewModel
             s.attachments.isEmpty() && attachmentWaivedFor != (s.subject to s.body)
 
         /**
+         * Ends the "Forgot the attachment?" check of the message being replaced (#3019 review): a share or mail link, a
+         * draft or a reply opened in its place. Done as the new one starts, not when its load ends, so a load that
+         * fails can't leave the old check to send the old message with no Send tap.
+         */
+        private fun dropAttachmentCheck() {
+            attachmentCheck?.cancel()
+            attachmentCheck = null
+            attachmentWaivedFor = null
+            _state.update { if (it.checkingAttachment) it.copy(checkingAttachment = false) else it }
+        }
+
+        /**
          * Asks the core whether [committed] mentions a file and carries none (#3019), with the setting on. If so, the
          * screen asks "Forgot the attachment?" (for the scheduled [sendAt], if any); if not, runs [then]. Nothing runs
-         * when the message was closed or sent meanwhile. A check that fails counts as no: it never stops a send.
+         * when the message was closed or sent meanwhile, or replaced by another (a share or mail link, a draft or
+         * reply loaded, which bump [ComposeUiState.adviceRound]: #3019 review). A check that fails counts as no: it
+         * never stops a send.
          */
         private fun checkAttachment(
             committed: ComposeUiState,
@@ -2018,9 +2035,12 @@ class ComposeViewModel
             sendAt: Long?,
             then: () -> Unit,
         ) {
-            if (attachmentCheck?.isActive == true) return
+            // A second tap while this message's check runs isn't taken; one left from a replaced message is dropped.
+            if (attachmentCheck?.isActive == true && _state.value.checkingAttachment) return
+            attachmentCheck?.cancel()
             _state.value = committed.copy(checkingAttachment = true)
             val opening = messageGeneration
+            val round = committed.adviceRound
             val draft = committed.toDraft(accountId, allowUnencrypted = false)
             attachmentCheck =
                 viewModelScope.launch {
@@ -2033,7 +2053,7 @@ class ComposeViewModel
                             } catch (_: Exception) {
                                 false
                             }
-                    if (opening != messageGeneration) return@launch
+                    if (opening != messageGeneration || _state.value.adviceRound != round) return@launch
                     _state.update { it.copy(checkingAttachment = false) }
                     val now = _state.value
                     if (now.sending || now.result != null || now.confirmingDiscard) return@launch

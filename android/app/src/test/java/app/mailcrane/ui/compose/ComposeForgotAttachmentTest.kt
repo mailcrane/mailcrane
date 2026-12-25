@@ -1,6 +1,8 @@
 package app.mailcrane.ui.compose
 
 import app.mailcrane.core.ComposeAttachment
+import app.mailcrane.core.ReplyFailure
+import app.mailcrane.core.ReplyKind
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
 import kotlinx.coroutines.CompletableDeferred
@@ -183,6 +185,68 @@ class ComposeForgotAttachmentTest {
         gate.complete(Unit)
         assertFalse(vm.state.value.checkingAttachment)
         assertEquals(1, core.sentCount)
+    }
+
+    @Test
+    fun aMessageThatReplacesTheCheckedOneIsNotSentByItsCheck() {
+        // #3019 review: Send on message A starts its check; a share arrives meanwhile and fills compose with B.
+        // A's check ends with nothing forgotten, and must not send B, which nobody asked to send.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            core().apply {
+                forgot = { false }
+                forgotGate = gate
+            }
+        val vm = written(core)
+        vm.send()
+        assertTrue(vm.state.value.checkingAttachment)
+        vm.start(1, prefill = ComposePrefill(to = "carol@example.org", subject = "Shared"))
+        assertFalse(vm.state.value.checkingAttachment)
+        gate.complete(Unit)
+        assertEquals(0, core.sentCount)
+        assertNull(vm.state.value.forgotAttachment)
+        assertFalse(vm.state.value.checkingAttachment)
+    }
+
+    @Test
+    fun aReplyThatFailsToLoadDoesNotLetTheOldCheckSend() {
+        // #3019 self-review: the reply's load fails, so nothing bumps the round; starting it must still end A's check.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            core().apply {
+                forgot = { false }
+                forgotGate = gate
+                replyFailure = ReplyFailure.BodyNotDownloaded()
+            }
+        val vm = written(core)
+        vm.send()
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "x"))
+        assertEquals(ComposeError.REPLY_UNAVAILABLE, vm.state.value.error)
+        assertFalse(vm.state.value.checkingAttachment)
+        gate.complete(Unit)
+        assertEquals(0, core.sentCount)
+    }
+
+    @Test
+    fun sendOnTheReplacingMessageIsTakenWhileTheOldCheckRuns() {
+        // #3019 review: A's check is still held when B's Send is tapped. B gets its own check and is sent once; A's
+        // check, ending after, does nothing.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            core().apply {
+                forgot = { false }
+                forgotGate = gate
+            }
+        val vm = written(core)
+        vm.send()
+        vm.start(1, prefill = ComposePrefill(to = "carol@example.org", subject = "Shared"))
+        vm.onBodyChange("Hello Carol")
+        vm.send()
+        assertTrue("B's check runs", vm.state.value.checkingAttachment)
+        assertEquals(2, core.forgotAsked.size)
+        gate.complete(Unit)
+        assertEquals(1, core.sentCount)
+        assertEquals("Shared", core.sent?.subject)
     }
 
     @Test
