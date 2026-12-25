@@ -279,11 +279,12 @@ private class FakeMessageCore(
             holdGet = null
             it.await()
         }
-        keyLocked = false
         // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
         if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         getFailure?.let { throw SyncFailure.Failed(it) }
         if (messageId == movedTo) copyGetFailure?.let { throw SyncFailure.Failed(it) }
+        // A read that worked unlocked the key (#1871 review); a failed one didn't.
+        keyLocked = false
         gets += messageId
         calls += "get(remote=$allowRemote)"
         val body =
@@ -3321,16 +3322,31 @@ class MessageViewModelTest {
             }
         }
 
+    /** Runs [block] in real time (the load ends on an IO thread), failing after 10 s rather than hanging. */
+    private suspend fun <T> inRealTime(block: suspend () -> T): T {
+        val answered = withContext(Dispatchers.Default) { withTimeoutOrNull(10_000) { listOf(block()) } }
+        return requireNotNull(answered) { "no answer in 10 s" }.single()
+    }
+
+    /** A temporary cache folder for [block], which may suspend (it is inlined), deleted after it. */
+    private inline fun withTempCache(block: (java.io.File) -> Unit) {
+        val cache =
+            kotlin.io.path
+                .createTempDirectory("attachments")
+                .toFile()
+        try {
+            block(cache)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
     @Test
-    fun aDecryptedAttachmentWaitsForTheMessageToLoad() =
+    fun aDecryptedSaveAsWaitsForTheMessageToLoad() =
         runTest {
             // #1871 review: after a process death the save-as result comes back before the message has loaded, and
             // the core refuses a part whose key is behind the screen lock until the load has unlocked it.
-            val cache =
-                kotlin.io.path
-                    .createTempDirectory("attachments")
-                    .toFile()
-            try {
+            withTempCache { cache ->
                 val gate = CompletableDeferred<Unit>()
                 val core =
                     FakeMessageCore().apply {
@@ -3338,38 +3354,66 @@ class MessageViewModelTest {
                         keyLocked = true
                     }
                 val vm = messageViewModel(core)
-                val file = async(start = CoroutineStart.UNDISPATCHED) { vm.attachmentFile("pgp/2", cache) }
+                val file =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        vm.attachmentFile("pgp/2", cache, afterLoad = true)
+                    }
                 assertFalse("written before the load", file.isCompleted)
                 gate.complete(Unit)
-                val written = withContext(Dispatchers.Default) { withTimeoutOrNull(10_000) { file.await() } }
-                assertNotNull("not written once the message loaded", written)
-            } finally {
-                cache.deleteRecursively()
+                assertNotNull("not written once the message loaded", inRealTime { file.await() })
             }
         }
 
     @Test
-    fun aDecryptedAttachmentIsNotSavedWhenTheLoadFails() =
+    fun aDecryptedSaveAsWaitsForACardsReadAgain() =
         runTest {
-            val cache =
-                kotlin.io.path
-                    .createTempDirectory("attachments")
-                    .toFile()
-            try {
+            // #1871 self-review: a card that left for the picker closed its message but kept its page (Ready); its
+            // read again on return, with the page kept, unlocks the key.
+            withTempCache { cache ->
+                val core = FakeMessageCore()
+                val vm = messageViewModel(core, markWhenShown = true)
+                vm.onShown(keepShown = true)
+                inRealTime { vm.state.first { it is MessageState.Ready } }
+                core.keyLocked = true
+                val file =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        vm.attachmentFile("pgp/2", cache, afterLoad = true)
+                    }
+                assertFalse("written while locked", file.isCompleted)
+                vm.onShown(keepShown = true)
+                assertNotNull("not written after the read again", inRealTime { file.await() })
+            }
+        }
+
+    @Test
+    fun aDecryptedSaveAsAfterAFailedLoadAnswersAtOnce() =
+        runTest {
+            withTempCache { cache ->
                 val core =
                     FakeMessageCore().apply {
                         getFailure = SyncErrorKind.MESSAGE_GONE
                         keyLocked = true
                     }
                 val vm = messageViewModel(core)
-                val written =
-                    withContext(Dispatchers.Default) {
-                        withTimeoutOrNull(10_000) { vm.attachmentFile("pgp/2", cache) }
+                assertNull(inRealTime { vm.attachmentFile("pgp/2", cache, afterLoad = true) })
+                assertTrue(vm.state.value is MessageState.Failed)
+            }
+        }
+
+    @Test
+    fun aTapToOpenALockedPartNeverWaits() =
+        runTest {
+            // #1871 self-review: only a save-as waits for a load; a tap answers as before.
+            withTempCache { cache ->
+                val gate = CompletableDeferred<Unit>()
+                val core =
+                    FakeMessageCore().apply {
+                        holdGet = gate
+                        keyLocked = true
                     }
-                assertNull(written)
-                assertTrue("answered, not timed out", vm.state.value is MessageState.Failed)
-            } finally {
-                cache.deleteRecursively()
+                val vm = messageViewModel(core)
+                assertNull(vm.attachmentFile("pgp/2", cache))
+                gate.complete(Unit)
             }
         }
 

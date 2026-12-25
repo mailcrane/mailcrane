@@ -1896,7 +1896,7 @@ internal fun rememberAttachmentHandlers(
     val saveHere =
         save ?: rememberSaveAs(
             writer = viewModel.saveAs,
-            file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app)) },
+            file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app), afterLoad = true) },
             copy = { file, uri -> copyToDocument(app, file, uri) },
             snackbar = snackbar,
         ).let { saveAs -> { a: AttachmentInfo -> saveAs(a.partId, a) } }

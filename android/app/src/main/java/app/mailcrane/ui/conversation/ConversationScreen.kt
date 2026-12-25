@@ -1520,7 +1520,9 @@ private fun LoadedMessageBody(
     // The application's context: a save-as write may run on after this activity (#1871 review).
     val app = context.applicationContext
     val cardFile: suspend (String) -> java.io.File? =
-        remember(viewModel) { { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app)) } }
+        remember(viewModel) {
+            { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app), afterLoad = true) }
+        }
     DisposableEffect(cardFiles, message.id, cardFile) {
         cardFiles.register(message.id, cardFile)
         onDispose { cardFiles.unregister(message.id, cardFile) }

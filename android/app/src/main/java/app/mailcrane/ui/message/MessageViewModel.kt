@@ -64,6 +64,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -263,6 +264,12 @@ sealed interface MessageState {
 internal const val WHERE_IT_WENT_MS = 10 * 60 * 1000L
 
 /**
+ * How long a save-as of a decrypted part whose key is behind the screen lock waits for the message's load, and its
+ * unlock, to end (#1871 review): long enough to answer the prompt, never a save that hangs with no answer.
+ */
+internal const val SAVE_WAITS_FOR_LOAD_MS = 60_000L
+
+/**
  * One open message. Downloads the body if it isn't stored yet, marks the message as read as the
  * "Mark as read" setting says (M4-15), and re-reads it with remote images allowed when the user asks, for this message only.
  */
@@ -448,6 +455,9 @@ class MessageViewModel
          */
         private var seenWhileLoading = false
         private var loading: Job? = null
+
+        /** Loads that ran to their end, Ready or Failed (not cancelled): what a locked save waits on (#1871 review). */
+        private val loadsEnded = MutableStateFlow(0)
 
         /** A link tap waiting for the link settings to be read (#696). */
         private var linkTap: Job? = null
@@ -716,66 +726,78 @@ class MessageViewModel
             loading =
                 viewModelScope.launch {
                     try {
-                        var message = core.getMessage(messageId, remoteAllowed)
-                        if (message.body is MessageBody.NotDownloaded) {
-                            // Moved on the server since it was indexed: the core opens the copy where it went,
-                            // and this shows it (#748).
-                            val followed = core.fetchBodyFollowing(messageId)
-                            // Folders where the core found a row gone: their sync, in the background, confirms that and
-                            // drops the stale rows from lists and search (#1026). The core decides which; the open path
-                            // never deletes a row.
-                            followed.staleFolders.forEach(folderRefresher::refreshSoon)
-                            // A page kept through a failure is this message's own: one that moved shows the failure,
-                            // as its actions and close now go to the copy (#2007 self-review).
-                            val stillShown = followed.messageId == messageId
-                            // The copy, even when its body failed: Retry loads it, not the gone original (#986).
-                            messageId = followed.messageId
-                            saved[copyKey] = followed.messageId
-                            // The follow's answer is the news, whatever was kept: where it went (#979), kept for the
-                            // screen's return (#1120), or nothing found, or another failure, which forget it.
-                            val movedTo = followed.movedTo
-                            val kind = followed.failure
-                            if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
-                            if (kind != null) {
-                                if (!stillShown || !keepPage(kind, keepShown)) {
-                                    showFailed(MessageState.Failed(kind, movedTo))
-                                }
-                                return@launch
-                            }
-                            message = core.getMessage(messageId, remoteAllowed)
-                        }
-                        // It opened (the copy, or the message itself after all): nothing to keep.
-                        forgetWhereItWent()
-                        // The card left while this read (a conversation card reads once its header peeks in, #2220
-                        // self-review): its close came first, so the copy this read opened is closed now (#1514).
-                        if (inlineClosed) {
-                            val id = messageId
-                            withContext(Dispatchers.IO) { core.closeMessage(id) }
-                        }
-                        seenOnceLoaded()
-                        _state.value =
-                            MessageState.Ready(
-                                message,
-                                remoteAllowed,
-                                unsubscribe = unsubscribeOffer(),
-                                snooze = snoozeOf(),
-                                pageLoad = pageLoadAfterRead(),
-                                remoteHeld = !imagesSeen,
-                            )
-                        if (seenEnough && settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
-                            (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
-                        }
-                    } catch (e: SyncFailure.Failed) {
-                        // The gone original's row was dropped (#1026), so the core can say nothing new: where a
-                        // follow found it still stands (#1120), as kept now (read afresh, not at the start).
-                        // Any other failure replaces it, as on the follow's own path.
-                        val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
-                        if (kept == null) forgetWhereItWent()
-                        if (kept != null || messageId != startId || !keepPage(e.kind, keepShown)) {
-                            showFailed(kept ?: MessageState.Failed(e.kind))
-                        }
+                        readOnce(keepShown, startId)
+                    } finally {
+                        if (isActive) loadsEnded.update { it + 1 }
                     }
                 }
+        }
+
+        /** [loadFrom]'s read: shows the message, or its failure. */
+        private suspend fun readOnce(
+            keepShown: Boolean,
+            startId: Long,
+        ) {
+            try {
+                var message = core.getMessage(messageId, remoteAllowed)
+                if (message.body is MessageBody.NotDownloaded) {
+                    // Moved on the server since it was indexed: the core opens the copy where it went,
+                    // and this shows it (#748).
+                    val followed = core.fetchBodyFollowing(messageId)
+                    // Folders where the core found a row gone: their sync, in the background, confirms that and
+                    // drops the stale rows from lists and search (#1026). The core decides which; the open path
+                    // never deletes a row.
+                    followed.staleFolders.forEach(folderRefresher::refreshSoon)
+                    // A page kept through a failure is this message's own: one that moved shows the failure,
+                    // as its actions and close now go to the copy (#2007 self-review).
+                    val stillShown = followed.messageId == messageId
+                    // The copy, even when its body failed: Retry loads it, not the gone original (#986).
+                    messageId = followed.messageId
+                    saved[copyKey] = followed.messageId
+                    // The follow's answer is the news, whatever was kept: where it went (#979), kept for the
+                    // screen's return (#1120), or nothing found, or another failure, which forget it.
+                    val movedTo = followed.movedTo
+                    val kind = followed.failure
+                    if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
+                    if (kind != null) {
+                        if (!stillShown || !keepPage(kind, keepShown)) {
+                            showFailed(MessageState.Failed(kind, movedTo))
+                        }
+                        return
+                    }
+                    message = core.getMessage(messageId, remoteAllowed)
+                }
+                // It opened (the copy, or the message itself after all): nothing to keep.
+                forgetWhereItWent()
+                // The card left while this read (a conversation card reads once its header peeks in, #2220
+                // self-review): its close came first, so the copy this read opened is closed now (#1514).
+                if (inlineClosed) {
+                    val id = messageId
+                    withContext(Dispatchers.IO) { core.closeMessage(id) }
+                }
+                seenOnceLoaded()
+                _state.value =
+                    MessageState.Ready(
+                        message,
+                        remoteAllowed,
+                        unsubscribe = unsubscribeOffer(),
+                        snooze = snoozeOf(),
+                        pageLoad = pageLoadAfterRead(),
+                        remoteHeld = !imagesSeen,
+                    )
+                if (seenEnough && settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
+                    (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
+                }
+            } catch (e: SyncFailure.Failed) {
+                // The gone original's row was dropped (#1026), so the core can say nothing new: where a
+                // follow found it still stands (#1120), as kept now (read afresh, not at the start).
+                // Any other failure replaces it, as on the follow's own path.
+                val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
+                if (kept == null) forgetWhereItWent()
+                if (kept != null || messageId != startId || !keepPage(e.kind, keepShown)) {
+                    showFailed(kept ?: MessageState.Failed(e.kind))
+                }
+            }
         }
 
         /**
@@ -1275,26 +1297,50 @@ class MessageViewModel
         /**
          * Writes an attachment into [dir] (created if needed) and returns the file, or null if it couldn't
          * be written (M2-04). A decrypted message's attachment goes to this screen's own folder under
-         * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526), once the message has
-         * loaded: a save-as result back after a process death comes before the load, and until the load's unlock
-         * is answered the core refuses a part whose key is behind the screen lock (#1871 review). A load that
-         * fails (the unlock refused) can't save it either.
+         * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526).
+         *
+         * With [afterLoad] (a save-as result, #1871 review), a decrypted part the core refuses because its key is
+         * behind the screen lock waits, up to [SAVE_WAITS_FOR_LOAD_MS], for the message's load running now or next
+         * to end, and is written then if it loaded: after a process death the result comes back before the load's
+         * unlock, and a card back from the picker reads again to unlock it. A load that has failed, with none
+         * running, answers at once. A tap to open never waits: it answers as before.
          */
         suspend fun attachmentFile(
             partId: String,
             dir: java.io.File,
-        ): java.io.File? =
-            try {
-                if (!isProtectedPart(partId)) {
+            afterLoad: Boolean = false,
+        ): java.io.File? {
+            if (!isProtectedPart(partId)) {
+                return try {
                     savedFile(partId, dir)
-                } else if (state.first { it !is MessageState.Loading } is MessageState.Ready) {
-                    decryptedFile(partId, dir)
+                } catch (_: app.mailcrane.core.AttachmentFailure) {
+                    null
+                }
+            }
+            val ended = loadsEnded.value
+            return try {
+                decryptedFile(partId, dir)
+            } catch (_: app.mailcrane.core.AttachmentFailure.AuthenticationRequired) {
+                if (afterLoad && loadEndedSince(ended) && _state.value is MessageState.Ready) {
+                    try {
+                        decryptedFile(partId, dir)
+                    } catch (_: app.mailcrane.core.AttachmentFailure) {
+                        null
+                    }
                 } else {
                     null
                 }
             } catch (_: app.mailcrane.core.AttachmentFailure) {
                 null
             }
+        }
+
+        /** Whether a load has ended since [ended] was read, waiting for one if it may still come (#1871 review). */
+        private suspend fun loadEndedSince(ended: Int): Boolean {
+            if (loadsEnded.value != ended) return true
+            if (_state.value is MessageState.Failed && loading?.isActive != true) return false
+            return withTimeoutOrNull(SAVE_WAITS_FOR_LOAD_MS) { loadsEnded.first { it != ended } } != null
+        }
 
         private suspend fun savedFile(
             partId: String,
