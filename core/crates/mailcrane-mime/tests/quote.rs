@@ -1,7 +1,10 @@
 //! The trailing-quote split on the synthetic fixtures (#1376). The expected
 //! parts are written from each fixture's known content.
 
-use mailcrane_mime::{parse_message, split_html_quote, split_plain_quote, ParsedMessage};
+use mailcrane_mime::{
+    parse_message, sanitize_html, split_html_quote, split_plain_quote, ParsedMessage,
+    SanitizeOptions, UnsanitisedHtml,
+};
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
@@ -141,5 +144,305 @@ fn html_too_deep_for_the_sanitiser_is_not_split() -> R {
     let (rest, quote) = split_html_quote(&source);
     assert_eq!(quote, None);
     assert_eq!(rest, source);
+    Ok(())
+}
+
+fn unsanitised(html: &str) -> Result<UnsanitisedHtml, Box<dyn std::error::Error>> {
+    let raw = format!("Subject: t\r\nContent-Type: text/html\r\n\r\n{html}\r\n");
+    parse_message(raw.as_bytes())?
+        .text_html
+        .ok_or_else(|| "no HTML".into())
+}
+
+#[test]
+fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
+    // #2939: each snippet holds one image, after a quote. The sanitiser
+    // removes it as a tracker exactly when the quote split doesn't count it
+    // as content, so the quote folds. `want` is worked out by hand (CSS
+    // Values 4; 1vw is 3.2 px at the 320 px viewport the lead chose).
+    const PIXEL: &str = "https://t.example.net/p.gif";
+    let img = |style: &str| format!("<img src=\"{PIXEL}\" style=\"{style}\">");
+    let deep = format!("width:{}1px", "calc(".repeat(10_000));
+    let cases: Vec<(String, bool)> = vec![
+        (img("width:1px"), true),
+        (img("width:300px"), false),
+        (img("width:0.5vw"), true),
+        (img("width:0.6vw"), true),
+        (img("width:0.5svw"), true),
+        (img("height:0.5lvh"), true),
+        (img("width:1vw"), false),
+        (img("width:1.1vw"), false),
+        (img("width:0.5cqw"), false),
+        (
+            format!("<div style=\"font-size:0\">{}</div>", img("width:1em")),
+            true,
+        ),
+        (
+            format!("<div style=\"font-size:20px\">{}</div>", img("width:1em")),
+            false,
+        ),
+        (
+            format!("<div style=\"font-size:0.5svw\">{}</div>", img("width:1em")),
+            true,
+        ),
+        (
+            format!("<div style=\"width:2px\">{}</div>", img("width:100%")),
+            true,
+        ),
+        (
+            format!("<div style=\"width:300px\">{}</div>", img("width:100%")),
+            false,
+        ),
+        (
+            format!("<div style=\"width:0.6svw\">{}</div>", img("width:50%")),
+            true,
+        ),
+        // The style filter drops CSS math, in both: what is left is drawn.
+        (img("width:calc(1px*0)"), false),
+        (img("width:min(1px,100%)"), false),
+        (img("width:clamp(0px,1px,2px)"), false),
+        (img("width:-webkit-calc(0px)"), false),
+        (img(&deep), false),
+        (img("width:1px;width:calc(100px)"), true),
+        (img("width:1px;min-width:calc(100px)"), true),
+        (
+            format!(
+                "<div style=\"font-size:0;font-size:calc(1em)\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "<div style=\"font-size:calc(0px)\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        // A wrapper hidden by `visibility`, which the image undoes: the
+        // sanitiser keeps the wrapper's size (#2939 self-review).
+        (
+            format!(
+                "<div style=\"width:2px;visibility:hidden\">{}</div>",
+                img("visibility:visible;width:100%")
+            ),
+            true,
+        ),
+        // The `font` shorthand's size, like `font-size`'s, prefixed viewport
+        // units too (#2952 review): 0.5svw is 1.6 px.
+        (
+            format!(
+                "<div style=\"font:0.5svw serif\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "<div style=\"font:bold 0.6vw/2 serif\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!("<div style=\"font:5svw serif\">{}</div>", img("width:1em")),
+            false,
+        ),
+        // A tag the sanitiser strips takes its style with it.
+        (
+            format!(
+                "<x-wrap style=\"font-size:0\">{}</x-wrap>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!("<x-wrap style=\"width:2px\">{}</x-wrap>", img("width:100%")),
+            false,
+        ),
+        // A repeated attribute: the parser keeps only the first copy, so a
+        // first copy the style filter drops leaves no style at all, and the
+        // second copy is never read (#2939 self-review).
+        (
+            format!(
+                "<div style=\"font-size:calc(1em)\" style=\"font-size:0\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<div style=\"font-size:0\" style=\"font-size:20px\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!("<img src=\"{PIXEL}\" style=\"width:calc(1px)\" style=\"width:1px\">"),
+            false,
+        ),
+        // A minimum in a viewport unit is priced at 400 px, as before #2939
+        // (#2939 self-review): 0.6vw (2.4 px) holds the image open, 0.5vw
+        // (2 px), 0.2vw and 0.1vw don't.
+        (img("width:1px;min-width:0.6vw"), false),
+        (img("width:1px;min-width:0.1vw"), true),
+        (img("width:0.5vw;min-width:0.5vw"), true),
+        (img("width:1px;min-width:0.2vw"), true),
+        // A minimum in `ex` and its kin is read at its largest, a whole `em`
+        // (#2953 review): 0.15cap may be 2.4 px at 16 px.
+        (img("width:1px;min-width:0.15cap"), false),
+        (img("width:1px;min-width:0.15rex"), false),
+        (img("width:1px;min-width:0.1cap"), true),
+        // A first copy with no value is an empty one: the later copy is
+        // still never read.
+        (
+            format!(
+                "<div style style=\"font-size:0\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        // `<font size>` is kept; a `size` on a `<div>` is not.
+        (
+            format!("<font size=\"1\">{}</font>", img("width:0.15em")),
+            true,
+        ),
+        (
+            format!("<div size=\"1\">{}</div>", img("width:0.15em")),
+            false,
+        ),
+    ];
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    for (snippet, want) in &cases {
+        let sanitised = sanitize_html(&unsanitised(snippet)?, &opts);
+        assert_eq!(
+            sanitised.trackers_removed == 1,
+            *want,
+            "sanitiser: {snippet}"
+        );
+        let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
+        let (_, quote) = split_html_quote(&message);
+        assert_eq!(quote.is_some(), *want, "quote split: {snippet}");
+    }
+    Ok(())
+}
+
+#[test]
+fn quote_split_known_limit_rebuilt_formatting_elements() -> R {
+    // Known limit, deferred to #2954: html5ever rebuilds a formatting element
+    // (`<font>`, `<b>`, ...) closed implicitly by `</div>`, so the sanitiser
+    // reads the image inside a `font-size:0` font and removes it, while the
+    // quote split reads it at the root's 16 px and counts it as content. The
+    // quote then stays unfolded, as before #2939; no tracker is kept. When
+    // #2954 is fixed this flips and the case joins the agreement test.
+    let snippet = "<div><font style=\"font-size:0\">x</div>\
+                   <img src=\"https://t.example.net/p.gif\" style=\"width:1em\">";
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    assert_eq!(
+        sanitize_html(&unsanitised(snippet)?, &opts).trackers_removed,
+        1
+    );
+    let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
+    assert!(split_html_quote(&message).1.is_none());
+    Ok(())
+}
+
+#[test]
+fn where_the_split_cant_follow_html5ever_it_never_folds_a_kept_image() -> R {
+    // #2953 review: html5ever closes, moves and ignores elements a plain
+    // stack keeps (an implied `</li>`, a `</span>` under a `<div>`, text
+    // after `</body>`, a table's foster-parenting). From there the split
+    // prices images with no ancestors, so it never folds the quote over an
+    // image the sanitiser keeps. `true`: the image is tiny whatever its
+    // ancestors, and both still agree it's a tracker.
+    const IMG: &str = "<img src=\"https://t.example.net/p.gif\" style=\"width:1em\">";
+    const PCT: &str = "<img src=\"https://t.example.net/p.gif\" style=\"width:0.5%\">";
+    const PIXEL: &str = "<img src=\"https://t.example.net/p.gif\" width=\"1\" height=\"1\">";
+    let cases: Vec<(String, bool)> = vec![
+        (format!("<ul><li style=\"font-size:0\"><li>{IMG}"), false),
+        (format!("<dl><dt style=\"font-size:0\"><dd>{IMG}"), false),
+        (
+            format!("<div style=\"font-size:0\"><span style=\"font-size:20px\"><div></span>{IMG}"),
+            false,
+        ),
+        (format!("<div style=\"width:1000px\"><p></body>{PCT}"), false),
+        (
+            format!("<h2 style=\"font-size:0\"><span></h1>{IMG}"),
+            false,
+        ),
+        (format!("<basefont style=\"font-size:0\">{IMG}"), false),
+        (
+            format!("<div style=\"font-size:0\"><table><tr><td>x</td></tr>{IMG}</table></div>"),
+            false,
+        ),
+        (
+            format!("<table style=\"font-size:0\"><tr style=\"font-size:0\">{IMG}<td>x</td></tr></table>"),
+            false,
+        ),
+        (
+            format!("<p style=\"font-size:0\"><span><div>{IMG}</div></span></p>"),
+            false,
+        ),
+        (format!("<svg><g style=\"font-size:0\"><span>{IMG}</span></g></svg>"), false),
+        (
+            "<body style=\"font-size:100px\">\
+             <img src=\"https://t.example.net/p.gif\" style=\"width:0.1em\">"
+                .to_owned(),
+            false,
+        ),
+        (format!("<ul><li style=\"font-size:0\"><li>{PIXEL}"), true),
+        (format!("<div style=\"width:1000px\"><p></body>{PIXEL}"), true),
+    ];
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    for (snippet, tiny) in &cases {
+        let removed = sanitize_html(&unsanitised(snippet)?, &opts).trackers_removed == 1;
+        let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
+        let folds = split_html_quote(&message).1.is_some();
+        assert!(!folds || removed, "folds over a kept image: {snippet}");
+        if *tiny {
+            assert!(removed && folds, "a tiny image: {snippet}");
+        }
+    }
+    // A body style that sets no size changes nothing: an `em` tracker in a
+    // `font-size:0` wrapper still folds the quote (#2953 self-review).
+    let message = unsanitised(&format!(
+        "<body style=\"margin:0;padding:0\"><p>Thanks</p><blockquote>q</blockquote>\
+         <div style=\"font-size:0\">{IMG}</div>"
+    ))?;
+    assert!(split_html_quote(&message).1.is_some());
+    Ok(())
+}
+
+#[test]
+fn em_sized_trackers_and_misnested_images_on_fixtures() -> R {
+    // #2953 review: `quote-html-em-tracker.eml` ends with a `width:1em`
+    // pixel in a `font-size:0` wrapper, which both the split and the
+    // sanitiser take for a tracker, so the quote folds.
+    // `quote-html-misnested-image.eml` ends with a `width:1em` photo in an
+    // `<li>` html5ever closes before it: the sanitiser keeps it at 16 px, so
+    // the quote must not fold over it.
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    let tracker = load("quote-html-em-tracker.eml")?;
+    let source = tracker.text_html.as_ref().ok_or("no HTML")?;
+    assert_eq!(sanitize_html(source, &opts).trackers_removed, 1);
+    let (_, quote) = html("quote-html-em-tracker.eml")?;
+    assert!(quote.ok_or("folded")?.contains("line 1"));
+
+    let photo = load("quote-html-misnested-image.eml")?;
+    let source = photo.text_html.as_ref().ok_or("no HTML")?;
+    assert_eq!(sanitize_html(source, &opts).trackers_removed, 0);
+    assert_eq!(html("quote-html-misnested-image.eml")?.1, None);
     Ok(())
 }

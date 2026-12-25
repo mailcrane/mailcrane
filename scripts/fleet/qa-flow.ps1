@@ -33,9 +33,12 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                file and out of every message: only the name is printed); it takes the same
                                characters as text, and fails when NAME is unset or has others. The value is on the adb
                                command line while it is typed, so use it for the public dev-mail password only
-  rotate portrait|landscape    turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
+  rotate portrait|landscape [seconds]
+                               turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
                                then user_rotation 0 (portrait) or 1 (landscape), then polls `dumpsys window` until it
-                               reports that rotation; fails after 10 s (QA_FLOW_ROTATE_S for tests). Portrait is put
+                               reports that rotation; fails after the timeout: 10 s, or the 1 to 10
+                               seconds given (QA_FLOW_ROTATE_S sets the default for tests). The number only shortens the
+                               timeout; the step returns as soon as dumpsys shows the turn. Add `sleep` to hold it. Portrait is put
                                back, and auto-rotate as it was, when the flow ends, even after a failure.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
@@ -106,7 +109,10 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'tap-text-if needs "<text>" [seconds]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
-        'rotate' { if ($rest -cnotmatch '^(portrait|landscape)$') { $bad = "rotate needs portrait or landscape (got '$rest')" } else { $arg = $rest } }
+        'rotate' {
+            if ($rest -cnotmatch '^(portrait|landscape)(?: ([1-9]|10))?$') { $bad = "rotate needs portrait or landscape and optionally seconds, 1 to 10 (got '$rest')" }
+            else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { $null })) }
+        }
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
@@ -287,7 +293,7 @@ try {
                         $was = (Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'accelerometer_rotation')).Out.Trim()
                         if ($was -match '^[01]$') { $autoRotateWas = $was } else { $autoRotateUnknown = $true }
                     }
-                    Set-Rotation $(if ($s.Arg -eq 'landscape') { 1 } else { 0 }) $rotateSeconds
+                    Set-Rotation $(if ($s.Arg[0] -eq 'landscape') { 1 } else { 0 }) $(if ($s.Arg[1]) { $s.Arg[1] } else { $rotateSeconds })
                     Wait-Settled
                 }
                 'shot' { Save-Shot $s.Arg }
