@@ -37,6 +37,14 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                then user_rotation 0 (portrait) or 1 (landscape), then polls `dumpsys window` until it
                                reports that rotation; fails after 10 s (QA_FLOW_ROTATE_S for tests). Portrait is put
                                back, and auto-rotate as it was, when the flow ends, even after a failure.
+  kill-app                     process death (#2974): HOME, polls `dumpsys window` until the debug app has no focus, then
+                               `am kill app.mailcrane.debug` (that package only, fixed in the script: no argument, and
+                               nothing from the flow file reaches it), then polls `pidof` until the process is gone.
+                               Fails when it is still there after 10 s (QA_FLOW_KILL_S for tests). `am kill` only
+                               kills a background process, which is why HOME comes first. Saved state stays on disk.
+  relaunch                     starts the debug app again (`monkey -p app.mailcrane.debug -c LAUNCHER 1`) and polls
+                               until it has the focus (up to 20 s, QA_FLOW_LAUNCH_S), so it restores its saved state
+                               after a kill-app. Fails when it never comes up.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
                                -large.png; light and 1.0 are put back afterwards, even after a failure.
@@ -107,6 +115,8 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
         'rotate' { if ($rest -cnotmatch '^(portrait|landscape)$') { $bad = "rotate needs portrait or landscape (got '$rest')" } else { $arg = $rest } }
+        'kill-app' { if ($rest) { $bad = 'kill-app takes no argument' } else { $arg = '' } }
+        'relaunch' { if ($rest) { $bad = 'relaunch takes no argument' } else { $arg = '' } }
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
@@ -249,6 +259,49 @@ function Set-Rotation([int] $Want, [int] $Seconds) {
 $rotateSeconds = 10
 if ($env:QA_FLOW_ROTATE_S -match '^\d+$') { $rotateSeconds = [int]$env:QA_FLOW_ROTATE_S }
 
+# #2974: process death. The package is fixed here: a flow line can't name another one.
+$debugPackage = 'app.mailcrane.debug'
+$killSeconds = 10
+if ($env:QA_FLOW_KILL_S -match '^\d+$') { $killSeconds = [int]$env:QA_FLOW_KILL_S }
+$launchSeconds = 20
+if ($env:QA_FLOW_LAUNCH_S -match '^\d+$') { $launchSeconds = [int]$env:QA_FLOW_LAUNCH_S }
+# Whether the debug app holds the window focus, from `dumpsys window` (mCurrentFocus=Window{... u0 app.mailcrane.debug/...}).
+function Test-AppFocused {
+    $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
+    return [bool]($r.Out -match ('mCurrentFocus=[^\r\n]*\b' + [regex]::Escape($debugPackage) + '/'))
+}
+# The debug app's process id, or $null: `pidof` prints the ids and exits 1 when there is none.
+function Get-AppPid {
+    $r = Invoke-Adb $Serial @('shell', 'pidof', $debugPackage)
+    if ($r.Code -eq 0 -and $r.Out -match '^\d+(\s+\d+)*$') { return $r.Out }
+    return $null
+}
+function Stop-AppProcess {
+    Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_HOME')
+    $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
+    while (Test-AppFocused) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "timeout after $killSeconds s: $debugPackage still has the focus after HOME" }
+        Start-Sleep -Milliseconds $pollMs
+    }
+    if (-not (Get-AppPid)) { throw "$debugPackage is not running, so there is no process to kill (start it first)" }
+    Invoke-Step @('shell', 'am', 'kill', $debugPackage)
+    $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
+    do {
+        if (-not (Get-AppPid)) { return }
+        Start-Sleep -Milliseconds $pollMs
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "timeout after $killSeconds s: pidof still finds a process of $debugPackage after am kill"
+}
+function Start-AppAgain {
+    Invoke-Step @('shell', 'monkey', '-p', $debugPackage, '-c', 'android.intent.category.LAUNCHER', '1')
+    $deadline = [DateTime]::UtcNow.AddSeconds($launchSeconds)
+    do {
+        if (Test-AppFocused) { return }
+        Start-Sleep -Milliseconds $pollMs
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "timeout after $launchSeconds s: $debugPackage never got the focus after the relaunch"
+}
+
 $script:shotCount = 0
 $touchedLook = $false
 $touchedRotation = $false
@@ -290,6 +343,8 @@ try {
                     Set-Rotation $(if ($s.Arg -eq 'landscape') { 1 } else { 0 }) $rotateSeconds
                     Wait-Settled
                 }
+                'kill-app' { Stop-AppProcess }
+                'relaunch' { Start-AppAgain }
                 'shot' { Save-Shot $s.Arg }
                 'shots' {
                     $touchedLook = $true
