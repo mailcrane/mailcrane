@@ -593,7 +593,9 @@ fn is_special(node: &Node) -> bool {
 /// html5ever agrees after all: that only costs a fold.
 fn start_diverges(name: &str, b: &Builder) -> bool {
     let is_open = |n: &str| b.is_open(n);
-    let top = b.top();
+    // html5ever's current node: a `<head>` or `<frameset>` it ignored in the
+    // body is not on its stack (#2999 review).
+    let top = b.top_in_body();
     let top_name = top.map(|t| t.name.as_str());
     if top.is_some_and(|t| t.foreign) && BREAKS_FOREIGN.contains(&name) {
         return true;
@@ -654,7 +656,7 @@ fn start_diverges(name: &str, b: &Builder) -> bool {
         // In a `<ruby>`, implied end tags close a `<p>` or `<li>` (#2961).
         "rb" | "rp" | "rt" | "rtc" => is_open("ruby"),
         "image" => true,
-        n if HEADINGS.contains(&n) => b.top_in_body().is_some_and(is_heading),
+        n if HEADINGS.contains(&n) => top.is_some_and(is_heading),
         _ => false,
     }
 }

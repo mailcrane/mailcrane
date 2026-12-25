@@ -704,6 +704,11 @@ fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
         ),
         ("", "<h1 style=\"display:none\">a<head><h2>MARK", false),
         ("", "<h1 style=\"display:none\">a<frameset><h2>MARK", false),
+        (
+            "",
+            "<select><option style=\"display:none\">a<head><option>MARK</select>",
+            false,
+        ),
         // Where html5ever moves what the split would have hidden.
         ("", "<ul><li style=\"display:none\">a<li>MARK", false),
         ("", "<svg><p>MARK</p></svg>", false),
