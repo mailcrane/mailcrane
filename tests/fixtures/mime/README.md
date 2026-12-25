@@ -48,3 +48,17 @@ address in a neutral "Sent by" line, without #2667's warning.
 second line starting with a Latin word and its third with a number, then an
 English paragraph whose second line starts with an Arabic word (#1867). The
 reader shows every line of each paragraph in that paragraph's direction.
+
+`rtl-wrapped-qa/` holds the other device cases of #1867's QA recipe, one
+plain-text message each, to `test@example.org`, delivered as a folder with
+`scripts/fleet/qa/deliver.ps1`. Each line keeps its own direction:
+
+- `case3-ordinary-english.eml`, "1867 case 3: ordinary English": a short
+  English note, laid out exactly as before.
+- `case4-two-short-lines.eml`, "1867 case 4: two short lines": a short
+  English sentence, then its Arabic translation.
+- `case5-sentence-and-translation.eml`, "1867 case 5: sentence and
+  translation": the same with sentences long enough to look wrapped.
+- `case6-long-unwrapped-line.eml`, "1867 case 6: long unwrapped English
+  line": an Arabic line, then one unwrapped English line of 437 characters
+  that names an Arabic word.

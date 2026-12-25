@@ -1,0 +1,11 @@
+From: Ann Example <ann@example.org>
+To: Test <test@example.org>
+Subject: 1867 case 4: two short lines
+Date: Mon, 02 Mar 2026 10:04:00 +0000
+Message-ID: <rtl-wrapped-qa-case4@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Office closed on Friday.
+المكتب مغلق يوم الجمعة.
