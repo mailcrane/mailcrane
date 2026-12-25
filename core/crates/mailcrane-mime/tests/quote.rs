@@ -658,6 +658,12 @@ fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
         ("", "<picture><img src=\"cid:x\"></picture>", false),
         // html5ever ignores these start tags in the body: what's in them shows.
         ("", "<head>MARK", false),
+        // `<search>` doesn't stop html5ever closing the `<li>` (#2961 review).
+        (
+            "",
+            "<ul><li><div style=\"display:none\"><search><li>MARK",
+            false,
+        ),
         ("", "<head><title>x</title></head>", true),
         ("", "<frameset>MARK", false),
         // Where html5ever moves what the split would have hidden.

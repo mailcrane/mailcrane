@@ -334,7 +334,9 @@ const MAX_OPEN: usize = 1024;
 
 /// html5ever's special elements but `address`, `div` and `p`: where its
 /// search for an `<li>` (or `<dd>`, `<dt>`) to close stops. A shorter list
-/// would only mark more HTML as diverged, which is safe.
+/// would only mark more HTML as diverged, which is safe; a longer one is
+/// not, as html5ever closes the item past it (`search` and `keygen` aren't
+/// special in html5ever 0.40, #2961 review).
 const STOPS_ITEM_CLOSE: &[&str] = &[
     "applet",
     "area",
@@ -376,7 +378,6 @@ const STOPS_ITEM_CLOSE: &[&str] = &[
     "iframe",
     "img",
     "input",
-    "keygen",
     "link",
     "listing",
     "main",
@@ -393,7 +394,6 @@ const STOPS_ITEM_CLOSE: &[&str] = &[
     "plaintext",
     "pre",
     "script",
-    "search",
     "section",
     "select",
     "source",
@@ -570,7 +570,7 @@ fn is_special(node: &Node) -> bool {
         || STOPS_ITEM_CLOSE.contains(&name)
         || matches!(
             name,
-            "address" | "div" | "p" | "li" | "dd" | "dt" | "isindex"
+            "address" | "div" | "p" | "li" | "dd" | "dt" | "isindex" | "search" | "keygen"
         )
 }
 
@@ -1433,7 +1433,10 @@ impl Tree {
                     .iter()
                     .map(|&c| &self.nodes[c])
                     .filter(|c| {
-                        !SETUP.contains(&c.name.as_str()) && (c.end <= start || c.start >= end)
+                        // A `<head>` html5ever ignores holds body content:
+                        // that isn't setup (#2961 review).
+                        let setup = SETUP.contains(&c.name.as_str()) && !c.visible;
+                        !setup && (c.end <= start || c.start >= end)
                     })
                     .map(|c| (c.start, c.end))
                     .collect();
@@ -1787,6 +1790,15 @@ mod tests {
                 r#"<blockquote type="cite"><div>On 4 Dec, Ben wrote:</div><div>line 1</div></blockquote></div></body></html>"#,
             ))
         );
+    }
+
+    /// A `<head>` that holds body text is no setup: its text is new text,
+    /// and the quote leaves it out (#2961 review).
+    #[test]
+    fn html_head_with_body_text_stays_out_of_the_quote() {
+        let (rest, quote) = html("<head><div>Hi Ben,</div></head><blockquote>q</blockquote>");
+        assert_eq!(rest, "<head><div>Hi Ben,</div></head>");
+        assert_eq!(quote.as_deref(), Some("<blockquote>q</blockquote>"));
     }
 
     #[test]
