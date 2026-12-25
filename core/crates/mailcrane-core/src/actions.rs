@@ -59,7 +59,8 @@ pub enum ActionError {
     UnknownFolder,
     /// The destination is a virtual folder, such as Gmail's Starred (#390): a
     /// message is in it because of a flag or the server's own judgement, so
-    /// nothing moves into it.
+    /// nothing moves into it. Nor does anything move into a folder that
+    /// can't be selected (#2513).
     #[error("not a destination")]
     NotADestination,
     /// The account has no Archive folder, so there is nowhere to archive to.
@@ -113,7 +114,8 @@ pub struct Applied {
 /// Applies `action` to `messages`, which must all be in one folder: changes
 /// the store, queues the action for the server and sends `MessagesChanged`.
 /// Messages already in the wanted state are skipped. On error nothing is
-/// changed.
+/// changed. More than [`MAX_BULK`] messages are refused before any is read
+/// ([`ActionError::TooMany`], #1942).
 pub fn apply_action(
     store: &Store,
     messages: &[MessageId],
@@ -141,7 +143,8 @@ pub fn undo_due(now_ms: i64) -> i64 {
 /// not sent by any replay before `due` (see [`undo_due`]), so Undo works for
 /// the whole window whichever path replays meanwhile (#640). Before, only
 /// the app's own delayed replay waited; the live session's sync, a refresh
-/// or a send could send the action at once.
+/// or a send could send the action at once. More than [`MAX_BULK`] messages
+/// are refused before any is read (#1942).
 pub fn apply_undoable_action(
     store: &Store,
     messages: &[MessageId],
@@ -161,6 +164,9 @@ fn apply_action_due(
     due: i64,
     listener: &dyn EventListener,
 ) -> Result<Option<Applied>, ActionError> {
+    if messages.len() > MAX_BULK {
+        return Err(ActionError::TooMany);
+    }
     let mut headers = Vec::with_capacity(messages.len());
     for id in messages {
         let header = store
@@ -268,6 +274,14 @@ fn plan(
             (OpKind::Move, Some(to))
         }
     };
+    // A destination that can't be selected (a name with a NUL, or a
+    // `\Noselect` folder) would fail at every replay and keep the messages
+    // hidden in their folder: refused here, whichever action chose it (#2513).
+    if let (OpKind::Move, Some(to)) = (&kind, dest) {
+        if !store.get_folder(to)?.is_some_and(|f| f.details.selectable) {
+            return Err(ActionError::NotADestination);
+        }
+    }
 
     let messages: Vec<OpMessage> = headers
         .iter()

@@ -191,6 +191,9 @@ pub enum Quirk {
     FutureRelease,
     /// IMAP: `PERMANENTFLAGS` without `\*`, so custom keywords don't stick.
     NoCustomKeywords,
+    /// IMAP: the `SELECT` and `EXAMINE` answer sends a `* FLAGS` line of
+    /// about 94 KiB (8,000 keywords of 12 bytes), over the 64 KiB line cap (#1795).
+    HugeFlagsLine,
     /// IMAP: `PERMANENTFLAGS` without `\*`, but a new keyword is kept and
     /// read back for the rest of the session (RFC 9051 §7.1). A test drops it
     /// on the server ([`crate::Mailbox::store_flag`]) to end that session.
@@ -239,4 +242,9 @@ pub enum Quirk {
     /// first, `Date` gets a fixed value, and `Subject` is folded again before
     /// every word (RFC 5322 §2.2.3). The body is kept as sent. Every folder.
     RewriteOnAppend,
+    /// IMAP: `APPEND` stores the body in another transfer encoding than it
+    /// was sent in (#2515): a quoted-printable text part is stored decoded as
+    /// `8bit`, so the bytes differ, and no header hash matches, while the
+    /// decoded content is the same. Every folder.
+    RewriteBodyOnAppend,
 }

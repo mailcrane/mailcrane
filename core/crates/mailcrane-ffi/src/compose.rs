@@ -676,6 +676,20 @@ pub struct SendResult {
     /// (#1537 review).
     #[uniffi(default = false)]
     pub partly_failed: bool,
+    /// Why it's queued, when that isn't the usual "try again later"
+    /// (#2928). Set only by `send_via_outbox`, and only with `queued`;
+    /// `None` everywhere else.
+    #[uniffi(default = None)]
+    pub queued_reason: Option<QueuedReason>,
+}
+
+/// Why a send was queued rather than sent (#2928), when the person should
+/// hear something other than "it goes when you're back online".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum QueuedReason {
+    /// The secret store couldn't be read just then (#1601): the account's
+    /// sign-in couldn't be read, so nothing connected. The outbox tries again.
+    SecretsUnavailable,
 }
 
 /// Why the message was not sent. Nothing was sent in any of these cases.
@@ -814,14 +828,19 @@ async fn send_with(
     let account = mailcrane_store::AccountId(draft.account_id);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     let prepared = prepare(db_path, secrets, draft, options)?;
+    let epoch = prepared.sign_in_epoch();
     let report = match core::send_prepared(prepared).await {
         Ok(report) => report,
         Err(core::SendError::SignInAgain) => {
-            // Record it, so no further login is tried (#867 review).
-            if let Ok(store) = Store::open(db_path) {
-                mailcrane_core::account::stored::record_send_sign_out(&store, account);
-            }
-            return Err(core::SendError::SignInAgain.into());
+            // Record it, so no further login is tried (#867 review), unless
+            // the user signed in again since the credential was read (#1873).
+            let error = match Store::open(db_path) {
+                Ok(store) => {
+                    core::settle_sign_out(&store, account, epoch, core::SendError::SignInAgain)
+                }
+                Err(_) => core::SendError::SignInAgain,
+            };
+            return Err(error.into());
         }
         Err(e) => return Err(e.into()),
     };
@@ -829,6 +848,7 @@ async fn send_with(
         rejected: report.rejected,
         queued: false,
         partly_failed: false,
+        queued_reason: None,
     })
 }
 
@@ -1078,7 +1098,7 @@ mod smime_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mailcrane_core::secrets::{Secret, SecretKey};
+    use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
     use mailcrane_store::{NewAccount, Security};
 
     /// Only a hang guard: a busy machine (a Gradle build, disk or memory
@@ -1251,6 +1271,101 @@ mod tests {
             msgs[0].envelope_to,
             vec!["bob@example.net", "carol@example.com"]
         );
+    }
+
+    /// Signs the user in again as the password is read (#1873).
+    struct SignsInOnRead<'a> {
+        inner: &'a mailcrane_testkit::MemorySecretStore,
+        db: String,
+        account: mailcrane_store::AccountId,
+    }
+
+    impl SecretStore for SignsInOnRead<'_> {
+        fn put(
+            &self,
+            key: &SecretKey,
+            value: &Secret,
+        ) -> Result<(), mailcrane_core::secrets::SecretError> {
+            self.inner.put(key, value)
+        }
+        fn get(
+            &self,
+            key: &SecretKey,
+        ) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+            let got = self.inner.get(key);
+            if let Ok(store) = Store::open(&self.db) {
+                store.clear_sign_in_needed(self.account).expect("signed in");
+            }
+            got
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+            self.inner.delete(key)
+        }
+        fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+            None
+        }
+    }
+
+    /// #1873: a 535 for a password the user has replaced since it was read
+    /// is a temporary failure and signs nothing out; the same 535 with no
+    /// sign-in in between is recorded.
+    #[tokio::test]
+    async fn a_rejection_after_signing_in_again_is_not_recorded() {
+        let smtp = mailcrane_testkit::FakeSmtp::builder()
+            .fault(mailcrane_testkit::Fault::RejectLogin)
+            .start()
+            .await
+            .expect("fake smtp");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("m.sqlite").to_string_lossy().into_owned();
+        let id = Store::open(&db_path)
+            .expect("open")
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: "ann@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: smtp.addr().port(),
+                smtp_security: Security::Tls,
+                username: "ann@example.org".into(),
+            })
+            .expect("account");
+        let inner = mailcrane_testkit::MemorySecretStore::new();
+        inner
+            .put(
+                &SecretKey::account_password(id.0),
+                &Secret::from_string("s3cret-value".into()),
+            )
+            .expect("password");
+        let options = core::SendOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![smtp.root_cert_der().to_vec()],
+        };
+        let signed_out = |db: &str| {
+            Store::open(db)
+                .expect("store")
+                .needs_sign_in_for(id, mailcrane_store::SignInScope::Sending)
+                .expect("read")
+        };
+
+        let racing = SignsInOnRead {
+            inner: &inner,
+            db: db_path.clone(),
+            account: id,
+        };
+        let got = send_with(&db_path, &racing, draft(id.0), &options).await;
+        assert!(
+            matches!(got, Err(SendFailure::CannotConnect)),
+            "temporary, not SignInAgain: {:?}",
+            got.map(|_| ())
+        );
+        assert!(!signed_out(&db_path));
+
+        let got = send_with(&db_path, &inner, draft(id.0), &options).await;
+        assert!(matches!(got, Err(SendFailure::SignInAgain)));
+        assert!(signed_out(&db_path));
     }
 
     #[tokio::test]

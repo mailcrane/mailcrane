@@ -1051,6 +1051,32 @@ async fn a_move_with_move_neither_selects_nor_searches_the_destination() {
     assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
 }
 
+/// #2513 review: a move queued before the destination was marked not
+/// selectable, by a build that didn't drop it, fails as a refused move
+/// instead of looping; the message shows again in its folder.
+#[tokio::test]
+async fn a_move_into_a_folder_marked_not_selectable_earlier_is_refused_at_replay() {
+    for quirk in [&[][..], &[Quirk::NoMove][..]] {
+        let imap = fake_with_ids(quirk, &[]).await;
+        let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+        let events = Events::default();
+        act(&s, 1, Action::Archive, &events);
+        let mut row = s
+            .store
+            .get_folder(s.folder("Archive"))
+            .expect("get")
+            .expect("folder")
+            .details;
+        row.selectable = false;
+        s.store.upsert_folder(&row).expect("marked");
+        let report = replay_now(&imap, &s, &events, NOW).await;
+        assert_eq!(report.done, 0);
+        assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+        assert_eq!(copies_of(&imap, "Archive", 1).await, 0);
+        assert_eq!(copies_of(&imap, "INBOX", 1).await, 1);
+    }
+}
+
 /// #2197, same root cause: a MOVE whose OK was lost moved the message
 /// already; the replay's MOVE then finds nothing to move and the op ends,
 /// with one copy and no error loop.
@@ -1243,6 +1269,49 @@ fn add_virtual_folder(s: &Setup) -> FolderId {
             virtual_role: Some(mailcrane_store::VirtualRole::Starred),
         })
         .expect("virtual folder")
+}
+
+#[tokio::test]
+async fn nothing_moves_into_a_folder_that_is_not_selectable() {
+    // #2513 review: a move queued into it would fail at every replay, with
+    // its messages hidden; nothing is queued or changed.
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let no_select = s
+        .store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: s.account,
+            remote_name: "Projects".into(),
+            display_name: "Projects".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: false,
+            virtual_role: None,
+        })
+        .expect("folder");
+    let events = Events::default();
+    let moved = apply_action(
+        &s.store,
+        &[s.message(1)],
+        Action::Move { to: no_select },
+        NOW,
+        &events,
+    );
+    assert!(matches!(moved, Err(ActionError::NotADestination)));
+    let bulk = apply_bulk_action(
+        &s.store,
+        &[s.message(1)],
+        Action::Move { to: no_select },
+        NOW,
+        &events,
+    );
+    assert!(matches!(bulk, Err(ActionError::NotADestination)));
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().is_empty());
 }
 
 #[tokio::test]
@@ -2042,6 +2111,54 @@ async fn a_partly_copied_move_cut_off_keeps_the_uncopied_message() {
     // The second's move never reached the server, so it is dropped as an
     // action not yet started, not as a half-done one.
     assert_eq!(folder_reset_reasons(&events), [SyncErrorKind::FolderReset]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #2238: a batch of two whose COPY reached Archive for the first only, and
+/// the renumbered inbox holds the first twice, so it can't be told apart
+/// and stays. The first is in both folders, so it is reported as unfinished
+/// (half-done); the second never reached the server and is reported as an
+/// action that never started, each with its own message.
+#[tokio::test]
+async fn a_copied_message_that_cant_be_finished_is_reported_unfinished_beside_one_never_copied() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let (first_id, second_id) = (s.message(1), s.message(2));
+    act_on(&s, &[1, 2], Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    // As if the server had copied the first message only.
+    imap.mailbox()
+        .replace_folder("Archive", vec![with_id(1)])
+        .await;
+    renumber_inbox_keeping_archive(&imap, &s, &[1, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(report.failed, 2, "both reported");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 2, "nothing deleted");
+    assert_eq!(copies_of(&imap, "INBOX", 2).await, 1);
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    let reported: Vec<(SyncErrorKind, Vec<MessageId>)> = events
+        .all()
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::ActionFailed {
+                reason,
+                message_ids,
+                ..
+            } => Some((*reason, message_ids.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported.len(), 2, "one report each: {reported:?}");
+    assert!(reported.contains(&(SyncErrorKind::FolderResetUnfinished, vec![first_id])));
+    assert!(reported.contains(&(SyncErrorKind::FolderReset, vec![second_id])));
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 

@@ -157,6 +157,9 @@ pub struct DraftUploadFloor {
     pub version: i64,
     /// SHA-256 of each message the tries sent, the newest last.
     pub hashes: Vec<[u8; 32]>,
+    /// A digest of the decoded fields of each message the tries sent, the
+    /// newest last (#2515): a copy the server rewrote still matches it.
+    pub field_hashes: Vec<[u8; 32]>,
 }
 
 /// How many tries' hashes a floor keeps; an older try's copy becomes a
@@ -445,6 +448,25 @@ pub(crate) fn retire_message_in_tx(
             owns_op_copy("pm.message_id = ?2")
         ),
         params![op, message],
+    )?)
+}
+
+/// Message `message` of op `old` moves to op `new` (a half-done op split,
+/// #2238): the drafts marked as going with `old` whose copy is that message's
+/// go with `new`. Called before the message's row changes op.
+pub(crate) fn repoint_retired_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old: i64,
+    new: i64,
+    message: i64,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        &format!(
+            "UPDATE drafts SET retired_by_op = ?2 WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = d.retired_by_op WHERE o.id = ?1 AND {})",
+            owns_op_copy("pm.message_id = ?3")
+        ),
+        params![old, new, message],
     )?)
 }
 
@@ -876,7 +898,8 @@ impl Store {
                  WHERE (?1 IS NULL OR d.account_id = ?1) \
                  AND (?2 IS NULL \
                      OR lower(a.email) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
-                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
+                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
+                     OR lower(shown_name(a.display_name)) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
                  AND NOT EXISTS (SELECT 1 FROM pending_ops o WHERE o.id = d.retired_by_op \
                      AND {owns}) \
                  AND (?4 IS NULL OR ?5 \
@@ -976,7 +999,8 @@ impl Store {
             "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
              dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
              upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
-             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL WHERE id = ?1",
+             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL, \
+             upload_field_hashes = NULL WHERE id = ?1",
             params![id.0, folder.0, uid, version],
         )?;
         Ok(())
@@ -1040,7 +1064,8 @@ impl Store {
             "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
              dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
              upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
-             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL WHERE id = ?1",
+             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL, \
+             upload_field_hashes = NULL WHERE id = ?1",
             params![id.0, folder.0, uid, version],
         )?;
         tx.commit()?;
@@ -1055,7 +1080,7 @@ impl Store {
         tx.execute(
             "UPDATE drafts SET upload_folder_id = NULL, upload_uidvalidity = NULL, \
              upload_first_uidnext = NULL, upload_uidnext = NULL, upload_version = NULL, \
-             upload_hashes = NULL WHERE id = ?1",
+             upload_hashes = NULL, upload_field_hashes = NULL WHERE id = ?1",
             params![id.0],
         )?;
         tx.commit()?;
@@ -1087,7 +1112,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
-                 upload_uidnext, upload_version, upload_hashes FROM drafts WHERE id = ?1",
+                 upload_uidnext, upload_version, upload_hashes, upload_field_hashes FROM drafts WHERE id = ?1",
                 params![id.0],
                 |r| {
                     Ok((
@@ -1097,12 +1122,20 @@ impl Store {
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, Option<i64>>(4)?,
                         r.get::<_, Option<Vec<u8>>>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((Some(folder), Some(validity), Some(first), Some(next), Some(version), blob)) =
-            row
+        let Some((
+            Some(folder),
+            Some(validity),
+            Some(first),
+            Some(next),
+            Some(version),
+            blob,
+            field_blob,
+        )) = row
         else {
             return Ok(None);
         };
@@ -1113,6 +1146,7 @@ impl Store {
             uidnext: narrow(next, "upload_uidnext")?,
             version,
             hashes: hashes_from(&blob.unwrap_or_default()),
+            field_hashes: hashes_from(&field_blob.unwrap_or_default()),
         }))
     }
 
@@ -1143,17 +1177,30 @@ impl Store {
         Ok(out)
     }
 
-    /// Entry `id`'s copies came back unread one more pass (#2478): adds one
-    /// to its count, which stops at `u32::MAX`, and returns the new count
-    /// (0 when the entry is gone).
-    pub fn note_draft_upload_leftover_unread(&self, id: i64) -> Result<u32, StoreError> {
+    /// Entry `id`'s copies came back unread in a pass at `now` (#2478): adds
+    /// one to its count, which stops at `u32::MAX`, only when at least
+    /// `spacing` seconds have passed since the pass that last counted (#2517),
+    /// so a short outage costs one. A clock that went back never counts, and a
+    /// last time in the future (a clock that jumped ahead, then was set right)
+    /// is taken as now, not kept: it would freeze the count (#2794 review).
+    /// Returns the count (0 when the entry is gone).
+    pub fn note_draft_upload_leftover_unread(
+        &self,
+        id: i64,
+        now: i64,
+        spacing: i64,
+    ) -> Result<u32, StoreError> {
         let count: Option<i64> = self
             .conn
             .query_row(
                 "UPDATE draft_upload_leftovers \
-                 SET unread_passes = min(unread_passes + 1, 4294967295) \
+                 SET unread_passes = CASE WHEN unread_last_at = 0 OR (?2 >= unread_last_at AND ?2 - unread_last_at >= ?3) \
+                         THEN min(unread_passes + 1, 4294967295) ELSE unread_passes END, \
+                     unread_last_at = CASE WHEN unread_last_at = 0 OR ?2 < unread_last_at \
+                             OR ?2 - unread_last_at >= ?3 \
+                         THEN ?2 ELSE unread_last_at END \
                  WHERE id = ?1 RETURNING unread_passes",
-                params![id],
+                params![id, now, spacing],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1181,7 +1228,7 @@ impl Store {
         self.conn.execute(
             "UPDATE drafts SET upload_folder_id = ?2, upload_uidvalidity = ?3, \
              upload_first_uidnext = ?4, upload_uidnext = ?5, upload_version = ?6, \
-             upload_hashes = ?7 WHERE id = ?1",
+             upload_hashes = ?7, upload_field_hashes = ?8 WHERE id = ?1",
             params![
                 id.0,
                 floor.map(|f| f.folder.0),
@@ -1189,7 +1236,8 @@ impl Store {
                 floor.map(|f| f.first_uidnext),
                 floor.map(|f| f.uidnext),
                 floor.map(|f| f.version),
-                floor.map(|f| hashes_blob(&f.hashes))
+                floor.map(|f| hashes_blob(&f.hashes)),
+                floor.map(|f| hashes_blob(&f.field_hashes))
             ],
         )?;
         Ok(())

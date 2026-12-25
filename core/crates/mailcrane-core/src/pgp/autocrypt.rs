@@ -176,10 +176,19 @@ pub fn intake(
         return Ok(None);
     };
     let from = from.email.trim().to_ascii_lowercase();
+    // An address that claims another organisation by itself (#2672) is no sender to keep a key
+    // for: a later signed message from it would read as signed by the key on file for its
+    // sender (#2862).
+    if from.len() < 3
+        || from.len() > mailcrane_pgp::MAX_ADDR_BYTES
+        || crate::phishing::self_claim(&from).is_some()
+    {
+        return Ok(None);
+    }
     let Some(own) = own_address(store, account)? else {
         return Ok(None);
     };
-    if from == own || from.len() < 3 || from.len() > mailcrane_pgp::MAX_ADDR_BYTES {
+    if from == own {
         return Ok(None);
     }
     let effective = effective_date(fields.date, received);
@@ -260,6 +269,10 @@ pub fn gossip_intake(
         if !recipients.contains(&header.addr) || own.as_deref() == Some(header.addr.as_str()) {
             continue;
         }
+        // No key for an address that claims another organisation by itself (#2862).
+        if crate::phishing::self_claim(&header.addr).is_some() {
+            continue;
+        }
         if mailcrane_pgp::public_key_info_at(&header.keydata, now).is_err() {
             tracing::debug!("gossiped key doesn't parse: ignored");
             continue;
@@ -272,6 +285,21 @@ pub fn gossip_intake(
         }
     }
     Ok(stored)
+}
+
+/// The peer row for `address` (lower-cased, trimmed) in `account`, unless the address claims another
+/// organisation by itself ([`crate::phishing::self_claim`]): a key stored for one before #2862 added
+/// the guards at intake never counts, whether to encrypt to, to recommend, to list or to
+/// acknowledge (#2911). A key imported by hand for such an address is not a peer row and still works.
+fn usable_peer(
+    store: &Store,
+    account: AccountId,
+    address: &str,
+) -> Result<Option<AutocryptPeer>, PgpError> {
+    if crate::phishing::self_claim(address).is_some() {
+        return Ok(None);
+    }
+    Ok(store.autocrypt_peer(account, address)?)
 }
 
 /// The key Level 1 "Provide a recommendation" would encrypt to for `peer`: its own, else the
@@ -364,7 +392,7 @@ pub fn recommend(
             // A copy to self is encrypted to the own key, checked above; no peer row is kept.
             continue;
         }
-        let peer = store.autocrypt_peer(account, &address)?;
+        let peer = usable_peer(store, account, &address)?;
         let on_file = newest_for(&can_encrypt, &address, false).is_some();
         let this = for_peer(peer.as_ref(), on_file, own_mutual, reply_to_encrypted, now);
         overall = Some(overall.map_or(this, |o| o.min(this)));
@@ -450,7 +478,7 @@ pub(crate) fn peer_key(
     now: i64,
 ) -> Result<Option<Vec<u8>>, PgpError> {
     let address = address.trim().to_ascii_lowercase();
-    let Some(peer) = store.autocrypt_peer(account, &address)? else {
+    let Some(peer) = usable_peer(store, account, &address)? else {
         return Ok(None);
     };
     Ok(target_key(&peer)
@@ -514,6 +542,11 @@ pub fn peer_keys(
         let full = page.len() == want;
         for entry in page {
             cursor = Some((entry.addr.clone(), entry.source));
+            // A row stored before #2862's intake guards, for an address that claims another
+            // organisation: not listed (#2911).
+            if crate::phishing::self_claim(&entry.addr).is_some() {
+                continue;
+            }
             let info = mailcrane_pgp::public_key_info_at(&entry.key, now).ok();
             let fp = info.as_ref().map(|i| i.fingerprint.clone());
             match entry.source {
@@ -557,7 +590,7 @@ pub fn acknowledge_key_change(
         return Err(PgpError::NotFound);
     }
     let addr = addr.trim().to_ascii_lowercase();
-    let Some(peer) = store.autocrypt_peer(account, &addr)? else {
+    let Some(peer) = usable_peer(store, account, &addr)? else {
         return Ok(false);
     };
     let (Some(key), Some(changed_at)) = (peer.public_key, peer.key_changed_at) else {

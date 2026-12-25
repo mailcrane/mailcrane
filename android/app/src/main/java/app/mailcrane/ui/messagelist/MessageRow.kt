@@ -63,6 +63,7 @@ import app.mailcrane.ui.message.drawnIcon
 import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.subjectDirection
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
@@ -315,7 +316,11 @@ fun MessageRow(
                 Text(
                     text = subjectLine,
                     modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodyMedium,
+                    // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
+                    style =
+                        MaterialTheme.typography.bodyMedium.let { style ->
+                            subjectDirection(subject)?.let { style.copy(textDirection = it) } ?: style
+                        },
                     fontWeight = weight,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

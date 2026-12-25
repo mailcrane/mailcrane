@@ -5,16 +5,26 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import androidx.core.app.NotificationCompat
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.WokenMessage
 import app.mailcrane.notify.ContentPosts
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.settings.DataStoreAppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,6 +34,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.IOException
 
 /** #1368: each notice under its own tagged id; only what was handled is reported. */
 @RunWith(RobolectricTestRunner::class)
@@ -148,13 +159,58 @@ class SnoozeNotifierTest {
             var reads = 0
             val settings =
                 object : AppSettings by fake {
-                    override val appLockEnabled: Flow<Boolean> = flow { emit(reads++ > 0) }
+                    override val contentHidden: Flow<Boolean> = flow { emit(reads++ > 0) }
+                    override val readContentHidden: Flow<Boolean?> = flow { emit(reads++ > 0) }
                 }
             val notify = gatedSnoozeNotices(context, settings)
             assertEquals(listOf(1L), notify(listOf(woken(1))))
             assertEquals(2, reads)
             assertEquals(0, manager.activeNotifications.size)
             assertFalse(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
+        }
+
+    @Test
+    fun aWorkerStoppedDuringTheReadAfterThePostStillTakesTheNoticeAwayAndReportsItHandled() =
+        runTest {
+            // #2637: the stop lands while the read after the post is under way. The read and the take-away are not
+            // cancellable, so the notice goes and is reported handled: a throw would skip the ack and alert twice.
+            val fake = FakeAppSettings()
+            var reads = 0
+            lateinit var running: Job
+            val settings =
+                object : AppSettings by fake {
+                    override val contentHidden: Flow<Boolean> = flow { emit(false) }
+                    override val readContentHidden: Flow<Boolean?> =
+                        flow {
+                            reads++
+                            running.cancel()
+                            // The suspension point where the stop is delivered, unless the read is not cancellable.
+                            yield()
+                            emit(true)
+                        }
+                }
+            val notify = gatedSnoozeNotices(context, settings)
+            // The result is kept by the job itself: a cancelled job's own await would throw whatever it returned.
+            var result: Result<List<Long>>? = null
+            running = launch(start = CoroutineStart.LAZY) { result = runCatching { notify(listOf(woken(1))) } }
+            running.join()
+            assertEquals(listOf(1L), result?.getOrThrow())
+            assertEquals(1, reads)
+            assertEquals(0, manager.activeNotifications.size)
+            assertFalse(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
+        }
+
+    @Test
+    fun aFailedSettingsReadAfterThePostTakesNothingAway() =
+        runTest {
+            // #2716 review: the gate's two reads work (nothing hidden), the read after the post fails. The
+            // notice was shown while the file said nothing is hidden, and it is acked, so it stays.
+            val file = FailingFromThirdReadDataStore()
+            val notify = gatedSnoozeNotices(context, DataStoreAppSettings(file))
+            assertEquals(listOf(1L), notify(listOf(woken(1))))
+            assertEquals(1, manager.activeNotifications.size)
+            assertTrue(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
+            assertTrue(file.failures > 0)
         }
 
     @Test
@@ -208,5 +264,29 @@ class SnoozeNotifierTest {
         )
         SnoozeNotifier.withdrawAccountsExcept(context, setOf(4L))
         assertEquals(listOf(1), manager.activeNotifications.map { it.id })
+    }
+}
+
+/** A settings file whose first two reads work and every later one fails, as a disk going bad can make it. */
+private class FailingFromThirdReadDataStore : DataStore<Preferences> {
+    private val state = MutableStateFlow(emptyPreferences())
+    private var reads = 0
+
+    /** How many reads failed. */
+    var failures = 0
+
+    override val data: Flow<Preferences> =
+        flow {
+            if (++reads > 2) {
+                failures++
+                throw IOException("The settings file can't be read")
+            }
+            emitAll(state)
+        }
+
+    override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+        val next = transform(state.value)
+        state.value = next
+        return next
     }
 }

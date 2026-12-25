@@ -246,6 +246,29 @@ fn in_and_account_take_what_was_typed_literally() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #2629: `account:` finds an account stored before #1775 as
+/// `Ann \u{202E}moc` by the name the app shows, `Ann moc`, as server search's
+/// `in_scope` does (its own test, `sync/search.rs`), and still by the stored
+/// name and the address.
+#[test]
+fn account_finds_the_name_as_shown() {
+    let f = fixture();
+    f.store
+        .set_account_display_name(f.account, "Ann \u{202E}moc")
+        .expect("stored as an older build did");
+    add(&f, f.inbox, 1, "Lunch", "ana@example.org", 300);
+    for query in [
+        "account:\"Ann moc\"",
+        "account:\"Ann \u{202E}moc\"",
+        "account:ann",
+        "account:me@example.org",
+    ] {
+        assert_eq!(subjects(&f, query), ["Lunch"], "{query}");
+    }
+    assert!(subjects(&f, "account:Annmoc").is_empty());
+    assert!(subjects(&f, "account:Bob").is_empty());
+}
+
 /// `cargo test -p mailcrane-core --release -- --ignored fifty_thousand`
 #[test]
 #[ignore = "timing test; run in release mode"]

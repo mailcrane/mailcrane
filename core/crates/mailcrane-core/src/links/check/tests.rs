@@ -1157,3 +1157,29 @@ fn text_shorter_than_the_cut_is_checked_as_before() {
         .warnings
         .is_empty());
 }
+
+/// #2728 review: link text that names a site in quotes, guillemets or
+/// brackets, as a sender name may (#2678), is read as that site, so a link
+/// to another one warns; the same text linking to that site doesn't.
+#[test]
+fn a_wrapped_site_in_link_text_is_compared() {
+    for text in [
+        "\u{201C}yourbank.example\u{201D}",
+        "\u{00AB}yourbank.example\u{00BB}",
+        "\"yourbank.example\"",
+        "'yourbank.example'",
+        "(yourbank.example)",
+        "\u{FF08}yourbank.example\u{FF09}",
+        "\u{300C}yourbank.example\u{300D}",
+        "yourbank.example\u{2122}",
+    ] {
+        assert!(
+            has_mismatch(&warns("https://attacker.example/", Some(text))),
+            "{text:?}"
+        );
+        assert!(
+            !has_mismatch(&warns("https://yourbank.example/", Some(text))),
+            "{text:?}"
+        );
+    }
+}
