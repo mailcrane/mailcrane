@@ -303,7 +303,7 @@ fn image_meta_jpeg_with_a_segment_length_below_2_is_unreadable() {
 }
 
 #[test]
-fn image_meta_every_truncated_photo_is_unreadable() {
+fn image_meta_every_truncated_photo_is_unreadable_or_loses_its_details() {
     for name in [
         "gps-camera-owner.jpg",
         "progressive.jpg",
@@ -318,13 +318,60 @@ fn image_meta_every_truncated_photo_is_unreadable() {
             _ => (3, original.len()),
         };
         for cut in first..image_end {
-            assert_eq!(
-                strip_photo_details(&original[..cut]),
-                Stripped::Unreadable,
-                "{name} cut at {cut}"
-            );
+            let cut_off = &original[..cut];
+            match strip_photo_details(cut_off) {
+                Stripped::Unreadable => {}
+                // A JPEG cut in a scan is read as far as it goes.
+                Stripped::Removed(out) if name.ends_with(".jpg") => {
+                    assert_no_details(&out);
+                    assert!(out.ends_with(&[0xFF, 0xD9]), "{name} cut at {cut}: an EOI");
+                    assert_eq!(strip_photo_details(&out), Stripped::Clean, "{name} cut at {cut}");
+                }
+                other => panic!("{name} cut at {cut}: {other:?}"),
+            }
         }
     }
+}
+
+#[test]
+fn image_meta_jpeg_cut_off_in_its_scan_still_loses_its_details() {
+    let original = fixture("gps-camera-owner.jpg");
+    // No EOI: an interrupted save.
+    let cut = &original[..original.len() - 2];
+    let out = removed(cut);
+    assert_no_details(&out);
+    let jpeg = read_jpeg(&out);
+    assert_eq!(image_segments(&jpeg), image_segments(&read_jpeg(&original)));
+    assert_eq!(jpeg.scans, read_jpeg(&original).scans);
+    // Cut right after a FF: half a marker, dropped.
+    let mut half = cut.to_vec();
+    half.push(0xFF);
+    assert_eq!(removed(&half), out);
+}
+
+#[test]
+fn image_meta_jpeg_jfif_loses_its_thumbnail() {
+    let original = fixture("orientation-6.jpg");
+    // JFIF 1.02 B.2: density 72 x 72 dpi, then a 2 x 1 RGB thumbnail.
+    let thumbnail = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let mut jfif = b"JFIF\0\x01\x02\x01\x00\x48\x00\x48\x02\x01".to_vec();
+    jfif.extend_from_slice(&thumbnail);
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    bytes.extend_from_slice(&((jfif.len() + 2) as u16).to_be_bytes());
+    bytes.extend_from_slice(&jfif);
+    // The fixture after its own SOI and 18-byte JFIF.
+    assert_eq!(&original[2..4], [0xFF, 0xE0]);
+    bytes.extend_from_slice(&original[20..]);
+    let out = removed(&bytes);
+    assert!(!contains(&out, &thumbnail), "the thumbnail survived");
+    let jpeg = read_jpeg(&out);
+    let app0 = app_segments(&jpeg, 0xE0);
+    assert_eq!(
+        app0[0],
+        &b"JFIF\0\x01\x02\x01\x00\x48\x00\x48\x00\x00".to_vec(),
+        "its density kept, no thumbnail"
+    );
+    assert_eq!(strip_photo_details(&out), Stripped::Clean);
 }
 
 #[test]
@@ -336,12 +383,14 @@ fn image_meta_png_loses_exif_text_xmp_and_time_and_keeps_its_image_chunks() {
     let kinds: Vec<&[u8]> = chunks.iter().map(|c| &c[4..8]).collect();
     assert_eq!(
         kinds,
-        vec![&b"IHDR"[..], b"sRGB", b"pHYs", b"IDAT", b"IEND"],
+        vec![&b"IHDR"[..], b"eXIf", b"sRGB", b"pHYs", b"IDAT", b"IEND"],
         "image chunks in order, nothing after IEND"
     );
-    // Byte for byte, CRC included.
+    // Its Exif's orientation (6), and nothing else from it.
+    assert_eq!(chunks[1], png_chunk(b"eXIf", &orientation_tiff(6)));
+    // The others byte for byte, CRC included.
     let before = png_chunks(&original);
-    for chunk in &chunks {
+    for chunk in chunks.iter().filter(|c| &c[4..8] != b"eXIf") {
         assert!(before.contains(chunk));
     }
     assert_eq!(photo_details_status(&out), PhotoDetails::Clean);
@@ -387,6 +436,65 @@ fn image_meta_png_must_start_with_ihdr_and_end_with_iend() {
         no_iend.extend_from_slice(chunk);
     }
     assert_eq!(strip_photo_details(&no_iend), Stripped::Unreadable);
+}
+
+#[test]
+fn image_meta_png_keeps_only_its_orientation_in_exif() {
+    // The CRC PNG uses: IEND's from the spec's examples.
+    assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    let original = fixture("gps-text-xmp.png");
+    let chunks = png_chunks(&original);
+    for big_endian in [true, false] {
+        let mut exif = tiff(big_endian, 0x0112, 3, 1, 6);
+        exif.extend_from_slice(b"Ann Example");
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        for chunk in &chunks {
+            // After IDAT, where some writers put it.
+            if &chunk[4..8] == b"IEND" {
+                bytes.extend_from_slice(&png_chunk(b"eXIf", &exif));
+            }
+            bytes.extend_from_slice(chunk);
+        }
+        let out = removed(&bytes);
+        assert_no_details(&out);
+        let after = png_chunks(&out);
+        assert_eq!(&after[1][4..8], b"eXIf", "right after IHDR");
+        assert_eq!(after[1], png_chunk(b"eXIf", &orientation_tiff(6)));
+        let crc = crc32(&after[1][4..after[1].len() - 4]).to_be_bytes();
+        assert_eq!(after[1][after[1].len() - 4..], crc);
+        assert_eq!(strip_photo_details(&out), Stripped::Clean);
+        assert!(out.len() <= bytes.len() + MAX_GROWTH);
+    }
+}
+
+#[test]
+fn image_meta_webp_keeps_only_its_orientation_in_exif() {
+    let vp8l = b"\x2f\x00\x00\x00\x00\x88\x88\x08";
+    // Exif and XMP flags, a 1 x 1 canvas.
+    let vp8x = [0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for prefix in [&b""[..], b"Exif\0\0"] {
+        let mut exif = prefix.to_vec();
+        exif.extend_from_slice(&tiff(false, 0x0112, 3, 1, 8));
+        exif.extend_from_slice(b"Ann Example\0");
+        let bytes = webp_of(&[
+            (b"VP8X", &vp8x, 10),
+            (b"EXIF", &exif, exif.len() as u32),
+            (b"VP8L", vp8l, 8),
+            (b"XMP ", b"Ann Example\0", 12),
+        ]);
+        let out = removed(&bytes);
+        assert_no_details(&out);
+        let chunks = webp_chunks(&out);
+        let kinds: Vec<&[u8]> = chunks.iter().map(|(k, _)| &k[..]).collect();
+        assert_eq!(kinds, vec![&b"VP8X"[..], b"VP8L", b"EXIF"]);
+        assert_eq!(chunks[0].1[0], 0x08, "only the Exif flag");
+        assert_eq!(chunks[2].1, orientation_tiff(8));
+        assert_eq!(strip_photo_details(&out), Stripped::Clean);
+    }
+    // A simple WebP has no VP8X to flag an Exif chunk with: it goes.
+    let exif = tiff(true, 0x0112, 3, 1, 6);
+    let simple = webp_of(&[(b"VP8L", vp8l, 8), (b"EXIF", &exif, exif.len() as u32)]);
+    assert_eq!(removed(&simple), webp_of(&[(b"VP8L", vp8l, 8)]));
 }
 
 /// A WebP's chunks: FourCC and data, padding left out.

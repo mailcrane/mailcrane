@@ -50,8 +50,9 @@ impl fmt::Debug for Stripped {
     }
 }
 
-/// The most a stripped copy can grow: the 36-byte Exif that keeps a photo's
-/// orientation, when its own Exif was smaller.
+/// The most a stripped copy can grow: the Exif that keeps a photo's
+/// orientation (36 bytes in a JPEG, 38 in a PNG, 34 in a WebP), when its own
+/// was smaller.
 pub const MAX_GROWTH: usize = 40;
 
 /// `bytes` without their location, camera and owner details, or why it
@@ -148,7 +149,8 @@ fn standalone(code: u8) -> bool {
 /// ICC profile, Adobe's colour transform), rather than details about it.
 fn keep_segment(code: u8, data: &[u8]) -> bool {
     match code {
-        // JFIF (density only); a JFXX thumbnail is dropped.
+        // JFIF, written again without its thumbnail (`jfif`); a JFXX
+        // thumbnail is dropped.
         APP0 => data.starts_with(b"JFIF\0"),
         // ICC.1 Annex B.4; the MPF index (CIPA DC-007) and others are dropped.
         APP2 => data.starts_with(b"ICC_PROFILE\0"),
@@ -207,15 +209,28 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         if code == APP1 && orientation.is_none() {
             orientation = data.strip_prefix(b"Exif\0\0").and_then(exif_orientation);
         }
-        if keep_segment(code, data) {
+        if code == APP0 && data.starts_with(b"JFIF\0") {
+            out.extend_from_slice(&jfif(segment));
+        } else if keep_segment(code, data) {
             out.extend_from_slice(&[0xFF, code]);
             out.extend_from_slice(segment);
         }
         pos = end;
         if code == SOS {
-            let scan_end = scan_end(bytes, pos)?;
-            out.extend_from_slice(bytes.get(pos..scan_end)?);
+            let scan_end = scan_end(bytes, pos);
+            let scan = bytes.get(pos..scan_end)?;
             pos = scan_end;
+            // Cut off in its scan (an interrupted save or download): the
+            // image as far as it goes, its details still removed, and an
+            // EOI. A trailing FF is half a marker, so stripping this copy
+            // again gives it back unchanged.
+            if pos >= bytes.len() {
+                let len = scan.iter().rposition(|&b| b != 0xFF).map_or(0, |i| i.saturating_add(1));
+                out.extend_from_slice(scan.get(..len)?);
+                out.extend_from_slice(&[0xFF, EOI]);
+                break;
+            }
+            out.extend_from_slice(scan);
         }
     }
     if let Some(value) = orientation {
@@ -225,20 +240,40 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A JFIF APP0 segment (`FF E0` and its length onwards) as JFIF 1.02 §B.2
+/// lays it out, without the RGB thumbnail it may carry, which can show the
+/// photo before it was cropped or edited. One too short to hold a
+/// thumbnail is copied as it is.
+fn jfif(segment: &[u8]) -> Vec<u8> {
+    // "JFIF\0", version, units and densities; then no thumbnail (0 x 0).
+    let Some(fields) = segment.get(2..14) else {
+        let mut out = vec![0xFF, APP0];
+        out.extend_from_slice(segment);
+        return out;
+    };
+    let mut out = vec![0xFF, APP0, 0x00, 0x10];
+    out.extend_from_slice(fields);
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
 /// Where the entropy-coded data that starts at `from` ends: at the first
 /// marker that isn't a stuffed zero (`FF 00`) or a restart (T.81 B.1.1.5,
-/// F.1.2.3), or its fill bytes.
-fn scan_end(bytes: &[u8], from: usize) -> Option<usize> {
+/// F.1.2.3), or its fill bytes; or at the end of a file cut off in it.
+fn scan_end(bytes: &[u8], from: usize) -> usize {
     let mut pos = from;
     loop {
-        let rest = bytes.get(pos..)?;
-        let ff = rest.iter().position(|&b| b == 0xFF)?;
-        let at = pos.checked_add(ff)?;
-        let next = *bytes.get(at.checked_add(1)?)?;
-        if next == 0x00 || (0xD0..=0xD7).contains(&next) {
-            pos = at.checked_add(2)?;
-        } else {
-            return Some(at);
+        let Some(at) = bytes
+            .get(pos..)
+            .and_then(|rest| rest.iter().position(|&b| b == 0xFF))
+            .and_then(|ff| pos.checked_add(ff))
+        else {
+            return bytes.len();
+        };
+        match at.checked_add(1).and_then(|next| bytes.get(next)) {
+            Some(0x00 | 0xD0..=0xD7) => pos = at.saturating_add(2),
+            Some(_) => return at,
+            None => return bytes.len(),
         }
     }
 }
@@ -281,18 +316,25 @@ fn exif_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
-/// An APP1 segment with an Exif holding only `orientation`: a big-endian
-/// TIFF header and an IFD0 with one SHORT entry (Exif 2.32 §4.5.4, §4.6.2).
-/// 36 bytes.
-fn orientation_exif(orientation: u16) -> [u8; 36] {
+/// A TIFF structure holding only `orientation`: a big-endian header and an
+/// IFD0 with one SHORT entry (Exif 2.32 §4.5.2, §4.6.2). 26 bytes.
+fn orientation_tiff(orientation: u16) -> [u8; 26] {
     let [hi, lo] = orientation.to_be_bytes();
     [
-        0xFF, APP1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0, 0, // APP1, length 34, "Exif\0\0"
         b'M', b'M', 0x00, 0x2A, 0, 0, 0, 8, // big-endian TIFF, IFD0 at 8
         0, 1, // one entry
         0x01, 0x12, 0, 3, 0, 0, 0, 1, hi, lo, 0, 0, // Orientation, SHORT, 1, the value
         0, 0, 0, 0, // no next IFD
     ]
+}
+
+/// An APP1 segment with an Exif holding only `orientation` (Exif 2.32
+/// §4.5.4). 36 bytes.
+fn orientation_exif(orientation: u16) -> Vec<u8> {
+    // APP1, length 34, "Exif\0\0".
+    let mut out = vec![0xFF, APP1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0, 0];
+    out.extend_from_slice(&orientation_tiff(orientation));
+    out
 }
 
 // ---------------------------------------------------------------- PNG
@@ -312,12 +354,17 @@ const PNG_KEPT: [&[u8; 4]; 18] = [
 /// The largest chunk length PNG allows (§5.3).
 const PNG_MAX_LENGTH: usize = 0x7FFF_FFFF;
 
-/// A PNG's chunks that are part of the image, up to its IEND.
+/// A PNG's chunks that are part of the image, up to its IEND, with an
+/// eXIf holding only the orientation when it isn't 1.
 fn png(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(PNG_SIGNATURE);
     let mut pos = PNG_SIGNATURE.len();
     let mut first = true;
+    let mut orientation = None;
+    // Right after IHDR: before IDAT, as eXIf must be (PNG Third Edition
+    // §5.6), and at the same place when a stripped file is stripped again.
+    let mut exif_at = None;
     loop {
         let length = usize::try_from(u32_at(bytes, pos, true)?).ok()?;
         if length > PNG_MAX_LENGTH {
@@ -334,15 +381,52 @@ fn png(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         first = false;
+        if kind == b"eXIf" && orientation.is_none() {
+            orientation = chunk
+                .get(8..chunk.len().saturating_sub(4))
+                .and_then(exif_orientation);
+        }
         let critical = kind.first().is_some_and(|b| b & 0x20 == 0);
         if critical || PNG_KEPT.contains(&kind) {
             out.extend_from_slice(chunk);
         }
+        if kind == b"IHDR" {
+            exif_at = Some(out.len());
+        }
         pos = end;
         if kind == b"IEND" {
+            if let (Some(value), Some(at)) = (orientation, exif_at) {
+                out.splice(at..at, png_chunk(b"eXIf", &orientation_tiff(value)));
+            }
             return Some(out);
         }
     }
+}
+
+/// A PNG chunk: length, type, data and the CRC of type and data (§5.3).
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(data.len().saturating_add(12));
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(out.get(4..).unwrap_or_default());
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+/// The CRC-32 PNG uses (ISO 3309, PNG Third Edition Annex D), bit by bit:
+/// only ever over a few dozen bytes.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let low = crc & 1;
+            crc = crc.wrapping_shr(1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(low));
+        }
+    }
+    !crc
 }
 
 // ---------------------------------------------------------------- WebP
@@ -353,7 +437,8 @@ const VP8X_XMP: u8 = 0x04;
 
 /// A WebP's chunks that are part of the image (RFC 9649 §2.5-2.7), with
 /// the Exif and XMP chunks and their VP8X flags gone and the RIFF size
-/// written again.
+/// written again. An Orientation other than 1 is kept in an Exif chunk of
+/// its own, last, with the VP8X Exif flag set again.
 fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
     let size = usize::try_from(u32_at(bytes, 4, false)?).ok()?;
     // The RIFF size counts from "WEBP" (§2.4).
@@ -363,6 +448,9 @@ fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut chunks = Vec::with_capacity(end);
     let mut pos = 12usize;
+    let mut orientation = None;
+    // Where the VP8X flags byte is in `chunks`.
+    let mut flags_at = None;
     while pos < end {
         let fourcc = bytes.get(pos..pos.checked_add(4)?)?;
         let length = usize::try_from(u32_at(bytes, pos.checked_add(4)?, false)?).ok()?;
@@ -380,16 +468,31 @@ fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
                 let flags = *chunk.get(8)?;
                 chunks.extend_from_slice(chunk.get(..8)?);
+                flags_at = flags_at.or(Some(chunks.len()));
                 chunks.push(flags & !(VP8X_EXIF | VP8X_XMP));
                 chunks.extend_from_slice(chunk.get(9..)?);
             }
             b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => {
                 chunks.extend_from_slice(chunk);
             }
+            b"EXIF" if orientation.is_none() => {
+                // The TIFF structure, though some writers put Exif's own
+                // "Exif\0\0" header first.
+                let data = chunk.get(8..length.checked_add(8)?)?;
+                orientation = exif_orientation(data.strip_prefix(b"Exif\0\0").unwrap_or(data));
+            }
             // EXIF, "XMP " and chunks this doesn't know.
             _ => {}
         }
         pos = padded;
+    }
+    // An Exif chunk needs the extended format's VP8X (§2.7).
+    if let (Some(value), Some(at)) = (orientation, flags_at) {
+        let tiff = orientation_tiff(value);
+        chunks.extend_from_slice(b"EXIF");
+        chunks.extend_from_slice(&u32::try_from(tiff.len()).ok()?.to_le_bytes());
+        chunks.extend_from_slice(&tiff);
+        *chunks.get_mut(at)? |= VP8X_EXIF;
     }
     let riff_size = u32::try_from(chunks.len().checked_add(4)?).ok()?;
     let mut out = Vec::with_capacity(chunks.len().checked_add(12)?);
