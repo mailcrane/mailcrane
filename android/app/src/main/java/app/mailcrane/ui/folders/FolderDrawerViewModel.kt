@@ -141,11 +141,15 @@ class FolderDrawerViewModel
         ): List<Long> =
             try {
                 when {
-                    // The folder it was opened from: a Trash or Spam conversation reads that folder's (#2150).
+                    // The folder it was opened from: a Trash or Spam conversation reads that folder's (#2150). The
+                    // candidates are kept, so an older one just read is still there in a read at the cap (#2905).
                     origin.threadId != null ->
                         core
-                            .listThreadMessages(origin.threadId, origin.folderId.takeIf { it != UNIFIED_FOLDER_ID })
-                            .map { it.id }
+                            .listThreadMessages(
+                                origin.threadId,
+                                origin.folderId.takeIf { it != UNIFIED_FOLDER_ID },
+                                candidates,
+                            ).map { it.id }
                     origin.folderId == UNIFIED_FOLDER_ID -> core.stillListed(null, candidates)
                     else -> core.stillListed(origin.folderId, candidates)
                 }

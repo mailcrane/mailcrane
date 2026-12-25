@@ -1,7 +1,7 @@
 //! Mailboxes (RFC 8621 §2): the JMAP equivalent of IMAP folders.
 
 use crate::http::{Auth, ClientConfig};
-use crate::request::{call, take, MethodCall};
+use crate::request::{call, call_capped, take, MethodCall, MAX_MAILBOX_RESPONSE_BYTES};
 use crate::session::Session;
 use crate::JmapError;
 use serde_json::{json, Value};
@@ -55,7 +55,9 @@ pub struct JmapMailbox {
     pub sort_order: u64,
 }
 
-/// Most mailboxes read from one account.
+/// Most mailboxes read from one account. Their list is read in one
+/// `Mailbox/get`, so its answer has a cap of its own,
+/// [`MAX_MAILBOX_RESPONSE_BYTES`] (#2455).
 const MAX_MAILBOXES: usize = 10_000;
 
 /// Parses a `Mailbox/get` response's arguments: the state and the list.
@@ -116,7 +118,9 @@ pub async fn get_mailboxes(
         }),
         id: "m0".into(),
     }];
-    let responses = call(session, auth, config, &calls).await?;
+    // The list can't be split into calls: it has its own, larger cap
+    // (#2455).
+    let responses = call_capped(session, auth, config, &calls, MAX_MAILBOX_RESPONSE_BYTES).await?;
     parse_mailboxes(&take(responses, "m0")?)
 }
 

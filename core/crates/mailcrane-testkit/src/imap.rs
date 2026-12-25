@@ -1205,7 +1205,9 @@ async fn handle_imap_command(
                 Some(raw) => match mailbox
                     .append(
                         &folder,
-                        if quirks.contains(&Quirk::RewriteOnAppend) {
+                        if quirks.contains(&Quirk::RewriteBodyOnAppend) {
+                            rewrite_body_on_append(&raw)
+                        } else if quirks.contains(&Quirk::RewriteOnAppend) {
                             rewrite_on_append(&raw)
                         } else {
                             raw
@@ -1592,6 +1594,13 @@ async fn select_response(
         "* {count} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}]\r\n* OK [UIDNEXT {}]\r\n",
         mailbox.selected_uidnext(folder).await
     );
+    if quirks.contains(&Quirk::HugeFlagsLine) {
+        out.push_str("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft");
+        for i in 0..8_000 {
+            out.push_str(&format!(" $kw{i:08}"));
+        }
+        out.push_str(")\r\n");
+    }
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
     if quirks.contains(&Quirk::NoCustomKeywords)
         || quirks.contains(&Quirk::SessionOnlyKeywords)
@@ -2802,6 +2811,49 @@ pub(crate) fn rewrite_on_append(raw: &[u8]) -> Vec<u8> {
         }
     }
     out.extend_from_slice(body);
+    out
+}
+
+/// What a [`Quirk::RewriteBodyOnAppend`] server stores for `raw` (#2515): a
+/// quoted-printable body decoded and labelled `8bit`; a message in another
+/// encoding is stored as sent.
+pub(crate) fn rewrite_body_on_append(raw: &[u8]) -> Vec<u8> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return raw.to_vec();
+    };
+    let (head, body) = raw.split_at(split.saturating_add(4));
+    let text = String::from_utf8_lossy(head).into_owned();
+    let marker = "Content-Transfer-Encoding: quoted-printable";
+    let Some(at) = text.to_ascii_lowercase().find(&marker.to_ascii_lowercase()) else {
+        return raw.to_vec();
+    };
+    let mut out = text.get(..at).unwrap_or_default().as_bytes().to_vec();
+    out.extend_from_slice(b"Content-Transfer-Encoding: 8bit");
+    out.extend_from_slice(
+        text.get(at.saturating_add(marker.len())..)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let mut i = 0;
+    while let Some(&b) = body.get(i) {
+        if b == b'=' {
+            if body.get(i.saturating_add(1)..i.saturating_add(3)) == Some(b"\r\n") {
+                i = i.saturating_add(3);
+                continue;
+            }
+            let hex = body
+                .get(i.saturating_add(1)..i.saturating_add(3))
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(byte) = hex {
+                out.push(byte);
+                i = i.saturating_add(3);
+                continue;
+            }
+        }
+        out.push(b);
+        i = i.saturating_add(1);
+    }
     out
 }
 

@@ -46,8 +46,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -57,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -150,6 +155,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -276,6 +282,10 @@ class ConversationViewModel
         // Whether a read has set the messages expanded at open (#1383).
         private var expandedAtOpen = false
 
+        // The last read's oldest message by arrival among the newest it kept (#2905 review); null when that read
+        // was under the cap.
+        private var arrivalFloor: MessageSummary? = null
+
         private val _confirmForGood = MutableStateFlow<MessageSummary?>(null)
 
         /**
@@ -301,6 +311,10 @@ class ConversationViewModel
         // Main thread only: the copy (id, folder) each expanded card followed its message to after a move (#748), by
         // the original's id, so a swipe on its header acts on the copy, as the card's buttons do (#1383 review).
         private val follows = HashMap<Long, Pair<Long, Long>>()
+
+        // Main thread only: the copies cards followed that no read has listed yet (#2905 self-review). Kept first in
+        // a read at the cap until one lists them: a follow goes once the original's row leaves, which may be before.
+        private val unlistedCopies = HashSet<Long>()
 
         // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
         // it to, the original's row the swipe was on. Each hold has its own number: a second action on the same message
@@ -518,6 +532,7 @@ class ConversationViewModel
             _expanded.update { it + to }
             seen += to
             follows[from] = to to folder
+            unlistedCopies += to
         }
 
         /** Archive on an expanded message (#1383): the swipe's path, so the Undo is this conversation's. */
@@ -660,7 +675,13 @@ class ConversationViewModel
                     } catch (_: ActionFailure) {
                         false
                     }
-                if (!undone) notices.post(R.string.swipe_undo_too_late)
+                if (undone) {
+                    // The message is back: its card must not wait out the hold's timer (#1870 review). Not while
+                    // a newer action on it runs: that one holds the card and lets go itself.
+                    if (messageId !in acting) release(messageId)
+                } else {
+                    notices.post(R.string.swipe_undo_too_late)
+                }
             }
         }
 
@@ -734,19 +755,39 @@ class ConversationViewModel
         private suspend fun load() {
             val at = closes
             try {
-                val read = core.listThreadMessages(threadId, originFolderId)
+                // What it shows stays in a read at the cap once read (#2905): older ones come in unread only. With
+                // the copies its cards followed after a move, which the last read hasn't listed yet.
+                val before = _messages.value.orEmpty()
+                val followed = follows.values.map { it.first } + unlistedCopies
+                val keep = conversationKeep(before.map { it.id }, followed, _expanded.value)
+                val read = core.listThreadMessages(threadId, originFolderId, keep)
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
                     _expanded.value = initialExpanded(read)
                 } else {
                     val newest = read.lastOrNull()?.id
-                    val arrived = read.filter { it.id !in seen && (!it.isSeen || it.id == newest) }
+                    // A read at the cap (#2905) refills from the older end when one leaves: those were never
+                    // shown, but didn't arrive. The core keeps the newest by arrival, not by the date the list is
+                    // in, so a message that arrived after the last read's floor counts. An unread one from before
+                    // it counts too, unless the last read was full: it would have been read with the older unread
+                    // ones, so it came back (moved back by another client, which keeps its arrival time).
+                    val floor = arrivalFloor
+                    val full = unreadCut(before)
+                    val arrived =
+                        read.filter {
+                            it.id !in seen &&
+                                (!it.isSeen || it.id == newest) &&
+                                (floor == null || BY_ARRIVAL.compare(it, floor) > 0 || (!it.isSeen && !full))
+                        }
                     if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
                 }
+                arrivalFloor = arrivalFloor(read)
                 read.forEach { seen += it.id }
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
-                follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
+                val listed = read.mapTo(HashSet()) { it.id }
+                follows.keys.retainAll(listed)
+                unlistedCopies.removeAll(listed)
                 _messages.value = read
                 // After the messages, so a frame never sees this visit's flag with the last visit's list.
                 if (at == closes && !closed) _readThisVisit.value = true
@@ -969,17 +1010,22 @@ fun ConversationContent(
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
-            MailcraneTopBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mc_back),
-                            contentDescription = stringResource(R.string.thread_back),
-                        )
-                    }
-                },
-            )
+            Column {
+                MailcraneTopBar(
+                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mc_back),
+                                contentDescription = stringResource(R.string.thread_back),
+                            )
+                        }
+                    },
+                )
+                // The core reads at most the newest [CONVERSATION_READ_CAP] messages (#2905): a read that long may
+                // have left older ones out. Said once, under the title, so it shows wherever the list is scrolled.
+                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice(unreadCut(messages))
+            }
         },
     ) { padding ->
         if (messages == null) {
@@ -1002,6 +1048,44 @@ fun ConversationContent(
             rememberSaveable(saver = LazyListState.Saver) {
                 LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
             }
+        // A held card has no height: the list goes back to where it was when the card does (#2870). By the held ids, a
+        // message's key, not by the rows: a read may drop a held row for a while, and its anchor stays until the hold
+        // ends (review of #2909).
+        val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
+        val currentHeldKeys by rememberUpdatedState(heldKeys)
+        val currentRows by rememberUpdatedState(rows)
+        val heldAnchor = remember(listState) { HeldAnchor() }
+        LaunchedEffect(listState) {
+            launch {
+                snapshotFlow {
+                    listState.layoutInfo.visibleItemsInfo
+                        .firstOrNull()
+                        ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                }.collect { first ->
+                    if (first != null) {
+                        heldAnchor.seen(first.first, first.second, currentHeldKeys, listState.isScrollInProgress)
+                    }
+                }
+            }
+            launch {
+                snapshotFlow { listState.isScrollInProgress }.collect {
+                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                }
+            }
+            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
+                if (none) {
+                    // After the card has its height again, so the first visible item is the one that settled. A new
+                    // hold in that frame cancels this (review of #2909).
+                    withFrameNanos {}
+                    val first =
+                        listState.layoutInfo.visibleItemsInfo
+                            .firstOrNull()
+                            ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
+                    if (at != null) listState.scrollToItem(at.first, at.second)
+                }
+            }
+        }
         // How far each expanded card on screen has its body's own height (#2225 QA, #2272), by key: pending while it
         // loads or its page isn't drawn, timed out once that took too long. A card that never says counts as laid out.
         val laidOut = remember { mutableStateMapOf<Any, LaidOut>() }
@@ -1047,7 +1131,11 @@ fun ConversationContent(
             followAtStart = false,
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
-        val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
+        val swipeRow = @Composable {
+            message: MessageSummary,
+            onLeaving: (Boolean) -> Unit,
+            content: @Composable (Modifier) -> Unit,
+            ->
             SwipeableRow(
                 right = swipe.right,
                 left = swipe.left,
@@ -1055,6 +1143,7 @@ fun ConversationContent(
                 onSwipe = { swipe.onSwipe(message, it) },
                 removesRow = ::conversationSwipeRemovesRow,
                 keepAway = { message.id in holding },
+                onLeaving = onLeaving,
             ) { actions -> content(Modifier.swipeActions(actions)) }
         }
         LazyColumn(
@@ -1065,10 +1154,15 @@ fun ConversationContent(
             items(rows, key = { it.key }, contentType = { it::class }) { item ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).
-                Column(Modifier.animateItem()) {
+                // An expanded message being acted on (a swipe, a button or a delete question in flight) shows nothing
+                // of itself, header and body, and its buttons leave the TalkBack tree (#1870). It stays composed, only
+                // out of layout, so what the user opened in it (loaded images, details, the quote) is there when
+                // Undo, a refusal or No brings it back.
+                val away = item is ConversationItem.Expanded && item.message.id in holding
+                Column(Modifier.animateItem().heldAway(away)) {
                     when (item) {
                         is ConversationItem.Collapsed ->
-                            swipeRow(item.message) { actions ->
+                            swipeRow(item.message, {}) { actions ->
                                 CollapsedRow(
                                     item.message,
                                     now,
@@ -1078,8 +1172,11 @@ fun ConversationContent(
                                 ) { onToggle(item.message.id) }
                             }
                         is ConversationItem.Expanded -> {
+                            // The swipe's release hides the body at once, as a button's hold does, instead of
+                            // leaving it below the sliding header until the swipe settles (#1870 QA).
+                            var leaving by remember(item.key) { mutableStateOf(false) }
                             // Only the header swipes: the body's wide HTML scrolls sideways (#1383).
-                            swipeRow(item.message) { actions ->
+                            swipeRow(item.message, { leaving = it }) { actions ->
                                 ExpandedHeader(
                                     item.message,
                                     now,
@@ -1088,13 +1185,24 @@ fun ConversationContent(
                                     current = item.message.id in openMessageIds,
                                 ) { onToggle(item.message.id) }
                             }
-                            // Collapsed or scrolled away, it no longer holds the cards below (#2225 QA).
+                            // Collapsed, scrolled away or held, it no longer holds the cards below (#2225 QA).
                             DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
-                            ExpandedCardScope(
-                                shown = item.key in onScreen,
-                                visible = item.key in partlyVisible,
-                                onLaidOut = { if (laidOut[item.key] != it) laidOut[item.key] = it },
-                            ).expandedBody(item.message)
+                            // A swipe's release leaves the laid-out state alone: removing it would let the header
+                            // alone count as seen, so [shown] is held back instead (#1870 review).
+                            LaunchedEffect(away) { if (away) laidOut.remove(item.key) }
+                            Column(Modifier.heldAway(leaving)) {
+                                ExpandedCardScope(
+                                    shown = item.key in onScreen && !leaving,
+                                    visible = item.key in partlyVisible,
+                                    onLaidOut = {
+                                        if (away) {
+                                            laidOut.remove(item.key)
+                                        } else if (laidOut[item.key] != it) {
+                                            laidOut[item.key] = it
+                                        }
+                                    },
+                                ).expandedBody(item.message)
+                            }
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }
@@ -1107,6 +1215,44 @@ fun ConversationContent(
         }
     }
 }
+
+/**
+ * "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. The read holds the
+ * newest [CONVERSATION_READ_CAP] and up to [CONVERSATION_OLDER_UNREAD] unread ones older than those (#2905 review):
+ * unless [unreadCut], every older unread one is there; if so, more may have been left out, and the notice says so.
+ */
+@Composable
+private fun CappedNotice(unreadCut: Boolean) {
+    Text(
+        if (!unreadCut) {
+            pluralStringResource(R.plurals.conversation_newest_only, CONVERSATION_READ_CAP, CONVERSATION_READ_CAP)
+        } else {
+            pluralStringResource(
+                R.plurals.conversation_newest_unread_cut,
+                CONVERSATION_READ_CAP,
+                CONVERSATION_READ_CAP,
+                CONVERSATION_OLDER_UNREAD,
+            )
+        },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(CAPPED_NOTICE),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/** Out of layout, drawing and the semantics tree while [away], still composed so its state is kept (#1870). */
+private fun Modifier.heldAway(away: Boolean): Modifier =
+    if (away) {
+        layout { measurable, constraints ->
+            measurable.measure(constraints)
+            layout(0, 0) {}
+        }
+            // An HTML body is a real View, which an unplaced node doesn't hide: no alpha, no draw.
+            .graphicsLayer { alpha = 0f }
+            .clearAndSetSemantics {}
+    } else {
+        this
+    }
 
 /** A collapsed message (#1383): its list row, read as "Collapsed", whose tap expands it. */
 @Composable
@@ -1379,7 +1525,8 @@ private fun LoadedMessageBody(
             onDismiss = viewModel::dismissLinkPreview,
         )
     }
-    // Per message, kept while it scrolls away and across a rotation: the lazy list saves each item's state.
+    // Per message, kept while it scrolls away, while it is held and across a rotation: the lazy list saves each item's
+    // state, and a held card stays composed (#1870).
     var headerExpanded by rememberSaveable { mutableStateOf(false) }
     var quoteShown by rememberSaveable { mutableStateOf(false) }
     ExpandedMessageCard(
@@ -1740,6 +1887,52 @@ internal const val EXPANDED_HEADER = "conversation-expanded-header"
 internal const val EXPANDED_CARD = "conversation-expanded-card"
 internal const val CARD_ACTIONS = "conversation-card-actions"
 internal const val FOLD_ROW = "conversation-fold-row"
+internal const val CAPPED_NOTICE = "conversation-capped-notice"
+
+/** Most messages the core reads of one conversation (`MAX_THREAD_MESSAGES` in `mailcrane-ffi`, #2905). */
+internal const val CONVERSATION_READ_CAP = 500
+
+/**
+ * Most unread messages older than the newest [CONVERSATION_READ_CAP] the core also reads (`MAX_OLDER` in
+ * `mailcrane-ffi`, #2905 review). A read that holds this many may have left older unread ones out.
+ */
+internal const val CONVERSATION_OLDER_UNREAD = 250
+
+/** The order the core picks a conversation's newest by (#2905 review): when each arrived, then id. */
+private val BY_ARRIVAL = compareBy<MessageSummary>({ it.arrival }, { it.id })
+
+/**
+ * The oldest message by arrival among the newest [CONVERSATION_READ_CAP] of [read] (#2905 review), which the core
+ * kept by that order; null under the cap, where the read left nothing out. A later read's message that arrived
+ * before it was taken in from the older end, not arrived.
+ */
+internal fun arrivalFloor(read: List<MessageSummary>): MessageSummary? =
+    if (read.size < CONVERSATION_READ_CAP) null else read.sortedWith(BY_ARRIVAL.reversed())[CONVERSATION_READ_CAP - 1]
+
+/**
+ * Whether [read] may have left older unread messages out (#2905 self-review): it holds [CONVERSATION_OLDER_UNREAD]
+ * unread ones older than its newest [CONVERSATION_READ_CAP] by arrival, the most the core reads. Not by its size:
+ * the messages the screen keeps (read ones pushed out of the newest, mostly) add to it.
+ */
+internal fun unreadCut(read: List<MessageSummary>): Boolean =
+    read.size >= CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD &&
+        read.sortedWith(BY_ARRIVAL.reversed()).drop(CONVERSATION_READ_CAP).count { !it.isSeen } >=
+        CONVERSATION_OLDER_UNREAD
+
+/**
+ * The ids a read at the cap keeps (#2905 review), most needed first, since the core takes at most the first
+ * [CONVERSATION_READ_CAP] + [CONVERSATION_OLDER_UNREAD]: the copies cards [followed] after a move, which no read
+ * may have listed yet, then the [expanded] cards [shown], then the rest of [shown]. An expanded id no longer shown
+ * is left out: it may be long gone, and would take a shown one's place.
+ */
+internal fun conversationKeep(
+    shown: List<Long>,
+    followed: Collection<Long>,
+    expanded: Set<Long>,
+): List<Long> {
+    val listed = shown.toHashSet()
+    return (followed + expanded.filter { it in listed } + shown).distinct()
+}
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the

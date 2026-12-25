@@ -72,11 +72,16 @@ private class FakeFolders(
     /** The origin folder each conversation read was asked with (#2150). */
     val threadOriginsAsked = mutableListOf<Long?>()
 
+    /** The ids each conversation read was asked to keep (#2905). */
+    val threadKeepsAsked = mutableListOf<List<Long>>()
+
     override suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long?,
+        keep: List<Long>,
     ): List<MessageSummary> {
         threadOriginsAsked += originFolderId
+        threadKeepsAsked += keep
         return threadMessages
     }
 
@@ -425,6 +430,8 @@ class FolderDrawerViewModelTest {
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             assertEquals(listOf(5L, 6L), vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 20L, 6L)), listOf(5L, 6L)))
             assertTrue("a conversation is read whole, not asked about", core.stillListedAsked.isEmpty())
+            // #2905: read keeping the neighbours, so one just read is there in a read at the cap.
+            assertEquals(listOf(listOf(5L, 6L)), core.threadKeepsAsked)
         }
 
     @Test

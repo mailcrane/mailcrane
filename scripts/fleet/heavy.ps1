@@ -94,6 +94,9 @@ argument (`powershell -Command "cd android; ./gradlew ..."`) is not seen as Grad
 switch doesn't reach it (#1971). The server's log: SCCACHE_ERROR_LOG is set to sccache-server.log in the
 cache folder (SCCACHE_DIR, else <main checkout>\.worktrees\sccache) and SCCACHE_LOG=warn, each unless the
 seat set it; the log is emptied at a start when over 4 MB, and sits inside disk-sweep's sccache cap (#1850).
+For `cargo clippy` it also probes the form clippy calls (`sccache clippy-driver.exe rustc.exe -vV`, the sysroot's own files,
+same time limit) once the slot is held; no answer, that job runs without the cache and says so (#1799), and the
+server isn't restarted.
 
 Two other ways to call it, instead of a command:
 - heavy.ps1 -Cancel stops this seat's own running heavy job(s) (and, for Gradle, its daemons) and frees the
@@ -1310,7 +1313,7 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
             # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
             # whether it is a stress run, from its whole command line (#2013).
             freeMb = $script:jobFreeMb; heldTicks = $script:jobHeldTicks; class = $jobClass; stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
-        } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
+        } | ConvertTo-Json -Compress | ForEach-Object { Write-HeavyRecordFile $jobRecordPath $_ }
     } catch {}
 }
 $jobSince = [DateTime]::UtcNow.Ticks
@@ -1320,6 +1323,8 @@ $jobWaiting = $true
 foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
     if ([long]$old.sinceTicks -lt [DateTime]::UtcNow.AddHours(-24).Ticks -and -not (Test-HeavyJobAlive ([int]$old.pid) ([long]$old.pidStart) $old.endedTicks)) {
         Remove-Item -Force -LiteralPath $old.Path, "$($old.Path).logged" -ErrorAction SilentlyContinue
+        # What a run killed in the middle of writing a record left beside it (#2848).
+        Remove-Item -Force -Path "$([Management.Automation.WildcardPattern]::Escape($old.Path)).tmp-*" -ErrorAction SilentlyContinue
     }
 }
 Write-JobRecord
@@ -1598,6 +1603,70 @@ try {
         } finally {
             if ($idle) { $restartMutex.ReleaseMutex() }
             $restartMutex.Dispose()
+        }
+    }
+
+    # Clippy (#1799): a server that answers `sccache rustc -vV` can still turn away the form clippy
+    # calls, `sccache clippy-driver rustc ...` ("Compiler not supported"). Probe that form once the slot
+    # is held; no answer, this job runs without the cache. The shared server is left alone: it is not
+    # broken for the other jobs. Without a sysroot or a clippy-driver the form is unverified, so it counts as not answering.
+    if ($usesSccache -and $sccacheExe -and $isCargo) {
+        # The subcommand is the first argument that is no option, after an optional `+toolchain`; a global option that takes
+        # a value (`--manifest-path x clippy`) is skipped with its value. Clippy runs for `cargo clippy` and for the xtask
+        # commands that run it themselves: `xtask ci` and `xtask lint` (core/xtask/src/main.rs, `lint`), whose clippy
+        # calls use sccache the same way. `cargo test clippy`, `-p clippy` or `--features clippy` are not clippy runs.
+        $toolchain = $null
+        $positional = New-Object System.Collections.Generic.List[string]
+        $valueOptions = @('--manifest-path', '--config', '--color', '--target-dir', '--target', '-Z', '-C', '--package', '-p', '--features', '-F', '--profile')
+        $argList = @($arguments)
+        for ($ai = 0; $ai -lt $argList.Count; $ai++) {
+            $a = [string]$argList[$ai]
+            if ($a -ceq '--') { break }
+            if ($ai -eq 0 -and $a -cmatch '\A\+[A-Za-z0-9._-]+\z') { $toolchain = $a; continue }
+            if ($a.StartsWith('-')) { if (($valueOptions -ccontains $a)) { $ai++ }; continue }
+            $positional.Add($a)
+            if ($positional.Count -ge 2) { break }
+        }
+        $sub = if ($positional.Count -ge 1) { $positional[0] } else { '' }
+        $runsClippy = ($sub -ceq 'clippy') -or ($sub -ceq 'xtask' -and $positional.Count -ge 2 -and ($positional[1] -ceq 'ci' -or $positional[1] -ceq 'lint'))
+        if ($runsClippy) {
+            $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue | Select-Object -First 1
+            $sysroot = $null
+            if ($rustcCmd) {
+                # Bounded like every other call here: a rustup proxy that hangs must not hold the slot.
+                try {
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName = $rustcCmd.Source
+                    # The toolchain of the cargo being run: a `+toolchain` argument goes to rustc's proxy too.
+                    $psi.Arguments = if ($toolchain) { "$toolchain --print sysroot" } else { '--print sysroot' }
+                    $psi.UseShellExecute = $false
+                    $psi.CreateNoWindow = $true
+                    $psi.RedirectStandardOutput = $true
+                    $psi.RedirectStandardError = $true
+                    $sp = [System.Diagnostics.Process]::Start($psi)
+                    $so = $sp.StandardOutput.ReadToEndAsync()
+                    $null = $sp.StandardError.ReadToEndAsync()
+                    if ($sp.WaitForExit($probeSeconds * 1000) -and $sp.ExitCode -eq 0) { $sysroot = @("$($so.Result)" -split "\r?\n" | Where-Object { $_.Trim() })[0] }
+                    else { try { $sp.Kill() } catch {} }
+                } catch {}
+            }
+            $binDir = if ($sysroot) { Join-Path "$sysroot".Trim() 'bin' } else { $null }
+            $driver = if ($binDir) { Join-Path $binDir 'clippy-driver.exe' } else { $null }
+            $realRustc = if ($binDir) { Join-Path $binDir 'rustc.exe' } else { $null }
+            if ($driver -and (Test-Path -LiteralPath $driver) -and (Test-Path -LiteralPath $realRustc)) {
+                $clippyProbe = Invoke-Sccache $sccacheExe @("`"$driver`"", "`"$realRustc`"", '-vV')
+                $clippyOk = $clippyProbe.Ok
+                $clippyLine = $clippyProbe.Line
+            } else {
+                $clippyOk = $false
+                $clippyLine = "couldn't find clippy-driver in the rustc sysroot"
+            }
+            if (-not $clippyOk) {
+                Write-Host "heavy: sccache didn't answer for clippy ($clippyLine); running this job without it."
+                Remove-SccacheWrapper
+                $usesSccache = $false
+                Write-Records
+            }
         }
     }
 

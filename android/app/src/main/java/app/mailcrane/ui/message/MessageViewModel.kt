@@ -855,6 +855,8 @@ class MessageViewModel
         fun print(labels: PrintLabels) {
             val ready = _state.value as? MessageState.Ready ?: return
             val id = messageId
+            // The user's latest choice, which `_state` shows only once the core has answered "Show images" (#1833).
+            val remoteChosen = remoteAllowed || ready.remoteAllowed
             // Not over the share sheet either: a quick second tap on Share lands here as the menu fades (#1407 QA).
             if (sharing.held() || !printing.take()) return
             val generation = openGeneration.get()
@@ -863,7 +865,7 @@ class MessageViewModel
                 try {
                     val print =
                         try {
-                            val document = core.printDocument(id, ready.remoteAllowed, labels) ?: return@launch
+                            val document = core.printDocument(id, remoteChosen, labels) ?: return@launch
                             // Left for good, or closed, while the core built it: no read after the close, which for an
                             // OpenPGP message would decrypt it again and keep it open with no view showing it (#1514).
                             if (generation != openGeneration.get() || inlineClosed) return@launch
@@ -875,7 +877,7 @@ class MessageViewModel
                                 }
                             // The core loads a trusted sender's images itself (`print_document`), so the web view must
                             // too.
-                            val remote = ready.remoteAllowed || ready.message.imagesAllowed
+                            val remote = remoteChosen || ready.message.imagesAllowed
                             MessageEffect.Print(document, ready.message.subject, remote, id, parts, generation)
                         } catch (_: SyncFailure) {
                             return@launch
@@ -883,8 +885,9 @@ class MessageViewModel
                     // Left for good while the core read (#1407 review): no print dialog by itself on a later visit.
                     if (generation != openGeneration.get()) return@launch
                     // Held while the print loads and its dialog is up (#1407 QA): a second quick tap prints once. The
-                    // screen frees it when it's back from the dialog, or when the print couldn't start.
-                    shown = printing.shown()
+                    // screen frees it when it's back from the dialog, or when the print couldn't start. While the
+                    // page loads, a pause and resume don't free it (#1833): `printDialogOpened` ends that stage.
+                    shown = printing.loading()
                     effects.post(print)
                 } finally {
                     // Nothing to print: free. Left for good, onHidden freed it already, and a tap on the next visit
@@ -907,6 +910,14 @@ class MessageViewModel
         }
 
         /**
+         * [print]'s dialog was asked for (#1833): the guard now follows the screen's pauses, so Print takes a tap again
+         * once the dialog has come and gone. Only for this visit's print, as with [printNotStarted].
+         */
+        fun printDialogOpened(print: MessageEffect.Print) {
+            if (print.generation == openGeneration.get()) printing.dialogOpened()
+        }
+
+        /**
          * Whether [print]'s dialog may still open (#1407 review): not once the reader was left for good while its page
          * loaded, as no dialog opens by itself over another screen. A rotation keeps it.
          */
@@ -916,6 +927,18 @@ class MessageViewModel
         fun onScreenPaused() {
             sharing.paused()
             printing.paused()
+        }
+
+        /** The screen is no longer started (Home): a sheet asked for now opens only once it is back (#1833). */
+        fun onScreenStopped() {
+            sharing.stopped()
+            printing.stopped()
+        }
+
+        /** The screen is started again, before its resume (#1833). */
+        fun onScreenStarted() {
+            sharing.started()
+            printing.started()
         }
 
         /**
@@ -1690,23 +1713,55 @@ private fun LinkWarning.hidesHost(): Boolean =
  * One of Share or Print, taken by a tap until its sheet or dialog has come and gone (#1407 QA case 10): reading,
  * then shown (asked for), then away (the screen went behind it); the screen coming back frees it. A tap while taken
  * does nothing, so two quick taps open one sheet and one Back closes it.
+ *
+ * Two follow-ups (#1833). The guard knows whether the screen is paused: one asked for while the screen is already
+ * paused (multi-window, a system dialog) goes straight to away, as no further pause comes to move it, so the next
+ * resume frees it. And Print has a loading stage between reading and shown, which a pause and resume leave alone: the
+ * off-screen page is still loading, and a second tap then would start a second job. [dialogOpened] ends it.
  */
 private class SheetGuard {
-    private enum class Stage { FREE, READING, SHOWN, AWAY }
+    private enum class Stage { FREE, READING, LOADING, SHOWN, AWAY }
 
     private val stage = AtomicReference(Stage.FREE)
+    private val screenPaused = AtomicBoolean(false)
+    private val screenStopped = AtomicBoolean(false)
 
     fun take(): Boolean = stage.compareAndSet(Stage.FREE, Stage.READING)
 
     fun held(): Boolean = stage.get() != Stage.FREE
 
-    fun shown(): Boolean = stage.compareAndSet(Stage.READING, Stage.SHOWN)
+    fun shown(): Boolean = settle(Stage.READING)
+
+    /** Print is asked for: its page loads before the dialog opens. A pause and resume leave this stage alone. */
+    fun loading(): Boolean = stage.compareAndSet(Stage.READING, Stage.LOADING)
+
+    /** Print's dialog was asked for: shown, or away when the screen is paused. */
+    fun dialogOpened(): Boolean = settle(Stage.LOADING)
+
+    /** [from] to shown, or away when the screen is paused (and free again if it resumed meanwhile). */
+    private fun settle(from: Stage): Boolean {
+        if (!stage.compareAndSet(from, Stage.SHOWN)) return false
+        // Stopped (Home) differs from paused but started (multi-window, a system dialog): a stopped screen's sheet
+        // opens only after its ON_START and ON_RESUME, so the guard stays shown until the sheet's own pause (#1833).
+        val awayNow = screenPaused.get() && !screenStopped.get()
+        if (awayNow && stage.compareAndSet(Stage.SHOWN, Stage.AWAY) && !screenPaused.get()) {
+            // Resumed between the two reads: the sheet is gone already, and no resume is left to free it.
+            stage.compareAndSet(Stage.AWAY, Stage.FREE)
+        }
+        return true
+    }
 
     fun paused() {
+        screenPaused.set(true)
         stage.compareAndSet(Stage.SHOWN, Stage.AWAY)
     }
 
+    fun stopped() = screenStopped.set(true)
+
+    fun started() = screenStopped.set(false)
+
     fun resumed() {
+        screenPaused.set(false)
         stage.compareAndSet(Stage.AWAY, Stage.FREE)
     }
 
