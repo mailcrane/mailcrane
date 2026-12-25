@@ -3,7 +3,7 @@
 Creates or deletes one folder of a dev-mail account under exactly the name given, spaces-only names included (#2990).
 
 .DESCRIPTION
-    scripts/fleet/qa/dev-mail-folder.ps1 -Name <name> [-Parent <name>] [-Delete] [-Account <dev-mail user>]
+    scripts/fleet/qa/dev-mail-folder.ps1 -Name <name> [-Parent <name>] [-Delete] [-Encode] [-Account <dev-mail user>]
 
 QA's recipes need folders the app refuses to make: a name of only spaces, a nested one. The app and qa-flow reject blank
 names, and QA may not run an interpreter or a raw socket, so this is the trusted way (the older, simpler
@@ -14,6 +14,9 @@ password and sends one `CREATE "<name>"` (or `DELETE "<name>"` with -Delete). Th
 not trimmed, not case-folded, not converted (a name that needs modified UTF-7, RFC 3501 5.1.3, is given in it:
 `Caf&AOk-`). With -Parent the name is `<parent><delimiter><name>`, the delimiter being the one the server names for
 `LIST "" ""` (a server that names none is an error), so a nested folder is made the same way whatever dev-mail uses.
+Without -Encode the name must be valid modified UTF-7: a bare & (R&D) is refused, write &- (R&-D). With -Encode the name
+and -Parent are text: & becomes &-, and anything outside printable ASCII becomes modified UTF-7 (R&D gives R&-D). A shell can
+mangle non-ASCII text on the way in; for an exact character give the wire form without -Encode.
 Creating a folder that exists, or deleting one that doesn't, is not an error: it says so and exits 0.
 
 Refused (exit 2, the reason named): dev-mail isn't running (`emu.ps1 dev-mail status` isn't 0), -MailHost isn't 127.0.0.1,
@@ -40,6 +43,7 @@ param(
     [string] $Name,
     [string] $Parent,
     [switch] $Delete,
+    [switch] $Encode,
     [string] $Account = 'test@example.org',
     [string] $MailHost = '127.0.0.1'
 )
@@ -62,6 +66,15 @@ function Test-Part([string] $Text, [string] $What) {
     if ($Text.Length -gt 200) { Exit-Refused "$What must be at most 200 characters." }
     if ($Text -cnotmatch '\A[\x20-\x7e]+\z') { Exit-Refused "$What must be printable ASCII (modified UTF-7 for anything else, e.g. Caf&AOk-)." }
     if ($Text -match '["\\]') { Exit-Refused "$What must not hold a quote or a backslash." }
+    # Modified UTF-7 (RFC 3501 5.1.3): every & opens a section that ends with -, so a bare & (as in R&D) is not a name.
+    if ($Text -cmatch '&(?![A-Za-z0-9+,]*-)') { Exit-Refused "$What holds an & that opens no modified UTF-7 section (write a literal & as &-, as in R&-D, or give -Encode to have the text encoded)." }
+}
+# -Encode: -Name and -Parent are text, not wire names: & becomes &-, anything outside printable ASCII becomes modified UTF-7.
+# (A shell can mangle non-ASCII text on the way in; for an exact mark give the wire form, e.g. Caf&AOk-, without -Encode.)
+if ($Encode) {
+    foreach ($t in @($(if ($hasName) { $Name }), $(if ($hasParent) { $Parent }))) { if ($t -cmatch '[\x00-\x1f\x7f]') { Exit-Refused 'with -Encode the text must hold no control character.' } }
+    if ($hasName) { $Name = ConvertTo-ModifiedUtf7 $Name }
+    if ($hasParent) { $Parent = ConvertTo-ModifiedUtf7 $Parent }
 }
 if (-not $hasName) { Exit-Refused '-Name is required.' }
 Test-Part $Name '-Name'

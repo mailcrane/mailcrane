@@ -155,6 +155,9 @@ try {
         @{ n = 'a name with a tab'; a = @('-Name', "a`tb"); m = 'printable ASCII' },
         @{ n = 'a non-ASCII name'; a = @('-Name', "caf$([char]0xE9)"); m = 'printable ASCII' },
         @{ n = 'INBOX'; a = @('-Name', 'INBOX'); m = 'must not be INBOX' },
+        @{ n = 'a bare & (R&D)'; a = @('-Name', 'R&D'); m = 'opens no modified UTF-7 section' },
+        @{ n = 'a bare & in a parent'; a = @('-Name', 'x', '-Parent', 'A&B'); m = 'opens no modified UTF-7 section' },
+        @{ n = '-Encode with a control character'; a = @('-Name', "a`tb", '-Encode'); m = 'no control character' },
         @{ n = 'inbox in lower case'; a = @('-Name', 'inbox', '-Delete'); m = 'must not be INBOX' },
         @{ n = 'Inbox in mixed case'; a = @('-Name', 'Inbox'); m = 'must not be INBOX' },
         @{ n = 'a 201-character name'; a = @('-Name', ('a' * 201)); m = 'at most 200' },
@@ -203,6 +206,16 @@ try {
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'already exists' -and @(Get-Folders | Where-Object { $_ -ceq '3:   ' }).Count -eq 1) 'creating it again is not an error: it says it exists, still one'
     $r = Invoke-Folder @('-Name', 'Other', '-Account', 'test2@example.org')
     CheckRun $r ($r.Code -eq 0 -and (Get-Folders 'test2@example.org') -contains '5:Other' -and (Get-Folders) -notcontains '5:Other') '-Account picks the account: the other one holds it'
+
+    $r = Invoke-Folder @('-Name', 'R&-D')
+    CheckRun $r ($r.Code -eq 0 -and (Get-Folders) -contains '4:R&-D') 'a valid wire name with a literal & (R&-D) goes through'
+    $r = Invoke-Folder @('-Name', 'R&D', '-Encode')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'already exists' -and @(Get-Folders | Where-Object { $_ -ceq '4:R&-D' }).Count -eq 1) '-Encode turns R&D into R&-D (the same folder, so it exists)'
+    $r = Invoke-Folder @('-Name', "Caf$([char]0xE9) & Co", '-Encode')
+    $want = 'Caf&AOk- &- Co'
+    CheckRun $r ($r.Code -eq 0 -and (Get-Folders) -contains "$($want.Length):$want") '-Encode turns accents into modified UTF-7 and & into &-'
+    $r = Invoke-Folder @('-Name', 'R&D', '-Parent', 'A&B', '-Encode')
+    CheckRun $r ($r.Code -eq 0 -and (Get-Folders) -contains '9:A&-B/R&-D') '-Encode applies to -Parent too'
 
     # ---- DELETE
     $r = Invoke-Folder @('-Name', '   ', '-Delete')
