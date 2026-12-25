@@ -180,6 +180,7 @@ impl JmapSyncer<'_> {
             // MAX_NEW are found or the server lists no more; short of that,
             // at MAX_PAGES, matches went unasked (#2868 review).
             incomplete: cut,
+            refreshed_partly: false,
         })
     }
 

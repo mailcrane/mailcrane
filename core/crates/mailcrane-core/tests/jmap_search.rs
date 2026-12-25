@@ -230,6 +230,7 @@ async fn query_text_arrives_as_data_and_no_ids_is_asked_with_no_matches() {
             stored: 0,
             matches: vec![],
             incomplete: false,
+            refreshed_partly: false,
         }
     );
     let sent = searches(&s);

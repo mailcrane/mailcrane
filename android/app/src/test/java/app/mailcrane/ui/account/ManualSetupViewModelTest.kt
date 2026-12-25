@@ -238,6 +238,26 @@ class ManualSetupViewModelTest {
     }
 
     @Test
+    fun googleSignInChecksTheNameBeforeTheBrowserOpens() {
+        // #1839: a refused name is reported under the field at once, not after the whole Google sign-in.
+        val core = FakeSetupCore({ 9 })
+        val vm = ManualSetupViewModel(core, googleSignIn = true)
+        vm.onEmailChange("ann@gmail.com")
+        vm.onDisplayNameChange("Ann \u202Emoc")
+        assertNull(vm.startGoogleSignIn())
+        assertEquals(FieldProblem.INVALID_CHARACTERS, vm.state.value.fieldErrors[Field.DISPLAY_NAME])
+        assertEquals(0, core.providerCalls)
+        assertFalse(vm.state.value.checking)
+        assertFalse(vm.state.value.waitingForGoogle)
+
+        // A good name opens the browser as before, and the name error goes.
+        vm.onDisplayNameChange("Ann")
+        assertEquals("ann@gmail.com", vm.startGoogleSignIn()?.second)
+        assertEquals(1, core.providerCalls)
+        assertEquals(emptyMap<Field, FieldProblem>(), vm.state.value.fieldErrors)
+    }
+
+    @Test
     fun googleSignInNeedsAnAddressAndReportsFailures() {
         val vm = ManualSetupViewModel(FakeSetupCore({ 9 }), googleSignIn = true)
         assertNull(vm.startGoogleSignIn())

@@ -161,6 +161,9 @@ struct State {
     email_query_limit_max: Option<u64>,
     /// When set, this method answers this method error (#1912 self-review).
     fail_method: Option<(String, String)>,
+    /// The method error an `Identity/get` asking for `htmlSignature`
+    /// answers ([`FakeJmap::fail_html_signature_get`]).
+    fail_html_signature_get: Option<String>,
     /// The body of every API request failed by `fail_email_get` or
     /// `fail_email_query_with`, oldest first (#1912).
     failed_api_bodies: Vec<String>,
@@ -217,6 +220,9 @@ struct State {
     /// `Identity/get` answers with an empty `state`, as a server that
     /// can't give one might (#1680 review).
     blank_identity_state: bool,
+    /// Every method call answered, oldest first: its name and arguments
+    /// ([`FakeJmap::method_calls`], #2455).
+    method_log: Vec<(String, Value)>,
 }
 
 /// The identity every fake server starts with.
@@ -372,6 +378,8 @@ pub struct FakeJmap {
     requests: Arc<RwLock<Vec<JmapSentRequest>>>,
     state: Arc<Mutex<State>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
+    /// How many TCP connections the server has accepted.
+    connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What the request handler needs to know.
@@ -579,9 +587,12 @@ impl FakeJmapBuilder {
             held: std::sync::Mutex::new(Vec::new()),
         });
         let _quirks = self.quirks;
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await;
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let requests = requests_for_server.clone();
                 let tls_config = tls.config.clone();
                 let config = config.clone();
@@ -606,11 +617,18 @@ impl FakeJmapBuilder {
             requests,
             state,
             shutdown: Arc::new(RwLock::new(Some(handle))),
+            connections,
         })
     }
 }
 
 impl FakeJmap {
+    /// How many TCP connections the server has accepted so far, each
+    /// request's own or a kept one (#2458).
+    pub fn connections_accepted(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The mailboxes as they are now, after any `Mailbox/set`.
     pub fn mailboxes(&self) -> Vec<FakeMailbox> {
         lock(&self.state).mailboxes.clone()
@@ -856,6 +874,13 @@ impl FakeJmap {
         lock(&self.state).fail_method = Some((method.to_owned(), kind.to_owned()));
     }
 
+    /// From now on, an `Identity/get` whose `properties` name
+    /// `htmlSignature` answers the method error `kind`; one that doesn't is
+    /// answered as before (#2455 self-review). Ended by [`Self::accept_api`].
+    pub fn fail_html_signature_get(&self, kind: &str) {
+        lock(&self.state).fail_html_signature_get = Some(kind.to_owned());
+    }
+
     /// The body of every API request [`Self::fail_email_get`] or
     /// [`Self::fail_email_query_with`] failed, oldest first (#1912).
     pub fn failed_api_bodies(&self) -> Vec<String> {
@@ -869,6 +894,7 @@ impl FakeJmap {
         state.refuse_api = false;
         state.fail_email_query_status = 0;
         state.fail_method = None;
+        state.fail_html_signature_get = None;
         state.fail_email_get = false;
         state.fail_email_get_status = 0;
         state.fail_email_get_only = None;
@@ -1010,6 +1036,17 @@ impl FakeJmap {
         };
         state.bump_identity(change, &id);
         state.push_state_change("Identity");
+    }
+
+    /// The arguments of every `name` method call answered so far, oldest
+    /// first (#2455).
+    pub fn method_calls(&self, name: &str) -> Vec<Value> {
+        lock(&self.state)
+            .method_log
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, a)| a.clone())
+            .collect()
     }
 
     /// Removes an identity (#1661).
@@ -1656,6 +1693,7 @@ fn method_responses(
     }
     let mut state = lock(&config.state);
     let state = &mut *state;
+    state.method_log.push((name.to_owned(), args.clone()));
     let one = match name {
         "Mailbox/set" => mailbox_set(state, args, id),
         "PushSubscription/set" => push_set(state, args, id),
@@ -1679,6 +1717,14 @@ fn method_responses(
         "Identity/get" | "Identity/changes" if state.no_submission => {
             json!(["error", {"type": "accountNotSupportedByMethod"}, id])
         }
+        "Identity/get"
+            if state.fail_html_signature_get.is_some()
+                && args["properties"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|p| p == "htmlSignature")) =>
+        {
+            json!(["error", {"type": state.fail_html_signature_get.clone()}, id])
+        }
         "Identity/get" => {
             // RFC 8620 §5.1: `ids` null means every identity.
             let wanted: Option<Vec<&str>> = args
@@ -1697,6 +1743,12 @@ fn method_responses(
                     .unwrap_or_default()
                     .to_owned()
             };
+            // RFC 8620 §5.1: only the `properties` asked for, and `id`
+            // always (#2455).
+            let properties: Option<Vec<&str>> = args
+                .get("properties")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect());
             let list: Vec<Value> = state
                 .identities
                 .iter()
@@ -1705,7 +1757,15 @@ fn method_responses(
                         .as_ref()
                         .is_none_or(|w| w.contains(&id_of(i).as_str()))
                 })
-                .cloned()
+                .map(|i| match (&properties, i.as_object()) {
+                    (Some(p), Some(o)) => Value::Object(
+                        o.iter()
+                            .filter(|(k, _)| k.as_str() == "id" || p.contains(&k.as_str()))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    _ => i.clone(),
+                })
                 .collect();
             let not_found: Vec<&str> = wanted
                 .iter()

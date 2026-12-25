@@ -5,7 +5,7 @@
 
 use mailcrane_imap::SearchKey;
 use mailcrane_store::{
-    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, Store,
+    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, SearchFilter, Store,
 };
 
 use super::initial::{FolderSyncer, SyncError};
@@ -14,6 +14,11 @@ use crate::search::{role_for_keyword, SearchQuery};
 /// At most this many new messages are fetched, and this many matches
 /// returned, per server search.
 pub(super) const MAX_NEW: usize = 200;
+
+/// Most stored messages whose flags a server search reads again without CONDSTORE (#1124): the
+/// newest of those the server found and those the local search would return for the flag terms.
+/// The folder's regular flag sync catches up on the rest.
+pub(super) const MAX_REFRESHED: usize = 1_000;
 
 /// Stored matches looked up per round while filling the results.
 const LOOKUP_CHUNK: usize = 500;
@@ -42,6 +47,13 @@ pub struct ServerSearch {
     /// real, but older messages weren't searched, so an app mustn't say the
     /// server has nothing more.
     pub incomplete: bool,
+    /// Whether the flags of only the newest [`MAX_REFRESHED`] stored messages were read again
+    /// before a query with a flag term (`is:unread`, `is:flagged`, `label:`) was answered
+    /// (#1124): a folder without CONDSTORE with more candidates than that. The regular flag
+    /// sync catches up on the rest, so an older message changed elsewhere may still show its
+    /// old flags. Always false for a server with CONDSTORE (its changes are all read) and for
+    /// a query with no flag term.
+    pub refreshed_partly: bool,
 }
 
 impl ServerSearch {
@@ -110,6 +122,24 @@ impl FolderSyncer<'_> {
         if !self.in_scope(folder, query)? || !self.selectable(folder)? {
             return Ok(ServerSearch::default());
         }
+        // A server with CONDSTORE: the folder's own incremental flag sync reads every change
+        // since the last one (`CHANGEDSINCE`, RFC 7162 §3.1.4), additions and removals alike,
+        // through the path that holds back and owes a locally queued change (#632, #961),
+        // before the local search reads the flags (#1124). Without it, or before a first
+        // modseq was stored, the stored matches are read again below, up to a cap.
+        let by_condstore =
+            refresh && self.session.supports_condstore() && self.has_modseq(folder)?;
+        let mut synced = by_condstore;
+        if by_condstore {
+            // Best effort (#1124): a failed sync is logged, and the search goes on with what
+            // is stored, reading the stored matches again below as a server without CONDSTORE
+            // would (review of #2901). A session that broke fails the next command, which
+            // ends the search.
+            if let Err(e) = self.sync_changes_inner(folder).await {
+                tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+                synced = false;
+            }
+        }
         let (_, info, _) = self.select(folder).await?;
         let stored_uids = self.store.list_uids(folder)?;
         let span = super::initial::uid_span(&stored_uids);
@@ -156,17 +186,33 @@ impl FolderSyncer<'_> {
         // Newest first: higher UIDs are newer.
         found.sort_unstable_by(|a, b| b.cmp(a));
         found.dedup();
-        if refresh {
-            // The newest MAX_NEW stored matches, as many as the results show (#1117 review), not
-            // every match in a large folder. A failure ends the search as any session error
-            // does: the session may still be waiting for that command's response.
-            let mut stored: Vec<u32> = found
+        let mut refreshed_partly = false;
+        if refresh && !synced {
+            // The stored messages the server found (an addition made elsewhere) and those the
+            // local search would return for the flag terms (a removal made elsewhere: the
+            // server no longer lists them, #1124), the newest MAX_REFRESHED of both, newest by
+            // date as the search lists them. Best effort: a failure is logged and the local
+            // search runs on what is stored.
+            // The server's own matches keep their refresh whatever the local candidates are:
+            // the newest MAX_NEW of them, as before #1124 (review of #2901).
+            let mut wanted: Vec<u32> = found
                 .iter()
                 .copied()
                 .filter(|uid| known.contains(uid))
                 .collect();
-            stored.truncate(MAX_NEW);
-            self.refresh_flags_of(folder, &stored).await?;
+            let wanted_cut = wanted.len() > MAX_NEW;
+            wanted.truncate(MAX_NEW);
+            match self.refresh_candidates(folder, query, &wanted, wanted_cut, MAX_REFRESHED) {
+                Ok((uids, partly)) => {
+                    refreshed_partly = partly;
+                    if let Err(e) = self.refresh_flags_of(folder, &uids).await {
+                        tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before search");
+                }
+            }
         }
         let mut missing: Vec<u32> = found
             .iter()
@@ -181,7 +227,69 @@ impl FolderSyncer<'_> {
             stored,
             matches,
             incomplete,
+            refreshed_partly,
         })
+    }
+
+    /// Whether the folder has a stored HIGHESTMODSEQ, which its incremental sync needs.
+    fn has_modseq(&self, folder: FolderId) -> Result<bool, SyncError> {
+        Ok(self
+            .store
+            .get_folder(folder)?
+            .ok_or(SyncError::UnknownFolder)?
+            .details
+            .highestmodseq
+            .is_some_and(|m| m > 0))
+    }
+
+    /// The UIDs to read the flags of again (#1124): all of `found_known` (stored UIDs the server
+    /// found, already cut to the newest few, so they are never crowded out), then the stored
+    /// messages the local search would return for `query`'s flag terms alone, newest first by
+    /// date and then row id, up to `cap` UIDs in all; and whether more were left out
+    /// (`found_cut`: `found_known` was cut before this).
+    fn refresh_candidates(
+        &self,
+        folder: FolderId,
+        query: &SearchQuery,
+        found_known: &[u32],
+        found_cut: bool,
+        cap: usize,
+    ) -> Result<(Vec<u32>, bool), SyncError> {
+        let room = cap.saturating_sub(found_known.len());
+        // One more than fits, to know whether any were left out.
+        let limit = u32::try_from(room.saturating_add(found_known.len()).saturating_add(1))
+            .unwrap_or(u32::MAX);
+        let local = self.store.search_messages(&SearchFilter {
+            account: Some(self.account),
+            account_name: None,
+            folder: Some(folder),
+            folder_name: None,
+            folder_role: None,
+            fts: None,
+            unread: query.unread,
+            flagged: query.flagged,
+            has_attachment: false,
+            labels: query.labels.clone(),
+            after: None,
+            before: None,
+            limit,
+        })?;
+        let mut uids: Vec<u32> = found_known.to_vec();
+        let mut partly = found_cut;
+        let mut taken = 0;
+        for h in local {
+            let uid = h.details.uid;
+            if found_known.contains(&uid) {
+                continue;
+            }
+            if taken >= room {
+                partly = true;
+                break;
+            }
+            uids.push(uid);
+            taken += 1;
+        }
+        Ok((uids, partly))
     }
 
     /// The newest MAX_NEW of `found` (UIDs, newest first) that have a row
