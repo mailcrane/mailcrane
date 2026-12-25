@@ -44,6 +44,16 @@ elseif ($j -eq 'shell dumpsys window') {
 }
 elseif ($j -eq 'shell cmd uimode night') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; "Night mode: $(if ($env:FAKE_NIGHT0) { $env:FAKE_NIGHT0 } else { 'yes' })" }
 elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; if ($env:FAKE_SCALE0) { $env:FAKE_SCALE0 } else { 'null' } }
+elseif ($j -match '^shell cmd locale get-app-locales app\.mailcrane\.debug$') {
+    # The per-app locale list lives in FAKE_LOCALE_FILE (empty or missing: none). FAKE_LOCALE_GARBAGE=1 answers with text that has no list.
+    if ($env:FAKE_LOCALE_GARBAGE) { 'Error: Unknown command: get-app-locales'; exit 0 }
+    $cur = if ($env:FAKE_LOCALE_FILE -and (Test-Path $env:FAKE_LOCALE_FILE)) { (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() } else { '' }
+    "Locales for app.mailcrane.debug for user 0 are [$cur]"
+}
+elseif ($j -match '^shell cmd locale set-app-locales app\.mailcrane\.debug') {
+    # FAKE_LOCALE_NOOP=1: exits 0 and changes nothing.
+    if (-not $env:FAKE_LOCALE_NOOP) { $v = if ($j -match '--locales (\S+)$') { $Matches[1] } else { '' }; Set-Content -LiteralPath $env:FAKE_LOCALE_FILE -Value $v }
+}
 elseif ($rest[0] -eq 'pull') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'pulls.txt'
     $n = 1 + $(if (Test-Path $c) { [int](Get-Content $c) } else { 0 })
@@ -154,7 +164,8 @@ $helpers = @(
     @{ File = 'install-pr.ps1'; Args = @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'phone-apk')) },
     @{ File = 'install-main.ps1'; Args = @('-Serial', $S, '-ApkDir', (Join-Path $dir 'phone-apk2')) },
     @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
-    @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') }
+    @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') },
+    @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
@@ -360,6 +371,60 @@ foreach ($a in @(@(), @('-Set', '-Clear'))) {
 }
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set', '-Pin', '9999')
 CheckRun $r (-not ($r.Log -match '9999') -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234")) 'lock.ps1 has no PIN parameter: another PIN is never sent'
+
+# ---- language.ps1 (#3034): the per-app locale route against the fake adb
+$env:QA_LANG_STATE_DIR = Join-Path $dir 'langstate'
+$env:FAKE_LOCALE_FILE = Join-Path $dir 'applocale.txt'
+function Reset-Lang([string] $Start = '') {
+    Remove-Item -Recurse -Force $env:QA_LANG_STATE_DIR -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $env:QA_LANG_STATE_DIR | Out-Null
+    Set-Content -LiteralPath $env:FAKE_LOCALE_FILE -Value $Start
+    foreach ($k in 'FAKE_LOCALE_NOOP', 'FAKE_LOCALE_GARBAGE') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+}
+$setCall = "adb -s $S shell cmd locale set-app-locales app.mailcrane.debug --locales ar-EG"
+Reset-Lang 'en-US'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar-EG')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains $setCall) -and $r.Out -match 'previous app language on \S+ en-us' -and $r.Out -match 'per-app locale' -and $r.Out -match 'not the system language') 'language.ps1 -Set ar-EG sets it per app, prints the previous language and the method, exit 0'
+CheckRun $r ((Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq 'ar-EG' -and -not ($r.Log -match 'setprop|\broot\b')) 'language.ps1 -Set changed the app locale and used neither root nor setprop'
+# A second -Set while already in ar keeps the first original, so -Restore goes back to en-US.
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'previous app language on \S+ ar-eg') 'language.ps1 -Set while already in another language: exit 0, previous language printed'
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell cmd locale set-app-locales app.mailcrane.debug --locales en-us") -and (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq 'en-us') 'language.ps1 -Restore puts the first original back (read before the change), exit 0'
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'nothing to restore' -and -not ($r.Log -match 'set-app-locales')) 'language.ps1 -Restore twice: the second says there is nothing to restore (exit 1), changes nothing'
+# An original with no per-app locale: -Restore sends no --locales (that clears the list).
+Reset-Lang ''
+$null = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+$r = Run 'language.ps1' @('-Serial', $S, '-Clear')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell cmd locale set-app-locales app.mailcrane.debug") -and (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq '') 'language.ps1 -Clear on an original with none clears the per-app list (no --locales), exit 0'
+# The change did not take: exit 1 with the output.
+Reset-Lang 'en-US'
+$env:FAKE_LOCALE_NOOP = '1'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'did not become ar' -and $r.Out -match 'get-app-locales now says: en-us') 'language.ps1 -Set exits 1 and prints the output when the read-back does not show the tag'
+Remove-Item Env:FAKE_LOCALE_NOOP
+# An unreadable original is warned about and never restored to a guess.
+Reset-Lang 'en-US'
+$env:FAKE_LOCALE_GARBAGE = '1'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Out -match 'warning: .*could not be read') 'language.ps1 -Set warns when the original language is unreadable'
+Remove-Item Env:FAKE_LOCALE_GARBAGE
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'warning: .*unreadable' -and -not ($r.Log -match '--locales')) 'language.ps1 -Restore of an unreadable original warns, writes no guess, exit 1'
+Reset-Lang 'en-US'
+foreach ($bad in 'a', 'ar_EG', 'ar EG', 'ar;reboot', 'toolonglang-x', ('a' * 200), 'ar-', '12') {
+    $r = Run 'language.ps1' @('-Serial', $S, '-Set', $bad)
+    CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "language.ps1 refuses the tag '$($bad.Substring(0, [Math]::Min(14, $bad.Length)))' (exit 2) before any adb call"
+}
+foreach ($a in @(@(), @('-Restore', '-Clear', '-Set', 'ar'), @('-Set', 'ar', '-Restore'))) {
+    $r = Run 'language.ps1' (@('-Serial', $S) + $a)
+    CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "language.ps1 with '$($a -join ' ')' is refused before any adb call"
+}
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar') @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'locale') ) 'language.ps1 refuses a phone before any locale command'
+Remove-Item -Recurse -Force $env:QA_LANG_STATE_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:QA_LANG_STATE_DIR, Env:FAKE_LOCALE_FILE -ErrorAction SilentlyContinue
 
 # ---- teardown.ps1
 $r = Run 'teardown.ps1' @('-Serial', 'emulator-5554')
