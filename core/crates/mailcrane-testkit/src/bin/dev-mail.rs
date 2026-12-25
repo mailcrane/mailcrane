@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mailcrane_testkit::{
-    DevCertificates, FakeEmail, FakeImap, FakeJmap, FakeSmtp, Mailbox, TestTls,
+    DevCertificates, FakeEmail, FakeImap, FakeJmap, FakeSmtp, Fault, Mailbox, TestTls,
 };
 use serde_json::{json, Value};
 
@@ -50,6 +50,12 @@ const CA_FILE: &str = "mailcrane-dev-ca.crt";
 const LEAF_FILE: &str = "server.der";
 const LEAF_KEY_FILE: &str = "server.key.der";
 
+/// The environment variable that sets `--fetch-body-delay-ms` (#3002), for a
+/// launcher that passes no flags through (QA's `emu.ps1 dev-mail start`).
+const FETCH_BODY_DELAY_ENV: &str = "MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS";
+/// The longest body-fetch delay: well under the client's 60 s command
+/// timeout, so a held FETCH slows the download without failing it.
+const MAX_FETCH_BODY_DELAY_MS: u64 = 30_000;
 /// Larger fixture files are skipped (they are a few KB each).
 const MAX_FIXTURE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -57,18 +63,24 @@ struct Args {
     state: PathBuf,
     fixtures: PathBuf,
     new_mail_every: Option<Duration>,
+    /// Hold every IMAP FETCH that carries message bodies this long (#3002).
+    fetch_body_delay: Option<Duration>,
     /// Make (or keep) the certificates, print the CA's path and stop.
     certs_only: bool,
 }
 
 const USAGE: &str = "\
-Usage: dev-mail --state <dir> --fixtures <dir> [--new-mail-every <seconds>]
+Usage: dev-mail --state <dir> --fixtures <dir> [--new-mail-every <seconds>] [--fetch-body-delay-ms <ms>]
        dev-mail --state <dir> --certs-only
 
   --state <dir>            where the dev CA and server certificate are kept
   --fixtures <dir>         tests/fixtures; every .eml under it goes in the Inbox,
                            or in Sent when named *.sent.eml
   --new-mail-every <secs>  also deliver a new message this often (for IDLE and notifications)
+  --fetch-body-delay-ms <ms>
+                           answer each IMAP FETCH that carries message bodies after this
+                           pause (1 to 30000), so a text download is slow enough to watch;
+                           MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS sets it too (the flag wins)
   --certs-only             make the certificates if needed, print the CA's path, and stop
 ";
 
@@ -77,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
     let mut fixtures = None;
     let mut new_mail_every = None;
     let mut certs_only = false;
+    let mut fetch_body_delay = None;
     // `args_os`, not `args`: a folder name that isn't valid Unicode would
     // make `args` panic.
     let mut args = std::env::args_os().skip(1);
@@ -96,6 +109,10 @@ fn parse_args() -> Result<Args, String> {
                 }
                 new_mail_every = Some(Duration::from_secs(seconds));
             }
+            "--fetch-body-delay-ms" => {
+                let value = value()?;
+                fetch_body_delay = Some(fetch_body_delay_ms(&value.to_string_lossy())?);
+            }
             "--certs-only" => certs_only = true,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
@@ -107,12 +124,38 @@ fn parse_args() -> Result<Args, String> {
         (None, true) => PathBuf::new(),
         (None, false) => return Err(format!("--fixtures is required\n\n{USAGE}")),
     };
+    let fetch_body_delay = match fetch_body_delay {
+        Some(delay) => Some(delay),
+        None => match std::env::var_os(FETCH_BODY_DELAY_ENV) {
+            Some(value) if !value.is_empty() => Some(
+                fetch_body_delay_ms(&value.to_string_lossy())
+                    .map_err(|e| format!("{FETCH_BODY_DELAY_ENV}: {e}"))?,
+            ),
+            _ => None,
+        },
+    };
     Ok(Args {
         state,
         fixtures,
         new_mail_every,
+        fetch_body_delay,
         certs_only,
     })
+}
+
+/// Reads a `--fetch-body-delay-ms` value: whole milliseconds, 1 to
+/// [`MAX_FETCH_BODY_DELAY_MS`] (#3002).
+fn fetch_body_delay_ms(value: &str) -> Result<Duration, String> {
+    let ms: u64 = value
+        .trim()
+        .parse()
+        .map_err(|_| "--fetch-body-delay-ms takes a whole number of milliseconds".to_owned())?;
+    if ms == 0 || ms > MAX_FETCH_BODY_DELAY_MS {
+        return Err(format!(
+            "--fetch-body-delay-ms must be 1 to {MAX_FETCH_BODY_DELAY_MS}"
+        ));
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 /// Loads the certificates from `state`, or makes and saves new ones when
@@ -610,7 +653,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mailbox = dev_mailbox(inbox, sent, started);
     let second = dev_mailbox(vec![welcome_message(started)], Vec::new(), started);
 
-    let imap = FakeImap::builder()
+    let mut imap = FakeImap::builder()
         .user(USER, PASSWORD)
         .mailbox(mailbox)
         .account(USER2, PASSWORD, second)
@@ -620,9 +663,11 @@ async fn run(args: Args) -> Result<(), String> {
         .special_use("Junk", "\\Junk")
         .special_use("Trash", "\\Trash")
         .tls(TestTls::from_chain(&dev)?)
-        .ports(IMAP_PORTS.0, IMAP_PORTS.1)
-        .start()
-        .await?;
+        .ports(IMAP_PORTS.0, IMAP_PORTS.1);
+    if let Some(delay) = args.fetch_body_delay {
+        imap = imap.fault(Fault::DelayBodyFetch(delay));
+    }
+    let imap = imap.start().await?;
     let smtp = FakeSmtp::builder()
         .tls(TestTls::from_chain(&dev)?)
         .ports(SMTP_PORTS.0, SMTP_PORTS.1)
@@ -664,6 +709,12 @@ async fn run(args: Args) -> Result<(), String> {
             "    identities     {JMAP_USER}, sales@example.org (Reply-To and Bcc), *@example.net"
         );
         println!();
+    }
+    if let Some(delay) = args.fetch_body_delay {
+        println!(
+            "  IMAP FETCHes that carry message bodies wait {} ms each (--fetch-body-delay-ms).",
+            delay.as_millis()
+        );
     }
     println!("  CA certificate: {}", ca.display());
     if new {
@@ -943,6 +994,20 @@ mod tests {
 
     /// A restart must change UIDVALIDITY, because UIDs start again at 1
     /// (RFC 9051 §2.3.1.1); the value is never 0.
+    /// #3002: the body-fetch delay takes whole milliseconds, 1 to 30000.
+    #[test]
+    fn the_fetch_body_delay_takes_whole_milliseconds_within_the_cap() {
+        assert_eq!(fetch_body_delay_ms("2500"), Ok(Duration::from_millis(2500)));
+        assert_eq!(fetch_body_delay_ms(" 1 "), Ok(Duration::from_millis(1)));
+        assert_eq!(
+            fetch_body_delay_ms("30000"),
+            Ok(Duration::from_millis(MAX_FETCH_BODY_DELAY_MS))
+        );
+        for bad in ["0", "30001", "-5", "1.5", "", "soon"] {
+            assert!(fetch_body_delay_ms(bad).is_err(), "refused: {bad:?}");
+        }
+    }
+
     #[test]
     fn uidvalidity_follows_the_start_time_and_is_never_zero() {
         assert_eq!(uidvalidity(1_795_000_000), 1_795_000_000);
