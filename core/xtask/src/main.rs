@@ -154,7 +154,7 @@ Commands:
             a nightly build's versionName (<next pre-release>-nightly.<date>) and versionCode
             (one below that release's), from the newest v* tag (#1072); --apply writes them
             into the working copy's build.gradle.kts. For nightly.yml. Not part of ci.
-  dev-mail [--new-mail-every <seconds>] [--no-build]
+  dev-mail [--new-mail-every <seconds>] [--fetch-body-delay-ms <ms>] [--no-build]
             run a fake IMAP and SMTP server for the Android emulator, seeded with tests/fixtures;
             copy its CA certificate to running emulators and forward its ports with adb reverse,
             so the app reaches it at 127.0.0.1 (docs/dev-mail.md). --no-build runs the already built
