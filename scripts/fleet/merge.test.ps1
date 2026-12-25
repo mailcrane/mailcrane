@@ -95,6 +95,28 @@ function New-Pr {
 }
 
 # Runs merge.ps1 in its own process (it calls exit) and checks the exit code and a line of its output.
+# Runs merge.ps1 in this process (#2967): a powershell child per case cost about 1 s each (process start,
+# loading the script and its six dot-sourced files), 155 s over 157 cases. `exit` in a script run with `&`
+# ends only that script and sets $LASTEXITCODE, as `-File` would; a terminating error is exit 1, as `-File`
+# gives. The arguments are the ones a command line would hold, so each -Name is bound to the value after it
+# (a switch takes none): an array splat would pass '-DryRun' as a plain string.
+function Invoke-MergeScript([string[]] $Arguments) {
+    $switches = (Get-Command -Name $merge).Parameters.Values | Where-Object { $_.SwitchParameter } | ForEach-Object { $_.Name }
+    $bound = @{}
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $name = $Arguments[$i].TrimStart('-')
+        if ($switches -contains $name) { $bound[$name] = $true } else { $bound[$name] = $Arguments[++$i] }
+    }
+    $global:LASTEXITCODE = 0
+    try {
+        $out = & $merge @bound *>&1
+    } catch {
+        $out = @($_.Exception.Message)
+        $global:LASTEXITCODE = 1
+    }
+    return (@($out) | ForEach-Object { "$_" }) -join "`n"
+}
+
 function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect, [string[]] $Extra = @(),
     [string] $Threads = '0', [string] $State = '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":2},"autoMergeRequest":null}',
     [string] $Statuses = $cleared) {
@@ -106,7 +128,7 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
     $env:FAKE_STATE = $State
     Remove-Item -LiteralPath (Join-Path $dir 'merged.txt'), (Join-Path $dir 'comment.txt'), (Join-Path $dir 'checkruns.txt') -ErrorAction SilentlyContinue
     if ($Extra -notcontains '-ReviewedHead') { $Extra = @('-ReviewedHead', 'abcdef1') + $Extra }
-    $out = (& powershell -NoProfile -File $merge -Pr 7 @Extra) -join "`n"
+    $out = Invoke-MergeScript (@('-Pr', '7') + $Extra)
     $script:lastOut = $out
     $exit = $LASTEXITCODE
     $queued = Test-Path -LiteralPath (Join-Path $dir 'merged.txt')
@@ -241,7 +263,7 @@ try {
             $env:MERGE_PS1_GH = $fake; $env:FAKE_STATUSES = $cleared; $env:FAKE_DIR = $dir; $env:FAKE_THREADS = '0'
             $env:FAKE_PR = New-Pr -RawBody -Body $s.Body
             $env:FAKE_STATE = '{"state":"OPEN","mergeQueueEntry":null,"autoMergeRequest":null}'
-            $mergeOut = (& powershell -NoProfile -File $merge -Pr 7 -ReviewedHead abcdef1 -DryRun) -join "`n"
+            $mergeOut = Invoke-MergeScript @('-Pr', '7', '-ReviewedHead', 'abcdef1', '-DryRun')
             $mergeOk = $mergeOut -notmatch "its body has no 'Self-review: done"
             $bodyFile = Join-Path $dir 'sr-body.md'
             [IO.File]::WriteAllText($bodyFile, $s.Body)
