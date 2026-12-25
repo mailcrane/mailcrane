@@ -134,6 +134,21 @@ class RowSubjectDirectionTest {
     }
 
     @Test
+    fun aCompactSubjectWithNothingStrongKeepsTheLayoutsSideBeforeAnArabicPreview() {
+        // The preview after it on the line doesn't decide the subject's direction (#3000 self-review).
+        show("2026", MailboxDensity.COMPACT, snippet = arabic)
+        assertEquals(Ltr to Ltr, laidOut("2026  $arabic"))
+    }
+
+    @Test
+    @Config(qualifiers = "ar")
+    fun inAnRtlLayoutAReplyWithNothingStrongAfterItsPrefixStaysOnTheRight() {
+        // "Re" is not the subject's direction (#1868): with nothing strong after it, the layout's (#3000 self-review).
+        show("Re: 2026")
+        assertEquals(Rtl to Rtl, laidOut("Re: 2026"))
+    }
+
+    @Test
     @Config(qualifiers = "ar")
     fun inAnRtlLayoutAnEnglishSubjectIsOnTheLeft() {
         show("Lunch on Friday")
