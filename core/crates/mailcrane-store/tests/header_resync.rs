@@ -195,6 +195,29 @@ fn a_forgotten_body_listing_nothing_stays_without_a_paperclip() -> R {
     Ok(())
 }
 
+/// The limit of the above (#2989 review): a forgotten body that stored no
+/// attachment rows leaves nothing to settle the paperclip, so the header's
+/// guess comes back on a re-sync, as it does for the name index
+/// (`index_header_attachment_names`). Pinned here until #2998 keeps the
+/// body's verdict without rows.
+#[test]
+fn a_forgotten_body_without_attachment_rows_takes_the_header_guess() -> R {
+    let (s, f) = setup()?;
+    let id = s.upsert_message_header(&header(f, true, ""))?;
+    download(&s, id, &[], false)?;
+    assert!(
+        !s.get_message_header(id)?
+            .ok_or("missing")?
+            .details
+            .has_attachments
+    );
+    s.forget_downloaded_bodies(Some(f))?;
+    s.upsert_message_header(&header(f, true, ""))?;
+    let got = s.get_message_header(id)?.ok_or("missing")?;
+    assert!(got.details.has_attachments);
+    Ok(())
+}
+
 /// An empty snippet from the server never blanks a stored one, with or
 /// without a body (IMAP headers carry none: only a body or JMAP sets it).
 #[test]
