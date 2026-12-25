@@ -15,6 +15,7 @@ import androidx.core.app.ActivityOptionsCompat
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.AttachmentInfo
+import kotlinx.coroutines.awaitCancellation
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -75,12 +76,16 @@ class AttachmentSaveRestoreTest {
         dir.deleteRecursively()
     }
 
+    /** While set, writing a part's file never ends, as a slow core write cut short by a recreate. */
+    private var stuck = false
+
     @Composable
     private fun Card(gone: Set<String> = emptySet()) {
         val save =
             rememberSaveAs(
                 file = { partId ->
                     asked += partId
+                    if (stuck) awaitCancellation()
                     if (partId in gone) null else File(dir, partId).apply { writeBytes(bytesOf(partId)) }
                 },
                 copy = { file, uri ->
@@ -172,6 +177,26 @@ class AttachmentSaveRestoreTest {
         compose.runOnIdle { snackbar.currentSnackbarData?.dismiss() }
         pick(target)
         compose.runOnIdle { assertEquals(1, written.size) }
+    }
+
+    @Test
+    fun aRecreateDuringTheWriteStartsItAgain() {
+        val restorer = show()
+        compose.runOnIdle {
+            stuck = true
+            saves.last()("2", attachment("2"))
+        }
+        pick(target)
+        compose.runOnIdle {
+            assertEquals(listOf("2"), asked)
+            assertEquals(0, written.size)
+            stuck = false
+        }
+        restore(restorer)
+        assertEquals(app.getString(R.string.attachment_saved), awaitShown())
+        assertEquals(listOf("2", "2"), asked)
+        assertArrayEquals(bytesOf("2"), written.single().first)
+        assertEquals(target, written.single().second)
     }
 
     @Test

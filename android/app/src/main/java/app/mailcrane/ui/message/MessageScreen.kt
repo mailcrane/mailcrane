@@ -1952,24 +1952,33 @@ internal fun rememberSaveAs(
     val scope = rememberCoroutineScope()
     // Saveable: a plain remember is gone after a recreate, so the result wrote nothing (#1871).
     var saving by rememberSaveable { mutableStateOf<String?>(null) }
+    // The picked document, kept until the copy ends: a recreate during it starts it again (#1871 review).
+    var savingTo by rememberSaveable { mutableStateOf<String?>(null) }
     val currentFile by rememberUpdatedState(file)
     val currentCopy by rememberUpdatedState(copy)
     val createDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val target = saving
-            saving = null
-            if (uri != null && target != null) {
-                scope.launch {
-                    val written = currentFile(target)
-                    val ok = written != null && currentCopy(written, uri)
-                    snackbar.showSnackbar(
-                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
-                    )
-                }
-            }
+            // A result with no save waiting (a second one, or one for a save already done) writes nothing.
+            if (saving == null) return@rememberLauncherForActivityResult
+            if (uri == null) saving = null else savingTo = uri.toString()
         }
+    LaunchedEffect(saving, savingTo) {
+        val target = saving ?: return@LaunchedEffect
+        val to = savingTo ?: return@LaunchedEffect
+        val written = currentFile(target)
+        val ok = written != null && currentCopy(written, android.net.Uri.parse(to))
+        saving = null
+        savingTo = null
+        // Its own scope: clearing the keys above ends this effect, and the snackbar waits until dismissed.
+        scope.launch {
+            snackbar.showSnackbar(
+                resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
+            )
+        }
+    }
     return { target, a ->
         saving = target
+        savingTo = null
         createDocument.launch(suggestedName(a))
     }
 }

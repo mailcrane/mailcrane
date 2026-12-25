@@ -123,6 +123,7 @@ import app.mailcrane.ui.message.actionRefusalText
 import app.mailcrane.ui.message.attachmentCacheDir
 import app.mailcrane.ui.message.copyToDocument
 import app.mailcrane.ui.message.followLink
+import app.mailcrane.ui.message.isProtectedPart
 import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
@@ -276,6 +277,25 @@ class ConversationViewModel
          * a message archived while expanded comes back expanded after an Undo.
          */
         val expanded: StateFlow<Set<Long>> = _expanded.asStateFlow()
+
+        /**
+         * A plain (not decrypted) attachment's file, written into [dir] with no card (#1871 review): a save-as
+         * result after a restore whose card isn't composed. Null if it couldn't be written; a decrypted part
+         * needs its card's keys, so it is never written here.
+         */
+        suspend fun attachmentFile(
+            messageId: Long,
+            partId: String,
+            dir: java.io.File,
+        ): java.io.File? {
+            if (isProtectedPart(partId)) return null
+            return try {
+                dir.mkdirs()
+                java.io.File(core.saveAttachment(messageId, partId, dir.path))
+            } catch (_: app.mailcrane.core.AttachmentFailure) {
+                null
+            }
+        }
 
         private val _revealedFolds = MutableStateFlow<Set<Long>>(emptySet())
 
@@ -859,7 +879,14 @@ fun ConversationScreen(
     val saveContext = LocalContext.current
     val saveAs =
         rememberSaveAs(
-            file = { target -> cardFiles.file(target) },
+            file = { target ->
+                cardFiles.file(
+                    target,
+                    plain = { id, part ->
+                        viewModel.attachmentFile(id, part, attachmentCacheDir(saveContext))
+                    },
+                )
+            },
             copy = { file, uri -> copyToDocument(saveContext, file, uri) },
             snackbar = snackbar,
         )

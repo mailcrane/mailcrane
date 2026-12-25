@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.AttachmentFailure
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
@@ -36,6 +37,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 internal const val THREAD = 5L
 internal const val ACCOUNT = 3L
@@ -935,5 +938,31 @@ class ConversationViewModelTest {
             vm.swipe(threadMessage(4, TRASH), SwipeAction.DELETE)
             assertEquals(emptyList<MessageSummary>(), vm.messages.value)
             assertEquals(UndoOffer(4, SwipeAction.DELETE, 0), vm.undo.value.offer)
+        }
+
+    /** #1871 review: a save-as result with no card writes a plain part through the core; never a decrypted one. */
+    @Test
+    fun anAttachmentFileWithNoCardIsWrittenByTheCoreUnlessDecrypted() =
+        runTest {
+            val asked = mutableListOf<Pair<Long, String>>()
+            val core =
+                object : MailboxCore by FakeThreadCore() {
+                    override suspend fun saveAttachment(
+                        messageId: Long,
+                        partId: String,
+                        destDir: String,
+                    ): String {
+                        asked += messageId to partId
+                        if (partId == "9") throw AttachmentFailure.NotFound()
+                        return File(destDir, "a.pdf").path
+                    }
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val dir = createTempDirectory().toFile()
+            assertEquals(File(dir, "a.pdf"), vm.attachmentFile(4, "2", dir))
+            assertNull("a part gone gives no file", vm.attachmentFile(4, "9", dir))
+            assertNull("a decrypted part needs its card", vm.attachmentFile(4, "pgp/1.2", dir))
+            assertEquals(listOf(4L to "2", 4L to "9"), asked)
+            dir.deleteRecursively()
         }
 }

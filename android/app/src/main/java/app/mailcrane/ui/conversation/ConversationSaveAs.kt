@@ -3,6 +3,7 @@ package app.mailcrane.ui.conversation
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.snapshotFlow
+import app.mailcrane.ui.message.isProtectedPart
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,9 +29,10 @@ internal fun parseSaveTarget(target: String): Pair<Long, String>? {
 /**
  * The expanded cards' attachment files, by message (#1871 review). A conversation has one save-as picker at its
  * own level, always composed, rather than one per card: after a process death only the newest and unread
- * messages come back expanded, so a card's own picker could never take its result and the save would end in
- * silence. The result waits a little for its card, whose messages are read again after a restore, and says
- * "can't save" if the card doesn't come back.
+ * messages come back expanded, and a card off screen isn't composed, so a card's own picker could miss its
+ * result and the save would end in silence. A plain part needs no card: the core writes it from the message and
+ * part alone. A decrypted part does, so its result waits a little for its card and says "can't save" if the card
+ * doesn't come back.
  */
 @Stable
 internal class CardFiles {
@@ -51,12 +53,18 @@ internal class CardFiles {
         if (files[messageId] === file) files.remove(messageId)
     }
 
-    /** The file of [target]'s part, written by its card, or null if the card isn't back within [waitMs]. */
+    /**
+     * The file of [target]'s part: written by its card if it is composed, by [plain] (the core, with no card) if
+     * the part isn't decrypted, or else by its card once back within [waitMs]; null if it isn't.
+     */
     suspend fun file(
         target: String,
+        plain: suspend (messageId: Long, partId: String) -> File?,
         waitMs: Long = CARD_RETURN_WAIT_MS,
     ): File? {
         val (messageId, partId) = parseSaveTarget(target) ?: return null
+        files[messageId]?.let { return it(partId) }
+        if (!isProtectedPart(partId)) return plain(messageId, partId)
         val card = withTimeoutOrNull(waitMs) { snapshotFlow { files[messageId] }.filterNotNull().first() }
         return card?.invoke(partId)
     }
