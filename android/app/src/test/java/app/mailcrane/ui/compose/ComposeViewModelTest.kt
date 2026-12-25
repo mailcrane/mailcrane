@@ -19,6 +19,7 @@ import app.mailcrane.core.ForwardedFile
 import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.Priority
+import app.mailcrane.core.QueuedReason
 import app.mailcrane.core.RecipientEntry
 import app.mailcrane.core.RecipientError
 import app.mailcrane.core.RecipientField
@@ -38,6 +39,7 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.messagelist.TestUndoClock
+import app.mailcrane.ui.queuedNotice
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.withoutBidiControls
 import kotlinx.coroutines.CompletableDeferred
@@ -3628,6 +3630,22 @@ class ComposeViewModelTest {
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.send()
         assertEquals(ComposeResult.Queued, vm.state.value.result)
+    }
+
+    @Test
+    fun aMessageQueuedByALockedSecretStoreSaysSo() {
+        // #2928: the core says why it's queued; only the lock gets its own result and notice.
+        val core =
+            FakeCore().apply {
+                outcome = { SendResult(emptyList(), queued = true, queuedReason = QueuedReason.SECRETS_UNAVAILABLE) }
+            }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeResult.QueuedLocked, vm.state.value.result)
+        assertEquals(R.string.compose_queued_locked, queuedNotice(ComposeResult.QueuedLocked))
+        assertEquals(R.string.compose_queued, queuedNotice(ComposeResult.Queued))
+        assertEquals(null, queuedNotice(ComposeResult.Sent(emptyList())))
     }
 
     @Test

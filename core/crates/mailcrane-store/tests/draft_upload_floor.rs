@@ -59,6 +59,7 @@ fn floor(folder: FolderId, version: i64) -> DraftUploadFloor {
         uidnext: u32::MAX,
         version,
         hashes: vec![[1; 32], [2; 32]],
+        field_hashes: vec![[3; 32]],
     }
 }
 
