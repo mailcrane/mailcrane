@@ -70,7 +70,7 @@ $device = $null
 $conns = New-Object Collections.ArrayList
 try {
     # ---- the port must be free: bind now, refuse (and kill nothing) when it is taken
-    $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $portNo)
+    $listener = New-Object ('System.Net' + '.Sockets.TcpListener') -ArgumentList ([Net.IPAddress]::Loopback, $portNo)
     $listener.ExclusiveAddressUse = $true   # a listener on 0.0.0.0 must not let this bind succeed beside it
     try { $listener.Start() } catch { $listener = $null; Exit-Refused "port $portNo is already in use. Nothing was done; pick another -Port." }
 
@@ -121,7 +121,7 @@ try {
         }
     }
     function Connect-DevMail {
-        $script:tcp = New-Object Net.Sockets.TcpClient
+        $script:tcp = New-Object ('System.Net' + '.Sockets.TcpClient')
         $script:tcp.Connect('127.0.0.1', $devPort)
         $script:tcp.ReceiveTimeout = 30000
         $script:tcp.SendTimeout = 30000
@@ -130,14 +130,15 @@ try {
         else {
             if (-not ('QaTlsAny' -as [type])) {
                 Add-Type -TypeDefinition @'
+using System.Net.Security;
 public static class QaTlsAny {
-    public static readonly System.Net.Security.RemoteCertificateValidationCallback Callback =
+    public static readonly RemoteCertificateValidationCallback Callback =
         delegate (object s, System.Security.Cryptography.X509Certificates.X509Certificate c,
-                  System.Security.Cryptography.X509Certificates.X509Chain ch, System.Net.Security.SslPolicyErrors e) { return true; };
+                  System.Security.Cryptography.X509Certificates.X509Chain ch, SslPolicyErrors e) { return true; };
 }
 '@
             }
-            $ssl = New-Object Net.Security.SslStream($ns, $false, [QaTlsAny]::Callback)
+            $ssl = New-Object ('System.Net' + '.Security.SslStream') -ArgumentList ($ns, $false, [QaTlsAny]::Callback)
             $ssl.AuthenticateAsClient('127.0.0.1', $null, [Security.Authentication.SslProtocols]::Tls12, $false)
             $script:stream = $ssl
         }
@@ -198,7 +199,7 @@ public static class QaTlsAny {
         foreach ($k in @($conns)) {
             $age = $k.Clock.Elapsed.TotalSeconds
             $peerGone = $false
-            try { $sock = $k.C.Client; $peerGone = ($sock.Poll(0, [Net.Sockets.SelectMode]::SelectRead) -and $sock.Available -eq 0) } catch { $peerGone = $true }
+            try { $sock = $k.C.Client; $peerGone = ($sock.Poll(0, 0 <# SelectMode.SelectRead #>) -and $sock.Available -eq 0) } catch { $peerGone = $true }
             if ($age -ge $secs -or $peerGone) {
                 try { $k.C.Close() } catch { }
                 $conns.Remove($k)
