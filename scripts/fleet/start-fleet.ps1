@@ -1833,6 +1833,18 @@ if ($checkSeat) {
         Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
     }
 }
+# The wiring writes below go through Set-FileFromSource and Remove-TreeNoFollow (#2812), which live in the checker: every seat
+# needs them, not only review and QA. When the trusted checker wasn't read above, this folder's own copy is (it is the same
+# repository's script that start-fleet itself runs from).
+if (-not (Get-Command Set-FileFromSource -ErrorAction SilentlyContinue) -or -not (Get-Command Remove-TreeNoFollow -ErrorAction SilentlyContinue)) {
+    # Only these two function definitions are taken from this folder's copy, never the whole file: dot-sourcing it would
+    # redefine Invoke-BranchSettingsCheck over the trusted checker's (#2771: the trusted copy only, never the checkout's).
+    $helperAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'branch-settings-check.ps1'), [ref]$null, [ref]$null)
+    foreach ($fn in $helperAst.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in 'Set-FileFromSource', 'Remove-TreeNoFollow' }, $true)) {
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+}
+if (-not (Get-Command Set-FileFromSource -ErrorAction SilentlyContinue) -or -not (Get-Command Remove-TreeNoFollow -ErrorAction SilentlyContinue)) { Stop-Fleet "$PSScriptRoot\branch-settings-check.ps1 defines no Set-FileFromSource or Remove-TreeNoFollow, so no seat's worktree can be wired; nothing was started." }
 $worktreeSettings = @{}
 $warned = $false
 foreach ($s in $roles.Keys) {
@@ -1849,14 +1861,57 @@ function Initialize-Worktree([string] $Seat) {
         if ($LASTEXITCODE -ne 0) { Stop-Fleet "could not create the worktree for $Seat." }
         Write-Host "  created worktree .worktrees\$Seat"
     }
+    $claudeReplaced = $false
     foreach ($f in $wiring) {
         $dest = Join-Path $wt $f
-        New-Item -ItemType Directory -Force (Split-Path $dest -Parent) | Out-Null
-        if ($f -eq '.claude\settings.local.json') {
-            # Without Synapse's hooks (see Get-WorktreeSettings).
-            [IO.File]::WriteAllText($dest, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
-        } else {
-            Copy-Item (Join-Path $root $f) $dest -Force
+        $parent = Split-Path $dest -Parent
+        # #2812: the last PR may have left a link (a symlink or junction, core.symlinks) where .claude, .synapse or the file
+        # itself goes. A write through it lands in the link's target, so the link is deleted (never its target) and the real
+        # folder made; the file then goes in through Set-FileFromSource, which replaces a link, folder or read-only file.
+        $tmpSrc = $null
+        try {
+            $pi = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+            if ($pi -and (($pi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $pi.PSIsContainer)) {
+                Remove-TreeNoFollow $parent
+                if ($parent -ceq (Join-Path $wt '.claude')) { $claudeReplaced = $true }
+                Write-Host "  mailbot.${Seat}: replaced a link or file at $parent with a folder (the last PR left it; its target is untouched)"
+            }
+            New-Item -ItemType Directory -Force $parent | Out-Null
+            $di = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            if ($di -and ($di.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Write-Host "  mailbot.${Seat}: replaced a link at $dest (its target is untouched)" }
+            # Every file is staged outside every worktree first: the settings text without Synapse's hooks (see
+            # Get-WorktreeSettings), the other two read from the main checkout (through a link there, as Copy-Item did).
+            $stage = Split-Path (Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat) -Parent
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $tmpSrc = Join-Path $stage "$Seat.wiring-$PID.tmp"
+            if ($f -eq '.claude\settings.local.json') { [IO.File]::WriteAllText($tmpSrc, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false)) }
+            else { [IO.File]::WriteAllBytes($tmpSrc, [IO.File]::ReadAllBytes((Join-Path $root $f))) }
+            $null = Set-FileFromSource $tmpSrc $dest
+        } catch { Stop-Fleet "could not put $f in mailbot.${Seat}'s worktree ($($_.Exception.Message)); no window was opened." }
+        finally { if ($tmpSrc -and (Test-Path -LiteralPath $tmpSrc)) { Remove-Item -LiteralPath $tmpSrc -Force -ErrorAction SilentlyContinue } }
+    }
+    # A .claude that was a link or a file is now an empty folder holding only settings.local.json, yet seats launch with
+    # --agent <role>: main's agent files and settings.json go back in (#2889 review), staged outside every worktree like the rest.
+    # Also when an earlier start left a bare .claude behind (settings.local.json only).
+    if ($claudeReplaced -or -not (Test-Path -LiteralPath (Join-Path $wt '.claude\settings.json')) -or -not (Test-Path -LiteralPath (Join-Path $wt '.claude\agents'))) {
+        $mainClaude = Join-Path $root '.claude'
+        # Never the whole folder: .claude\worktrees holds whole checkouts, and 5.1 follows a link while recursing.
+        $restore = @()
+        $sj = Get-Item -LiteralPath (Join-Path $mainClaude 'settings.json') -Force -ErrorAction SilentlyContinue
+        if ($sj -and -not $sj.PSIsContainer) { $restore += $sj }
+        $ag = Get-Item -LiteralPath (Join-Path $mainClaude 'agents') -Force -ErrorAction SilentlyContinue
+        if ($ag -and $ag.PSIsContainer) { $restore += @(Get-ChildItem -LiteralPath $ag.FullName -File -Force -ErrorAction SilentlyContinue) }
+        if ($restore.Count -eq 0 -and $claudeReplaced) { Stop-Fleet "main's .claude has no settings.json or agents folder to put back in mailbot.${Seat}'s worktree; no window was opened." }
+        foreach ($rf in $restore) {
+            $rel = $rf.FullName.Substring($mainClaude.Length).TrimStart('\')
+            $stage = Split-Path (Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat) -Parent
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $rt = Join-Path $stage "$Seat.claude-$PID.tmp"
+            try {
+                [IO.File]::WriteAllBytes($rt, [IO.File]::ReadAllBytes($rf.FullName))
+                $null = Set-FileFromSource $rt (Join-Path (Join-Path $wt '.claude') $rel)
+            } catch { Stop-Fleet "could not put .claude\$rel back in mailbot.${Seat}'s worktree ($($_.Exception.Message)); no window was opened." }
+            finally { if (Test-Path -LiteralPath $rt) { Remove-Item -LiteralPath $rt -Force -ErrorAction SilentlyContinue } }
         }
     }
     # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
