@@ -233,4 +233,9 @@
     <string name="rules_preview_unavailable">Couldn’t check which messages match</string>
     <string name="rules_preview_show_all">Show all</string>
     <string name="rules_sender_hidden_chars">This sender’s address has hidden characters, so a rule can’t match it.</string>
+    <!-- #3019: General › Writing. On by default: Send and Schedule ask "Forgot the attachment?" when the message mentions a file and none is attached. -->
+    <string name="settings_attachment_reminder">Remind me about forgotten attachments</string>
+    <string name="settings_attachment_reminder_summary">Ask before sending when the message mentions an attachment but has none</string>
+    <!-- #3019: other words Settings search finds the reminder by, comma-separated as the other search_syn_ strings. -->
+    <string name="search_syn_attachment_reminder">attachment, file, forgot, missing attachment</string>
 </resources>

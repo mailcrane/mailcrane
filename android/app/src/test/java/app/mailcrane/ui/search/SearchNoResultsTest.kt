@@ -83,6 +83,16 @@ class SearchNoResultsTest {
     }
 
     @Test
+    fun whenTheServerSearchedOnlyTheNewerMessagesItNeverSaysNoMatchesOnTheServer() {
+        // #2699: a search stopped at its cap found nothing among the newer messages; older ones weren't searched.
+        show(nothingFound.copy(serverSearched = true, serverIncomplete = true))
+        compose.onNodeWithText(string(R.string.search_no_matches_newer)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_server_older_unsearched)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_matches_anywhere)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
     fun fromTheUnifiedInboxItSaysToOpenOneAccountsFolderWithNoServerButton() {
         show(nothingFound.copy(canSearchServer = false, everyAccount = true))
         compose.onNodeWithText(string(R.string.search_no_results_on_phone)).assertIsDisplayed()
@@ -204,6 +214,15 @@ class SearchNoResultsTest {
         compose.onNodeWithText("Zebrafish").assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_no_messages_on_phone)).assertDoesNotExist()
+    }
+
+    @Test
+    fun withOnlyDraftsWhenTheServerSearchedOnlyTheNewerMessagesItSaysSo() {
+        // #2699
+        show(onlyADraft.copy(serverSearched = true, serverIncomplete = true))
+        compose.onNodeWithText(string(R.string.search_no_messages_newer)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_server_older_unsearched)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_messages_anywhere)).assertDoesNotExist()
     }
 
     @Test

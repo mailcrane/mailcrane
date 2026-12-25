@@ -120,6 +120,22 @@ class SubjectDirectionTest {
     }
 
     @Test
+    fun aRowSubjectTakesItsOwnDirectionWithOrWithoutAPrefix() {
+        // #3000: without a prefix, the subject's own first strong character, not the layout.
+        assertEquals(TextDirection.Rtl, rowSubjectDirection(arabic))
+        assertEquals(TextDirection.Ltr, rowSubjectDirection("Lunch"))
+        assertEquals(TextDirection.Ltr, rowSubjectDirection("Rent $arabic"))
+        assertEquals(TextDirection.Rtl, rowSubjectDirection("2026 $arabic"))
+        assertEquals(TextDirection.Rtl, rowSubjectDirection("\u2066ACME\u2069 $arabic"))
+        // With a prefix, as subjectDirection: "Re" never decides it (#1868).
+        assertEquals(TextDirection.Rtl, rowSubjectDirection("Re: $arabic"))
+        // Nothing strong: the row keeps the layout's direction.
+        assertNull(rowSubjectDirection("Re: 2026"))
+        assertNull(rowSubjectDirection("2026"))
+        assertNull(rowSubjectDirection(""))
+    }
+
+    @Test
     fun aReplyToAnArabicSubjectIsRightToLeftInTheList() {
         show { MessageRow(message = summary, now = now, locale = Locale.UK) }
         assertEquals(ResolvedTextDirection.Rtl, direction(compose.onNodeWithText(reply, useUnmergedTree = true)))
