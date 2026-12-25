@@ -159,7 +159,12 @@ private class FakeSearch : MailboxCore {
             if (inbox != null) storedIn[it.id] = inbox.accountId
         }
         val folderAsked = notAskedFolders.isEmpty() || folderId !in notAskedFolders
-        return ServerSearchResult(asked && folderAsked, matches.size.toUInt(), matches, incomplete)
+        return ServerSearchResult(
+            asked && folderAsked,
+            matches.size.toUInt(),
+            matches,
+            incomplete || folderId in incompleteFolders,
+        )
     }
 
     /** Each account's Inbox, from All inboxes (#1573). */
@@ -181,6 +186,9 @@ private class FakeSearch : MailboxCore {
 
     /** Folders whose server search fails, offline (#1573). */
     var failingFolders = setOf<Long>()
+
+    /** Folders whose server searched only their newer messages (#3049). */
+    var incompleteFolders = setOf<Long>()
 
     /** Folders whose server answers it wasn't asked (#1573). */
     var notAskedFolders = setOf<Long>()
@@ -1308,6 +1316,33 @@ class SearchViewModelTest {
         assertEquals(emptyList<Pair<Long, Long>>(), vm.accounts())
         assertTrue(vm.state.value.serverSearched)
         assertEquals(emptyList<Int>(), notices(vm))
+    }
+
+    @Test
+    fun allInboxesSaysOlderMessagesWerentSearchedWhenOneServerSearchedOnlyItsNewerOnes() {
+        // #3049: account 2's server stopped at its cap (#2699). Its answer counts, but the search is partial.
+        val core = twoAccounts(one = emptyList(), two = emptyList()).apply { incompleteFolders = setOf(20L) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.serverSearched)
+        assertTrue(vm.state.value.serverIncomplete)
+        assertEquals(emptyList<Int>(), notices(vm))
+        vm.onQueryChange("dinner")
+        assertFalse(vm.state.value.serverIncomplete)
+    }
+
+    @Test
+    fun allInboxesIsCompleteWhenEveryServerSearchedEverything() {
+        // #3049: with no partial answer, All inboxes says it searched every Inbox.
+        val core = twoAccounts(one = emptyList(), two = emptyList())
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.serverSearched)
+        assertFalse(vm.state.value.serverIncomplete)
     }
 
     @Test

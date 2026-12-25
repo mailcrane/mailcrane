@@ -271,7 +271,10 @@ private class ServerAnswer(
     val leftOut: Boolean = false,
     /** From All inboxes, no account was left to ask: signed out or removed since the check (#1573 review). */
     val noneToAsk: Boolean = false,
-    /** The server searched only the folder's newer messages (#2699). One folder's search only, not All inboxes. */
+    /**
+     * The server searched only the folder's newer messages (#2699); from All inboxes, at least one asked Inbox's
+     * server did (#3049).
+     */
     val incomplete: Boolean = false,
 )
 
@@ -743,6 +746,8 @@ class SearchViewModel
                 failed = failed,
                 notAsked = !failed && !anyAsked,
                 leftOut = leftOut,
+                // One server that searched only its Inbox's newer messages makes the whole answer partial (#3049).
+                incomplete = answered.any { (_, found) -> found.asked && found.incomplete },
             )
         }
 
@@ -1490,7 +1495,7 @@ private fun UnsearchedLine(
             )
         }
         if (state.serverSearched && state.serverIncomplete) {
-            OlderUnsearched(Modifier.padding(bottom = 12.dp))
+            OlderUnsearched(state.everyAccount, Modifier.padding(bottom = 12.dp))
         }
         if (state.canSearchServer && !state.serverSearched) {
             Button(onClick = onSearchServer) {
@@ -1505,9 +1510,12 @@ private fun UnsearchedLine(
  * silently (P1, P8). Plain text in a polite live region, as it appears when the server's answer comes.
  */
 @Composable
-private fun OlderUnsearched(modifier: Modifier = Modifier) {
+private fun OlderUnsearched(
+    everyAccount: Boolean,
+    modifier: Modifier = Modifier,
+) {
     Text(
-        stringResource(R.string.search_server_older_unsearched),
+        stringResource(olderUnsearched(everyAccount)),
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("search-older-unsearched"),
@@ -1667,10 +1675,14 @@ private fun NoMessagesFound(
         if (!datesUnread && !state.failed) {
             Text(
                 stringResource(
-                    if (state.serverSearched && state.everyAccount) {
+                    if (state.serverSearched && state.serverIncomplete) {
+                        if (state.everyAccount) {
+                            R.string.search_no_messages_inboxes_newer
+                        } else {
+                            R.string.search_no_messages_newer
+                        }
+                    } else if (state.serverSearched && state.everyAccount) {
                         R.string.search_no_messages_every_inbox
-                    } else if (state.serverSearched && state.serverIncomplete) {
-                        R.string.search_no_messages_newer
                     } else if (state.serverSearched) {
                         R.string.search_no_messages_anywhere
                     } else {
@@ -1680,7 +1692,7 @@ private fun NoMessagesFound(
                 style = MaterialTheme.typography.titleSmall,
             )
             if (state.serverSearched && state.serverIncomplete) {
-                OlderUnsearched(Modifier.padding(top = 4.dp))
+                OlderUnsearched(state.everyAccount, Modifier.padding(top = 4.dp))
             }
             if (!state.serverSearched) {
                 Text(
@@ -1973,6 +1985,10 @@ internal fun DateNotUnderstood(dates: List<String>) {
     }
 }
 
+/** "Older ones weren't searched" (#2699), for one folder's server or, from All inboxes, the Inboxes' (#3049). */
+private fun olderUnsearched(everyAccount: Boolean) =
+    if (everyAccount) R.string.search_servers_older_unsearched else R.string.search_server_older_unsearched
+
 /** Search the server, or from All inboxes, which asks each account's (#1573), Search the servers. */
 private fun serverButton(everyAccount: Boolean) =
     if (everyAccount) R.string.search_the_servers else R.string.search_the_server
@@ -1982,7 +1998,8 @@ private fun serverButton(everyAccount: Boolean) =
  * their text, so it offers to search the server ([onSearchServer]) where there is one to ask ([canSearchServer]);
  * from the Unified Inbox ([everyAccount]), which asks no server, it says to open one account's folder. Only after
  * the server was asked and answered is it "no matches", with the spelling hint; when its answer covers only the
- * newer messages ([serverIncomplete], #2699), it says older ones weren't searched instead.
+ * newer messages ([serverIncomplete], #2699; from All inboxes, any Inbox's, #3049), it says older ones weren't
+ * searched instead.
  */
 @Composable
 internal fun SearchNoResultsState(
@@ -1998,8 +2015,15 @@ internal fun SearchNoResultsState(
     when {
         serverSearched && serverIncomplete -> {
             NoResultsState(
-                title = stringResource(R.string.search_no_matches_newer),
-                body = stringResource(R.string.search_server_older_unsearched),
+                title =
+                    stringResource(
+                        if (everyAccount) {
+                            R.string.search_no_matches_inboxes_newer
+                        } else {
+                            R.string.search_no_matches_newer
+                        },
+                    ),
+                body = stringResource(olderUnsearched(everyAccount)),
                 modifier = modifier,
             )
         }
