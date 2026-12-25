@@ -42,6 +42,22 @@ elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($j -eq 'shell dumpsys window') {
     if ($env:FAKE_FOCUS) { "  mCurrentFocus=$($env:FAKE_FOCUS)" } else { '  mCurrentFocus=Window{1a2b u0 app.mailcrane.debug/app.mailcrane.MainActivity}' }
 }
+elseif ($env:FAKE_OLD_ERR0 -and $j -match 'set-pin --old') { "Error: old credential doesn't match"; exit 0 }
+elseif ($env:FAKE_CLEAR_NOPIN -and $j -match 'locksettings clear') { 'Old password: no password is set'; exit 1 }
+elseif ($j -eq 'shell locksettings verify --old 1234') {
+    # FAKE_VERIFY: ok (default, the AOSP success line), nomatch (exit 1 and the mismatch line), nomatch0 (the mismatch line with exit 0), silent (exit 0, no text), noisy (success line between warnings, CRLF).
+    $plain = (Get-Content -LiteralPath $env:FAKE_LOG) -contains 'adb -s 127.0.0.1:5557 shell locksettings set-pin 1234'
+    switch ($env:FAKE_VERIFY) {
+        'afterplain' { if ($plain) { 'Lock credential verified successfully' } else { "Old password '1234' didn't match"; exit 1 } }
+        'nomatch' { "Old password '1234' didn't match"; exit 1 }
+        'nomatch0' { "Old password '1234' didn't match" }
+        'silent' { }
+        'noisyerr' { 'error: stray warning, fail to flush'; 'Lock credential verified successfully' }
+        'offline' { 'error: device offline'; exit 1 }
+        'noisy' { "WARNING: linker: stray`r"; "Lock credential verified successfully`r"; "note: trailing`r" }
+        default { 'Lock credential verified successfully' }
+    }
+}
 elseif ($j -eq 'shell cmd uimode night') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; "Night mode: $(if ($env:FAKE_NIGHT0) { $env:FAKE_NIGHT0 } else { 'yes' })" }
 elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; if ($env:FAKE_SCALE0) { $env:FAKE_SCALE0 } else { 'null' } }
 elseif ($rest[0] -eq 'pull') {
@@ -130,7 +146,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO', 'FAKE_ART_NAMES') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_VERIFY', 'FAKE_CLEAR_NOPIN', 'FAKE_OLD_ERR0', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO', 'FAKE_ART_NAMES') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -340,15 +356,43 @@ CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match '^gh ')) 'install-main.ps1 r
 
 # ---- lock.ps1 (#2819)
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set')
-CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set tries --old 1234 first and stops when that works'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Clear')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and ($r.Log -contains "adb -s $S shell locksettings verify --old 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set tries --old 1234 first, stops when that works, and verifies the PIN (#3041)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'nomatch' }
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings clear --old 1234") -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear clears it with --old 1234'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin --old' }
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin --old'; FAKE_VERIFY = 'afterplain' }
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set on a device with no PIN falls back to the plain set-pin'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin' }
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin'; FAKE_VERIFY = 'nomatch' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'set-pin failed') 'lock.ps1 -Set exits 1 when the lock command fails'
 $r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_FAIL = 'locksettings clear' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'clear failed') 'lock.ps1 -Clear exits 1 when the lock command fails'
+# #3041: set-pin and clear can exit 0 and change nothing, so the result is read back with `verify --old 1234`.
+foreach ($v in 'nomatch', 'nomatch0', 'silent') {
+    $r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = $v }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -notmatch 'PIN set to' -and $r.Out -match 'not in place' -and $r.Out -match 'set-pin said' -and $r.Out -match 'verify said') "lock.ps1 -Set exits 1 and prints both outputs when set-pin exits 0 but verify says $v"
+}
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'noisy' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN set to') 'lock.ps1 -Set finds the verify success line among warnings and CR/LF'
+# The emulator case (#3041): --old on a device with no PIN prints an error and exits 0; verify fails; the plain call follows; verify passes.
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'noisyerr' }
+CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set: a verify success line with a stray "error"/"fail" warning still counts (no plain set-pin follows)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'offline' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'verify could not run' -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set: a verify that cannot run exits 1 and does not try the plain set-pin'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'offline' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'verify could not run') 'lock.ps1 -Clear: a verify that cannot run is not taken as cleared (exit 1)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_OLD_ERR0 = '1'; FAKE_VERIFY = 'afterplain' }
+$i = @($r.Log | ForEach-Object { $_ -replace '^adb -s \S+ shell locksettings ', '' } | Where-Object { $_ })
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN set to' -and ($i -join '|') -match 'set-pin --old 1234 1234\|verify --old 1234\|set-pin 1234\|verify --old 1234$') 'lock.ps1 -Set: --old exits 0 with an error, verify fails, the plain set-pin follows, verify passes, exit 0'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_OLD_ERR0 = '1'; FAKE_VERIFY = 'nomatch' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'not in place' -and $r.Out -notmatch 'PIN set to') 'lock.ps1 -Set exits 1 when neither set-pin call makes verify pass'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'ok' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still verifies' -and $r.Out -match 'verify said: Lock credential verified') 'lock.ps1 -Clear exits 1 and prints verify when clear exited 0 but 1234 still verifies'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'silent' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear accepts a verify that says nothing (no credential left)'
+# The "no PIN" branch of clear: clear fails with that text, verify fails too: exit 0.
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_CLEAR_NOPIN = '1'; FAKE_VERIFY = 'nomatch' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'no screen-lock PIN') 'lock.ps1 -Clear on a device with no PIN (clear fails, verify fails) exits 0'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_CLEAR_NOPIN = '1'; FAKE_VERIFY = 'ok' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still verifies') 'lock.ps1 -Clear exits 1 when clear said there was no PIN but 1234 verifies'
 foreach ($a in @(@('-Set'), @('-Clear'))) {
     $r = Run 'lock.ps1' (@('-Serial', $S) + $a) @{ FAKE_PHONE = '1' }
     $calls = @($r.Log | Where-Object { $_ -match '^adb ' })
