@@ -36,8 +36,9 @@ The flow file has one step per line; blank lines and lines starting with # are i
   rotate portrait|landscape [seconds]
                                turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
                                then user_rotation 0 (portrait) or 1 (landscape), then polls `dumpsys window` until it
-                               reports that rotation; fails after 10 s, or after the 1 to 10 seconds
-                               given (QA_FLOW_ROTATE_S sets the default for tests). It returns as soon as dumpsys shows the turn. Portrait is put
+                               reports that rotation; fails after the timeout: 10 s, or the 1 to 10
+                               seconds given (QA_FLOW_ROTATE_S sets the default for tests). The number only shortens the
+                               timeout; the step returns as soon as dumpsys shows the turn. Add `sleep` to hold it. Portrait is put
                                back, and auto-rotate as it was, when the flow ends, even after a failure.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
@@ -109,8 +110,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
         'rotate' {
-            if ($rest -cnotmatch '^(portrait|landscape)(?: (\d{1,2}))?$') { $bad = "rotate needs portrait or landscape and optionally seconds, 1 to 10 (got '$rest')" }
-            elseif ($Matches[2] -and ([int]$Matches[2] -lt 1 -or [int]$Matches[2] -gt 10)) { $bad = "rotate seconds must be 1 to 10 (got '$rest')" }
+            if ($rest -cnotmatch '^(portrait|landscape)(?: ([1-9]|10))?$') { $bad = "rotate needs portrait or landscape and optionally seconds, 1 to 10 (got '$rest')" }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { $null })) }
         }
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }

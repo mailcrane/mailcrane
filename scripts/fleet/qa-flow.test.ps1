@@ -314,8 +314,9 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $r = Run "rotate landscape 2" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '10' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'timeout after 2 s: dumpsys window never reported rotation 1') 'the seconds given, not the default, bound the wait'
 Check ($sw.Elapsed.TotalSeconds -lt 9) 'the failure came after the short wait, not the 10 s default'
-$r = Run "rotate landscape 5" @{ QA_FLOW_ROTATE_S = '1' }
-Check ($r.Code -eq 0) 'a rotation that shows at once returns without waiting for the full seconds'
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run "rotate landscape 5"
+Check ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 5) 'a rotation that shows at once returns without waiting for the full seconds'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
