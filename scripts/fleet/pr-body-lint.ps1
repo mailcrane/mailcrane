@@ -73,7 +73,7 @@ function Get-BodyProblems([string] $Body, [string] $Repo, [int[]] $BugIssues, [b
         if (-not $SelfReviewPattern) {
             $problems += "scripts/fleet/self-review.pattern is missing or empty, so the Self-review line can't be checked."
         } elseif (($Body -replace '(?s)<!--.*?-->', '') -cnotmatch "(?m)$SelfReviewPattern") {
-            $problems += "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form; remarks go on the next line (#981, #1200)."
+            $problems += "its body has no 'Self-review: done (medium, <n> findings, <m> fixed)' line of its own, in exactly that form (the level is the one /code-review ran at: low, medium, high, xhigh, max or ultra, and it may be left out); remarks go on the next line (#981, #1200)."
         }
     }
 
