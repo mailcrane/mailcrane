@@ -346,12 +346,34 @@ private fun firstStrongIsRtl(
     last: Int,
 ): Boolean? {
     // A surrogate pair is never split across pieces, so each piece can be read by code point on its own.
-    var isolates = 0
+    val scan = FirstStrong()
     for (k in first..last) {
         val piece = chunks[k]
-        var at = 0
-        while (at < piece.length) {
-            val codePoint = piece.codePointAt(at)
+        scan.read(piece, 0, piece.length)?.let { return it }
+    }
+    return null
+}
+
+/** Whether the first strong character of [text] from [start] to [end] is right-to-left; null with none (#1867). */
+internal fun firstStrongIsRtl(
+    text: CharSequence,
+    start: Int,
+    end: Int,
+): Boolean? = FirstStrong().read(text, start, end)
+
+/** A first strong character scan (UAX #9 P2) that can go on across pieces of one paragraph. */
+private class FirstStrong {
+    private var isolates = 0
+
+    /** The direction of the first strong character from [start] to [end], true for right to left; null with none. */
+    fun read(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+    ): Boolean? {
+        var at = start
+        while (at < end) {
+            val codePoint = Character.codePointAt(text, at)
             when (Character.getDirectionality(codePoint)) {
                 // Text inside an isolate doesn't count (UAX #9 P2); an embedding or override does, as in the
                 // platform's first-strong heuristic.
@@ -372,8 +394,8 @@ private fun firstStrongIsRtl(
             }
             at += Character.charCount(codePoint)
         }
+        return null
     }
-    return null
 }
 
 /**

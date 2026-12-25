@@ -43,3 +43,8 @@ address, not by the organiser, and still offers the buttons.
 `mallory@example.com` whose ORGANIZER is `"CEO" <ceo.company@example.com>`,
 another account at the same provider (#2670): the invite card names Mallory's
 address in a neutral "Sent by" line, without #2667's warning.
+
+`rtl-hard-wrapped.eml` is an Arabic paragraph hard-wrapped at the sender, its
+second line starting with a Latin word and its third with a number, then an
+English paragraph whose second line starts with an Arabic word (#1867). The
+reader shows every line of each paragraph in that paragraph's direction.

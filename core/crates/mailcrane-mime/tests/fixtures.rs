@@ -342,6 +342,22 @@ fn bidi_subject_and_attachment_name() -> R {
     Ok(())
 }
 
+#[test]
+fn rtl_hard_wrapped_paragraph_keeps_its_lines() -> R {
+    // #1867: the app decides a plain body's direction per block of lines,
+    // so the parser must hand over the hard-wrapped lines as sent, the
+    // second starting with a Latin word and the third with a number.
+    let m = load("rtl-hard-wrapped.eml")?;
+    let lines: Vec<&str> = plain(&m).lines().collect();
+    assert!(lines.len() >= 5, "{lines:?}");
+    assert!(lines[0].starts_with("مرحبا"));
+    assert!(lines[1].starts_with("Mailcrane "));
+    assert!(lines[2].starts_with("2026 "));
+    assert!(lines[3].trim().is_empty());
+    assert!(lines[4].starts_with("This English"));
+    Ok(())
+}
+
 /// #391: in an HTML-only message, block boundaries (headings, paragraphs,
 /// `<br>`, list items, table cells, quotes) become one space in the
 /// snippet, even with no whitespace between the tags; inline tags (`b`,
