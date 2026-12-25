@@ -1,15 +1,21 @@
 package app.mailcrane.ui.message
 
+import android.app.Application
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
- * #1867: a plain body's lines take the direction of their block (lines up to a blank line), from the block's first
- * strong character (UAX #9 P2). The expected directions are written by hand from the language of each block's first
- * letter, not computed with the function under test.
+ * #1867: a plain body's lines take the direction of their block (a paragraph of hard-wrapped lines), from the block's
+ * first strong character (UAX #9 P2). The expected directions are written by hand from the language of each block's
+ * first letter, not computed with the function under test. Robolectric for [chunkPlain]'s line breaker.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class PlainBlocksTest {
     private val arabic1 = "مرحبا، هذه رسالة تجريبية مكتوبة باللغة العربية"
     private val latinFirst = "Mailcrane لكي نتحقق من أن كل سطر يبقى من اليمين"
@@ -59,7 +65,9 @@ class PlainBlocksTest {
     fun neutralLinesTakeTheBlocksDirection() {
         // Digits and punctuation have no strong character of their own, and a URL's Latin letters would make its line
         // left to right on its own: all three take the Arabic block's direction.
-        val text = listOf("12345", "...", arabic1, "https://example.org/a", "> 42").joinToString("\n")
+        val dates = "2026-12-25 10:00 / 2026-12-26 11:00"
+        val url = "https://example.org/mailcrane/issues/1867"
+        val text = listOf(dates, arabic1, url, "12345", "> 42").joinToString("\n")
         // The quote markers start a block of their own (another quote depth), with no strong character: Content.
         assertEquals(listOf(true, true, true, true, null), lineDirections(text))
         val blocks = plainBlocks(text)
@@ -69,7 +77,7 @@ class PlainBlocksTest {
 
     @Test
     fun aBlockWithNoStrongCharacterStaysContent() {
-        val blocks = plainBlocks("123\n456 - 789")
+        val blocks = plainBlocks("1234567890 1234567890 1234567890\n456 - 789")
         assertEquals(null, blocks.single().rtl)
         assertFalse(blocks.single().needsDirection)
     }
@@ -90,15 +98,39 @@ class PlainBlocksTest {
     @Test
     fun textInsideAnIsolateIsSkipped() {
         // UAX #9 P2: the Latin name inside FSI..PDI doesn't count, so the block is Hebrew's.
-        val text = "\u2068Ann\u2069 $hebrew\nAnn again"
+        val text = "\u2068Ann\u2069 $hebrew $hebrew\nAnn again"
         assertEquals(listOf(true, true), lineDirections(text))
     }
 
     @Test
     fun aSurrogatePairAtTheStartIsReadAsOneCharacter() {
-        // U+10900 PHOENICIAN LETTER ALF, a supplementary-plane right-to-left letter, then a combining mark.
-        val text = "\uD802\uDD00\u0301 x\nLatin line"
+        // U+10900 PHOENICIAN LETTER ALF, a supplementary-plane right-to-left letter, then a combining mark. The short
+        // line ends with a soft line break, so the next continues it.
+        val text = "\uD802\uDD00\u0301 x \nLatin line"
         assertEquals(listOf(true, true), lineDirections(text))
+    }
+
+    @Test
+    fun aShortLineEndsItsParagraph() {
+        // A notice in two languages, a sentence a line: each line keeps its own direction (#1344).
+        val text = "Office closed on Friday.\nالمكتب مغلق يوم الجمعة."
+        assertEquals(listOf(false, true), lineDirections(text))
+        assertTrue(plainBlocks(text).none { it.needsDirection })
+        assertEquals(listOf<Boolean?>(null), plainPieces(text).directions)
+    }
+
+    @Test
+    fun aLineLongerThanAWrapEndsItsParagraph() {
+        // Never hard-wrapped, even when it ends with a space: the next line is a paragraph of its own.
+        val text = "${"مرحبا ".repeat(20)}\nEnglish after."
+        assertEquals(listOf(true, false), lineDirections(text))
+    }
+
+    @Test
+    fun aQuotedParagraphBreakEndsTheBlock() {
+        val text = listOf("> $arabic1", ">", "> $english1", "> ", "> $latinFirst").joinToString("\n")
+        assertEquals(listOf(true, null, false, null, false), lineDirections(text))
+        assertEquals(listOf<Boolean?>(null), plainPieces(text).directions)
     }
 
     @Test
