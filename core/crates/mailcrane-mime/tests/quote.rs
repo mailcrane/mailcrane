@@ -451,9 +451,13 @@ fn the_quote_never_sizes_the_image_after_it() -> R {
             ),
             false,
         ),
-        // A font active before the quote sizes the image in both.
+        // A font rebuilt after the quote sizes the image in both. (One
+        // active before the quote styles the quote too: it isn't split.)
         (
-            format!("<p>New<font style=\"font-size:0\"></p><blockquote>q</blockquote>{IMG}"),
+            format!(
+                "<p>New</p><blockquote>q</blockquote>\
+                 <div><font style=\"font-size:0\"></div>{IMG}"
+            ),
             true,
         ),
     ];

@@ -209,6 +209,10 @@ struct Node {
     holder: Option<usize>,
     /// On the stack of open elements.
     on_stack: bool,
+    /// A formatting element was active where it opened, or the list of them
+    /// wasn't followed there: html5ever may put a copy of one in it, which
+    /// the quote's document, read alone, has no part of (#2979 self-review).
+    restyled: bool,
 }
 
 /// A trailing quote found in the tree.
@@ -952,8 +956,23 @@ impl Builder {
             self.rebuild(start)?;
         }
         let holder = self.holder();
+        let n = self.tree.nodes.len();
         self.tree.text(src, start, end, holder);
+        let restyled = self.restyles();
+        if let Some(node) = self.tree.nodes.get_mut(n) {
+            node.restyled = restyled;
+        }
         Some(())
+    }
+
+    /// Whether what opens now may hold a copy of a formatting element
+    /// opened before it: one is on the list, or the list isn't followed.
+    fn restyles(&self) -> bool {
+        self.diverged
+            || self
+                .active
+                .iter()
+                .any(|e| matches!(e, Active::Element { .. }))
     }
 }
 
@@ -1119,6 +1138,7 @@ impl Tree {
             let foreign = b.top().is_some_and(|t| t.foreign);
             let holder = b.holder();
             let n = b.tree.open(tag.name, tag.class, markup, holder);
+            b.tree.nodes[n].restyled = b.restyles();
             b.tree.nodes[n].foreign =
                 foreign || matches!(b.tree.nodes[n].name.as_str(), "svg" | "math");
             let parent = b.size();
@@ -1201,6 +1221,7 @@ impl Tree {
             foreign: false,
             holder,
             on_stack: false,
+            restyled: false,
         });
         n
     }
@@ -1246,6 +1267,7 @@ impl Tree {
             foreign: false,
             holder: None,
             on_stack: false,
+            restyled: false,
         });
         match parent {
             Some(parent) => self.nodes[parent].children.push(n),
@@ -1259,7 +1281,8 @@ impl Tree {
     /// so a formatting element the quote leaves active, or one it closes or
     /// drops from the list, sizes the images after it here but not there:
     /// `rest` is read again, as the sanitiser reads it, rather than trusting
-    /// sizes the quote had a hand in. `false` also when `rest` can't be read.
+    /// sizes the quote had a hand in. `false` also when `rest` can't be read,
+    /// or reads an image here differently (#2979 self-review).
     fn trackers_hold(&self, rest: &str, start: usize, end: usize) -> bool {
         let trackers: HashSet<usize> = self
             .nodes
@@ -1274,12 +1297,13 @@ impl Tree {
             return false;
         };
         let shift = end.saturating_sub(start);
-        shown.nodes.iter().all(|n| {
-            n.name != "img"
-                || n.tracker
-                || n.start < start
-                || !trackers.contains(&n.start.saturating_add(shift))
-        })
+        let still: HashSet<usize> = shown
+            .nodes
+            .iter()
+            .filter(|n| n.name == "img" && n.tracker && n.start >= start)
+            .map(|n| n.start.saturating_add(shift))
+            .collect();
+        trackers.is_subset(&still)
     }
 
     /// The trailing quote and its attribution, if any.
@@ -1299,6 +1323,11 @@ impl Tree {
             let node = &self.nodes[last];
             let gmail = node.name == "div" && has_class(&node.class, "gmail_quote");
             if node.name == "blockquote" || gmail {
+                // Its document would leave out a formatting element that
+                // styles it in place.
+                if node.restyled {
+                    return None;
+                }
                 let mut start = node.start;
                 let mut earlier = earlier;
                 if node.name == "blockquote" {
@@ -1308,6 +1337,9 @@ impl Tree {
                         let attribution = has_class(&p.class, "moz-cite-prefix")
                             || matches!(p.last_char, Some(':' | '\u{FF1A}'));
                         if attribution {
+                            if p.restyled {
+                                return None;
+                            }
                             start = p.start;
                             earlier = rest;
                         }
@@ -1795,6 +1827,20 @@ mod tests {
             quote.as_deref(),
             Some(r#"<div dir="rtl"><blockquote>q</blockquote></div>"#)
         );
+    }
+
+    #[test]
+    fn html_a_formatting_element_active_at_the_quote_keeps_it_shown() {
+        // #2979 self-review: html5ever puts a copy of the font in the quote,
+        // which the quote's document alone would leave out: the hidden text
+        // would show once the quote is opened.
+        for src in [
+            "<p>New<font style=\"display:none\">x<blockquote>secret</blockquote>",
+            "<div>New<font style=\"display:none\"></div><blockquote>secret</blockquote>",
+            "<p>New</p><p>Ben<b> wrote:</p><blockquote>q</blockquote>",
+        ] {
+            assert_eq!(html(src), (src.to_owned(), None), "{src}");
+        }
     }
 
     #[test]
