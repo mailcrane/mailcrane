@@ -129,15 +129,19 @@ class RowSubjectDirectionTest {
 
     @Test
     fun aCompactArabicSubjectBeforeAnEnglishPreviewIsOnTheRight() {
-        show(arabic, MailboxDensity.COMPACT, snippet = "See you then")
-        assertEquals(Rtl to Rtl, laidOut("$arabic  See you then"))
+        show(arabic, MailboxDensity.COMPACT, snippet = "See you then!")
+        val line = "$arabic  \u2068See you then!\u2069"
+        assertEquals(Rtl to Rtl, laidOut(line))
+        // The preview is isolated, so its "!" resolves with "then", at its end, not at the RTL line's far left
+        // (#3000 self-review). Robolectric draws no glyph boxes, so this checks the resolved run direction.
+        assertEquals(Ltr, layout(line).getBidiRunDirection(line.lastIndexOf('!')))
     }
 
     @Test
     fun aCompactSubjectWithNothingStrongKeepsTheLayoutsSideBeforeAnArabicPreview() {
         // The preview after it on the line doesn't decide the subject's direction (#3000 self-review).
         show("2026", MailboxDensity.COMPACT, snippet = arabic)
-        assertEquals(Ltr to Ltr, laidOut("2026  $arabic"))
+        assertEquals(Ltr to Ltr, laidOut("2026  \u2068$arabic\u2069"))
     }
 
     @Test

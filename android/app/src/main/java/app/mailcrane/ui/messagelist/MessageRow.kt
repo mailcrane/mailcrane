@@ -146,14 +146,16 @@ fun MessageRow(
         MaterialTheme.typography.labelSmall
             .toSpanStyle()
             .copy(color = colors.onSurfaceVariant)
-    // Compact: the subject and preview share one line.
+    // Compact: the subject and preview share one line. The preview is in an isolate of its own, so its text keeps
+    // its own direction inside a line the subject's sets (an English preview's "!" stays at its end after an
+    // Arabic subject) and its bidi controls can't reorder the subject (#3000).
     val subjectLine =
         buildAnnotatedString {
             append(subject)
             if (!comfortable && message.snippet.isNotBlank()) {
                 withStyle(muted) {
                     append("  ")
-                    append(message.snippet)
+                    append(isolate(message.snippet))
                 }
             }
         }
