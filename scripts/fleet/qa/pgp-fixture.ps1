@@ -52,7 +52,7 @@ $QaName = 'qa/pgp-fixture'
 
 # dev-mail-folder.ps1 declares parameters of its own (Name, User, Port, CaFile), which dot-sourcing binds in this scope:
 # keep ours first.
-$opt = @{ Only = $Only; Ref = $Ref; Clear = [bool] $Clear; User = $User; Port = $Port; CaFile = $CaFile; Serial = $Serial; Config = $Config }
+$opt = @{ Only = $Only; Ref = $Ref; Clear = [bool] $Clear; User = $User; Port = $Port; CaFile = $CaFile; Serial = $Serial; Config = $Config; RefGiven = $PSBoundParameters.ContainsKey('Ref'); UserGiven = $PSBoundParameters.ContainsKey('User') }
 . (Join-Path $PSScriptRoot '..\dev-mail-folder.ps1')
 
 $RemoteRoot = '/sdcard/Download/qa-pgp'
@@ -76,7 +76,7 @@ if ($ref.Length -gt 100 -or $ref -cnotmatch '\A[A-Za-z0-9._/-]+\z' -or $ref -cma
 }
 if ($opt.User -cnotmatch '\A[a-z0-9._-]{1,40}@example\.org\z') { Exit-Refused '-User must be a dev-mail account like test@example.org.' }
 if ($opt.Port -lt 1 -or $opt.Port -gt 65535) { Exit-Refused '-Port must be 1..65535.' }
-if ($opt.Clear -and ($opt.Only -or $PSBoundParameters.ContainsKey('Ref') -or $PSBoundParameters.ContainsKey('User'))) { Exit-Refused '-Clear takes no -Only, -Ref or -User.' }
+if ($opt.Clear -and ($opt.Only -or $opt.RefGiven -or $opt.UserGiven)) { Exit-Refused '-Clear takes no -Only, -Ref or -User.' }
 $doKey = $opt.Clear -or $opt.Only -ne 'mail'
 $doMail = -not $opt.Clear -and $opt.Only -ne 'key'
 
@@ -206,7 +206,8 @@ try {
             $tag = "p$($script:tagN)"
             Send-Bytes ([Text.Encoding]::ASCII.GetBytes("$tag $Command`r`n"))
             if ($null -ne $Literal) {
-                $go = Read-ImapLine
+                # Untagged lines may come before the continuation.
+                do { $go = Read-ImapLine } while ($go.StartsWith('*'))
                 if ($go -notmatch '^\+') { return $go }
                 Send-Bytes ([byte[]]($Literal + [byte[]](13, 10)))
             }
