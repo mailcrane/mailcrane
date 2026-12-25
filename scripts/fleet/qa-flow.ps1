@@ -33,6 +33,10 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                file and out of every message: only the name is printed); it takes the same
                                characters as text, and fails when NAME is unset or has others. The value is on the adb
                                command line while it is typed, so use it for the public dev-mail password only
+  rotate portrait|landscape    turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
+                               then user_rotation 0 (portrait) or 1 (landscape), then polls `dumpsys window` until it
+                               reports that rotation; fails after 10 s (QA_FLOW_ROTATE_S for tests). Portrait is put
+                               back, and auto-rotate as it was, when the flow ends, even after a failure.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
                                -large.png; light and 1.0 are put back afterwards, even after a failure.
@@ -102,6 +106,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'tap-text-if needs "<text>" [seconds]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
+        'rotate' { if ($rest -cnotmatch '^(portrait|landscape)$') { $bad = "rotate needs portrait or landscape (got '$rest')" } else { $arg = $rest } }
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
@@ -219,8 +224,36 @@ function Wait-Text([string] $Text, [int] $Seconds) {
     throw "timeout after $Seconds s waiting for text '$Text'$why"
 }
 
+# The display's rotation from `dumpsys window`: 0 or 1 (and 2, 3), from mCurrentRotation=ROTATION_90 or =1 (older
+# images) or mRotation=ROTATION_90 (current DisplayRotation dump); mUserRotation= is the setting, not the display: not read.
+# $null if absent.
+function Get-Rotation {
+    $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
+    if ($r.Out -match '\bm(?:Current)?Rotation=(?:ROTATION_)?(\d+)') {
+        $v = [int]$Matches[1]
+        if ($v -ge 90) { $v = [int]($v / 90) }
+        return $v
+    }
+    return $null
+}
+function Set-Rotation([int] $Want, [int] $Seconds) {
+    Invoke-Step @('shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0')
+    Invoke-Step @('shell', 'settings', 'put', 'system', 'user_rotation', [string]$Want)
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        if ((Get-Rotation) -eq $Want) { return }
+        Start-Sleep -Milliseconds $pollMs
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "timeout after $Seconds s: dumpsys window never reported rotation $Want"
+}
+$rotateSeconds = 10
+if ($env:QA_FLOW_ROTATE_S -match '^\d+$') { $rotateSeconds = [int]$env:QA_FLOW_ROTATE_S }
+
 $script:shotCount = 0
 $touchedLook = $false
+$touchedRotation = $false
+$autoRotateWas = $null
+$autoRotateUnknown = $false
 $done = 0
 try {
     foreach ($s in $steps) {
@@ -248,6 +281,15 @@ try {
                     if (-not $v -or $v -notmatch '^[A-Za-z0-9@._-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }
                     Invoke-Step @('shell', 'input', 'text', $v)
                 }
+                'rotate' {
+                    if (-not $touchedRotation) {
+                        $touchedRotation = $true
+                        $was = (Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'accelerometer_rotation')).Out.Trim()
+                        if ($was -match '^[01]$') { $autoRotateWas = $was } else { $autoRotateUnknown = $true }
+                    }
+                    Set-Rotation $(if ($s.Arg -eq 'landscape') { 1 } else { 0 }) $rotateSeconds
+                    Wait-Settled
+                }
                 'shot' { Save-Shot $s.Arg }
                 'shots' {
                     $touchedLook = $true
@@ -273,6 +315,17 @@ try {
     }
 }
 finally {
+    if ($touchedRotation) {
+        # Portrait back, confirmed by dumpsys, then auto-rotate as it was before the first rotate step.
+        $ok = $true
+        try { Set-Rotation 0 5 } catch { $ok = $false }
+        if ($null -ne $autoRotateWas) {
+            $c = Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'accelerometer_rotation', $autoRotateWas)
+            if ($c.Code -ne 0) { $ok = $false }
+        }
+        if ($autoRotateUnknown) { Write-Output "qa-flow: WARNING: could not read accelerometer_rotation before the first rotate, so auto-rotate stays off on $Serial; turn it on by hand if you need it." }
+        if (-not $ok) { Write-Output "qa-flow: WARNING: could not put portrait and auto-rotate back on $Serial; do it by hand." }
+    }
     if ($touchedLook) {
         $a = Invoke-Adb $Serial @('shell', 'cmd', 'uimode', 'night', 'no')
         $b = Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
