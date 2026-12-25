@@ -116,7 +116,10 @@ fn an_update_moves_updated_at_and_keeps_created_at() -> R {
         250,
     )?;
     let t = get(&store, id)?;
-    assert_eq!((t.name.as_str(), t.rich, t.created_at, t.updated_at), ("New", None, 100, 250));
+    assert_eq!(
+        (t.name.as_str(), t.rich, t.created_at, t.updated_at),
+        ("New", None, 100, 250)
+    );
     Ok(())
 }
 
@@ -237,7 +240,9 @@ fn nul_bytes_and_control_characters_in_the_name_are_refused() -> R {
         },
         TemplateInput {
             rich: Some(RichDoc {
-                blocks: vec![Block::BulletList(vec![vec![span("x\0", false, false, None)]])],
+                blocks: vec![Block::BulletList(vec![vec![span(
+                    "x\0", false, false, None,
+                )]])],
             }),
             ..input("S")
         },
@@ -294,7 +299,13 @@ fn a_javascript_link_is_kept_as_a_draft_keeps_it_and_never_built_into_html() -> 
 #[test]
 fn a_stored_rich_body_that_cant_be_read_comes_back_as_plain_text() -> R {
     let store = store();
-    for bad in ["", "{", "[]", "{\"blocks\":[{\"paragraph\":7}]}", &"[".repeat(5000)] {
+    for bad in [
+        "",
+        "{",
+        "[]",
+        "{\"blocks\":[{\"paragraph\":7}]}",
+        &"[".repeat(5000),
+    ] {
         let id = store.create_template(
             &TemplateFields {
                 name: "Broken".into(),
@@ -320,7 +331,10 @@ fn a_missing_template_is_not_found() -> R {
         Err(TemplateError::NotFound)
     ));
     assert!(matches!(get(&store, gone), Err(TemplateError::NotFound)));
-    assert!(list(&store)?.is_empty(), "an update of nothing creates nothing");
+    assert!(
+        list(&store)?.is_empty(),
+        "an update of nothing creates nothing"
+    );
     Ok(())
 }
 

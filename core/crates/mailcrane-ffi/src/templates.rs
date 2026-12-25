@@ -107,7 +107,10 @@ impl From<TemplateInput> for templates::TemplateInput {
 #[uniffi::export]
 pub fn list_templates(db_path: String) -> Result<Vec<Template>, TemplateFailure> {
     let store = open(&db_path)?;
-    Ok(templates::list(&store)?.into_iter().map(Into::into).collect())
+    Ok(templates::list(&store)?
+        .into_iter()
+        .map(Into::into)
+        .collect())
 }
 
 /// One template.
@@ -211,7 +214,10 @@ mod tests {
                     ],
                 },
                 RichBlock::BulletList {
-                    items: vec![vec![span("a", false, false, None)], vec![span("b", true, true, None)]],
+                    items: vec![
+                        vec![span("a", false, false, None)],
+                        vec![span("b", true, true, None)],
+                    ],
                 },
                 RichBlock::NumberedList {
                     items: vec![vec![span("one", false, false, None)]],
@@ -256,7 +262,12 @@ mod tests {
         )
         .expect("updated");
         assert_eq!(
-            (changed.id, changed.name.as_str(), changed.rich, changed.created_at),
+            (
+                changed.id,
+                changed.name.as_str(),
+                changed.rich,
+                changed.created_at
+            ),
             (made.id, "B", None, made.created_at)
         );
         assert!(changed.updated_at >= made.updated_at);
@@ -301,8 +312,14 @@ mod tests {
         for (t, want) in cases {
             assert_eq!(create_template(path.clone(), t), Err(want));
         }
-        assert_eq!(delete_template(path.clone(), 9), Err(TemplateFailure::NotFound));
-        assert_eq!(get_template(path.clone(), 9), Err(TemplateFailure::NotFound));
+        assert_eq!(
+            delete_template(path.clone(), 9),
+            Err(TemplateFailure::NotFound)
+        );
+        assert_eq!(
+            get_template(path.clone(), 9),
+            Err(TemplateFailure::NotFound)
+        );
         assert_eq!(
             update_template(path.clone(), 9, input("x")),
             Err(TemplateFailure::NotFound)
