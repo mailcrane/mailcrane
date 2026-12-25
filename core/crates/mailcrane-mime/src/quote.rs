@@ -8,7 +8,7 @@
 //! unsanitised: each goes through [`crate::sanitize_html`] on its own, and
 //! nothing is spliced after sanitising.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::sanitize::{self, SizeContext};
 use crate::UnsanitisedHtml;
@@ -114,14 +114,19 @@ fn ends_with_colon(line: &str) -> bool {
 /// (text a wrapper hides stays hidden, a wrapper's `dir` still applies).
 ///
 /// Returns the HTML unchanged and `None` when there's no trailing quote,
-/// nothing but a quote, a forwarded message ([`is_forward`]), or the HTML is
-/// too costly to sanitise (it's shown as plain text whole).
+/// nothing but a quote, a forwarded message ([`is_forward`]), an image after
+/// the quote that is a tracker only with the quote in place
+/// ([`Tree::trackers_hold`]), or the HTML is too costly to sanitise (it's
+/// shown as plain text whole).
 pub fn split_html_quote(html: &UnsanitisedHtml) -> (UnsanitisedHtml, Option<UnsanitisedHtml>) {
     let src = html.as_unsanitised_str();
     if crate::sanitize::too_costly(src) {
         return (html.clone(), None);
     }
-    let Some(found) = Tree::parse(src).and_then(|tree| tree.trailing_quote()) else {
+    let Some(tree) = Tree::parse(src) else {
+        return (html.clone(), None);
+    };
+    let Some(found) = tree.trailing_quote() else {
         return (html.clone(), None);
     };
     let (Some(before), Some(quote), Some(after)) = (
@@ -144,8 +149,12 @@ pub fn split_html_quote(html: &UnsanitisedHtml) -> (UnsanitisedHtml, Option<Unsa
         at = end;
     }
     quoted.push_str(src.get(at..).unwrap_or_default());
+    let rest = format!("{before}{after}");
+    if !tree.trackers_hold(&rest, found.start, found.end) {
+        return (html.clone(), None);
+    }
     (
-        UnsanitisedHtml::new(format!("{before}{after}")),
+        UnsanitisedHtml::new(rest),
         Some(UnsanitisedHtml::new(quoted)),
     )
 }
@@ -1242,6 +1251,35 @@ impl Tree {
             Some(parent) => self.nodes[parent].children.push(n),
             None => self.root.push(n),
         }
+    }
+
+    /// Whether every image after the quote at `start..end` that this tree
+    /// takes for a tracker is one in `rest` too, the source less the quote
+    /// (#2979 review). html5ever never reads the quote when it parses `rest`,
+    /// so a formatting element the quote leaves active, or one it closes or
+    /// drops from the list, sizes the images after it here but not there:
+    /// `rest` is read again, as the sanitiser reads it, rather than trusting
+    /// sizes the quote had a hand in. `false` also when `rest` can't be read.
+    fn trackers_hold(&self, rest: &str, start: usize, end: usize) -> bool {
+        let trackers: HashSet<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.tracker && n.start >= end)
+            .map(|n| n.start)
+            .collect();
+        if trackers.is_empty() {
+            return true;
+        }
+        let Some(shown) = Tree::parse(rest) else {
+            return false;
+        };
+        let shift = end.saturating_sub(start);
+        shown.nodes.iter().all(|n| {
+            n.name != "img"
+                || n.tracker
+                || n.start < start
+                || !trackers.contains(&n.start.saturating_add(shift))
+        })
     }
 
     /// The trailing quote and its attribution, if any.

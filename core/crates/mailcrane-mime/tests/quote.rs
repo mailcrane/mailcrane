@@ -400,6 +400,95 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
 }
 
 #[test]
+fn the_quote_never_sizes_the_image_after_it() -> R {
+    // #2979 review: the shown part leaves the quote out, so html5ever never
+    // reads the formatting elements the quote opens, closes or drops. An
+    // image after the quote is sized as the sanitiser sizes it in that part,
+    // and the quote folds only when the sanitiser removes the image there.
+    // Each message holds one image, after the quote; `want`: the sanitiser
+    // removes it from the shown part, so the quote folds.
+    const IMG: &str = "<img src=\"https://t.example.com/o.gif\" style=\"width:1em\">";
+    const SMALL: &str = "<img src=\"https://t.example.com/o.gif\" style=\"width:0.1em\">";
+    const TINY: &str = "<img src=\"https://t.example.com/o.gif\" style=\"width:0.03em\">";
+    let cases: Vec<(String, bool)> = vec![
+        // A font the quote's end tag closes stays active, but only there.
+        (
+            format!("<p>New</p><blockquote>q<font style=\"font-size:0\"></blockquote>{IMG}"),
+            false,
+        ),
+        // The same from the attribution's `</p>`.
+        (
+            format!(
+                "<p>New</p><p>Ben wrote:<font style=\"font-size:0\"></p>\
+                 <blockquote>q</blockquote>{IMG}"
+            ),
+            false,
+        ),
+        // A `</font>` in the quote drops a font opened before it: the
+        // adoption agency on its copy, or on the closed entry itself.
+        (
+            format!(
+                "<p>New<font style=\"font-size:100px\"></p>\
+                 <blockquote>q</font></blockquote>{SMALL}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<p>New<font style=\"font-size:100px\"></p>\
+                 <blockquote></font>q</blockquote>{SMALL}"
+            ),
+            false,
+        ),
+        // Noah's Ark: a fourth like font in the quote drops the first of
+        // three opened before it, and its `</font>` drops itself (two 2em
+        // fonts size the image at 1.92 px, three at 3.84 px).
+        (
+            format!(
+                "<p>New{}</p><blockquote><font style=\"font-size:2em\">q</font>\
+                 </blockquote>{TINY}",
+                "<font style=\"font-size:2em\">".repeat(3)
+            ),
+            false,
+        ),
+        // A font active before the quote sizes the image in both.
+        (
+            format!("<p>New<font style=\"font-size:0\"></p><blockquote>q</blockquote>{IMG}"),
+            true,
+        ),
+    ];
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    let mut wrong = Vec::new();
+    for (message, want) in &cases {
+        let (rest, quote) = split_html_quote(&unsanitised(message)?);
+        let folds = quote.is_some();
+        // Unsplit, `rest` is the whole message: the image's sizing in the
+        // shown part is still the one to check.
+        let shown = if folds {
+            rest.into_unsanitised_string()
+        } else {
+            let at = message.find("<blockquote").ok_or("no quote")?;
+            let end = message.find("</blockquote>").ok_or("no quote end")? + "</blockquote>".len();
+            let before = message.get(..at).ok_or("bad range")?;
+            let before = before
+                .rfind("<p>Ben")
+                .map_or(before, |a| before.get(..a).unwrap_or(before));
+            format!("{before}{}", message.get(end..).ok_or("bad range")?)
+        };
+        let removed = sanitize_html(&unsanitised(&shown)?, &opts).trackers_removed == 1;
+        assert_eq!(removed, *want, "sanitiser on the shown part: {shown}");
+        if folds != *want {
+            wrong.push(message.as_str());
+        }
+    }
+    assert!(wrong.is_empty(), "quote split: {wrong:#?}");
+    Ok(())
+}
+
+#[test]
 fn where_the_split_cant_follow_html5ever_it_never_folds_a_kept_image() -> R {
     // #2953 review: html5ever closes, moves and ignores elements a plain
     // stack keeps (an implied `</li>`, a `</span>` under a `<div>`, text
