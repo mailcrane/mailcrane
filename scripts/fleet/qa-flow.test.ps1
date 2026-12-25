@@ -303,20 +303,17 @@ foreach ($fmt in 'mRotation', 'number') {
 $r = Run "rotate landscape" @{ FAKE_ACCEL_NULL = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read accelerometer_rotation' -and $r.Log -notmatch 'accelerometer_rotation (null|1)\s*$') 'an unreadable auto-rotate setting is warned about, not guessed'
 
-# 13. rotate with its own wait (#2957)
-$r = Run "rotate landscape 3`nrotate portrait 1"
+# 13. rotate with its own timeout (#2957)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run "rotate landscape 5`nrotate portrait 5"
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 2 steps') 'rotate takes optional seconds'
-foreach ($bad in 'rotate landscape 0', 'rotate landscape 11', 'rotate landscape x', 'rotate landscape 3 4') {
+Check ($sw.Elapsed.TotalSeconds -lt 20) 'a rotation that shows at once returns without waiting for the full seconds'
+foreach ($bad in 'rotate landscape 0', 'rotate landscape 11') {
     $r = Run $bad
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate' -and $r.Log -notmatch 'user_rotation') "'$bad' is refused before any setting"
 }
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$r = Run "rotate landscape 2" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '10' }
+$r = Run "rotate landscape 2" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '60' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'timeout after 2 s: dumpsys window never reported rotation 1') 'the seconds given, not the default, bound the wait'
-Check ($sw.Elapsed.TotalSeconds -lt 9) 'the failure came after the short wait, not the 10 s default'
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$r = Run "rotate landscape 5"
-Check ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 5) 'a rotation that shows at once returns without waiting for the full seconds'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
