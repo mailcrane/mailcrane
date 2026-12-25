@@ -311,6 +311,75 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
             format!("<div size=\"1\">{}</div>", img("width:0.15em")),
             false,
         ),
+        // A formatting element `</div>` closes stays active: html5ever
+        // rebuilds it before the image, which then sits in a `font-size:0`
+        // font (#2954; HTML 13.2.4.3).
+        (
+            format!(
+                "<div><font style=\"font-size:0\"></div>{}",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "<p><font style=\"font-size:0\"><div>{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "<div><font style=\"font-size:0\"></div><table><tr><td></td></tr></table>{}",
+                img("width:1em")
+            ),
+            true,
+        ),
+        // A misnested end tag closes the formatting elements above its
+        // own, which stay active (the adoption agency, HTML 13.2.6.4.7).
+        (
+            format!("<b><i style=\"font-size:0\"></b>{}", img("width:1em")),
+            true,
+        ),
+        (
+            format!("<i style=\"font-size:0\"><b></i>{}", img("width:1em")),
+            false,
+        ),
+        // A second `<a>` drops the first from the list.
+        (
+            format!(
+                "<div><a style=\"font-size:0\"></div><a>{}</a>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        // A marker: what's active outside a cell isn't rebuilt in it.
+        (
+            format!(
+                "<div><font style=\"font-size:0\"></div><table><tr><td>{}</td></tr></table>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        // Noah's Ark: of four like elements, only the last three are kept
+        // (0.55em three times is 2.66 px, four times 1.46 px); a fourth
+        // that differs keeps all four.
+        (
+            format!(
+                "<div>{}</div>{}",
+                "<font style=\"font-size:0.55em\">".repeat(4),
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<div>{}<font style=\"font-size:0.55em\" color=\"red\"></div>{}",
+                "<font style=\"font-size:0.55em\">".repeat(3),
+                img("width:1em")
+            ),
+            true,
+        ),
     ];
     let opts = SanitizeOptions {
         allow_remote_content: true,
@@ -331,25 +400,95 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
 }
 
 #[test]
-fn quote_split_known_limit_rebuilt_formatting_elements() -> R {
-    // Known limit, deferred to #2954: html5ever rebuilds a formatting element
-    // (`<font>`, `<b>`, ...) closed implicitly by `</div>`, so the sanitiser
-    // reads the image inside a `font-size:0` font and removes it, while the
-    // quote split reads it at the root's 16 px and counts it as content. The
-    // quote then stays unfolded, as before #2939; no tracker is kept. When
-    // #2954 is fixed this flips and the case joins the agreement test.
-    let snippet = "<div><font style=\"font-size:0\">x</div>\
-                   <img src=\"https://t.example.net/p.gif\" style=\"width:1em\">";
+fn the_quote_never_sizes_the_image_after_it() -> R {
+    // #2979 review: the shown part leaves the quote out, so html5ever never
+    // reads the formatting elements the quote opens, closes or drops. An
+    // image after the quote is sized as the sanitiser sizes it in that part,
+    // and the quote folds only when the sanitiser removes the image there.
+    // Each message holds one image, after the quote; `want`: the sanitiser
+    // removes it from the shown part, so the quote folds.
+    const IMG: &str = "<img src=\"https://t.example.com/o.gif\" style=\"width:1em\">";
+    const SMALL: &str = "<img src=\"https://t.example.com/o.gif\" style=\"width:0.1em\">";
+    const TINY: &str = "<img src=\"https://t.example.com/o.gif\" style=\"width:0.03em\">";
+    let cases: Vec<(String, bool)> = vec![
+        // A font the quote's end tag closes stays active, but only there.
+        (
+            format!("<p>New</p><blockquote>q<font style=\"font-size:0\"></blockquote>{IMG}"),
+            false,
+        ),
+        // The same from the attribution's `</p>`.
+        (
+            format!(
+                "<p>New</p><p>Ben wrote:<font style=\"font-size:0\"></p>\
+                 <blockquote>q</blockquote>{IMG}"
+            ),
+            false,
+        ),
+        // A `</font>` in the quote drops a font opened before it: the
+        // adoption agency on its copy, or on the closed entry itself.
+        (
+            format!(
+                "<p>New<font style=\"font-size:100px\"></p>\
+                 <blockquote>q</font></blockquote>{SMALL}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<p>New<font style=\"font-size:100px\"></p>\
+                 <blockquote></font>q</blockquote>{SMALL}"
+            ),
+            false,
+        ),
+        // Noah's Ark: a fourth like font in the quote drops the first of
+        // three opened before it, and its `</font>` drops itself (two 2em
+        // fonts size the image at 1.92 px, three at 3.84 px).
+        (
+            format!(
+                "<p>New{}</p><blockquote><font style=\"font-size:2em\">q</font>\
+                 </blockquote>{TINY}",
+                "<font style=\"font-size:2em\">".repeat(3)
+            ),
+            false,
+        ),
+        // A font rebuilt after the quote sizes the image in both. (One
+        // active before the quote styles the quote too: it isn't split.)
+        (
+            format!(
+                "<p>New</p><blockquote>q</blockquote>\
+                 <div><font style=\"font-size:0\"></div>{IMG}"
+            ),
+            true,
+        ),
+    ];
     let opts = SanitizeOptions {
         allow_remote_content: true,
         cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
     };
-    assert_eq!(
-        sanitize_html(&unsanitised(snippet)?, &opts).trackers_removed,
-        1
-    );
-    let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
-    assert!(split_html_quote(&message).1.is_none());
+    let mut wrong = Vec::new();
+    for (message, want) in &cases {
+        let (rest, quote) = split_html_quote(&unsanitised(message)?);
+        let folds = quote.is_some();
+        // Unsplit, `rest` is the whole message: the image's sizing in the
+        // shown part is still the one to check.
+        let shown = if folds {
+            rest.into_unsanitised_string()
+        } else {
+            let at = message.find("<blockquote").ok_or("no quote")?;
+            let end = message.find("</blockquote>").ok_or("no quote end")? + "</blockquote>".len();
+            let before = message.get(..at).ok_or("bad range")?;
+            let before = before
+                .rfind("<p>Ben")
+                .map_or(before, |a| before.get(..a).unwrap_or(before));
+            format!("{before}{}", message.get(end..).ok_or("bad range")?)
+        };
+        let removed = sanitize_html(&unsanitised(&shown)?, &opts).trackers_removed == 1;
+        assert_eq!(removed, *want, "sanitiser on the shown part: {shown}");
+        if folds != *want {
+            wrong.push(message.as_str());
+        }
+    }
+    assert!(wrong.is_empty(), "quote split: {wrong:#?}");
     Ok(())
 }
 
@@ -394,6 +533,16 @@ fn where_the_split_cant_follow_html5ever_it_never_folds_a_kept_image() -> R {
             "<body style=\"font-size:100px\">\
              <img src=\"https://t.example.net/p.gif\" style=\"width:0.1em\">"
                 .to_owned(),
+            false,
+        ),
+        // A block above a formatting element its end tag closes: html5ever
+        // moves a copy of it into the block (#2954).
+        (
+            format!("<b style=\"font-size:0\"><div></b>{IMG}"),
+            false,
+        ),
+        (
+            format!("<div><font style=\"font-size:0\"></div><svg>{IMG}</svg>"),
             false,
         ),
         (format!("<ul><li style=\"font-size:0\"><li>{PIXEL}"), true),
