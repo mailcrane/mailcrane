@@ -10,6 +10,8 @@ Mailcrane is an email app. It collects nothing: no account with us, no analytics
 
 Your mail, contacts, settings, passwords and sign-in tokens stay on your phone. The app sends them only to the mail servers you add (IMAP, SMTP, JMAP and ManageSieve, always over TLS), so it can fetch, send and organise your mail. Your mail provider's own privacy policy covers what they do with it.
 
+Photos you attach (JPEG, PNG and WebP) are sent without the details a camera or phone writes into them: the location where the photo was taken, the camera's make and model, the owner's name, the date and other notes, and any small preview or video hidden in the file. The photo itself, its colours and which way up it shows are kept. This happens on your phone before the message is sent, signed or encrypted, for forwarded photos too. The file on your phone and your draft keep everything. HEIC, HEIF and AVIF photos are sent as they are for now.
+
 Passwords and sign-in tokens are kept in an encrypted file on your phone, encrypted with a key kept in Android Keystore. The key can't be copied off the phone. They are never put in the app's database or logs, and they're left out of backups and transfers to a new phone.
 
 On Android 12 and newer, moving to a new phone with Android's transfer tool copies your mail and settings, but not passwords or sign-in tokens, so you sign in again. On older Android versions the transfer tool copies nothing from Mailcrane.

@@ -123,3 +123,10 @@ path = "fuzz_targets/smime_mime_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "photo_details"
+path = "fuzz_targets/photo_details.rs"
+test = false
+doc = false
+bench = false

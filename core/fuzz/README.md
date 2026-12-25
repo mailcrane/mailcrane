@@ -20,6 +20,7 @@ target for 10 minutes and keeps the corpus between runs.
 | `smime_cms_parse` | `mailcrane_smime::parse_content_info` (BER included), then every certificate a SignedData carries | `tests/fixtures/smime/*.der` |
 | `smime_pkcs12_parse` | `mailcrane_smime::pkcs12::parse`, with the fixtures' password and an empty one | `tests/fixtures/smime/*.p12` |
 | `smime_mime_parse` | `mailcrane_mime::protected::protection` for S/MIME, then `verify_detached`, `verify_opaque` or `parse_content_info` on the CMS it finds | `tests/fixtures/smime/messages/*.eml` |
+| `photo_details` | `mailcrane_mime::strip_photo_details` and `photo_details_status`; output no more than `MAX_GROWTH` bytes larger, and a second strip finds nothing | `tests/fixtures/photos/*.jpg` |
 
 ## Running a target
 

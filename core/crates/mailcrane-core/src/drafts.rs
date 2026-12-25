@@ -122,6 +122,8 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         priority: crate::convert_priority(parsed.priority),
         // A copy saved by any client asks for one with the header (#264).
         request_read_receipt: !parsed.disposition_notification_to.is_empty(),
+        // Not in a message: a copy from the server removes them (#3013).
+        keep_photo_details: false,
         to: parsed.to.iter().map(format_own_entry).collect(),
         cc: parsed.cc.iter().map(format_own_entry).collect(),
         bcc: parsed.bcc.iter().map(format_own_entry).collect(),
@@ -492,7 +494,8 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         references: f.references.clone(),
         message_id: Some(draft.message_id_header.clone()),
         is_draft: true,
-        // The text and its formatting, but not the files (#989 review): a copy
+        // The text and its formatting, but not the files (#989 review), so no
+        // photo's details reach the server this way either (#3013): a copy
         // with them could pass a server's APPEND limit and then never sync, and
         // every autosave would upload them again. They stay in the local draft
         // (and a forward's originals join when it's sent), so another device

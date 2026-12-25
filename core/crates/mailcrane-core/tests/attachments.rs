@@ -379,6 +379,7 @@ fn a_plain_draft_has_no_attachments() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -666,4 +667,47 @@ fn a_gone_or_unread_original_lists_no_chips() {
         })
         .expect("header");
     assert_eq!(forward_attachments(&store, id, &[]).expect("list"), None);
+}
+
+/// #3013, path 6: a forwarded photo loses its details like the user's own,
+/// and a reply or forward starts with the details removed.
+#[test]
+fn strip_photo_details_from_a_forwarded_photo() {
+    let (store, _, folder) = setup();
+    let path = format!(
+        "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let original = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let id = received(&store, folder, &[("beach.jpg", &original)]);
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert!(!draft.keep_photo_details, "a forward starts without them");
+    let reply = prepare_reply(&store, id, ReplyKind::Reply, "Wrote:").expect("reply");
+    assert!(!reply.keep_photo_details, "a reply starts without them");
+    draft.to = vec!["carol@example.com".into()];
+    let sent = |draft: &ComposeDraft| {
+        let built = build_for_sending(&store, draft).expect("build");
+        mailcrane_mime::attachments_of(&built.raw)
+            .expect("parse")
+            .into_iter()
+            .map(|a| a.bytes)
+            .collect::<Vec<_>>()
+    };
+    let files = sent(&draft);
+    assert_eq!(files.len(), 1);
+    for detail in [
+        "ExampleCam",
+        "Ann Example",
+        "owner@example.org",
+        "12.345678",
+    ] {
+        assert!(
+            !files[0]
+                .windows(detail.len())
+                .any(|w| w == detail.as_bytes()),
+            "{detail} was forwarded"
+        );
+    }
+    draft.keep_photo_details = true;
+    assert_eq!(sent(&draft), [original]);
 }
