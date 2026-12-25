@@ -293,6 +293,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;

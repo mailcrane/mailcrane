@@ -870,6 +870,7 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
         db.execute_batch(
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
              ALTER TABLE drafts DROP COLUMN upload_folder_id;
@@ -1216,6 +1217,7 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          ALTER TABLE accounts DROP COLUMN jmap_bearer;
          DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;

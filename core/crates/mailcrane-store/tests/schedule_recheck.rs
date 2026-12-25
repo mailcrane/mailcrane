@@ -129,6 +129,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;
@@ -187,6 +188,7 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;

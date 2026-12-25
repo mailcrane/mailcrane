@@ -94,6 +94,8 @@ fn every_table_and_index_exists() -> R {
             "snippet_repairs",
             "snooze_notices",
             "snoozes",
+            // Templates and canned replies (#253).
+            "templates",
             "thread_keys",
             "threads",
             // Senders whose remote images load without asking (#555).
@@ -108,6 +110,7 @@ fn every_table_and_index_exists() -> R {
         "idx_pending_ops_account",
         "idx_pending_op_messages_message",
         "idx_notified_at",
+        "idx_templates_name",
         "idx_notified_pending",
         "idx_snooze_notices_woken",
         "idx_pgp_keys_account",
