@@ -233,24 +233,42 @@ internal fun withoutBidiControls(text: String): String =
 internal fun ownDirection(): TextStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
 
 /**
- * A reply or forward prefix, repeated or not ("Re: ", "Fwd: Re: ", "FW:"), as the core adds and recognises them
- * (compose/reply.rs), with the spaces around it.
+ * A reply or forward prefix, repeated or not ("Re: ", "Fwd: Re: ", "FW:", "Re[2]: "), as the core adds and recognises
+ * them (compose/reply.rs), with the spaces and any bidi marks or controls around it (a sender's client may lead with
+ * an LRM or RLM). The controls are escaped: lint's BidiSpoofing rejects them raw in source.
  */
-private val SUBJECT_PREFIX = Regex("""^(?:\s*(?:re|fwd?)\s*:)+\s*""", RegexOption.IGNORE_CASE)
+private val SUBJECT_PREFIX =
+    Regex(
+        """^(?:[\s\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]*(?:re|fwd?)(?:\[\d+]|\(\d+\))?\s*:)+\s*""",
+        RegexOption.IGNORE_CASE,
+    )
 
 /**
  * The direction a subject is laid out in: its own text's, with a leading reply or forward prefix left out (#1868).
  * Taken from the first strong character (UAX #9, P2), "Re: " would make an Arabic or Hebrew subject read left to
- * right; after the prefix, its first strong character decides. Null without a prefix, or with nothing strong after
- * it: the Text keeps the direction it had.
+ * right; after the prefix, its first strong character decides, by code point (so a letter outside the BMP counts)
+ * and, as in P2, not counting what is inside an isolate. Null without a prefix, or with nothing strong after it:
+ * the Text keeps the direction it had.
  */
 internal fun subjectDirection(subject: String): TextDirection? {
     val prefix = SUBJECT_PREFIX.find(subject) ?: return null
-    for (c in subject.substring(prefix.range.last + 1)) {
-        when (Character.getDirectionality(c)) {
-            Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return TextDirection.Ltr
-            Character.DIRECTIONALITY_RIGHT_TO_LEFT, Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC ->
-                return TextDirection.Rtl
+    var isolates = 0
+    var i = prefix.range.last + 1
+    while (i < subject.length) {
+        val cp = subject.codePointAt(i)
+        i += Character.charCount(cp)
+        when (cp) {
+            // LRI, RLI, FSI open an isolate; PDI closes one (an unmatched PDI is ignored, as in UAX #9).
+            0x2066, 0x2067, 0x2068 -> isolates++
+            0x2069 -> if (isolates > 0) isolates--
+            else ->
+                if (isolates == 0) {
+                    when (Character.getDirectionality(cp)) {
+                        Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return TextDirection.Ltr
+                        Character.DIRECTIONALITY_RIGHT_TO_LEFT, Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC ->
+                            return TextDirection.Rtl
+                    }
+                }
         }
     }
     return null

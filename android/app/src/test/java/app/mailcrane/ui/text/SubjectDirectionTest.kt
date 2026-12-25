@@ -80,6 +80,23 @@ class SubjectDirectionTest {
         assertEquals(TextDirection.Ltr, subjectDirection("Re: Lunch $arabic"))
         // A digit or a mark after the prefix is not strong: the Arabic after it decides.
         assertEquals(TextDirection.Rtl, subjectDirection("Re: 3 $arabic"))
+        // A counted prefix, and one led by a mark the sender's client added (LRM, RLM).
+        assertEquals(TextDirection.Rtl, subjectDirection("Re[2]: $arabic"))
+        assertEquals(TextDirection.Rtl, subjectDirection("Re(3): $arabic"))
+        assertEquals(TextDirection.Rtl, subjectDirection("\u200ERe: $arabic"))
+        assertEquals(TextDirection.Rtl, subjectDirection("\u200FFwd: $arabic"))
+    }
+
+    @Test
+    fun theFirstStrongCharacterIsFoundAsP2FindsIt() {
+        // A letter outside the BMP counts: MATHEMATICAL BOLD CAPITAL B (L), ADLAM CAPITAL LETTER ALIF (R).
+        assertEquals(TextDirection.Ltr, subjectDirection("Re: \uD835\uDC01old $arabic"))
+        assertEquals(TextDirection.Rtl, subjectDirection("Re: \uD83A\uDD00"))
+        // What is inside an isolate doesn't count; an unmatched PDI is ignored.
+        assertEquals(TextDirection.Rtl, subjectDirection("Re: \u2066ACME\u2069 $arabic"))
+        assertEquals(TextDirection.Rtl, subjectDirection("Re: \u2068\u2067x\u2069y\u2069 $arabic"))
+        assertEquals(TextDirection.Ltr, subjectDirection("Re: \u2069Lunch"))
+        assertNull(subjectDirection("Re: \u2066ACME"))
     }
 
     @Test
