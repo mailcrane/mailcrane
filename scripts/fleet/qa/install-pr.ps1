@@ -24,11 +24,6 @@ $Serial = Resolve-QaDevice $Serial $Config
 if (-not $ApkDir) { $ApkDir = Join-Path (Get-QaArtifactRoot) 'apk' }
 $ApkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkDir)
 
-function Invoke-GhLines([string[]] $GhArgs) {
-    $r = Invoke-Native $ghExe $GhArgs
-    if ($r.Code -ne 0) { return $null }
-    return @($r.Out -split "`n")
-}
 # The PR's open head SHA and whether it comes from a fork; the run stops on anything unreadable.
 function Get-PrHead {
     $raw = Invoke-GhLines @('pr', 'view', "$Pr", '--repo', $QaRepo, '--json', 'headRefOid,isCrossRepository,state')

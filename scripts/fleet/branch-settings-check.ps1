@@ -213,7 +213,7 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
     } elseif ($tracked) {
         # Not a failure (#2776, review): the hook runs on every call, so refusing here would lock the seat out of the git switch
         # that leaves the branch. The call goes through with this warning; a restart of the seat writes the copy.
-        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource). Leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat to write the copy")
+        $notes.Add("the branch tracks .claude/settings.local.json, which would replace start-fleet's filtered file, and there is no copy of it to restore from ($LocalSource). Leave the branch (git switch --detach refs/remotes/origin/main), then run start-fleet -Restart for this seat to write the copy")
     }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
 }
@@ -361,7 +361,7 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 # Hook mode: exits 2 on the call that restored the file, so that call doesn't run under the branch's file; the next call finds
-# main's copy and exits 0. Any other failure lets the call through, so a bad branch can't lock a seat out of git switch.
+# main's copy and exits 0. Any other failure lets the call through, so a bad branch can't lock a seat out of git switch. A missing main ref refuses all but the git fetch repair and the Synapse and read-only tools, so a failed fetch still leaves the bus working.
 $code = 0
 try {
     # The seat's own project directory, not the cwd (a shell that moved into another worktree must not change that one).
@@ -374,6 +374,30 @@ try {
         foreach ($p in $r.Problems) { [Console]::Error.WriteLine("branch-settings-check: the branch's .claude files: $p") }
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) { [Console]::Error.WriteLine('branch-settings-check: the restore failed, so this call was refused: the branch''s files are still in place.'); $code = 2 }
+        elseif ($r.Unreadable) {
+            # #2842: with main's ref gone (git branch -rd origin/main) nothing can be compared, and letting every call through would
+            # leave the branch's settings live. Refuse, except the exact fetch that repairs it and the tools that can't run branch code (the whole command, not a prefix:
+            # `git fetch origin && gh pr checkout 5` is refused). Not a repository at all: git itself is the broken part, so pass.
+            & git -C $Worktree rev-parse --git-dir 2>$null | Out-Null
+            if ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the local settings or agent files, and the trusted copies are back. Run it again.'); $code = 2 }
+            elseif ($LASTEXITCODE -eq 0) {
+                $again = Invoke-BranchSettingsCheck $Worktree $Ref $LocalSource   # a fetch may have put the ref back since
+                if ($again.Failed -or $again.Restored) { [Console]::Error.WriteLine('branch-settings-check: the ref came back and the branch changed the settings or agent files, so this call was refused and the trusted copies are back. Run it again.'); $code = 2 }
+                elseif ($again.Unreadable) {
+                    $cmd = ''; $tool = ''
+                    try {
+                        $raw = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF)
+                        $in = ConvertFrom-Json $raw
+                        $cmd = "$($in.tool_input.command)".Trim(); $tool = "$($in.tool_name)"
+                    } catch { $cmd = ''; $tool = '' }
+                    # A failed fetch (no network, expired auth) must not lock the seat out of the bus: the Synapse tools and the
+                    # read-only file tools can't run branch code, so they pass while the ref is missing.
+                    if ($tool -cmatch '^mcp__synapse__' -or $tool -cin 'Read', 'Grep', 'Glob') { [Console]::Error.WriteLine("branch-settings-check: refs/remotes/origin/main is missing; $tool can't run branch code, so it goes through.") }
+                    elseif ($cmd -cmatch '^git fetch( origin( main)?)?$') { [Console]::Error.WriteLine("branch-settings-check: refs/remotes/origin/main is missing; this call ($cmd) is the repair, so it goes through.") }
+                    else { [Console]::Error.WriteLine("branch-settings-check: refs/remotes/origin/main can't be read, so the branch's .claude files can't be checked and this call was refused. Run: git fetch origin"); $code = 2 }
+                }
+            }
+        }
         elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- .claude ; gh pr checkout <n>'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }

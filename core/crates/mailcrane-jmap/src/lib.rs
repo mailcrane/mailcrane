@@ -37,13 +37,13 @@ pub mod submission;
 pub use actions::{apply, EmailAction, SetOutcome};
 pub use email::{
     download_blob, email_changes, email_state, email_state_of, get_emails,
-    get_emails_and_not_found, get_text_bodies, query_by_message_id, query_mailbox,
-    query_mailbox_from, query_search, EmailChanges, EmailPage, EmailText, JmapAddress, JmapEmail,
-    JmapSearch, Start, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS, TEXT_BATCH,
-    TEXT_VALUE_MAX_BYTES,
+    get_emails_and_not_found, get_text_bodies, get_text_bodies_on, query_by_message_id,
+    query_mailbox, query_mailbox_from, query_search, EmailChanges, EmailPage, EmailText,
+    JmapAddress, JmapEmail, JmapSearch, Start, TextValue, MAX_SEARCH_TERMS, MAX_SEARCH_TERM_CHARS,
+    TEXT_BATCH, TEXT_VALUE_MAX_BYTES,
 };
 pub use error::JmapError;
-pub use http::{counting_reads, Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};
+pub use http::{counting_reads, Auth, ClientConfig, JmapConn, ServerQuirk, MAX_RESPONSE_BYTES};
 pub use mailbox::{
     create_mailbox, destroy_mailbox, get_mailboxes, update_mailbox, JmapMailbox, MailboxRole,
     MailboxSetError,
