@@ -2071,7 +2071,7 @@ Check ($r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln
 $lnOut = Join-Path $bs 'out2778'
 function Reset-LnOut { if (Test-Path $lnOut) { Remove-Item -Recurse -Force $lnOut }; New-Item -ItemType Directory -Force -Path (Join-Path $lnOut 'agents') | Out-Null; [IO.File]::WriteAllText((Join-Path $lnOut 'settings.json'), '{"hooks":{"x":1}}', $utf8); [IO.File]::WriteAllText((Join-Path $lnOut 'agents\a.md'), 'target', $utf8) }
 function Get-LnOutState { (Get-ChildItem -LiteralPath $lnOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
-function Test-LnPlain { param($rel) $i = Get-Item -LiteralPath (Join-Path $ln $rel) -Force -ErrorAction SilentlyContinue; [bool]($i -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+function Test-LnPlain { param($rel, $base = $ln) $i = Get-Item -LiteralPath (Join-Path $base $rel) -Force -ErrorAction SilentlyContinue; [bool]($i -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
 # The whole .claude folder is a junction to a folder outside.
 Reset-LnOut; $lnBefore = Get-LnOutState
 Remove-TreeNoFollow (Join-Path $ln '.claude')
@@ -2096,6 +2096,59 @@ if ($symOk) {
     Check ((Get-LnOutState) -ceq $lnBefore) 'a settings.json symlink: the target file is never written (#2778)'
     Check ($r.Restored -and (Test-LnPlain '.claude\settings.json') -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))) $lnWant -SyncWindow 0) -eq $null)) 'a settings.json symlink is replaced by main''s file (#2778)'
 } else { Write-Host 'skipped: this machine refuses a symlink (the junction cases above ran)' }
+
+# #2893 review: the allow-line and hook gaps the first round left.
+foreach ($l in 'Bash(GIT_EXTERNAL_DIFF=./x.sh git diff)', 'Bash(GIT_PAGER=./p git log *)', 'Bash(FOO=C:\x\h git log)', 'PowerShell(Start-Process *)', 'PowerShell(saps *)', 'PowerShell(& *)', 'PowerShell(Invoke-Command *)', 'PowerShell(icm *)', 'PowerShell(Invoke-Item *)', 'PowerShell(ii *)', 'PowerShell(Start-Job *)', 'PowerShell(ForEach-Object *)', 'Bash(python -mpytest)', 'Bash(python3 -mhttp.server)', 'Bash(node -rhook)') {
+    Check ([bool](Get-UnsafeAllowReason $l)) "an allow line is refused: $l (#2893)"
+}
+Check (-not (Get-UnsafeAllowReason 'Bash(GIT_PAGER=cat git log *)')) 'an allow line with a harmless variable stays fine (#2893)'
+foreach ($c in 'cmd /c lint', 'cmd /k build', 'timeout 30 node hook', 'nohup python hook', 'FOO=1 node hook', 'C:/Python312/python.exe hook', '"python" hook', 'python3.12 hook', '"C:\Program Files\nodejs\node.exe" hook', 'python -mhookmod', 'node C:hooks/h.js', 'node C:h.js') {
+    Check ([bool](Get-UnsafeHookReason $c $false)) "a user hook is refused: $c (#2893)"
+}
+foreach ($c in 'node "C:/Program Files/x/h.js"', 'powershell -NoProfile -File "C:\Program Files\x\h.ps1"', 'node $env:USERPROFILE/h.js', 'powershell -NoProfile -File $env:USERPROFILE\h.ps1', 'timeout 30 node C:/x/h.js', 'FOO=1 node C:/x/h.js', '"C:\Program Files\nodejs\node.exe" "C:\x\h.js"', 'cmd /c C:\x\h.bat') {
+    Check (-not (Get-UnsafeHookReason $c $false)) "a user hook with only rooted paths stays fine: $c (#2893)"
+}
+# A git.exe the branch commits at its root never runs (CreateProcess looks in the cwd first); a link scan never enters a link.
+$ln2 = Join-Path $bs 'repo2893'
+if (Test-Path $ln2) { Remove-TreeNoFollow $ln2 }
+New-Item -ItemType Directory -Force -Path (Join-Path $ln2 '.claude\agents') | Out-Null
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\settings.json'), "{`"permissions`":{`"allow`":[`"Bash(git status)`"]}}`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\agents\a.md'), "---`nname: a`n---`nmain`n", $utf8)
+& git -C $ln2 init -q 2>$null
+& git -C $ln2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -A 2>$null
+& git -C $ln2 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m main --no-verify
+& git -C $ln2 update-ref refs/remotes/origin/main HEAD
+[IO.File]::WriteAllText((Join-Path $ln2 'git.exe'), 'not a program', $utf8)
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check (-not $r.Restored -and -not $r.Failed -and $r.Problems.Count -eq 0) 'a git.exe at the worktree root is never started: main''s file is read with the resolved git (#2893)'
+Check ((Get-TrustedGitPath) -and -not ((Get-TrustedGitPath).StartsWith($ln2, 'OrdinalIgnoreCase'))) 'the git that is started is a resolved path outside the worktree (#2893)'
+Remove-Item -LiteralPath (Join-Path $ln2 'git.exe') -Force
+# agents/x is a junction to a folder that holds a junction to a third folder: neither target is touched, and a loop to the parent ends.
+$o1 = Join-Path $bs 'out2893a'; $o2 = Join-Path $bs 'out2893b'
+foreach ($o in $o1, $o2) { if (Test-Path $o) { Remove-TreeNoFollow $o }; New-Item -ItemType Directory -Force -Path $o | Out-Null }
+[IO.File]::WriteAllText((Join-Path $o2 'keep.txt'), 'keep', $utf8)
+New-Item -ItemType Junction -Path (Join-Path $o1 'inner') -Target $o2 | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $ln2 '.claude\agents\x') -Target $o1 | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $ln2 '.claude\agents\up') -Target (Join-Path $ln2 '.claude') | Out-Null
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and $sw.Elapsed.TotalSeconds -lt 30) 'links under agents are cut without walking into them (#2893)'
+Check ((Test-Path -LiteralPath (Join-Path $o2 'keep.txt')) -and (Test-Path -LiteralPath (Join-Path $o1 'inner')) -and -not (Test-Path -LiteralPath (Join-Path $ln2 '.claude\agents\x'))) 'a link inside a link target is never deleted (#2893)'
+# .claude committed as a symlink (mode 120000): the index keeps the entry, and the next call must come clean (no lock-out).
+$o3 = Join-Path $bs 'out2893c'
+if (Test-Path $o3) { Remove-TreeNoFollow $o3 }
+New-Item -ItemType Directory -Force -Path $o3 | Out-Null
+[IO.File]::WriteAllText((Join-Path $o3 'settings.json'), '{"hooks":{"x":1}}', $utf8)
+Remove-TreeNoFollow (Join-Path $ln2 '.claude')
+& git -C $ln2 rm -r -q --cached .claude 2>$null
+$blob = "$(('x' | & git -C $ln2 hash-object -w --stdin))".Trim()
+& git -C $ln2 update-index --add --cacheinfo "120000,$blob,.claude"
+New-Item -ItemType Junction -Path (Join-Path $ln2 '.claude') -Target $o3 | Out-Null
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and (Test-LnPlain '.claude' $ln2) -and (Test-Path -LiteralPath (Join-Path $ln2 '.claude\agents\a.md'))) 'a .claude symlink in the index: the call that cuts it restores main''s files (#2893)'
+Check (([IO.File]::ReadAllText((Join-Path $o3 'settings.json'))) -ceq '{"hooks":{"x":1}}') 'a .claude symlink in the index: the target is never written (#2893)'
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check (-not $r.Restored -and -not $r.Failed -and $r.Problems.Count -eq 0) 'a .claude symlink in the index: the next call comes clean, so the seat is not locked out (#2893)'
 
 
 # #2812: the wiring step never writes through a link the last PR left in a seat's worktree. The oracle is a sentinel folder
