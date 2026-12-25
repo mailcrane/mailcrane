@@ -38,6 +38,7 @@ if ($rest[0] -eq 'shell') {
     [IO.File]::WriteAllText((Join-Path $env:FAKE_DIR "cmd-$n.txt"), [string]$rest[1], (New-Object Text.UTF8Encoding $false))
     if ($rest.Count -ne 2) { Add-Content -LiteralPath $env:FAKE_LOG -Value "BAD shell arg count $($rest.Count)" }
     if ($env:FAKE_AM_FAIL) { 'Starting: Intent { act=android.intent.action.SEND pkg=app.mailcrane.debug }'; 'Error: Activity not started, unable to resolve Intent'; exit 0 }
+    if ($env:FAKE_AM_WARN) { 'Starting: Intent { act=android.intent.action.SEND }'; 'Warning: Activity not started, intent has been delivered to currently running top-most instance.'; exit 0 }
     if ($env:FAKE_AM_EXIT) { 'Error type 3'; exit 1 }
     'Starting: Intent { act=android.intent.action.SEND pkg=app.mailcrane.debug }'
     exit 0
@@ -54,7 +55,7 @@ function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}) {
     $env:FAKE_DIR = $work
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_AM_FAIL', 'FAKE_AM_EXIT') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_AM_FAIL', 'FAKE_AM_EXIT', 'FAKE_AM_WARN') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     # '--cmd' runs the rest as PowerShell arguments in one process: -File drops an empty-string argument.
     if ($HelperArgs[0] -eq '--cmd') { $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& '$(Join-Path $qa 'share.ps1')' $($HelperArgs[1]); exit `$LASTEXITCODE" 2>&1 }
@@ -105,7 +106,10 @@ foreach ($case in @(
         @{ A = @('-File', 'qa/a.txt', '-Serial', $S); W = 'a relative path' },
         @{ A = @('-File', '/sdcard/Download/qa/ok.txt', '/sdcard/Download/x/b.txt', '-Serial', $S); W = 'one bad path of two' },
         @{ A = @('-File', "/sdcard/Download/qa/a`nb.txt", '-Serial', $S); W = 'a newline in the path' },
-        @{ A = @('--cmd', "-Text ('a' * 60001) -Serial '$S'"); W = 'a text over 60,000 bytes' })) {
+        @{ A = @('--cmd', "-Text ('a' * 18001) -Serial '$S'"); W = 'a text over 18,000 bytes' },
+        @{ A = @('--cmd', "-Text ('a' * 9000) -Subject ('b' * 9001) -Serial '$S'"); W = 'text and subject over 18,000 bytes together' },
+        @{ A = @('--cmd', "-Text ('a' + [char]0 + 'b') -Serial '$S'"); W = 'a NUL in the text' },
+        @{ A = @('-Text', 'x', '-Twcie', '-Serial', $S); W = 'a stray argument' })) {
     $r = Run $case.A
     CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) "refused with no adb call: $($case.W)"
 }
@@ -167,6 +171,10 @@ $r = Run @('-Text', 'x', '-Twice', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }
 Check ($r.Code -eq 1 -and $r.Cmds.Count -eq 1) 'a failed first send stops -Twice'
 $r = Run @('-Text', 'x', '-Serial', $S) @{ FAKE_AM_EXIT = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'Error type 3') 'exit 1 when the shell call fails'
+$r = Run @('-Text', 'x', '-Twice', '-Serial', $S) @{ FAKE_AM_WARN = '1' }
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 2) 'am''s "intent has been delivered to the running instance" warning is a success'
+$r = Run @('--cmd', "-Text ('a' * 18000) -Serial '$S'")
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0].Length -lt 30000) 'a text at the 18,000-byte cap is sent in a command under 30,000 characters'
 
 # ---- the quoting, run for real
 $nl = "`n"
@@ -194,7 +202,7 @@ $tricky = [ordered]@{
 if (-not $bash) { Write-Output 'note: no bash with base64 here, so the real-shell quoting checks are skipped' }
 else {
     $pwn = '/tmp/pwned'
-    Remove-Item -LiteralPath $pwn -ErrorAction SilentlyContinue
+    $null = & $bash -c 'rm -f /tmp/pwned' 2>&1
     foreach ($k in $tricky.Keys) {
         $text = $tricky[$k]
         $r = Run @('--cmd', "-Text ($(Get-B64Expr $text)) -Subject ($(Get-B64Expr $(if ($text.Length -gt 1000) { 'S long' } else { "S $text" }))) -Serial '$S'")
@@ -221,7 +229,8 @@ else {
     $args2 = @(Invoke-DeviceCommand $r.Cmds[0])
     $i = [array]::IndexOf($args2, 'android.intent.extra.STREAM')
     CheckRun $r ($r.Code -eq 0 -and $i -ge 0 -and $args2[$i + 1] -ceq 'file:///sdcard/Download/qa/my%20file%20%281%29%20%26%20%24x%3B%60id%60.txt,file:///sdcard/Download/qa/z.txt' -and $args2[-1] -ceq $pkg) 'file paths with shell characters arrive as one URI-list argument'
-    Check (-not (Test-Path -LiteralPath $pwn)) 'no injected command ran (nothing wrote /tmp/pwned)'
+    $null = & $bash -c 'test -e /tmp/pwned' 2>&1
+    Check ($LASTEXITCODE -ne 0) 'no injected command ran (nothing wrote /tmp/pwned, checked inside bash)'
 }
 
 # ---- the help names the QA folder and the helpers it works with

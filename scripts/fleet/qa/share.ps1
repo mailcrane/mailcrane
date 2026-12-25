@@ -26,7 +26,7 @@ ever put in that command line as text. -Text and -Subject travel as base64 (alph
 decodes into a shell variable, expanded with field splitting and globbing off (`set -f; IFS=`), so spaces, quotes,
 newlines, `&`, `;`, `$(...)`, backticks, backslashes and non-ASCII reach `am` as one unchanged argument and are
 never parsed as shell. A file path is percent-encoded (everything but A-Za-z0-9._~- and `/`), so the URI holds no
-shell character either. Texts up to 60,000 UTF-8 bytes are accepted.
+shell character either. -Text and -Subject together may hold up to 18,000 UTF-8 bytes (the command line limit); a NUL character is refused (a shell variable can't hold it). Am's "Warning: Activity not started, intent has been delivered to the running instance" is a success.
 
 It doesn't unlock, wake or touch the screen: a locked device (lock.ps1 -Set) gets the intent as it is.
 Exit 0: `am start` reported the activity started (every send, with -Twice). Exit 1: it did not (adb's output is
@@ -48,7 +48,7 @@ $ErrorActionPreference = 'Stop'
 $QaName = 'qa/share'
 . (Join-Path $PSScriptRoot 'common.ps1')
 
-$MaxTextBytes = 60000
+$MaxTextBytes = 18000   # -Text and -Subject together: base64 of both must keep the whole command under Windows' 32,767-character limit
 $hasText = $PSBoundParameters.ContainsKey('Text') -or $EmptyText
 if ($EmptyText) { if ($PSBoundParameters.ContainsKey('Text')) { Exit-Refused 'give -Text or -EmptyText, not both.' }; $Text = '' }
 $hasSubject = $PSBoundParameters.ContainsKey('Subject')
@@ -96,9 +96,11 @@ function Get-QaVarAssign([string] $Var, [string] $Value) {
 
 # ---- the arguments, before any device is touched
 if (-not $hasText -and $files.Count -eq 0) { Exit-Refused 'give -Text or at least one -File.' }
-if ($hasText -and [Text.Encoding]::UTF8.GetByteCount($Text) -gt $MaxTextBytes) { Exit-Refused "-Text is over $MaxTextBytes bytes." }
-if ($hasSubject -and [Text.Encoding]::UTF8.GetByteCount($Subject) -gt $MaxTextBytes) { Exit-Refused "-Subject is over $MaxTextBytes bytes." }
-foreach ($f in $files) { if (-not (Test-QaSharePath $f)) { Exit-Refused "device path '$($f -replace '[^\x20-\x7e]', '?')' is not a file under /sdcard/Download/qa/ or /sdcard/Download/qa-share/. Nothing was done." } }
+$tb = if ($hasText) { [Text.Encoding]::UTF8.GetByteCount($Text) } else { 0 }
+$sb2 = if ($hasSubject) { [Text.Encoding]::UTF8.GetByteCount($Subject) } else { 0 }
+if ($tb + $sb2 -gt $MaxTextBytes) { Exit-Refused "-Text and -Subject together are over $MaxTextBytes bytes." }
+if (($hasText -and $Text.Contains([string][char]0)) -or ($hasSubject -and $Subject.Contains([string][char]0))) { Exit-Refused 'a NUL character cannot be sent (a shell variable cannot hold it).' }
+foreach ($f in $files) { if (-not (Test-QaSharePath $f)) { Exit-Refused "argument '$($f -replace '[^\x20-\x7e]', '?')' is not a file under /sdcard/Download/qa/ or /sdcard/Download/qa-share/ (a stray or misspelled argument lands here too). Nothing was done." } }
 
 $parts = @('set -f;IFS=')
 $amArgs = @('am', 'start')
@@ -125,7 +127,7 @@ for ($i = 1; $i -le $sends; $i++) {
     if ($i -gt 1) { Start-Sleep -Seconds 1 }
     $r = Invoke-Adb $dev @('shell', $deviceCommand) -KeepErr
     $out = "$($r.Out)".Trim()
-    if ($r.Code -ne 0 -or $out -notmatch 'Starting:' -or $out -match '(?i)\bError\b|Exception|not started|unable to resolve') {
+    if ($r.Code -ne 0 -or $out -notmatch 'Starting:' -or $out -match '(?i)\bError\b|Exception|unable to resolve') {
         Write-Output "qa/share: send $i of $sends failed on $dev (adb exit $($r.Code)): $out"
         exit 1
     }
