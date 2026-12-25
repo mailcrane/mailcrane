@@ -54,7 +54,7 @@ pub use push::{
 };
 pub use request::{
     call, parse_response, tree_cost, MethodCall, MethodResponse, MAX_CALL_RESPONSE_BYTES,
-    MAX_TREE_BYTES,
+    MAX_MAILBOX_RESPONSE_BYTES, MAX_TREE_BYTES,
 };
 pub use session::{discover, url_has_userinfo, Session, MAX_SESSION_BYTES};
 pub use submission::{
