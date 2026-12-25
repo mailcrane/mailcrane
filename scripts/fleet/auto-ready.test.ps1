@@ -126,7 +126,7 @@ Check (-not $r.Ready -and $r.Code -eq 0 -and $r.Out -match 'stays a draft \(#981
 # #1200: the exact form is commented once; a later run with the marker already there doesn't repeat it.
 Check ($r.Commented -eq 1) "no self-review line: the required form is commented ($($r.Commented); $($r.Out))"
 $posted = [IO.File]::ReadAllText("$dir\comments")
-Check ($posted -match [regex]::Escape('Self-review: done (<n> findings, <m> fixed)') -and $posted -match 'next line') "the comment gives the form and says remarks go on the next line: $posted"
+Check ($posted -match [regex]::Escape('Self-review: done (medium, <n> findings, <m> fixed)') -and $posted -match 'may be left out' -and $posted -match 'next time before the first push' -and $posted -match 'next line') "the comment gives the form and says remarks go on the next line: $posted"
 $r = Invoke-AutoReady -Body "Closes #1`nOwner: mailbot.dev1" -KeepComments
 Check (-not $r.Ready -and $r.Commented -eq 0) "the form is commented only once ($($r.Commented))"
 $r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (8 findings, 6 fixed, 1 kept)"
