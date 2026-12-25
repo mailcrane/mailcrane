@@ -15,8 +15,8 @@
 # prune then deletes main's superseded cache entries: every push to main saves a new Gradle User
 # Home entry per Android job, and older Rust entries stay after a Cargo.lock change, until GitHub's
 # eviction. It keeps the newest Gradle User Home entry per job, the newest Rust entry per job,
-# runner and toolchain, the newest Gradle build-cache entry (4 GB, and a push saved a second one beside
-# it) and the newest four dependencies entries (#2895); scripts/ci/prune_caches.py picks them. It also
+# runner and toolchain, and the Gradle build-cache and dependencies entries a job still restores (every job saves its
+# own, so they are kept by last read and age, never by count: #2895); scripts/ci/prune_caches.py picks them. It also
 # runs after each CI run on main (workflow_run), so the 10 GB limit doesn't evict the dependencies
 # entries between two scheduled runs. It never touches another branch's caches or another kind of key.
 #
@@ -30,11 +30,11 @@ on:
   schedule:
     - cron: "41 */6 * * *"
   workflow_dispatch:
-  # After each CI run on main (the push that follows a merge; the merge queue's own runs are on another branch), only prune runs (#2895): the warm jobs below skip this event.
+  # After each finished CI run of a push to main, whatever its result (the merge queue's own runs are on another branch), only prune runs (#2895): the warm jobs below skip this event.
   # Main's Gradle dependencies entries were evicted by the 10 GB limit between two 6-hourly runs, so a merge group
   # downloaded the jars again and met Maven Central's 429s; pruning right after the push that saved a new build-cache
   # entry keeps the superseded 4 GB one from pushing them out. The workflow runs from main's own copy of this file.
-  # zizmor: ignore[dangerous-triggers] only a finished CI run of a push to main (branches: [main]); the checkout is main's own scripts/ci and the job reads and deletes only cache entries, no PR code runs.
+  # zizmor: ignore[dangerous-triggers] `branches: [main]` matches only the run's head branch name, so a fork pull request from a branch called main passes it; the prune job's `if` therefore also requires event == push and a head repository equal to this one, and the workflow file and scripts/ci it checks out are main's own, so no pull request code runs and the job only reads and deletes main's cache entries.
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -45,8 +45,8 @@ permissions:
 
 concurrency:
   # A prune-only run after main's CI has its own group, so it neither waits behind a 30-minute warm build nor displaces
-  # a queued warm run (a group keeps one pending run).
-  group: cache-warm-${{ github.event_name == 'workflow_run' && 'prune' || 'warm' }}
+  # a queued warm run (a group keeps one pending run). The prune job's own group, below, is the one every event shares.
+  group: cache-warm-${{ github.event_name == 'workflow_run' && 'after-ci' || 'warm' }}
   # A run saves only when its jobs end, so a second run queues rather than throw a cold build away.
   cancel-in-progress: false
 
@@ -223,9 +223,21 @@ jobs:
   # After the builds above saved their caches (rust-cache saves in its post step, at each job's end).
   prune:
     needs: [test, lint, windows, android-lint, android-test]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    # Any finished CI run of a push to this repository's main saved new entries, even one with a failed job. A fork pull
+    # request from a branch named main passes the trigger's `branches: [main]`, hence the event and repository checks.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (
+      github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.conclusion != 'cancelled'
+      && github.event.workflow_run.conclusion != 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One prune at a time for every event: two would each work through the same oldest-first list at a delete a second
+    # (rule 128's pacing) and half of the calls would fail on entries the other deleted. The warm jobs keep the workflow's group.
+    concurrency:
+      group: cache-warm-prune
+      cancel-in-progress: false
     permissions:
       # To delete cache entries, and to check out scripts/ci (main's own, never a pull request's).
       actions: write
@@ -249,7 +261,7 @@ jobs:
           gh api --paginate --slurp "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" > "$t/caches.json"
           # What goes, and why (the newest of each group stays): scripts/ci/prune_caches.py, with its tests. The Gradle
           # home pointers per job, the Rust entries per job, runner and toolchain, the codeql, flows and flows-mail
-          # homes (#2784), all but the newest build-cache entry and all but the newest four dependencies entries (#2895).
+          # homes (#2784), the build-cache and dependencies entries no job has read since the oldest kept home was made (#2895).
           python3 -I scripts/ci/prune_caches.py "$t/caches.json" > "$t/delete.tsv"
           echo "$(wc -l < "$t/delete.tsv") superseded entries"
           # Paced (rule 128): one delete a second, at most 100 a run; the next run takes the rest.

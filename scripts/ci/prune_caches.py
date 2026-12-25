@@ -9,23 +9,26 @@ What goes (the newest is always kept, by when the entry was created):
 - Gradle User Home pointers (`gradle-home-v2|`), per job: all but the newest; the codeql, flows and flows-mail jobs
   no longer save one (#2784), so all of theirs go.
 - Rust entries (`v0-rust-`), per job, runner and toolchain: all but the newest.
-- `gradle-build-cache-v2-` (about 4 GB): all but the newest. Every push that changes its content saves a new key,
-  so main briefly held two and the 10 GB limit evicted the dependencies entries instead (#2895).
-- `gradle-dependencies-v2-` (about 600 MB each): all but the newest four: one per Android job that saves a home
-  (android-apk, android-lint, android-test) and one spare for a dependency bump that a job has not seen yet. The
-  key is a content hash and says nothing of the job, so the count is what bounds them.
+- `gradle-build-cache-v2-` (about 4 GB in all) and `gradle-dependencies-v2-` (about 600 MB each): every job saves
+  its own entry, and the key is a content hash that names neither the job nor an order of use, so neither the
+  newest-created nor a count says which a job restores (#2895). What a job restores is what it read last, so an
+  entry stays when any of these holds, and only the rest go:
+  - it was last read at or after the creation of the oldest home that stays (the homes point at these entries, so
+    every job whose home stays has read its entries since then);
+  - it is the newest of its kind by creation;
+  - it was created or read within the last hour (`GRACE`): a running job may be reading it now.
+  The keys of main's newest successful run are not looked up (that needs the run's logs); last-read time stands in.
 The other setup-gradle entries (transforms, kotlin-dsl) are left to GitHub's least-recently-used eviction.
 """
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import sys
 
 FROZEN_HOME_JOBS = re.compile(r'[|](codeql|flows|flows-mail)\[')
 HOME_INSTANCE = re.compile(r'\[[^\]]*\]-[0-9a-f]{40}$')
 RUST_HASH = re.compile(r'-[0-9a-f]{8}$')
-KEEP_BUILD_CACHE = 1
-KEEP_DEPENDENCIES = 4
+GRACE = timedelta(hours=1)
 
 
 def when(stamp):
@@ -44,24 +47,49 @@ def superseded(entries, group_of, keep=1):
     return out
 
 
-def select(pages):
+def read_at(e):
+    """When an entry was last read, or created when GitHub gives no read time."""
+    return when(e.get('last_accessed_at') or e['created_at'])
+
+
+def unused(entries, anchor, now):
+    """The entries no job is likely to restore: read before `anchor`, not the newest, not touched within GRACE."""
+    if not entries:
+        return []
+    newest = max(entries, key=lambda e: (when(e['created_at']), e['id']))
+    out = []
+    for e in sorted(entries, key=lambda e: (when(e['created_at']), e['id'])):
+        if e is newest or now - max(when(e['created_at']), read_at(e)) < GRACE:
+            continue
+        if anchor is not None and read_at(e) >= anchor:
+            continue
+        out.append(e)
+    return out
+
+
+def select(pages, now=None):
+    now = now or datetime.now(timezone.utc)
     allc = [c for page in pages for c in page.get('actions_caches', [])]
     homes = [c for c in allc if c['key'].startswith('gradle-home-v2|')]
     frozen = [c for c in homes if FROZEN_HOME_JOBS.search(c['key'])]
     live = [c for c in homes if not FROZEN_HOME_JOBS.search(c['key'])]
     out = superseded(live, lambda k: HOME_INSTANCE.sub('', k)) + frozen
+    gone = {e['id'] for e in out}
+    kept_homes = [c for c in live if c['id'] not in gone]
+    anchor = min((when(c['created_at']) for c in kept_homes), default=None)
     out += superseded([c for c in allc if c['key'].startswith('v0-rust-')], lambda k: RUST_HASH.sub('', k))
-    out += superseded([c for c in allc if c['key'].startswith('gradle-build-cache-v2-')], lambda k: '', KEEP_BUILD_CACHE)
-    out += superseded([c for c in allc if c['key'].startswith('gradle-dependencies-v2-')], lambda k: '', KEEP_DEPENDENCIES)
+    for prefix in ('gradle-build-cache-v2-', 'gradle-dependencies-v2-'):
+        out += unused([c for c in allc if c['key'].startswith(prefix)], anchor, now)
     return sorted(out, key=lambda e: (when(e['created_at']), e['id']))
 
 
 def main(argv):
     with open(argv[1], encoding='utf-8') as f:
         data = json.load(f)
+    now = when(argv[2]) if len(argv) > 2 else None  # tests pin the clock
     if isinstance(data, dict):
         data = [data]
-    for e in select(data):
+    for e in select(data, now):
         print('%s\t%d\t%s' % (e['id'], e['size_in_bytes'] // 1048576, e['key'].replace('\t', ' ').replace('\n', ' ')))
 
 
