@@ -272,8 +272,9 @@ fn prepare(
         // A reply to an encrypted message is encrypted by default (#527),
         // with the scheme it came in (#2443): the compose control says why
         // when it can't be, never sending it in the clear by itself.
-        draft.security.encrypt = true;
-        draft.security.scheme = scheme;
+        let security = draft.security.get_or_insert_default();
+        security.encrypt = true;
+        security.scheme = scheme;
     }
     if encrypted || opened_smime {
         // Its files are only readable decrypted (or, for an opaque signed
@@ -390,8 +391,30 @@ fn entries(list: &[Address], seen: &mut HashSet<String>, own: Option<&str>) -> V
         .filter(|a| !a.email.is_empty())
         .filter(|a| own != Some(a.email.to_ascii_lowercase().as_str()))
         .filter(|a| seen.insert(a.email.to_ascii_lowercase()))
-        .map(format_entry)
+        .map(|a| format_entry(&without_lookalike_name(a)))
         .collect()
+}
+
+/// `a` without its name when the name claims another organisation than the
+/// address (#2723): a reply or forward builds its To and Cc from the stored
+/// header, and a look-alike (`"YourBank.Example." <y@attacker.example>`,
+/// `"ceo@example.com" <z@attacker.example>`) would label the compose chip and
+/// go out in the new message, as the reader's rows no longer show it
+/// ([`crate::phishing::name_claims_other`], the rule they use). The address
+/// is untouched, so every recipient still gets the mail. The raw name is
+/// checked for what bidi controls make it look like, and the line it is
+/// written as for what is left of a padded one.
+fn without_lookalike_name(a: &Address) -> Address {
+    let Some(name) = a.name.as_deref() else {
+        return a.clone();
+    };
+    let written = mailcrane_mime::line_chars(name);
+    let claims = crate::phishing::name_claims_other(name, &a.email)
+        || crate::phishing::name_claims_other(&written, &a.email);
+    Address {
+        name: (!claims).then(|| name.to_owned()),
+        email: a.email.clone(),
+    }
 }
 
 /// `Name <email>` for another sender's address, quoting the name when it

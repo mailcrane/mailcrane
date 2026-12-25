@@ -984,6 +984,123 @@ fn a_jmap_email_too_big_to_download_is_text_indexed_too() {
     assert_eq!(text_calls(), asked);
 }
 
+/// #2458: a call the user waits for, announced while the text pass is
+/// between two of its `Email/get` calls, gets the account's lock after the
+/// call in flight and before the next one, not after the whole batch; then
+/// the pass finishes with every email indexed. Ordered by the fake server's
+/// hold and the gate's queue, with no clock.
+#[test]
+fn a_call_the_user_waits_for_runs_between_two_text_calls_of_a_batch() {
+    use mailcrane_testkit::{FakeEmail, FakeJmap, Hold};
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let raw = String::from_utf8(too_big_with_text("aardwolf")).expect("ascii");
+    let server = runtime.block_on(async {
+        let mut builder =
+            FakeJmap::builder()
+                .user("ana@example.org", "pw")
+                .fault(Fault::HoldOnce {
+                    text: "fetchTextBodyValues".into(),
+                    hold: hold.clone(),
+                });
+        for n in 1..=4 {
+            builder = builder.email(FakeEmail {
+                id: format!("m{n}"),
+                mailbox_id: "mb-inbox".into(),
+                received_at: format!("2024-01-0{n}T10:00:00Z"),
+                subject: "Holiday photo".into(),
+                from: "bob@example.org".into(),
+                seen: false,
+                raw: raw.clone(),
+            });
+        }
+        builder.start().await.expect("fake jmap")
+    });
+    // One email per call: four text calls in the batch.
+    server.set_max_objects_in_get(1);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("j.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Ana".into(),
+                email: "ana@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "ana@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    drop(store);
+    let _lease = share_for_test();
+    let engine = SyncEngine::new(path.clone(), Arc::new(Collect::default()));
+    *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    let folder = FolderId(inbox);
+    assert_eq!(engine.sync_folder(inbox), Ok(4));
+    let gate = engine.account_lock(account);
+    let text_calls = {
+        let server = server.clone();
+        move || {
+            server
+                .api_bodies()
+                .iter()
+                .filter(|b| b.contains("fetchTextBodyValues"))
+                .count()
+        }
+    };
+
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    // The first text call is in flight, held by the server.
+    runtime.block_on(hold.reached());
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let foreground = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let guard = gate.lock();
+            let _ = seen_tx.send(text_calls());
+            drop(guard);
+        })
+    };
+    // It is announced and queued behind the batch, which still holds the
+    // lock for the call in flight.
+    until_gate_queued(&gate, 1);
+    assert!(seen_rx.try_recv().is_err(), "it took a held lock");
+    hold.release();
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(60)),
+        Ok(1),
+        "the call ran between the first text call and the second"
+    );
+    foreground.join().expect("foreground");
+    // The pass goes on to the end.
+    wait_while_progressing(
+        "text index",
+        Duration::from_millis(50),
+        || 0,
+        || engine.prefetch.wait(Duration::ZERO),
+    );
+    assert_eq!(found(&path, folder, "aardwolf").len(), 4);
+    assert_eq!(
+        server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("fetchTextBodyValues"))
+            .count(),
+        4
+    );
+}
+
 /// Waits until `gate` has queued `n` calls (#2470), failing after 60 s.
 fn until_gate_queued(gate: &super::prefetch::AccountGate, n: usize) {
     let until = Instant::now() + Duration::from_secs(60);

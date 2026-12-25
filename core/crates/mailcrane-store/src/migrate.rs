@@ -81,6 +81,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0073_snooze_kept_dots.sql"),
     include_str!("../migrations/0074_leftover_unread_spacing.sql"),
     include_str!("../migrations/0075_draft_upload_field_hashes.sql"),
+    include_str!("../migrations/0076_security_chosen.sql"),
+    include_str!("../migrations/0077_outbox_give_up_from.sql"),
+    include_str!("../migrations/0078_leftover_field_hashes.sql"),
     include_str!("../migrations/0079_text_budget.sql"),
 ];
 
@@ -409,12 +412,19 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973), 0060's (#264), 0061's (#2052), 0079's (#2124), 0062's (#2030), 0068's (#668).
+        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668), 0076's (#2492),
+        // 0077's (#2804), 0079's (#2124).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
                 ", security_scheme INTEGER NOT NULL DEFAULT 0 \
                  CHECK (security_scheme IN (0, 1))",
+                "",
+            )
+            .replace(", give_up_from INTEGER NOT NULL DEFAULT 0", "")
+            .replace(
+                ", security_chosen INTEGER NOT NULL DEFAULT 0 \
+                 CHECK (security_chosen IN (0, 1))",
                 "",
             )
             .replace(
