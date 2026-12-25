@@ -323,7 +323,7 @@ class SignInAgainViewModel
                 live.start(account)
             }
             try {
-                mailbox.refreshFolders(account)?.let { mailbox.syncFolder(it) }
+                mailbox.refreshFoldersInBackground(account)?.let { mailbox.syncFolderInBackground(it) }
             } catch (e: SyncFailure) {
                 // The next sync tries again; the account is signed in.
             }
