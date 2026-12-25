@@ -25,7 +25,7 @@ under -Seconds + 10, -Port outside 1024..65535 or taken, a bad -Account, another
 (`emu.ps1 dev-mail status` isn't 0), or a device that isn't an emulator. Exit 1: delivery or the reverse failed (nothing
 listens). Exit 0: the window ended.
 
-No parameter names a path, a host or a command: the bind address and the dev-mail address are constants. The server's
+No parameter names a host or a command: the bind address and the dev-mail address are constants. -Serial and -Config pick the device exactly as in push-files.ps1 (-Config is read as an emulator list, nothing else). The server's
 certificate is not checked: loopback only, a fake account with a published password, synthetic mail.
 
 Test hooks: QA_EMU swaps emu.ps1 for a fake, QA_ADB adb, QA_DEVMAIL_PORT dev-mail's port 1993, QA_DEVMAIL_PLAIN=1 skips TLS.
@@ -71,6 +71,7 @@ $conns = New-Object Collections.ArrayList
 try {
     # ---- the port must be free: bind now, refuse (and kill nothing) when it is taken
     $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $portNo)
+    $listener.ExclusiveAddressUse = $true   # a listener on 0.0.0.0 must not let this bind succeed beside it
     try { $listener.Start() } catch { $listener = $null; Exit-Refused "port $portNo is already in use. Nothing was done; pick another -Port." }
 
     # ---- dev-mail must be running (emu.ps1's own check)
@@ -145,6 +146,11 @@ public static class QaTlsAny {
     }
     # ---- END copied block
 
+    # ---- the reverse, so the emulator's 127.0.0.1:<port> reaches this listener (not 10.0.2.2: #404)
+    $rev = Invoke-Adb $device @('reverse', "tcp:$portNo", "tcp:$portNo") -KeepErr
+    if ($rev.Code -ne 0) { Say "adb reverse failed: $($rev.Out). Nothing was delivered and nothing listens."; exit 1 }
+    $reverseSet = $true
+
     # ---- the message
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $messageId = "<qa-slow-$([guid]::NewGuid().ToString('N'))@dev-mail.invalid>"
@@ -166,15 +172,10 @@ public static class QaTlsAny {
         try { $null = Invoke-Imap 'LOGOUT' } catch { }
     }
     catch {
-        Say "delivery to $Account failed: $($_.Exception.Message). Is the account one dev-mail serves (test@example.org, test2@example.org)? Nothing listens."
+        Say "delivery to $Account failed: $($_.Exception.Message). Is the account one dev-mail serves (test@example.org, test2@example.org)? Nothing listens (the reverse is removed)."
         exit 1
     }
     finally { if ($script:tcp) { $script:tcp.Close() } }
-
-    # ---- the reverse, so the emulator's 127.0.0.1:<port> reaches this listener (not 10.0.2.2: #404)
-    $rev = Invoke-Adb $device @('reverse', "tcp:$portNo", "tcp:$portNo") -KeepErr
-    if ($rev.Code -ne 0) { Say "adb reverse failed: $($rev.Out). The message was delivered but nothing listens."; exit 1 }
-    $reverseSet = $true
 
     Say "delivered to $Account's Inbox, unseen."
     Say "Message-ID: $messageId"

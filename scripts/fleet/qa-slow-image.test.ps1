@@ -32,6 +32,7 @@ Add-Content -LiteralPath $env:FAKE_LOG -Value ("adb " + ($args -join ' '))
 $rest = @($args | Select-Object -Skip 2)
 $j = $rest -join ' '
 if ($rest[0] -eq 'get-state') { 'device' }
+elseif ($rest[0] -eq 'reverse' -and $env:FAKE_REVERSE_FAIL -and $rest[1] -ne '--remove') { [Console]::Error.WriteLine('adb: error: closed'); exit 1 }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 exit 0
 '@
@@ -185,6 +186,12 @@ try {
     $r = Invoke-Slow @('-Account', 'nobody@example.org', '-Port', $p)
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'delivery to nobody@example.org failed' -and (Test-PortFree $p)) 'a refused login: exit 1, says so, nothing listens'
 
+    # ---- adb reverse fails: exit 1, nothing delivered (no stray message), nothing listens
+    $env:FAKE_REVERSE_FAIL = '1'
+    $r = Invoke-Slow @('-Account', $acct, '-Port', $p)
+    Remove-Item Env:\FAKE_REVERSE_FAIL
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'adb reverse failed' -and (Test-PortFree $p) -and -not (Test-Path (Join-Path $dir 'msgs'))) 'a failed adb reverse: exit 1, no message delivered, nothing listens'
+
     # ---- a full run: Seconds 5, Window 30
     Set-Content -LiteralPath $logFile -Value ''
     $run = Start-Slow @('-Account', $acct, '-Seconds', '5', '-Window', '30', '-Port', "$p") 'run'
@@ -237,7 +244,7 @@ try {
 }
 finally {
     if ($serverProc) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
-    Remove-Item Env:\FAKE_EMU_DOWN, Env:\FAKE_PHONE -ErrorAction SilentlyContinue
+    Remove-Item Env:\FAKE_EMU_DOWN, Env:\FAKE_PHONE, Env:\FAKE_REVERSE_FAIL -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
