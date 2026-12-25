@@ -1878,23 +1878,25 @@ internal class AttachmentHandlers(
 
 /**
  * The attachment handling of [viewModel]'s message, shared by the reader and a conversation's expanded messages
- * (#1383): the save-as picker, and the "Open this file?" dialog for risky types, which this composes.
+ * (#1383): the save-as picker, and the "Open this file?" dialog for risky types, which this composes. A
+ * conversation passes its own [save], whose picker outlives the card (#1871 review).
  */
 @Composable
 internal fun rememberAttachmentHandlers(
     viewModel: MessageViewModel,
     snackbar: SnackbarHostState,
+    save: ((AttachmentInfo) -> Unit)? = null,
 ): AttachmentHandlers {
     val context = LocalContext.current
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
     val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
-    val save =
-        rememberSaveAs(
+    val saveHere =
+        save ?: rememberSaveAs(
             file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(context)) },
             copy = { file, uri -> copyToDocument(context, file, uri) },
             snackbar = snackbar,
-        )
+        ).let { saveAs -> { a: AttachmentInfo -> saveAs(a.partId, a) } }
     // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
     val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
     pendingOpen?.let { pending ->
@@ -1927,24 +1929,25 @@ internal fun rememberAttachmentHandlers(
     }
     return AttachmentHandlers(
         open = openChecked,
-        save = save,
+        save = saveHere,
     )
 }
 
 /**
- * The save-as picker: [file] writes a part's file, [copy] copies it to the picked document, and the snackbar
- * says which. The part being saved is kept in saved state, so a recreate while the picker is open (rotation,
- * theme, process death) still writes it when the result comes back (#1871). Only the part id is kept: an
- * `AttachmentInfo` isn't Parcelable, and the name is only needed at launch.
+ * The save-as picker: [file] writes the file of the target a save names, [copy] copies it to the picked document,
+ * and the snackbar says which. The target (the reader's part id, or a conversation's message and part) is kept
+ * in saved state, so a recreate while the picker is open (rotation, theme, process death) still writes it when
+ * the result comes back (#1871). Only that string is kept: an `AttachmentInfo` isn't Parcelable, and its name is
+ * only needed at launch.
  */
 @Composable
 internal fun rememberSaveAs(
-    file: suspend (partId: String) -> java.io.File?,
+    file: suspend (target: String) -> java.io.File?,
     copy: suspend (java.io.File, android.net.Uri) -> Boolean,
     snackbar: SnackbarHostState,
     // The name the picker suggests, cleaned by the core as before (a parameter so a JVM test needs no core).
     suggestedName: (AttachmentInfo) -> String = { sanitizeFilename(it.name.ifBlank { "attachment" }) },
-): (AttachmentInfo) -> Unit {
+): (target: String, AttachmentInfo) -> Unit {
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     // Saveable: a plain remember is gone after a recreate, so the result wrote nothing (#1871).
@@ -1953,11 +1956,11 @@ internal fun rememberSaveAs(
     val currentCopy by rememberUpdatedState(copy)
     val createDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val partId = saving
+            val target = saving
             saving = null
-            if (uri != null && partId != null) {
+            if (uri != null && target != null) {
                 scope.launch {
-                    val written = currentFile(partId)
+                    val written = currentFile(target)
                     val ok = written != null && currentCopy(written, uri)
                     snackbar.showSnackbar(
                         resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
@@ -1965,8 +1968,8 @@ internal fun rememberSaveAs(
                 }
             }
         }
-    return { a ->
-        saving = a.partId
+    return { target, a ->
+        saving = target
         createDocument.launch(suggestedName(a))
     }
 }

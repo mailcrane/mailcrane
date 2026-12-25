@@ -120,10 +120,13 @@ import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.message.actionRefusalText
+import app.mailcrane.ui.message.attachmentCacheDir
+import app.mailcrane.ui.message.copyToDocument
 import app.mailcrane.ui.message.followLink
 import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
+import app.mailcrane.ui.message.rememberSaveAs
 import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
@@ -850,6 +853,16 @@ fun ConversationScreen(
     LaunchedEffect(list, current) { if (current) list?.let { messages -> shown(messages.map { it.id }) } }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // One save-as picker for every card, so a result after a process death that left its card collapsed still
+    // ends in a message (#1871 review).
+    val cardFiles = remember { CardFiles() }
+    val saveContext = LocalContext.current
+    val saveAs =
+        rememberSaveAs(
+            file = { target -> cardFiles.file(target) },
+            copy = { file, uri -> copyToDocument(saveContext, file, uri) },
+            snackbar = snackbar,
+        )
     // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
     CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
     // The newest offer only, for what is left of its own window: one left over from an earlier visit past
@@ -916,6 +929,8 @@ fun ConversationScreen(
                 onOpenMessage = onOpenMessage,
                 conversation = viewModel,
                 store = cards ?: checkNotNull(LocalViewModelStoreOwner.current),
+                cardFiles = cardFiles,
+                saveAs = saveAs,
             )
         }
     ConversationContent(
@@ -1331,6 +1346,9 @@ private fun ExpandedMessageBody(
     conversation: ConversationViewModel,
     /** The conversation's own view model store, cleared with it (#1383 review). */
     store: ViewModelStoreOwner,
+    /** Where this card offers its attachments' files to the conversation's save-as picker (#1871 review). */
+    cardFiles: CardFiles,
+    saveAs: (target: String, AttachmentInfo) -> Unit,
 ) {
     LoadWhenVisible(shown = shown, visible = visible, onLaidOut = onLaidOut) { loadingHeight ->
         LoadedMessageBody(
@@ -1345,6 +1363,8 @@ private fun ExpandedMessageBody(
             onOpenMessage,
             conversation,
             store,
+            cardFiles,
+            saveAs,
         )
     }
 }
@@ -1396,6 +1416,8 @@ private fun LoadedMessageBody(
     onOpenMessage: (Long) -> Unit,
     conversation: ConversationViewModel,
     store: ViewModelStoreOwner,
+    cardFiles: CardFiles,
+    saveAs: (target: String, AttachmentInfo) -> Unit,
 ) {
     val viewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -1458,7 +1480,14 @@ private fun LoadedMessageBody(
             composeTo = composeTo,
         )
     }
-    val attachments = rememberAttachmentHandlers(viewModel, snackbar)
+    val cardFile: suspend (String) -> java.io.File? =
+        remember(viewModel) { { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(context)) } }
+    DisposableEffect(cardFiles, message.id, cardFile) {
+        cardFiles.register(message.id, cardFile)
+        onDispose { cardFiles.unregister(message.id, cardFile) }
+    }
+    val attachments =
+        rememberAttachmentHandlers(viewModel, snackbar, save = { a -> saveAs(saveTarget(message.id, a.partId), a) })
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     linkPreview?.let { preview ->
         LinkPreviewDialog(

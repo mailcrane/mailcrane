@@ -68,7 +68,7 @@ class AttachmentSaveRestoreTest {
         }
 
     private val snackbar = SnackbarHostState()
-    private val saves = mutableListOf<(AttachmentInfo) -> Unit>()
+    private val saves = mutableListOf<(String, AttachmentInfo) -> Unit>()
 
     @After
     fun cleanUp() {
@@ -130,7 +130,7 @@ class AttachmentSaveRestoreTest {
     @Test
     fun aRecreateWhileThePickerIsOpenStillWritesTheFile() {
         val restorer = show()
-        compose.runOnIdle { saves.last()(attachment("2")) }
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
         restore(restorer)
         pick(target)
         assertEquals(app.getString(R.string.attachment_saved), awaitShown())
@@ -143,7 +143,7 @@ class AttachmentSaveRestoreTest {
     @Test
     fun withoutARecreateItStillWrites() {
         show()
-        compose.runOnIdle { saves.last()(attachment("2")) }
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
         pick(target)
         assertEquals(app.getString(R.string.attachment_saved), awaitShown())
         assertArrayEquals(bytesOf("2"), written.single().first)
@@ -152,7 +152,7 @@ class AttachmentSaveRestoreTest {
     @Test
     fun aCancelledPickerAfterARecreateWritesNothing() {
         val restorer = show()
-        compose.runOnIdle { saves.last()(attachment("2")) }
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
         restore(restorer)
         pick(null)
         compose.runOnIdle {
@@ -165,7 +165,7 @@ class AttachmentSaveRestoreTest {
     @Test
     fun aSecondResultWithNoNewLaunchWritesNothing() {
         val restorer = show()
-        compose.runOnIdle { saves.last()(attachment("2")) }
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
         restore(restorer)
         pick(target)
         awaitShown()
@@ -178,8 +178,8 @@ class AttachmentSaveRestoreTest {
     fun theLaterOfTwoSavesIsTheOneWritten() {
         val restorer = show()
         compose.runOnIdle {
-            saves.last()(attachment("2"))
-            saves.last()(attachment("3"))
+            saves.last()("2", attachment("2"))
+            saves.last()("3", attachment("3"))
         }
         restore(restorer)
         pick(target)
@@ -192,7 +192,7 @@ class AttachmentSaveRestoreTest {
         val restorer = show(cards = 2)
         compose.runOnIdle {
             assertEquals(2, saves.size)
-            saves[1](attachment("B"))
+            saves[1]("B", attachment("B"))
         }
         restore(restorer)
         pick(target)
@@ -204,7 +204,7 @@ class AttachmentSaveRestoreTest {
     @Test
     fun aPartGoneAfterTheRestoreSaysItCantSave() {
         val restorer = show(gone = setOf("2"))
-        compose.runOnIdle { saves.last()(attachment("2")) }
+        compose.runOnIdle { saves.last()("2", attachment("2")) }
         restore(restorer)
         pick(target)
         assertEquals(app.getString(R.string.attachment_cant_save), awaitShown())
