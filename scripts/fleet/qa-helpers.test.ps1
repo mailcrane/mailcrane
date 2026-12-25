@@ -52,7 +52,7 @@ elseif ($j -match '^shell cmd locale get-app-locales app\.mailcrane\.debug$') {
 }
 elseif ($j -match '^shell cmd locale set-app-locales app\.mailcrane\.debug') {
     # FAKE_LOCALE_NOOP=1: exits 0 and changes nothing.
-    if (-not $env:FAKE_LOCALE_NOOP) { $v = if ($j -match '--locales (\S+)$') { $Matches[1] } else { '' }; Set-Content -LiteralPath $env:FAKE_LOCALE_FILE -Value $v }
+    if (-not $env:FAKE_LOCALE_NOOP) { $v = if ($j -match '--locales (\S+)$') { $Matches[1] } else { '' }; if ($env:FAKE_LOCALE_CANON -and $v -eq 'he') { $v = 'iw' }; Set-Content -LiteralPath $env:FAKE_LOCALE_FILE -Value $v }
 }
 elseif ($rest[0] -eq 'pull') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'pulls.txt'
@@ -412,6 +412,20 @@ CheckRun $r ($r.Out -match 'warning: .*could not be read') 'language.ps1 -Set wa
 Remove-Item Env:FAKE_LOCALE_GARBAGE
 $r = Run 'language.ps1' @('-Serial', $S, '-Restore')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'warning: .*unreadable' -and -not ($r.Log -match '--locales')) 'language.ps1 -Restore of an unreadable original warns, writes no guess, exit 1'
+# Android reads he back as iw: not a failure.
+Reset-Lang 'en-US'
+$env:FAKE_LOCALE_CANON = '1'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'he')
+CheckRun $r ($r.Code -eq 0) 'language.ps1 -Set he accepts the canonical read-back iw'
+Remove-Item Env:FAKE_LOCALE_CANON
+# A second -Set says it kept the earlier original; an unreadable saved original is replaced once the language can be read.
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'keeping the original saved by an earlier -Set \(en-us\)') 'language.ps1 -Set says it keeps the original saved by an earlier -Set'
+Reset-Lang 'en-US'
+Set-Content -LiteralPath (Join-Path $env:QA_LANG_STATE_DIR "qa-language-$($S -replace '[^A-Za-z0-9._-]', '_').txt") -Value '?'
+$null = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 0 -and (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq 'en-us') 'language.ps1: a saved "unreadable" original is replaced by the readable one, so -Restore works'
 Reset-Lang 'en-US'
 foreach ($bad in 'a', 'ar_EG', 'ar EG', 'ar;reboot', 'toolonglang-x', ('a' * 200), 'ar-', '12') {
     $r = Run 'language.ps1' @('-Serial', $S, '-Set', $bad)

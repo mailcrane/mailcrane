@@ -24,6 +24,10 @@ be read before the change (it warns and leaves the language as it is: a guess is
 the read-back does not show the original. The original is saved BEFORE the change, so a Ctrl+C or a crash between -Set and
 -Restore still leaves -Restore able to work. Saved in $env:QA_LANG_STATE_DIR (the temp folder by default) per serial.
 
+The saved original is kept by a second -Set (it says so); if a session died and the language was then changed by hand, run
+-Restore first so the next -Set saves the real current one. Android may canonicalise a tag when it reads it back (he as
+iw, id as in, or an added script subtag), which the check allows for.
+
 The tag must match ^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$; anything else (spaces, `;`, `ar_EG`, empty, over 100 characters)
 is refused with exit 2 before any adb call, as are neither or both of -Set and -Restore/-Clear.
 
@@ -53,6 +57,20 @@ function Get-AppLocales {
     if (-not $m.Success) { return $null }
     return (($m.Groups['l'].Value -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ }) -join ',')
 }
+# Android canonicalises some tags (he is read back as iw, id as in, yi as ji, and a script subtag may be added), so a
+# list matches when each entry is the wanted one, or the wanted one plus more subtags, after the old-code mapping.
+function Test-LocaleSame([string] $Got, [string] $Want) {
+    if ($Got -ceq $Want) { return $true }
+    $old = @{ he = 'iw'; id = 'in'; yi = 'ji' }
+    function Norm([string] $t) { $p = $t -split '-', 2; if ($old.ContainsKey($p[0])) { $p[0] = $old[$p[0]] }; return ($p -join '-') }
+    $g = @($Got -split ',' | Where-Object { $_ }); $w = @($Want -split ',' | Where-Object { $_ })
+    if ($g.Count -ne $w.Count) { return $false }
+    for ($i = 0; $i -lt $g.Count; $i++) {
+        $a = Norm $g[$i]; $b = Norm $w[$i]
+        if ($a -cne $b -and -not $a.StartsWith("$b-")) { return $false }
+    }
+    return $true
+}
 # Sets the list ('' clears it) and polls the read-back; returns $true when it shows $Want.
 function Set-AppLocales([string] $Tags, [string] $Want) {
     $a = @('shell', 'cmd', 'locale', 'set-app-locales', $QaPackage)
@@ -60,7 +78,8 @@ function Set-AppLocales([string] $Tags, [string] $Want) {
     $r = Invoke-Adb $Serial $a
     $script:lastSet = $r
     for ($i = 0; $i -lt 5; $i++) {
-        if ((Get-AppLocales) -ceq $Want) { return $true }
+        $now = Get-AppLocales
+        if ($null -ne $now -and (Test-LocaleSame $now $Want)) { return $true }
         if ($settleMs -gt 0) { Start-Sleep -Milliseconds $settleMs }
     }
     return $false
@@ -68,10 +87,13 @@ function Set-AppLocales([string] $Tags, [string] $Want) {
 
 if ($setGiven) {
     $prev = Get-AppLocales
-    if (-not (Test-Path -LiteralPath $stateFile)) {
-        # Saved before the change; '?' marks an original that could not be read.
-        Set-Content -LiteralPath $stateFile -Value $(if ($null -eq $prev) { '?' } else { $prev }) -Encoding ascii
+    $kept = $null
+    if (Test-Path -LiteralPath $stateFile) { $kept = ("$(Get-Content -LiteralPath $stateFile -Raw)").Trim() }
+    if ($null -eq $kept -or ($kept -ceq '?' -and $null -ne $prev)) {
+        # Saved before the change: '-' means the app had no per-app locale, '?' an original that could not be read.
+        Set-Content -LiteralPath $stateFile -Value $(if ($null -eq $prev) { '?' } elseif ($prev) { $prev } else { '-' }) -Encoding ascii
     }
+    elseif ($kept -cne '?') { Write-Output "qa/language: keeping the original saved by an earlier -Set ($(if ($kept -ceq '-') { 'none' } else { $kept })); -Restore goes back to it. If it is stale, run -Restore first." }
     if ($null -eq $prev) { Write-Output "qa/language: warning: the app's current language could not be read on $Serial; -Restore will not guess it." }
     else { Write-Output "qa/language: previous app language on ${Serial}: $(if ($prev) { $prev } else { '(none, the system default)' })" }
     if (Set-AppLocales $Set $Set.ToLowerInvariant()) { Write-Output "qa/language: app language set to $Set on $Serial, read back ($method)"; exit 0 }
@@ -79,7 +101,8 @@ if ($setGiven) {
     exit 1
 }
 if (-not (Test-Path -LiteralPath $stateFile)) { Write-Output "qa/language: nothing to restore on $Serial (no saved original language; -Set was not run, or it was already restored)."; exit 1 }
-$orig = (Get-Content -LiteralPath $stateFile -Raw).Trim()
+$orig = ("$(Get-Content -LiteralPath $stateFile -Raw)").Trim()
+if ($orig -ceq '-') { $orig = '' }
 if ($orig -ceq '?') {
     Remove-Item -LiteralPath $stateFile -Force
     Write-Output "qa/language: warning: the original app language was unreadable before -Set on $Serial, so it is not restored (set it by hand); the app keeps its current language."

@@ -41,7 +41,7 @@ and the body ends with one. A body that is plain ASCII with lines of at most 900
 `Content-Transfer-Encoding: 7bit`; any other (Arabic, emoji, or a very long line) is sent as UTF-8 in base64 (76-character
 lines), so it arrives byte-exact. It goes into the APPEND literal, whose length is the byte count of the whole message
 (not its character count), so no line of it (a lone `.`, `q1 OK`) can be read as an IMAP command. Refused (exit 2, before
-dev-mail is touched): an empty or whitespace-only body, one over 4000 characters, a control character other than tab and
+dev-mail is touched): an empty or whitespace-only body, one over 4000 characters as given (before line breaks are made CRLF), a control character other than tab and
 line breaks, or a lone surrogate. There is no -BodyFile: QA may not pass paths in.
 
 Test hooks: QA_EMU swaps emu.ps1 for a fake. QA_DEVMAIL_CA names another CA file to pin; QA_DEVMAIL_PORT swaps
