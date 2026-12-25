@@ -82,10 +82,13 @@ elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') {
 elseif ($args[0] -eq 'api' -and "$args" -match 'commits/main') { if (-not $env:FAKE_MAIN_FAIL) { $env:FAKE_MAIN } }
 elseif ($args[0] -eq 'api' -and "$args" -match '--jq') { if (-not $env:FAKE_NOAPK -and ("$args" -match 'runs/777/' -or -not $env:FAKE_SKIP)) { 'android-debug-apk' } }
 elseif ($args[0] -eq 'api' -and "$args" -match 'actions/runs/(\d+)/artifacts$') {
-    # install-pr reads artifact objects: FAKE_NOAPK_IDS is a regex of run ids with no artifact, FAKE_ART_SHA the sha the artifact says.
+    # install-pr reads artifact objects: FAKE_NOAPK_IDS is a regex of run ids with no artifact, FAKE_ART_SHA the sha the artifact says,
+    # FAKE_ART_NAMES the comma-separated artifact names (android-debug-apk when unset, #3006).
     $id = $Matches[1]
+    $names = if ($env:FAKE_ART_NAMES) { $env:FAKE_ART_NAMES -split ',' } else { @('android-debug-apk') }
+    $one = ',"expired":' + $(if ($env:FAKE_ART_EXPIRED) { 'true' } else { 'false' }) + ',"workflow_run":{"head_sha":"' + $(if ($env:FAKE_ART_SHA) { $env:FAKE_ART_SHA } else { $env:FAKE_RUN_SHA }) + '"}}'
     if ($env:FAKE_NOAPK -or ($env:FAKE_NOAPK_IDS -and $id -match $env:FAKE_NOAPK_IDS)) { '{"artifacts":[]}' }
-    else { '{"artifacts":[{"name":"android-debug-apk","expired":' + $(if ($env:FAKE_ART_EXPIRED) { 'true' } else { 'false' }) + ',"workflow_run":{"head_sha":"' + $(if ($env:FAKE_ART_SHA) { $env:FAKE_ART_SHA } else { $env:FAKE_RUN_SHA }) + '"}}]}' }
+    else { '{"artifacts":[' + (($names | ForEach-Object { '{"name":"' + $_ + '"' + $one }) -join ',') + ']}' }
 }
 elseif ($args[0] -eq 'api' -and "$args" -match 'actions/runs/(\d+)$') {
     # One run, from the FAKE_RUN_* variables; FAKE_RUN_BODY replaces the whole answer (empty, bad JSON, null fields).
@@ -127,7 +130,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO', 'FAKE_ART_NAMES') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -281,6 +284,28 @@ $r = IpRun 'two' @() @{ FAKE_TWO = '1'; FAKE_NOAPK_IDS = '^777$'; FAKE_RUN_EVENT
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 778, pull_request') 'a newer run without the artifact falls through to the older run that has it'
 $r = IpRun 'two2' @() @{ FAKE_TWO = '1'; FAKE_RUN_EVENT = 'workflow_dispatch'; FAKE_RUN_EVENT_778 = 'pull_request' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 777, workflow_dispatch') 'with both a dispatched and a pull_request run, the newest one with the artifact is used'
+# #3006: -Crypto takes android-debug-apk-crypto-ui through the same checks; the default never takes it.
+$both = 'android-debug-apk,android-debug-apk-crypto-ui'
+$r = IpRun 'cr1' @('-Crypto') @{ FAKE_ART_NAMES = $both }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed PR #5 at $sha \(run 777, pull_request, crypto-ui build\)" -and @($r.Log | Where-Object { $_ -match '^gh run download 777 .*-n android-debug-apk-crypto-ui -D ' }).Count -eq 1 -and $r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $dir 'ip-cr1') "$sha-crypto-ui.apk")") 'install-pr.ps1 -Crypto downloads android-debug-apk-crypto-ui and installs it as <sha>-crypto-ui.apk'
+$r = IpRun 'cr2' @() @{ FAKE_ART_NAMES = $both }
+CheckRun $r ($r.Code -eq 0 -and @($r.Log | Where-Object { $_ -match '^gh run download 777 .*-n android-debug-apk -D ' }).Count -eq 1 -and $r.Out -notmatch 'crypto') 'without -Crypto, install-pr.ps1 still downloads android-debug-apk'
+$r = IpRun 'cr3' @('-Crypto') @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'has an android-debug-apk-crypto-ui' -and -not ($r.Log -match 'run download')) '-Crypto refuses a run that has only android-debug-apk, and names the crypto artifact'
+$r = IpRun 'cr4' @() @{ FAKE_ART_NAMES = 'android-debug-apk-crypto-ui' }
+CheckRun $r ((Refused $r) -and $r.Out -match 'has an android-debug-apk \(' -and -not ($r.Log -match 'run download')) 'without -Crypto, a run with only the crypto APK is refused'
+$r = IpRun 'cr5' @('-Crypto', '-Run', '9') @{ FAKE_ART_NAMES = $both; FAKE_RUN_EVENT = 'workflow_dispatch' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 9, workflow_dispatch, crypto-ui build' -and -not ($r.Log -match 'run list')) '-Crypto -Run installs the crypto APK of the named run'
+$r = IpRun 'cr6' @('-Crypto', '-Run', '9') @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'no unexpired android-debug-apk-crypto-ui') '-Crypto -Run refuses a run with no crypto APK, and names it'
+foreach ($c in @(@{ FAKE_ART_EXPIRED = '1' }, @{ FAKE_ART_SHA = $other }, @{ FAKE_RUN_SHA = $other }, @{ FAKE_RUN_PATH = '.github/workflows/nightly.yml' }, @{ FAKE_RUN_CONCL = 'failure' }, @{ FAKE_RUN_EVENT = 'push' })) {
+    $c['FAKE_ART_NAMES'] = 'android-debug-apk-crypto-ui'
+    $k = @($c.Keys | Where-Object { $_ -ne 'FAKE_ART_NAMES' })[0]
+    $r = IpRun 'cr7' @('-Crypto', '-Run', '9') $c
+    CheckRun $r (Refused $r) "-Crypto -Run is refused like the default build when $k is $($c[$k])"
+    $r = IpRun 'cr8' @('-Crypto') $c
+    CheckRun $r (Refused $r) "-Crypto (listed) is refused like the default build when $k is $($c[$k])"
+}
 
 # ---- install-main.ps1 (#2884)
 $apkM = Join-Path $dir 'apkm1'
