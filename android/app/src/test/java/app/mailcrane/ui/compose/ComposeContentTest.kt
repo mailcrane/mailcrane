@@ -22,7 +22,6 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextEquals
-import androidx.compose.ui.test.assertTouchHeightIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -92,7 +91,9 @@ class ComposeContentTest {
             .onNodeWithText("Forgot the attachment?")
             .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
         for (label in listOf("Add attachment", "Send anyway")) {
-            compose.onNodeWithText(label).assertTouchHeightIsAtLeast(48.dp)
+            val touch = compose.onNodeWithText(label).fetchSemanticsNode().touchBoundsInRoot
+            val minPx = with(compose.density) { 48.dp.toPx() }
+            assertTrue("$label touch target ${touch.height} px", touch.height >= minPx - 0.5f)
         }
         compose.onNodeWithText("Add attachment").performClick()
         compose.onNodeWithText("Send anyway").performClick()

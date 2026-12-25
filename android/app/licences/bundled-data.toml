@@ -35,6 +35,8 @@ own = [
     "core/crates/mailcrane-store/migrations/",
     # Reads only the app's own strings files (#1408).
     "core/crates/mailcrane-ffi/build.rs",
+    # "Forgot the attachment?" word lists, written for the app (#3019).
+    "core/crates/mailcrane-core/src/compose/attachment_words/",
 ]
 
 [[data]]
