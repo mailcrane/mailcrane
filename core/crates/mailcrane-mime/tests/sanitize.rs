@@ -3677,6 +3677,20 @@ fn the_tracker_check_reads_fonts_as_the_visible_text_check_does() {
         (format!("<div style=\"font-size:0;font:2lh serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
         // A style on `<font>` beats its size.
         (format!("<font size=\"7\" style=\"font-size:0\"><img src=\"{PIXEL}\" style=\"width:1em\"></font>"), 1),
+        // A shorthand the output keeps sets the font even when its size has
+        // only a lower bound here (#2952 review): about 0.1 px, removed.
+        (format!("<div style=\"font:0.01cap serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font:0.01rex serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // One with no price at all is unknown (16 px), not skipped: the zero
+        // before it doesn't stand.
+        (format!("<div style=\"font-size:0;font:0.5lh serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // Chromium's `-webkit-xxx-large` is 48 px (#2952 review): kept.
+        (format!("<div style=\"font-size:0;font-size:-webkit-xxx-large\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        (format!("<div style=\"font-size:0;font:-webkit-xxx-large serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // A unit that is no CSS length makes the declaration invalid, so the zero
+        // before it stands (#2952 review): removed.
+        (format!("<div style=\"font-size:0;font-size:1foo\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:1foo serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
     ];
     for (html, want) in &cases {
         assert_trackers(&[(html.as_str(), *want)]);

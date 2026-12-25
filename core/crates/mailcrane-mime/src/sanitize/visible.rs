@@ -281,31 +281,40 @@ pub(super) enum FontSet {
 /// 3 §8: an invalid declaration is ignored; #2945 review).
 pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
     let value = trim_css(value).to_ascii_lowercase();
-    if name == "font"
-        && !matches!(
-            declared(name, &value),
-            Declared::Kept(_) | Declared::Inherit
-        )
-    {
+    if !matches!(name, "font-size" | "font") {
         return None;
     }
-    let read = match name {
-        "font-size" => parse_font_size,
-        "font" => font_shorthand_size,
-        _ => return None,
-    };
-    Some(match font_global(&value) {
-        Some(Some(size)) => FontSet::Size(size),
-        Some(None) => FontSet::Parent,
-        None => match read(&value) {
-            Some(size) => FontSet::Size(size),
-            None if name == "font-size" && invalid_font_size(&value) => return None,
-            None => match font_size_bound(&value) {
-                Some(size) if name == "font-size" => FontSet::AtLeast(size),
-                _ => FontSet::Unknown,
-            },
-        },
-    })
+    match font_global(&value) {
+        Some(Some(size)) => return Some(FontSet::Size(size)),
+        Some(None) => return Some(FontSet::Parent),
+        None => {}
+    }
+    if name == "font-size" {
+        return size_set(&value);
+    }
+    // A shorthand a browser keeps sets its size even when the size has no
+    // exact price here (`font:0.01cap serif`, #2952 review): the visible-text
+    // check's `font()` drops those, so read the shape again with any size a
+    // browser may read.
+    match font_parts(&value, |size| size_set(size).is_some()) {
+        (Declared::Kept(_), Some(size)) => size_set(&size),
+        (Declared::Kept(_), None) => Some(FontSet::Unknown),
+        _ => None,
+    }
+}
+
+/// What one `font-size` value sets, by [`font_set`]'s rules: `None` for a
+/// value no browser reads.
+fn size_set(value: &str) -> Option<FontSet> {
+    if let Some(size) = parse_font_size(value) {
+        Some(FontSet::Size(size))
+    } else if invalid_font_size(value) {
+        None
+    } else if let Some(size) = font_size_bound(value) {
+        Some(FontSet::AtLeast(size))
+    } else {
+        Some(FontSet::Unknown)
+    }
 }
 
 /// [`font_set`] as the tracker size check reads it (#2939): a size in a
@@ -341,17 +350,30 @@ pub(super) fn tracker_font_set(name: &str, value: &str) -> Option<FontSet> {
 }
 
 /// A `font-size` value [`parse_font_size`] can't read that no browser reads
-/// either: a negative number, a non-zero number with no unit, or an
-/// identifier that is no keyword. A length in a unit with no price here, or a
-/// function, may be valid, so it isn't one.
+/// either: a negative number, a non-zero number with no unit, a number in a
+/// unit that is no CSS length (`1foo`, #2952 review), or an identifier that
+/// is no keyword. A length in a unit with no price here (`2lh`), a function,
+/// or a vendor keyword (`-moz-foo`: Chromium has its own, #2952 review) may
+/// be valid, so it isn't one.
 fn invalid_font_size(value: &str) -> bool {
     match super::css_number::single(value) {
-        Some(d) => d.value < 0.0 || d.unit.is_empty(),
+        Some(d) => {
+            let zero = super::css_number::Dimension {
+                value: 0.0,
+                unit: d.unit.clone(),
+            };
+            d.value < 0.0
+                || d.unit.is_empty()
+                || super::dimension_px_at(&zero, DEFAULT_FONT_PX).is_none()
+        }
+        // Not one number: a function, a vendor keyword, or nothing a browser
+        // reads (a keyword parse_font_size lacks, `0\u{a0}`).
         None => {
-            value.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            !(value.contains('(')
+                || value.starts_with('-')
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         }
     }
 }
@@ -369,7 +391,8 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
         "large" => Some(FontSize::Px(18.0)),
         "x-large" => Some(FontSize::Px(24.0)),
         "xx-large" => Some(FontSize::Px(32.0)),
-        "xxx-large" => Some(FontSize::Px(48.0)),
+        // Chromium's name for it, which the WebView reads (#2952 review).
+        "xxx-large" | "-webkit-xxx-large" => Some(FontSize::Px(48.0)),
         "smaller" => Some(FontSize::Times(0.83)),
         "larger" => Some(FontSize::Times(1.2)),
         _ => None,
@@ -512,15 +535,6 @@ fn css_wide(value: &str) -> Option<bool> {
         "inherit" | "unset" | "revert" | "revert-layer" => Some(false),
         _ => None,
     }
-}
-
-/// The size in a `font` shorthand: the first word that is a size, before an
-/// optional `/line-height`. A bare number other than 0 is a weight.
-fn font_shorthand_size(v: &str) -> Option<FontSize> {
-    v.split(is_css_space)
-        .filter(|word| !word.is_empty())
-        .filter_map(|word| word.split('/').next())
-        .find_map(parse_font_size)
 }
 
 /// The `<font size>` attribute, by HTML's rules for parsing a legacy font
@@ -1027,8 +1041,14 @@ const SYSTEM_FONTS: &[&str] = &[
 /// an optional `/line-height`, then a family list (#1744 self-review). It
 /// resets the line height, to `normal` when it names none.
 fn font(value: &str) -> Declared {
+    font_parts(value, |size| parse_font_size(size).is_some()).0
+}
+
+/// [`font`], with the sizes it accepts given by `size_ok`, and the size word
+/// it read (`None` for a system font).
+fn font_parts(value: &str, size_ok: impl Fn(&str) -> bool) -> (Declared, Option<String>) {
     if SYSTEM_FONTS.contains(&value) {
-        return Declared::Kept(Vec::new());
+        return (Declared::Kept(Vec::new()), None);
     }
     // `12px / 2 a` is `12px/2 a`.
     let mut joined = String::with_capacity(value.len());
@@ -1043,11 +1063,11 @@ fn font(value: &str) -> Declared {
     while let Some(kind) = words.get(at).and_then(|w| font_prefix(w)) {
         prefixes += 1;
         if prefixes > 4 {
-            return Declared::Dropped;
+            return (Declared::Dropped, None);
         }
         if let Some(kind) = kind {
             if seen.get(kind).copied().unwrap_or(true) {
-                return Declared::Dropped;
+                return (Declared::Dropped, None);
             }
             if let Some(slot) = seen.get_mut(kind) {
                 *slot = true;
@@ -1060,15 +1080,15 @@ fn font(value: &str) -> Declared {
         }
     }
     let Some(&size_word) = words.get(at) else {
-        return Declared::Dropped;
+        return (Declared::Dropped, None);
     };
     let (size, line) = match size_word.split_once('/') {
         Some((size, line)) => (size, Some(line)),
         None => (size_word, None),
     };
     let family = words.get(at + 1..).unwrap_or_default().join(" ");
-    if family.is_empty() || !font_family(&family) || parse_font_size(size).is_none() {
-        return Declared::Dropped;
+    if family.is_empty() || !font_family(&family) || !size_ok(size) {
+        return (Declared::Dropped, None);
     }
     let line = match line {
         None => None,
@@ -1076,15 +1096,18 @@ fn font(value: &str) -> Declared {
             Some([c]) if keyword(c, &["normal"]) => None,
             Some([c]) => match line_height(c) {
                 Some(r) => Some(r),
-                None => return Declared::Dropped,
+                None => return (Declared::Dropped, None),
             },
-            _ => return Declared::Dropped,
+            _ => return (Declared::Dropped, None),
         },
     };
-    Declared::Kept(
-        line.map(|r| ("line-height", Side::Line, r))
-            .into_iter()
-            .collect(),
+    (
+        Declared::Kept(
+            line.map(|r| ("line-height", Side::Line, r))
+                .into_iter()
+                .collect(),
+        ),
+        Some(size.to_owned()),
     )
 }
 
@@ -2254,6 +2277,11 @@ mod tests {
             ("div", "", "font-size:unset"),
             ("div", "", "font-size:2ex"),
             ("div", "", "font-size:0cap"),
+            ("div", "", "font-size:0;font-size:1foo"),
+            ("div", "", "font-size:0;font:1foo serif"),
+            ("div", "", "font-size:0;font-size:-webkit-xxx-large"),
+            ("div", "", "font-size:0;font:-webkit-xxx-large serif"),
+            ("div", "", "font-size:0;font:0\u{a0}/0 a"),
             ("div", "", "font-size:0lh"),
             ("div", "", "font-size:1rem"),
             ("div", "", "font-size:1in"),
@@ -2366,11 +2394,14 @@ mod tests {
         assert_eq!(parse_font_size("-5%"), None);
         assert_eq!(parse_font_size("\t1px\n"), Some(FontSize::Px(1.0)));
         assert_eq!(parse_len("\u{a0}1px"), None);
-        assert_eq!(font_shorthand_size("0\u{a0}/0 a"), None);
-        assert_eq!(font_shorthand_size("0/0 a"), Some(FontSize::Px(0.0)));
+        assert_eq!(font_set("font", "0\u{a0}/0 a"), None);
         assert_eq!(
-            font_shorthand_size("bold\t12px/1 a"),
-            Some(FontSize::Px(12.0))
+            font_set("font", "0/0 a"),
+            Some(FontSet::Size(FontSize::Px(0.0)))
+        );
+        assert_eq!(
+            font_set("font", "bold\t12px/1 a"),
+            Some(FontSet::Size(FontSize::Px(12.0)))
         );
         assert_eq!(visible(&[("span", "font-size:1 %")], "x"), "x");
         assert_eq!(visible(&[("span", "font-size:1%")], "x"), "");
