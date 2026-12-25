@@ -889,11 +889,14 @@ impl FolderSyncer<'_> {
     }
 
     /// The UIDs in `start..=top`, newest first, read with `UID FETCH`
-    /// (RFC 9051 §6.4.5) after a search of them got no answer (#1932): a
-    /// FETCH reply is reliable, since a UID that is not in it is not on the
-    /// server, where a search with no answer says nothing. The stored
-    /// `UIDNEXT` moves only past what it returned. A FETCH that fails too
-    /// fails the sync, which keeps `UIDNEXT` and is tried again.
+    /// (RFC 9051 §6.4.5) after a search of them got no answer (#1932). An OK
+    /// `UID FETCH` reply is authoritative (RFC 9051 §6.4.9): a UID it does not
+    /// list is not on the server, where a search with no answer says
+    /// nothing. So the stored `UIDNEXT` then moves to the server's, as after
+    /// an answered search. A response that could not be read (#2709) still
+    /// names a message: one with its UID is fetched like the others, and one
+    /// without a UID fails the sync, as a FETCH that fails does, so the
+    /// stored `UIDNEXT` stays and the sync is tried again.
     async fn fetched_uids(
         &mut self,
         folder: FolderId,
@@ -905,7 +908,17 @@ impl FolderSyncer<'_> {
             "new-mail search got no answer; reading the UIDs with FETCH"
         );
         let fetched = self.session.uid_fetch_flags(start, top, None).await?;
-        let mut uids: Vec<u32> = fetched.updates.iter().map(|u| u.uid).collect();
+        log_skipped(&fetched);
+        if fetched.skipped.contains(&None) {
+            return Err(SyncError::SearchUnanswered);
+        }
+        let mut uids: Vec<u32> = fetched
+            .updates
+            .iter()
+            .map(|u| u.uid)
+            .chain(fetched.skipped.iter().flatten().copied())
+            .filter(|uid| (start..=top).contains(uid))
+            .collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.dedup();
         Ok(uids)

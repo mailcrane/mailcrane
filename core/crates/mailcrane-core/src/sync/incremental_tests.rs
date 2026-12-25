@@ -3268,6 +3268,58 @@ async fn new_mail_with_no_search_answer_and_a_refused_fetch_waits_for_the_next_s
     assert_eq!(report.new, 2);
 }
 
+/// #1932 review: the fallback `UID FETCH` sends a response for new mail that
+/// can't be read. With its UID, that message is fetched like the others;
+/// without one, the sync fails and keeps the stored `UIDNEXT`, so the next
+/// sync stores it. Before the fix the unreadable one was left out, `UIDNEXT`
+/// moved past it and it was never stored.
+#[tokio::test]
+async fn an_unreadable_fetch_reply_behind_an_unanswered_search_loses_no_mail() {
+    for keep_uid in [true, false] {
+        for quirk in [None, Some(Quirk::NoQresync), Some(Quirk::NoCondstore)] {
+            let imap = fake(10, quirk, &[]).await;
+            let (store, account, folder) = setup();
+            let events = Events::default();
+            let mut session = connect(&imap).await;
+            synced(&store, &mut session, &events, account, folder).await;
+            let uidnext = stored_uidnext(&store, folder);
+            imap.mailbox().deliver(INBOX, raw(11)).await;
+            imap.mailbox().deliver(INBOX, raw(12)).await;
+
+            let quirks: Vec<Quirk> = quirk.into_iter().collect();
+            let mut faults = vec![Fault::SearchWithoutAnswerOnce("UID SEARCH".into())];
+            if quirk == Some(Quirk::NoQresync) {
+                faults.push(Fault::SearchWithoutAnswerOnce("SEARCH 1:".into()));
+            }
+            let unanswering = sharing(&imap, &quirks, &faults).await;
+            imap.mailbox().unreadable_flags_once(11, keep_uid).await;
+            let mut session = connect(&unanswering).await;
+            let result = FolderSyncer::new(
+                &store,
+                &mut session,
+                &events,
+                account,
+                SyncConfig::default(),
+            )
+            .sync_changes(folder)
+            .await;
+            if keep_uid {
+                assert!(result.is_ok(), "{quirk:?}: {result:?}");
+            } else {
+                assert!(result.is_err(), "{quirk:?}: {result:?}");
+                assert_eq!(stored_uidnext(&store, folder), uidnext, "{quirk:?}");
+                let mut session = connect(&imap).await;
+                sync_changes(&store, &mut session, &events, account, folder).await;
+            }
+            assert_eq!(
+                store.list_uids(folder).expect("uids"),
+                (1..=12).collect::<Vec<u32>>(),
+                "{quirk:?}, keep_uid {keep_uid}"
+            );
+        }
+    }
+}
+
 /// #1923: the upward UID scan of a folder with no message count stops at a
 /// window with an unknown answer: the UIDs below it are stored, the stored
 /// `UIDNEXT` is that window's bottom, and the next sync stores the rest.
