@@ -302,6 +302,9 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          ALTER TABLE drafts DROP COLUMN upload_version;
          ALTER TABLE drafts DROP COLUMN upload_hashes;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -316,7 +319,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 81);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

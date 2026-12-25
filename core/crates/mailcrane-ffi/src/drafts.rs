@@ -181,6 +181,7 @@ mod tests {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
             cc: vec![],
@@ -224,6 +225,20 @@ mod tests {
         draft.request_read_receipt = false;
         save_draft(path.clone(), Some(id), draft.clone()).expect("saved again");
         assert!(!get_draft(path, id).expect("read").request_read_receipt);
+    }
+
+    #[test]
+    fn a_saved_draft_keeps_its_photo_details_choice() {
+        // #3013: the choice is saved with the draft and comes back with it,
+        // through both conversions.
+        let (_dir, path, account) = setup();
+        let mut draft = compose(account, "Holiday photos");
+        draft.keep_photo_details = true;
+        let id = save_draft(path.clone(), None, draft.clone()).expect("saved");
+        assert_eq!(get_draft(path.clone(), id).expect("read"), draft);
+        draft.keep_photo_details = false;
+        save_draft(path.clone(), Some(id), draft.clone()).expect("saved again");
+        assert!(!get_draft(path, id).expect("read").keep_photo_details);
     }
 
     /// #975: every compose field, byte for byte. Two attachments (one with every byte value),

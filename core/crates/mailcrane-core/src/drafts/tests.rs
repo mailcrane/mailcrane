@@ -2997,3 +2997,51 @@ async fn copies_read_as_ours_are_deleted_before_the_count() {
     assert_eq!(live.len(), 1, "{live:?}");
     assert_eq!(live[0].0, unread, "the unread one stays");
 }
+
+/// #3013, paths 3 and 7: the local draft keeps the photo as attached and
+/// the choice, `compose_of_fields` carries it, and the copy uploaded to
+/// Drafts carries no files at all, so no photo's details reach the server.
+#[test]
+fn a_draft_keeps_its_photo_and_choice_and_its_server_copy_has_no_file() {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
+    let path = format!(
+        "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let photo = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    for keep in [false, true] {
+        let typed = DraftFields {
+            attachments: vec![mailcrane_store::DraftAttachment {
+                filename: "beach.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                bytes: photo.clone(),
+            }],
+            keep_photo_details: keep,
+            ..fields("Photo")
+        };
+        let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert_eq!(draft.fields.keep_photo_details, keep);
+        assert_eq!(draft.fields.attachments[0].bytes, photo, "the user's file");
+        let compose = compose_of_fields(account, draft.fields.clone());
+        assert_eq!(compose.keep_photo_details, keep);
+        let raw = message_bytes(&store, &draft, NOW).expect("built");
+        assert!(mailcrane_mime::attachments_of(&raw)
+            .expect("parsed")
+            .is_empty());
+        assert!(!raw.windows(10).any(|w| w == b"ExampleCam"));
+    }
+}

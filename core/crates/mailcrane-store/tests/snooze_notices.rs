@@ -879,6 +879,9 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
              ALTER TABLE drafts DROP COLUMN upload_version;
              ALTER TABLE drafts DROP COLUMN upload_hashes;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              ALTER TABLE pending_ops DROP COLUMN target_uidnext;
              ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
              ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -1225,6 +1228,9 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          ALTER TABLE drafts DROP COLUMN upload_version;
          ALTER TABLE drafts DROP COLUMN upload_hashes;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -1305,7 +1311,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 81);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

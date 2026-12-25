@@ -64,6 +64,12 @@ pub struct ComposeDraft {
     /// Ask for a read receipt (#264): sent with `Disposition-Notification-To`
     /// naming its From (RFC 8098 §2.1). A reply or forward starts without.
     pub request_read_receipt: bool,
+    /// Send attached photos as they are (#3013). `false`, the default and
+    /// how a reply or forward starts, removes their location, camera and
+    /// owner details from every copy that leaves the device
+    /// ([`mailcrane_mime::strip_photo_details`]); the user's files and the
+    /// local draft keep them.
+    pub keep_photo_details: bool,
     /// Whether to sign or encrypt it with OpenPGP (#527).
     pub security: ComposeSecurity,
     /// The JMAP identity to send as (#1661, RFC 8621 §6): From, Reply-To
@@ -476,8 +482,28 @@ fn sent_as_own(
 }
 
 /// The draft's own attachments, then the forwarded message's that the user
-/// didn't remove (#1349).
+/// didn't remove (#1349): every file that's sent, so photos lose their
+/// details here (#3013), before the message is built, signed or encrypted.
+/// One that can't be read, or isn't a photo, goes as it is.
 fn all_attachments(
+    store: &Store,
+    draft: &ComposeDraft,
+) -> Result<Vec<mailcrane_mime::OutgoingAttachment>, SendError> {
+    let mut out = own_and_forwarded(store, draft)?;
+    if !draft.keep_photo_details {
+        for file in &mut out {
+            if let mailcrane_mime::Stripped::Removed(bytes) =
+                mailcrane_mime::strip_photo_details(&file.bytes)
+            {
+                file.bytes = bytes;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files [`all_attachments`] sends, as they were attached.
+fn own_and_forwarded(
     store: &Store,
     draft: &ComposeDraft,
 ) -> Result<Vec<mailcrane_mime::OutgoingAttachment>, SendError> {
@@ -1330,6 +1356,7 @@ mod tests {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id: AccountId(1),
             to: v(to),
             cc: v(cc),

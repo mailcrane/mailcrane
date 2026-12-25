@@ -109,6 +109,7 @@ fn draft(w: &World, to: &[&str], security: ComposeSecurity) -> core::ComposeDraf
         rich: None,
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         security: Some(security),
         identity: None,
     }

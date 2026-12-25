@@ -340,6 +340,8 @@ fn draft_for(
         priority: Default::default(),
         // A reply or forward never inherits the request (#264).
         request_read_receipt: false,
+        // Forwarded photos lose their details too, like the user's own (#3013).
+        keep_photo_details: false,
         account_id,
         to,
         cc,

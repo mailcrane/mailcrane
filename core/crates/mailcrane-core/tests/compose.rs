@@ -76,6 +76,7 @@ mod compose {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id: account,
             to: vec!["Bob Example <bob@example.net>".into()],
             cc: vec!["\"Example, Carol\" <carol@example.com>".into()],
@@ -404,5 +405,242 @@ Noon?\r\n";
             Err(SendError::MissingCredentials)
         );
         assert!(s.smtp.sent().await.is_empty());
+    }
+
+    /// A photo from `tests/fixtures/photos`, made by its `make-fixtures.py`
+    /// with fake details (#3013).
+    fn photo(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../../../tests/fixtures/photos/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    /// The fake details the fixture generator wrote, and the GPS latitude's
+    /// rationals as it wrote them: the oracle, never read from the code.
+    fn details() -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = [
+            "ExampleCam",
+            "EC-1 Mark II",
+            "Ann Example",
+            "owner@example.org",
+            "12.345678",
+            "THUMBNAIL-example",
+            "VIDEO-example",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        out.push(
+            [12u32, 1, 20, 1, 444_408, 10_000]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect(),
+        );
+        out
+    }
+
+    fn has(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The files a raw message carries, decoded.
+    fn files_in(raw: &[u8]) -> Vec<Vec<u8>> {
+        mailcrane_mime::attachments_of(raw)
+            .expect("parse")
+            .into_iter()
+            .map(|a| a.bytes)
+            .collect()
+    }
+
+    fn assert_stripped(raw: &[u8], count: usize) {
+        let files = files_in(raw);
+        assert_eq!(files.len(), count, "every file is sent");
+        for file in &files {
+            for detail in details() {
+                assert!(
+                    !has(file, &detail),
+                    "{:?} reached the message",
+                    String::from_utf8_lossy(&detail)
+                );
+            }
+        }
+    }
+
+    fn with_photo(account: AccountId, name: &str, bytes: Vec<u8>) -> ComposeDraft {
+        let mut d = draft(account);
+        d.attachments.push(mailcrane_mime::OutgoingAttachment {
+            filename: name.into(),
+            mime_type: "image/jpeg".into(),
+            bytes,
+        });
+        d
+    }
+
+    #[tokio::test]
+    async fn strip_photo_details_on_the_wire_and_keeps_the_users_file() {
+        let s = setup(&[], Security::Tls).await;
+        let original = photo("gps-camera-owner.jpg");
+        let d = with_photo(s.account, "beach.jpg", original.clone());
+        run(&s, &d).await.expect("sent");
+        let sent = s.smtp.sent().await;
+        assert_eq!(sent.len(), 1);
+        assert_stripped(&sent[0].data, 1);
+        // The draft's own file is left as the user attached it.
+        assert_eq!(d.attachments[0].bytes, original);
+    }
+
+    #[tokio::test]
+    async fn strip_photo_details_not_when_the_draft_keeps_them() {
+        let s = setup(&[], Security::Tls).await;
+        let original = photo("gps-camera-owner.jpg");
+        let mut d = with_photo(s.account, "beach.jpg", original.clone());
+        d.keep_photo_details = true;
+        run(&s, &d).await.expect("sent");
+        let sent = s.smtp.sent().await;
+        assert_eq!(files_in(&sent[0].data), [original]);
+    }
+
+    #[test]
+    fn strip_photo_details_by_content_not_name_and_from_every_copy() {
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            })
+            .expect("account");
+        // A PNG named .jpg, and the same photo attached twice.
+        let mut d = with_photo(account, "scan.jpg", photo("gps-text-xmp.png"));
+        d.attachments.push(d.attachments[0].clone());
+        d.attachments.push(mailcrane_mime::OutgoingAttachment {
+            filename: "anim.webp".into(),
+            mime_type: "image/webp".into(),
+            bytes: photo("animated.webp"),
+        });
+        let built = build_for_sending(&store, &d).expect("built");
+        assert_stripped(&built.raw, 3);
+        // A file that isn't a photo goes as it is.
+        let mut d = draft(account);
+        let pdf = b"%PDF-1.7 Ann Example 12.345678".to_vec();
+        d.attachments.push(mailcrane_mime::OutgoingAttachment {
+            filename: "photo.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            bytes: pdf.clone(),
+        });
+        let built = build_for_sending(&store, &d).expect("built");
+        assert_eq!(files_in(&built.raw), [pdf]);
+    }
+
+    /// Path 4 and 5 (#3013): the outbox, a scheduled send, Undo and Edit.
+    #[test]
+    fn strip_photo_details_in_the_outbox_and_undo_keeps_the_choice() {
+        use mailcrane_core::outbox::{edit, enqueue_from_draft, schedule, undo_send};
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            })
+            .expect("account");
+        const NOW: i64 = 1_800_000_000;
+        let original = photo("gps-camera-owner.jpg");
+        let raw_of = |id| store.get_outbox(id).expect("read").expect("queued").raw;
+        for keep in [false, true] {
+            let mut d = with_photo(account, "beach.jpg", original.clone());
+            d.keep_photo_details = keep;
+
+            let queued = enqueue_from_draft(&store, &d, None, NOW + 60, NOW).expect("queued");
+            let scheduled = schedule(&store, &d, NOW + 3_600, NOW).expect("scheduled");
+            for id in [queued, scheduled] {
+                if keep {
+                    assert_eq!(files_in(&raw_of(id)), std::slice::from_ref(&original));
+                } else {
+                    assert_stripped(&raw_of(id), 1);
+                }
+            }
+
+            let back = undo_send(&store, queued, NOW + 1)
+                .expect("undo")
+                .expect("in time");
+            let fields = store.get_draft(back).expect("read").expect("draft").fields;
+            assert_eq!(fields.keep_photo_details, keep, "Undo keeps the choice");
+            let again = mailcrane_core::drafts::compose_of_fields(account, fields);
+            assert_eq!(again.keep_photo_details, keep);
+
+            let edited = edit(&store, scheduled, NOW + 2).expect("edit");
+            let fields = store
+                .get_draft(edited)
+                .expect("read")
+                .expect("draft")
+                .fields;
+            assert_eq!(fields.keep_photo_details, keep, "Edit keeps the choice");
+        }
+    }
+
+    /// The property over the paths (#3013): with the details kept off, no
+    /// fixture's details reach a message built by Send now, the outbox or a
+    /// scheduled send; with them kept, each file goes byte for byte.
+    #[test]
+    fn strip_photo_details_from_every_fixture_on_every_path() {
+        use mailcrane_core::outbox::{enqueue, schedule};
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            })
+            .expect("account");
+        const NOW: i64 = 1_800_000_000;
+        for name in [
+            "gps-camera-owner.jpg",
+            "exif-second-app1.jpg",
+            "progressive.jpg",
+            "fill-bytes.jpg",
+            "motion-photo.jpg",
+            "gps-text-xmp.png",
+            "gps-xmp.webp",
+            "animated.webp",
+        ] {
+            let original = photo(name);
+            let mut d = with_photo(account, name, original.clone());
+            for keep in [false, true] {
+                d.keep_photo_details = keep;
+                let built = build_for_sending(&store, &d).expect("built").raw;
+                let queued = enqueue(&store, &d, NOW + 60, NOW).expect("queued");
+                let scheduled = schedule(&store, &d, NOW + 3_600, NOW).expect("scheduled");
+                let raws = [queued, scheduled]
+                    .map(|id| store.get_outbox(id).expect("read").expect("queued").raw);
+                for raw in std::iter::once(&built).chain(raws.iter()) {
+                    if keep {
+                        assert_eq!(files_in(raw), std::slice::from_ref(&original), "{name}");
+                    } else {
+                        assert_stripped(raw, 1);
+                    }
+                }
+            }
+        }
     }
 }
