@@ -208,7 +208,10 @@ internal fun printMessage(
             handler.removeCallbacks(deadline)
             // Released already: the activity went while the page loaded.
             if (loaded !in printing) return@PrintWebViewClient
-            if (!stillWanted()) {
+            // Not while the screen is in the background: the deadline is stopped there (#2908), so a page that
+            // finishes late must not open a print dialog long after the person gave up.
+            val hidden = owner != null && !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (hidden || !stillWanted()) {
                 release(loaded)
                 onNotStarted()
                 return@PrintWebViewClient

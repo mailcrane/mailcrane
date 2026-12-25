@@ -431,6 +431,19 @@ class SharePrintTest {
         assertEquals(1, counts.timedOut)
     }
 
+    /** #2943 review: a page that finishes in the background must not open a print dialog over another app. */
+    @Test
+    fun aPageThatFinishesWhileTheActivityIsStoppedOpensNoDialog() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val counts = Prints()
+        val view = printIn(controller.get(), counts)
+        controller.pause().stop()
+        view.webViewClient.onPageFinished(view, null)
+        assertEquals("no dialog", 0, counts.started)
+        assertEquals(1, counts.notStarted)
+        assertEquals(0, counts.timedOut)
+    }
+
     /** The deadline and the page's end in the same frame: one wins, and the other does nothing. */
     @Test
     fun aPageThatFinishesJustBeforeTheDeadlineIsNotTimedOut() {
