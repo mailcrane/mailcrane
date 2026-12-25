@@ -520,9 +520,9 @@ pub(crate) async fn send_via_outbox_with(
             error: core::SendError::SignInAgain,
             ..
         } => Err(core::SendError::SignInAgain.into()),
-        // Locked for now (#2928): it goes once it unlocks, not "when back
-        // online", so compose says that. Checked before connecting, so a
-        // locked device offline too hears the lock.
+        // Secret store unreadable for now (#2928): not a network problem, so
+        // compose doesn't say "when back online". Checked before connecting,
+        // so an offline device with an unreadable store hears this too.
         SendOutcome::Queued {
             error: core::SendError::SecretsUnavailable,
             ..

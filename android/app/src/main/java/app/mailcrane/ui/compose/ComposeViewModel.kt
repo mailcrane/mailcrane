@@ -177,8 +177,8 @@ sealed interface ComposeResult {
     data object Queued : ComposeResult
 
     /**
-     * Not sent yet because secure storage was locked for now (#2928): in the outbox, sent once it unlocks,
-     * so the notice doesn't say "back online".
+     * Not sent yet because secure storage couldn't be read just then (#2928): in the outbox, which tries again
+     * by itself, so the notice doesn't say "back online".
      */
     data object QueuedLocked : ComposeResult
 

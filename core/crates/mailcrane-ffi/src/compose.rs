@@ -687,8 +687,8 @@ pub struct SendResult {
 /// hear something other than "it goes when you're back online".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum QueuedReason {
-    /// The secret store was locked for now (#1601): the account's sign-in
-    /// couldn't be read, so nothing connected. It goes once it unlocks.
+    /// The secret store couldn't be read just then (#1601): the account's
+    /// sign-in couldn't be read, so nothing connected. The outbox tries again.
     SecretsUnavailable,
 }
 
