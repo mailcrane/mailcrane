@@ -1133,7 +1133,7 @@ jobs:
   # failed the plan check, and one slow runner ran shard 4 into its deadline; run-fleet-tests.test.ps1 checks that -Shards, the matrix and the job name agree), split by the measured seconds in
   # scripts/fleet/test-times.d, one file per test (#1351, #2040, #2127): two shards dealt by name left one at
   # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
-  # passing. The eleventh came with #3007 and the twelfth and thirteenth with #3046 (11 shards were planned at 425 s, over the limit, as four more tests were due): ten tests had no time file, and with their CI times the plan was over 420 s at ten shards. Each shard is planned at about 340 s, at most 420 (70% of 600 s), which leaves room for new tests. The 780 s deadline stays as the backstop
+  # passing. The eleventh came with #3007 and the twelfth and thirteenth with #3046: at eleven the plan was 425 s a shard, over 420, and at thirteen it is about 355 s, which leaves room for new tests. ten tests had no time file, and with their CI times the plan was over 420 s at ten shards. Each shard is planned at about 340 s, at most 420 (70% of 600 s), which leaves room for new tests. The 780 s deadline stays as the backstop
   # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs
   # the job, not shard names. Not fail-fast: a cancelled shard would hide its own
   # failures (#681).
