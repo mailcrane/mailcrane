@@ -96,6 +96,7 @@ pub use repo::{
     SmimeCertRow, SmimeCertSource, MAX_SMIME_CAPABILITIES_BYTES, MAX_SMIME_CERT_ADDRESSES,
     MAX_SMIME_CERT_DER_BYTES, MAX_SMIME_PEER_CERTS,
 };
+pub use repo::{StoredTemplate, TemplateFields, TemplateId};
 pub use repo::{TrustKind, TrustedImageSender};
 
 use rusqlite::Connection;

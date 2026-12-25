@@ -45,6 +45,7 @@ pub mod smime_certs;
 pub mod smime_keys;
 pub mod snooze;
 pub mod store_check;
+pub mod templates;
 // `build.rs` reads the role names with this; compiled here for its tests.
 #[cfg(test)]
 mod strings_reader;

@@ -24,6 +24,7 @@ mod fields;
 mod smime_copy;
 pub(crate) use fields::{attachments_in, text_fields_of_compose};
 pub use fields::{compose_of_fields, fields_of_compose};
+pub(crate) use fields::{rich_from_json, rich_to_json};
 pub(crate) use smime_copy::{fields_from_smime_copy, from_address, open_smime, SmimeOpen};
 pub use smime_copy::{OwnKeys, SmimeAccess};
 

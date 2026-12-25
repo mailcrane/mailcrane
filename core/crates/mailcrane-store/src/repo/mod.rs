@@ -23,6 +23,7 @@ mod settings;
 mod sign_in;
 mod smime;
 mod snooze;
+mod templates;
 mod threads;
 mod trusted_images;
 
@@ -68,6 +69,7 @@ pub use snooze::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
+pub use templates::{StoredTemplate, TemplateFields, TemplateId};
 pub use threads::{ThreadSummary, UnthreadedMessage};
 pub use trusted_images::{TrustKind, TrustedImageSender};
 
