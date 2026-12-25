@@ -63,11 +63,23 @@ class Selection(unittest.TestCase):
     def test_an_entry_read_before_the_oldest_kept_home_goes(self):
         keys = run([
             home('android-apk', '2026-12-24T22:00:00Z'),
-            entry('gradle-build-cache-v2-stale', '2026-12-24T10:00:00Z', 900, '2026-12-24T21:59:00Z'),
+            entry('gradle-build-cache-v2-stale', '2026-12-24T10:00:00Z', 900, '2026-12-24T20:59:00Z'),
             entry('gradle-build-cache-v2-used', '2026-12-24T10:30:00Z', 900, '2026-12-24T22:01:00Z'),
             entry('gradle-build-cache-v2-new', '2026-12-24T23:00:00Z', 900),
         ])
         self.assertEqual(keys, ['gradle-build-cache-v2-stale'])
+
+    def test_entries_saved_or_read_shortly_before_their_homes_stay(self):
+        # setup-gradle saves the home last: entries saved 8 s before it, and ones restored 40 min before it, never read since.
+        keys = run([
+            home('android-test', '2026-12-24T23:50:50Z'),
+            entry('gradle-build-cache-v2-saved-8s-before', '2026-12-24T23:50:42Z', 900),
+            entry('gradle-dependencies-v2-saved-3s-before', '2026-12-24T23:50:45Z', 600),
+            entry('gradle-build-cache-v2-restored-40min-before', '2026-12-24T10:00:00Z', 900, '2026-12-24T23:10:50Z'),
+            entry('gradle-build-cache-v2-newer', '2026-12-25T00:10:00Z', 900),
+            entry('gradle-build-cache-v2-read-over-an-hour-before', '2026-12-24T10:00:00Z', 900, '2026-12-24T22:50:00Z'),
+        ])
+        self.assertEqual(keys, ['gradle-build-cache-v2-read-over-an-hour-before'])
 
     def test_dependencies_are_kept_by_last_read_not_by_creation(self):
         # The oldest by creation is the most recently read (24 Dec 12:57 / 25 Dec 01:14 on main).

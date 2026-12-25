@@ -13,8 +13,9 @@ What goes (the newest is always kept, by when the entry was created):
   its own entry, and the key is a content hash that names neither the job nor an order of use, so neither the
   newest-created nor a count says which a job restores (#2895). What a job restores is what it read last, so an
   entry stays when any of these holds, and only the rest go:
-  - it was last read at or after the creation of the oldest home that stays (the homes point at these entries, so
-    every job whose home stays has read its entries since then);
+  - it was last read at or after one hour (`HOME_MARGIN`) before the creation of the oldest home that stays (the
+    homes point at these entries, and a run saves its home after its entries and reads what it restores at its
+    start, so the job whose home stays has read or saved its entries within that margin of the home);
   - it is the newest of its kind by creation;
   - it was created or read within the last hour (`GRACE`): a running job may be reading it now.
   The keys of main's newest successful run are not looked up (that needs the run's logs); last-read time stands in.
@@ -29,6 +30,9 @@ FROZEN_HOME_JOBS = re.compile(r'[|](codeql|flows|flows-mail)\[')
 HOME_INSTANCE = re.compile(r'\[[^\]]*\]-[0-9a-f]{40}$')
 RUST_HASH = re.compile(r'-[0-9a-f]{8}$')
 GRACE = timedelta(hours=1)
+# setup-gradle saves a job's home last, in its post step: the entries the run saved come seconds before it and the ones
+# it restored were read when it started, up to the jobs' 30 minute timeout earlier. The cutoff sits this far before the home.
+HOME_MARGIN = timedelta(hours=1)
 
 
 def when(stamp):
@@ -76,7 +80,8 @@ def select(pages, now=None):
     out = superseded(live, lambda k: HOME_INSTANCE.sub('', k)) + frozen
     gone = {e['id'] for e in out}
     kept_homes = [c for c in live if c['id'] not in gone]
-    anchor = min((when(c['created_at']) for c in kept_homes), default=None)
+    oldest_home = min((when(c['created_at']) for c in kept_homes), default=None)
+    anchor = None if oldest_home is None else oldest_home - HOME_MARGIN
     out += superseded([c for c in allc if c['key'].startswith('v0-rust-')], lambda k: RUST_HASH.sub('', k))
     for prefix in ('gradle-build-cache-v2-', 'gradle-dependencies-v2-'):
         out += unused([c for c in allc if c['key'].startswith(prefix)], anchor, now)
