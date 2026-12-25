@@ -260,19 +260,27 @@ pub(super) enum FontSet {
     Size(FontSize),
     /// Takes the parent's: `inherit`, `unset`, `revert`, `math`.
     Parent,
-    /// Sets one this can't read: `calc()`, `var()`, a system font
-    /// (`font:caption`), or a value this reads as invalid but a browser may
-    /// not.
+    /// Sets one this can't read but a browser may: `calc()`, `var()`, a
+    /// non-zero length in a unit with no price here (`2lh`), a system font
+    /// (`font:caption`).
     Unknown,
 }
 
 /// The font size one declaration sets, read the one way the visible-text
 /// check and the tracker size check share (#2945). `None` when it sets none:
-/// another property, or a `font` shorthand a browser drops (`font:0px` with
-/// no family, `font:100 serif` with no size).
+/// another property, a `font` shorthand a browser drops (`font:0px` with
+/// no family, `font:100 serif` with no size), or a `font-size` no browser
+/// reads (a negative size, a non-zero number with no unit, a word that is no
+/// keyword), which CSS drops so the declaration before it stands (CSS Syntax
+/// 3 §8: an invalid declaration is ignored; #2945 review).
 pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
     let value = trim_css(value).to_ascii_lowercase();
-    if name == "font" && !matches!(declared(name, &value), Declared::Kept(_) | Declared::Inherit) {
+    if name == "font"
+        && !matches!(
+            declared(name, &value),
+            Declared::Kept(_) | Declared::Inherit
+        )
+    {
         return None;
     }
     let read = match name {
@@ -283,8 +291,28 @@ pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
     Some(match font_global(&value) {
         Some(Some(size)) => FontSet::Size(size),
         Some(None) => FontSet::Parent,
-        None => read(&value).map_or(FontSet::Unknown, FontSet::Size),
+        None => match read(&value) {
+            Some(size) => FontSet::Size(size),
+            None if name == "font-size" && invalid_font_size(&value) => return None,
+            None => FontSet::Unknown,
+        },
     })
+}
+
+/// A `font-size` value [`parse_font_size`] can't read that no browser reads
+/// either: a negative number, a non-zero number with no unit, or an
+/// identifier that is no keyword. A length in a unit with no price here, or a
+/// function, may be valid, so it isn't one.
+fn invalid_font_size(value: &str) -> bool {
+    match super::css_number::single(value) {
+        Some(d) => d.value < 0.0 || d.unit.is_empty(),
+        None => {
+            value.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }
+    }
 }
 
 /// A `font-size` value. Percentages go through `parse_len` like every other
@@ -2187,6 +2215,15 @@ mod tests {
             ("font", "7", "font-size:0"),
             ("font", "1", "font:0px"),
             ("font", "1", "font-size:inherit"),
+            // Values no browser reads are dropped by both (#2945 review).
+            ("div", "", "font-size:-1px"),
+            ("div", "", "font-size:12"),
+            ("div", "", "font-size:abc"),
+            ("div", "", "font-size:0;font-size:abc"),
+            ("div", "", "font-size:0;font-size:-1px"),
+            ("div", "", "font-size:0 !important;font-size:abc !important"),
+            ("font", "1", "font-size:abc"),
+            ("font", "1", "font-size:-2em"),
         ];
         for (name, size, style) in rows {
             let mut attrs = vec![("style", style.to_owned())];
@@ -2199,7 +2236,11 @@ mod tests {
             let parent = context_of("div", &[("style", "font-size:10px")], Context::ROOT);
             let borrowed: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let ancestors = context_of(name, &borrowed, parent).font_px;
-            assert_eq!(v.font_px(), ancestors, "{name} size={size:?} style={style:?}");
+            assert_eq!(
+                v.font_px(),
+                ancestors,
+                "{name} size={size:?} style={style:?}"
+            );
         }
     }
 

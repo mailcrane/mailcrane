@@ -383,12 +383,20 @@ mod tests {
         let zero = ctx("font-size:0", root);
         assert_eq!(ctx("font-size:2em", zero).font_px, 0.0);
         assert_eq!(ctx("font-size:1e30em", zero).font_px, 0.0);
-        // The last one wins. A value that can't be read makes the font unknown, the root's:
-        // an earlier 0 or 12px never shows through it (#2941 review).
+        // The last one wins. A value that may be valid but can't be priced makes the
+        // font unknown, the root's: an earlier 0 never shows through it (#2941 review).
         assert_eq!(ctx("font-size:0;font-size:12px", root).font_px, 12.0);
-        assert_eq!(ctx("font-size:0;font-size:-1px", root).font_px, 16.0);
-        assert_eq!(ctx("font-size:abc", ten).font_px, 16.0);
         assert_eq!(ctx("font-size:0;font-size:calc(1px)", ten).font_px, 16.0);
+        assert_eq!(ctx("font-size:0;font-size:2lh", ten).font_px, 16.0);
+        // One no browser reads is dropped, as CSS drops it: the one before stands
+        // (#2945 review).
+        assert_eq!(ctx("font-size:0;font-size:-1px", root).font_px, 0.0);
+        assert_eq!(ctx("font-size:0;font-size:12", root).font_px, 0.0);
+        assert_eq!(ctx("font-size:abc", ten).font_px, 10.0);
+        assert_eq!(
+            ctx("font-size:0 !important;font-size:abc !important", ten).font_px,
+            0.0
+        );
         // A global keyword is the parent's font, as the visible-text check reads it (#2945).
         assert_eq!(ctx("font-size:inherit", ten).font_px, 10.0);
         assert_eq!(ctx("font:inherit", zero).font_px, 0.0);
