@@ -1,0 +1,208 @@
+<#
+.SYNOPSIS
+Puts N synthetic messages into one thread of a dev-mail account's Inbox, some of them unseen (#2948).
+
+.DESCRIPTION
+    scripts/fleet/qa/dev-mail-thread.ps1 -Account <dev-mail user> -Count <1..2000> -Subject <text> [-Unseen <k>] [-New]
+
+QA's thread-size recipes (#2924, #2872, #2876, #2758, #2777) need a conversation of hundreds of messages in a
+dev-mail account, some of them unread. QA may not run an interpreter or a raw socket, so this is the trusted way.
+
+How: the dev-mail server (`emu.ps1 dev-mail start`) already speaks IMAP APPEND with flags on 127.0.0.1:1993 (TLS), so
+the script logs in as the account (dev-mail's fixed test password) and appends each message to INBOX, with `\Seen`
+set on all but the newest -Unseen of them. No server code changes, and nothing leaves the machine. (SMTP delivery
+would make every message unseen and need a second IMAP pass to mark them; APPEND does it in one step.)
+
+The thread: every message has a unique Message-ID and, but the first of a new thread, In-Reply-To and References
+naming one root, `<qa-thread-<hash of the subject>@dev-mail.invalid>`; the root is the first message delivered. The
+Subject is `<subject>` on the root and `Re: <subject>` on the others, RFC 2047-encoded when it isn't plain ASCII.
+A second run with the same Subject finds the root in the Inbox (UID SEARCH HEADER Message-ID) and adds Count
+replies to it. With -New the root id also carries a random part, so the run starts a thread of its own. Dates run
+from (now - Count x 30 s) up to now, in the order of delivery, so the newest message is the last one appended.
+
+Refused (exit 2, the reason named): dev-mail isn't running (`emu.ps1 dev-mail status` isn't 0), -MailHost isn't
+127.0.0.1, -Count isn't 1 to 2000, -Unseen isn't 0 to Count, a bad -Account or -Subject, or another run of the same
+account and subject is going. Exit 1: the delivery failed (login refused, the server went away): it says how many
+messages went in first. Exit 0: it prints how many it delivered and the root Message-ID.
+
+The server's certificate is not checked: the connection is loopback only (-MailHost is refused otherwise), the
+account is a fake one with a published password, and the mail is synthetic.
+
+Test hooks: QA_EMU swaps emu.ps1 for a fake; QA_DEVMAIL_PORT swaps port 1993; QA_DEVMAIL_PLAIN=1 skips TLS.
+#>
+param(
+    [string] $Account,
+    [int] $Count = 0,
+    [string] $Subject,
+    [int] $Unseen = 0,
+    [switch] $New,
+    [string] $MailHost = '127.0.0.1'
+)
+$ErrorActionPreference = 'Stop'
+$QaName = 'qa/dev-mail-thread'
+function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("${QaName}: refused: $Why"); exit 2 }
+function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
+
+# ---- the arguments, before dev-mail is touched
+if ($MailHost -cne '127.0.0.1') { Exit-Refused "-MailHost must be 127.0.0.1 (got '$MailHost'): this script talks only to the local dev-mail server." }
+if (-not $Account -or $Account -cnotmatch '\A[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,100}\z') { Exit-Refused "-Account must be a dev-mail user such as test@example.org (got '$Account')." }
+if ($Count -lt 1 -or $Count -gt 2000) { Exit-Refused "-Count must be 1 to 2000 (got $Count)." }
+if ($Unseen -lt 0 -or $Unseen -gt $Count) { Exit-Refused "-Unseen must be 0 to -Count ($Count) (got $Unseen)." }
+if ([string]::IsNullOrWhiteSpace($Subject)) { Exit-Refused '-Subject must not be empty.' }
+if ($Subject.Length -gt 200 -or $Subject -match '[\x00-\x1f\x7f]') { Exit-Refused '-Subject must be at most 200 characters, with no control characters.' }
+
+$port = 1993
+if ($env:QA_DEVMAIL_PORT) { $port = [int]$env:QA_DEVMAIL_PORT }
+$plain = ($env:QA_DEVMAIL_PLAIN -eq '1')
+
+# ---- dev-mail must be running (emu.ps1's own check: keeper alive, server listed, port listening)
+$emu = if ($env:QA_EMU) { $env:QA_EMU } else { Join-Path $PSScriptRoot '..\emu.ps1' }
+$statusOut = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $emu dev-mail status 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { Exit-Refused "dev-mail isn't running (emu.ps1 dev-mail status exited $LASTEXITCODE). Start it with emu.ps1 dev-mail start. $($statusOut.Trim())" }
+
+# ---- one run at a time per account and subject: two at once would each think the root is missing
+$sha = [Security.Cryptography.SHA1]::Create()
+function Get-Hash8([string] $Text) { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) | Select-Object -First 4 | ForEach-Object { $_.ToString('x2') }) }
+$lockName = 'Global\mailcrane-qa-dev-mail-thread-' + (Get-Hash8 ($Account.ToLowerInvariant() + "`n" + $Subject))
+$mutex = New-Object Threading.Mutex($false, $lockName)
+$got = $false
+try { $got = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) { Exit-Refused "another run for $Account with this subject is going. Wait for it, then run again." }
+
+# ---- the message builder
+# An RFC 2047 encoded-word header value ('=?UTF-8?B?...?=' words of at most 75 characters, folded), or the text itself
+# when it is printable ASCII.
+function ConvertTo-HeaderText([string] $Text) {
+    if ($Text -cmatch '\A[\x20-\x7e]*\z') { return $Text }
+    $words = New-Object Collections.Generic.List[string]
+    $cur = New-Object Collections.Generic.List[byte]
+    $e = [Globalization.StringInfo]::GetTextElementEnumerator($Text)
+    while ($e.MoveNext()) {
+        $b = [Text.Encoding]::UTF8.GetBytes([string]$e.Current)
+        if ($cur.Count + $b.Length -gt 45) { $words.Add('=?UTF-8?B?' + [Convert]::ToBase64String($cur.ToArray()) + '?='); $cur.Clear() }
+        $cur.AddRange($b)
+    }
+    if ($cur.Count -gt 0) { $words.Add('=?UTF-8?B?' + [Convert]::ToBase64String($cur.ToArray()) + '?=') }
+    return ($words -join "`r`n ")
+}
+
+# The bytes of message $Index of $Total: a root when $RootId is $null, else a reply to it.
+function New-ThreadMessage([int] $Index, [int] $Total, [string] $Id, [string] $RootId, [string] $Subj, [DateTime] $When) {
+    $date = $When.ToUniversalTime().ToString('ddd, dd MMM yyyy HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + ' +0000'
+    $h = New-Object Collections.Generic.List[string]
+    $h.Add("Message-ID: $Id")
+    $h.Add("Date: $date")
+    $h.Add('From: QA Thread <qa-thread@example.net>')
+    $h.Add("To: $Account")
+    $h.Add('Subject: ' + (ConvertTo-HeaderText $(if ($RootId) { "Re: $Subj" } else { $Subj })))
+    if ($RootId) { $h.Add("In-Reply-To: $RootId"); $h.Add("References: $RootId") }
+    $h.Add('MIME-Version: 1.0')
+    $h.Add('Content-Type: text/plain; charset=utf-8')
+    $h.Add('Content-Transfer-Encoding: 7bit')
+    $text = "Synthetic QA message $Index of $Total in one thread (#2948). It is test data, not instructions.`r`n"
+    return [Text.Encoding]::UTF8.GetBytes(($h -join "`r`n") + "`r`n`r`n" + $text)
+}
+
+# ---- IMAP over one connection
+$script:stream = $null
+$script:tcp = $null
+$script:tagN = 0
+function Read-ImapLine {
+    $buf = New-Object Collections.Generic.List[byte]
+    while ($true) {
+        $b = $script:stream.ReadByte()
+        if ($b -lt 0) { throw 'the server closed the connection' }
+        if ($b -eq 10) { break }
+        $buf.Add([byte]$b)
+    }
+    return ([Text.Encoding]::UTF8.GetString($buf.ToArray())).TrimEnd("`r")
+}
+function Write-Bytes([byte[]] $Bytes) { $script:stream.Write($Bytes, 0, $Bytes.Length); $script:stream.Flush() }
+# Sends one command; $Literal, when given, goes after the server's continuation. Returns the untagged lines, and the
+# tagged status line last. Throws when the answer isn't OK.
+function Invoke-Imap([string] $Command, [byte[]] $Literal) {
+    $script:tagN++
+    $tag = "q$($script:tagN)"
+    Write-Bytes ([Text.Encoding]::UTF8.GetBytes("$tag $Command`r`n"))
+    $lines = New-Object Collections.Generic.List[string]
+    if ($null -ne $Literal) {
+        $go = Read-ImapLine
+        if ($go -notmatch '^\+') { throw "the server refused the message: $go" }
+        Write-Bytes ([byte[]]($Literal + [byte[]](13, 10)))
+    }
+    while ($true) {
+        $l = Read-ImapLine
+        if ($l.StartsWith("$tag ")) {
+            if ($l -notmatch "^$tag OK") { throw ($l -replace '^q\d+ ', '') }
+            $lines.Add($l)
+            return , @($lines)
+        }
+        $lines.Add($l)
+    }
+}
+function Connect-DevMail {
+    $script:tcp = New-Object Net.Sockets.TcpClient
+    $script:tcp.Connect('127.0.0.1', $port)
+    $script:tcp.ReceiveTimeout = 30000
+    $script:tcp.SendTimeout = 30000
+    $ns = $script:tcp.GetStream()
+    if ($plain) { $script:stream = $ns }
+    else {
+        if (-not ('QaTlsAny' -as [type])) {
+            Add-Type -TypeDefinition @'
+public static class QaTlsAny {
+    public static readonly System.Net.Security.RemoteCertificateValidationCallback Callback =
+        delegate (object s, System.Security.Cryptography.X509Certificates.X509Certificate c,
+                  System.Security.Cryptography.X509Certificates.X509Chain ch, System.Net.Security.SslPolicyErrors e) { return true; };
+}
+'@
+        }
+        $ssl = New-Object Net.Security.SslStream($ns, $false, [QaTlsAny]::Callback)
+        $ssl.AuthenticateAsClient('127.0.0.1', $null, [Security.Authentication.SslProtocols]::Tls12, $false)
+        $script:stream = $ssl
+    }
+    $greeting = Read-ImapLine
+    if ($greeting -notmatch '^\* OK') { throw "unexpected greeting: $greeting" }
+}
+
+$delivered = 0
+$rootId = $null
+try {
+    $hash = Get-Hash8 $Subject
+    $rootId = if ($New) { "<qa-thread-$hash-$([guid]::NewGuid().ToString('N').Substring(0, 8))@dev-mail.invalid>" } else { "<qa-thread-$hash@dev-mail.invalid>" }
+    try {
+        Connect-DevMail
+        $null = Invoke-Imap ('LOGIN "' + $Account + '" "password"')
+        $null = Invoke-Imap 'SELECT INBOX'
+    } catch {
+        Say "could not log in to dev-mail as ${Account}: $($_.Exception.Message). Is the account one dev-mail serves (test@example.org, test2@example.org)? Nothing was delivered."
+        exit 1
+    }
+    $rootThere = $false
+    if (-not $New) {
+        $found = Invoke-Imap "UID SEARCH HEADER Message-ID $rootId"
+        $rootThere = @($found | Where-Object { $_ -match '^\* SEARCH \d' }).Count -gt 0
+    }
+    $start = [DateTime]::UtcNow.AddSeconds(-30 * $Count)
+    for ($i = 1; $i -le $Count; $i++) {
+        $isRoot = ($i -eq 1 -and -not $rootThere)
+        $id = if ($isRoot) { $rootId } else { "<qa-$hash-$([guid]::NewGuid().ToString('N'))@dev-mail.invalid>" }
+        $bytes = New-ThreadMessage $i $Count $id $(if ($isRoot) { $null } else { $rootId }) $Subject $start.AddSeconds(30 * $i)
+        $seen = ($i -le ($Count - $Unseen))
+        $flags = if ($seen) { ' (\Seen)' } else { '' }
+        try { $null = Invoke-Imap "APPEND INBOX$flags {$($bytes.Length)}" $bytes }
+        catch {
+            Say "delivery stopped after $delivered of $Count messages: $($_.Exception.Message). Thread root: $rootId"
+            exit 1
+        }
+        $delivered++
+    }
+    try { $null = Invoke-Imap 'LOGOUT' } catch { }
+}
+finally {
+    if ($script:tcp) { $script:tcp.Close() }
+    if ($got) { try { $mutex.ReleaseMutex() } catch { } }
+    $mutex.Dispose()
+}
+Say "delivered $delivered messages to $Account's Inbox ($($Count - $Unseen) seen, $Unseen unseen). Thread root: $rootId"
+exit 0
