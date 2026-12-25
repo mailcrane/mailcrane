@@ -308,6 +308,22 @@ pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
     })
 }
 
+/// [`font_set`] as the tracker size check reads it (#2939): a `font-size` in
+/// a viewport unit is at least its share of the 320 px viewport the check
+/// prices every viewport unit at. The visible-text check keeps its own
+/// reading (`len_of`: a plain `vw` at 4 px, a prefixed one unknown).
+pub(super) fn tracker_font_set(name: &str, value: &str) -> Option<FontSet> {
+    if name == "font-size" {
+        let viewport = super::css_number::single(trim_css(value))
+            .filter(|d| d.value >= 0.0 && super::is_viewport_unit(&d.unit));
+        if let Some(d) = viewport {
+            return super::dimension_px_at(&d, DEFAULT_FONT_PX)
+                .map(|px| FontSet::AtLeast(FontSize::Px(px)));
+        }
+    }
+    font_set(name, value)
+}
+
 /// A `font-size` value [`parse_font_size`] can't read that no browser reads
 /// either: a negative number, a non-zero number with no unit, or an
 /// identifier that is no keyword. A length in a unit with no price here, or a

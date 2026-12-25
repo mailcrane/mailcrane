@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use crate::sanitize::{self, SizeContext};
 use crate::UnsanitisedHtml;
 
 /// Splits plain text into the new text and its trailing quote, if any.
@@ -186,6 +187,9 @@ struct Node {
     last_char: Option<char>,
     /// An image the sanitiser takes for a tracker (tiny or hidden): not content.
     tracker: bool,
+    /// What its children's sizes resolve against, as the sanitiser's tracker
+    /// pass reads it (#2939).
+    size: SizeContext,
     /// Inside `<svg>` or `<math>` (or one itself), where `<style>` and the
     /// like are ordinary elements, not raw text.
     foreign: bool,
@@ -283,7 +287,8 @@ struct Tag {
     class: String,
     end_tag: bool,
     self_closing: bool,
-    /// `width`, `height` and `style`, raw, for the tracker test.
+    /// `width`, `height`, `style` and `size` (a `<font>`'s), raw, for the
+    /// tracker test.
     sizing: Vec<(String, String)>,
     /// Past the `>`.
     next: usize,
@@ -400,13 +405,21 @@ impl Tree {
             let n = tree.open(tag.name, tag.class, markup, &stack);
             tree.nodes[n].foreign =
                 foreign || matches!(tree.nodes[n].name.as_str(), "svg" | "math");
+            // Sizes resolve against the open ancestors, as in the sanitiser's
+            // tracker pass (#2939): an `em` image in a `font-size:0` wrapper,
+            // a `%` one in a 2 px box.
+            let parent = stack
+                .last()
+                .map_or(SizeContext::ROOT, |&s| tree.nodes[s].size);
+            let attrs: Vec<(&str, &str)> = tag
+                .sizing
+                .iter()
+                .map(|(a, v)| (a.as_str(), v.as_str()))
+                .collect();
             if tree.nodes[n].name == "img" {
-                let attrs: Vec<(&str, &str)> = tag
-                    .sizing
-                    .iter()
-                    .map(|(a, v)| (a.as_str(), v.as_str()))
-                    .collect();
-                tree.nodes[n].tracker = crate::sanitize::is_tracker_sized(&attrs);
+                tree.nodes[n].tracker = sanitize::is_tracker_sized(&attrs, parent);
+            } else {
+                tree.nodes[n].size = sanitize::size_context(&tree.nodes[n].name, &attrs, parent);
             }
             if VOID.contains(&tree.nodes[n].name.as_str()) || (tag.self_closing && foreign) {
                 tree.close(n, i);
@@ -450,6 +463,7 @@ impl Tree {
             visible: false,
             last_char: None,
             tracker: false,
+            size: SizeContext::ROOT,
             foreign: false,
         });
         match stack.last() {
@@ -495,6 +509,7 @@ impl Tree {
             visible: true,
             last_char: Some(last_char),
             tracker: false,
+            size: SizeContext::ROOT,
             foreign: false,
         });
         match stack.last() {
@@ -715,7 +730,7 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
         if attr == "class" && class.is_empty() && !end_tag {
             class = value.to_owned();
         }
-        if matches!(attr, "width" | "height" | "style") && !end_tag {
+        if matches!(attr, "width" | "height" | "style" | "size") && !end_tag {
             sizing.push((attr.to_owned(), value.to_owned()));
         }
     }
@@ -1026,6 +1041,53 @@ mod tests {
         // A real image after the quote is content: not split.
         let src = r#"<p>Thanks</p><blockquote>q</blockquote><img src="cid:a" width="300">"#;
         assert_eq!(html(src), (src.to_owned(), None));
+    }
+
+    #[test]
+    fn a_pixel_sized_by_its_ancestors_is_not_content() {
+        // #2939: an `em` or `%` size resolves against the image's own open
+        // ancestors, as in the sanitiser, so the pixel after the quote is
+        // not content and the quote folds.
+        let pixel = |wrapped: &str| {
+            let src = format!("<p>Thanks</p><blockquote>q</blockquote>{wrapped}");
+            html(&src).1.is_some()
+        };
+        let img = r#"<img src="https://t.example.com/o.gif" style="width:1em;height:1em">"#;
+        assert!(pixel(&format!(r#"<div style="font-size:0">{img}</div>"#)));
+        assert!(pixel(&format!(
+            r#"<div style="font-size:0"><span>{img}</span></div>"#
+        )));
+        assert!(pixel(&format!(
+            r#"<font size="1" style="font-size:0">{img}</font>"#
+        )));
+        // `<font size="1">` is 10 px: 0.15em is 1.5 px (2.4 px at 16 px).
+        assert!(pixel(
+            r#"<font size="1"><img src="https://t.example.com/o.gif" style="width:0.15em"></font>"#
+        ));
+        let share = r#"<img src="https://t.example.com/o.gif" style="width:100%">"#;
+        assert!(pixel(&format!(r#"<div style="width:2px">{share}</div>"#)));
+        assert!(pixel(&format!(
+            r#"<div style="width:2px"><div>{share}</div></div>"#
+        )));
+        // Read as the sanitiser's style filter leaves it: `calc()` is dropped,
+        // so the zero before it is the font.
+        assert!(pixel(&format!(
+            r#"<div style="font-size:0;font-size:calc(1em)">{img}</div>"#
+        )));
+        // The image's own style is filtered too: a dropped `calc()` minimum
+        // holds nothing open.
+        assert!(pixel(
+            r#"<img src="https://t.example.com/o.gif" style="width:1px;min-width:calc(100px)">"#
+        ));
+        // Under a 20 px font or a 300 px box the image is seen: no fold.
+        assert!(!pixel(&format!(
+            r#"<div style="font-size:20px">{img}</div>"#
+        )));
+        assert!(!pixel(&format!(
+            r#"<div style="width:300px">{share}</div>"#
+        )));
+        // A closed wrapper no longer applies.
+        assert!(!pixel(&format!(r#"<div style="font-size:0"></div>{img}"#)));
     }
 
     fn quick(started: std::time::Instant) {

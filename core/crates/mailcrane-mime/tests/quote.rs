@@ -1,7 +1,10 @@
 //! The trailing-quote split on the synthetic fixtures (#1376). The expected
 //! parts are written from each fixture's known content.
 
-use mailcrane_mime::{parse_message, split_html_quote, split_plain_quote, ParsedMessage};
+use mailcrane_mime::{
+    parse_message, sanitize_html, split_html_quote, split_plain_quote, ParsedMessage,
+    SanitizeOptions, UnsanitisedHtml,
+};
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
@@ -141,5 +144,96 @@ fn html_too_deep_for_the_sanitiser_is_not_split() -> R {
     let (rest, quote) = split_html_quote(&source);
     assert_eq!(quote, None);
     assert_eq!(rest, source);
+    Ok(())
+}
+
+fn unsanitised(html: &str) -> Result<UnsanitisedHtml, Box<dyn std::error::Error>> {
+    let raw = format!("Subject: t\r\nContent-Type: text/html\r\n\r\n{html}\r\n");
+    parse_message(raw.as_bytes())?
+        .text_html
+        .ok_or_else(|| "no HTML".into())
+}
+
+#[test]
+fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
+    // #2939: each snippet holds one image, after a quote. The sanitiser
+    // removes it as a tracker exactly when the quote split doesn't count it
+    // as content, so the quote folds. `want` is worked out by hand (CSS
+    // Values 4; 1vw is 3.2 px at the 320 px viewport the lead chose).
+    const PIXEL: &str = "https://t.example.net/p.gif";
+    let img = |style: &str| format!("<img src=\"{PIXEL}\" style=\"{style}\">");
+    let deep = format!("width:{}1px", "calc(".repeat(10_000));
+    let cases: Vec<(String, bool)> = vec![
+        (img("width:1px"), true),
+        (img("width:300px"), false),
+        (img("width:0.5vw"), true),
+        (img("width:0.6vw"), true),
+        (img("width:0.5svw"), true),
+        (img("height:0.5lvh"), true),
+        (img("width:1vw"), false),
+        (img("width:1.1vw"), false),
+        (img("width:0.5cqw"), false),
+        (
+            format!("<div style=\"font-size:0\">{}</div>", img("width:1em")),
+            true,
+        ),
+        (
+            format!("<div style=\"font-size:20px\">{}</div>", img("width:1em")),
+            false,
+        ),
+        (
+            format!("<div style=\"font-size:0.5svw\">{}</div>", img("width:1em")),
+            true,
+        ),
+        (
+            format!("<div style=\"width:2px\">{}</div>", img("width:100%")),
+            true,
+        ),
+        (
+            format!("<div style=\"width:300px\">{}</div>", img("width:100%")),
+            false,
+        ),
+        (
+            format!("<div style=\"width:0.6svw\">{}</div>", img("width:50%")),
+            true,
+        ),
+        // The style filter drops CSS math, in both: what is left is drawn.
+        (img("width:calc(1px*0)"), false),
+        (img("width:min(1px,100%)"), false),
+        (img("width:clamp(0px,1px,2px)"), false),
+        (img("width:-webkit-calc(0px)"), false),
+        (img(&deep), false),
+        (img("width:1px;width:calc(100px)"), true),
+        (img("width:1px;min-width:calc(100px)"), true),
+        (
+            format!(
+                "<div style=\"font-size:0;font-size:calc(1em)\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "<div style=\"font-size:calc(0px)\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
+    ];
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    for (snippet, want) in &cases {
+        let sanitised = sanitize_html(&unsanitised(snippet)?, &opts);
+        assert_eq!(
+            sanitised.trackers_removed == 1,
+            *want,
+            "sanitiser: {snippet}"
+        );
+        let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
+        let (_, quote) = split_html_quote(&message);
+        assert_eq!(quote.is_some(), *want, "quote split: {snippet}");
+    }
     Ok(())
 }

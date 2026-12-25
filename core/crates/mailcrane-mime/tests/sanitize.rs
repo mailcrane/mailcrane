@@ -3902,3 +3902,123 @@ fn padding_and_border_are_not_part_of_the_content_box() {
         ),
     ]);
 }
+
+#[test]
+fn viewport_units_are_priced_at_a_320px_viewport() {
+    // #2939, the lead's decision: every viewport unit at a 320 px viewport,
+    // 1vw = 3.2 px, with the small, large and dynamic prefixes too.
+    let img = |src: &str, style: &str| format!("<img src=\"{src}\" style=\"{style}\">");
+    let mut cases: Vec<(String, u32)> = [
+        "width:0.5vw",    // 1.6 px
+        "width:0.6vw",    // 1.92 px (2.4 px at the old 400 px)
+        "width:0.62vw",   // 1.984 px
+        "width:0.5svw",   // 1.6 px
+        "width:0.5dvh",   // 1.6 px
+        "width:0.5vmin",  // 1.6 px
+        "height:0.5lvh",  // 1.6 px
+        "width:0.6vi",    // 1.92 px
+        "height:0.6vb",   // 1.92 px
+        "width:0.6dvmax", // 1.92 px
+        "max-width:0.6svmin",
+        "WIDTH:0.6LVW",
+    ]
+    .iter()
+    .map(|s| (img(PIXEL, s), 1))
+    .collect();
+    cases.extend(
+        [
+            "width:1vw",    // 3.2 px
+            "width:1.1vw",  // 3.52 px
+            "width:0.7vw",  // 2.24 px
+            "width:0.63vw", // 2.016 px
+            "width:1svw",
+            "height:1lvh",
+            "width:1dvmin",
+            // A container can be any size: only a zero is priced.
+            "width:0.5cqw",
+        ]
+        .iter()
+        .map(|s| (img(HERO, s), 0)),
+    );
+    // A viewport-sized wrapper is a definite width: 50% of 0.6vw is 0.96 px.
+    cases.push((
+        format!("<div style=\"width:0.6svw\"><img src=\"{PIXEL}\" style=\"width:50%\"></div>"),
+        1,
+    ));
+    // A minimum in a viewport unit holds the image open only past 2 px.
+    cases.push((img(PIXEL, "width:1px;min-width:0.6svw"), 1));
+    cases.push((img(HERO, "width:1px;min-width:1svw"), 0));
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
+fn a_viewport_font_size_sets_the_tracker_checks_font() {
+    // #2939: `0.5svw` is 1.6 px at a 320 px viewport, so a 1em image is too.
+    let cases: Vec<(String, u32)> = vec![
+        (format!("<div style=\"font-size:0.5svw\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0.6dvh\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // 5svw is 16 px: kept.
+        (format!("<div style=\"font-size:5svw\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
+fn css_math_is_dropped_before_the_tracker_check() {
+    // #2939: the style filter lets no `calc()`, `min()`, `max()` or `clamp()`
+    // through (only colour functions take a `(`), so the browser never sees
+    // one: the image is drawn at its own size, here its HTML attributes, and
+    // the check reads what is drawn.
+    let deep = format!("{}1px", "calc(".repeat(10_000));
+    let values = [
+        "calc(1px*0)",
+        "calc(0*1px)",
+        "calc(2px)",
+        "calc(1px - 1px)",
+        "min(1px,100%)",
+        "max(0px,1px)",
+        "clamp(0px,1px,2px)",
+        "calc(min(1px,3px)*1)",
+        "-webkit-calc(0px)",
+        "-moz-calc(0px)",
+        "CALC(0px)",
+        "calc(1em*0)",
+        "var(--x)",
+        "env(x)",
+        deep.as_str(),
+    ];
+    for value in values {
+        let html = format!(
+            "<img src=\"{HERO}\" width=\"600\" height=\"300\" style=\"width:{value};height:{value};max-width:{value}\">"
+        );
+        assert_trackers(&[(html.as_str(), 0)]);
+        let out = run(&html, true).html.to_ascii_lowercase();
+        for function in ["calc(", "min(", "max(", "clamp(", "var(", "env("] {
+            assert!(!out.contains(function), "{value}: {out}");
+        }
+    }
+    // The declaration before a dropped one is what the browser draws.
+    assert_trackers(&[
+        (
+            format!("<img src=\"{PIXEL}\" style=\"width:1px;width:calc(100px)\">").as_str(),
+            1,
+        ),
+        (
+            format!("<div style=\"font-size:0;font-size:calc(1em)\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>").as_str(),
+            1,
+        ),
+        (
+            format!("<div style=\"width:2px;width:min(100px,50%)\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>").as_str(),
+            1,
+        ),
+        // A dropped minimum holds nothing open.
+        (
+            format!("<img src=\"{PIXEL}\" style=\"width:1px;min-width:calc(100px)\">").as_str(),
+            1,
+        ),
+    ]);
+}

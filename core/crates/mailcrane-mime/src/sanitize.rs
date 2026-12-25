@@ -1281,7 +1281,7 @@ fn without_hex_colours(value: &str) -> Cow<'_, str> {
 /// reach. `None` for anything that isn't a length.
 ///
 /// The other table, [`dimension_px_at`], is a lower bound (the element's font, a
-/// 400 px phone) for "is this tiny?": the two mustn't be mixed up.
+/// 320 px viewport) for "is this tiny?": the two mustn't be mixed up.
 fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
@@ -1598,13 +1598,17 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// One number and unit in pixels for an element whose font is `font_px`
-/// (#2932), a lower bound (a 400 px phone), right for "is this tiny?". The
-/// reach cap wants an upper bound and uses [`reach_px`] (#1123). `em`, `ex`,
-/// `ch`, `cap` and `ic` are shares of it (`ex`, `ch`, `cap` and `ic` at half
-/// an `em`, the lower bound), `rem` and the other root units stay at 16 px
-/// (a message can't set the root's font). A zero is 0 px in any unit that is
-/// a length, so `0lh` and `0svw` are as tiny as `0px`; a non-zero value of
-/// one the table can't price stays `None` (not tiny).
+/// (#2932), a lower bound, right for "is this tiny?". The reach cap wants an
+/// upper bound and uses [`reach_px`] (#1123). `em`, `ex`, `ch`, `cap` and
+/// `ic` are shares of it (`ex`, `ch`, `cap` and `ic` at half an `em`, the
+/// lower bound), `rem` and the other root units stay at 16 px (a message
+/// can't set the root's font). Every viewport unit, with its `s`, `l` and
+/// `d` forms, is a share of [`policy::TRACKER_VIEWPORT_PX`] (#2939: `1vw` is
+/// 3.2 px). A `%` with nothing to resolve against keeps its old reading, 4 px
+/// a percent. A zero is 0 px in any unit that is a length, so `0lh` and
+/// `0cqw` are as tiny as `0px`; a non-zero value of one the table can't
+/// price (a line height, a container unit: a container can be any size)
+/// stays `None` (not tiny).
 fn dimension_px_at(d: &css_number::Dimension, font_px: f32) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
@@ -1619,17 +1623,22 @@ fn dimension_px_at(d: &css_number::Dimension, font_px: f32) -> Option<f32> {
         "rem" => n * 16.0,
         "ex" | "ch" | "cap" | "ic" => n * font_px / 2.0,
         "rex" | "rch" | "rcap" | "ric" => n * 8.0,
-        "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
-        "lh" | "rlh" | "vi" | "vb" | "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax" | "lvw"
-        | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" | "dvw" | "dvh" | "dvi" | "dvb" | "dvmin"
-        | "dvmax" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax"
-            if n == 0.0 =>
-        {
-            0.0
-        }
+        "%" => n * 4.0,
+        unit if is_viewport_unit(unit) => n * policy::TRACKER_VIEWPORT_PX / 100.0,
+        "lh" | "rlh" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" if n == 0.0 => 0.0,
         _ => return None,
     };
     Some(css_number::saturate(px))
+}
+
+/// A viewport unit (CSS Values 4 §6.1.2), with its small, large and dynamic
+/// forms, lowercase as `css_number` gives it.
+fn is_viewport_unit(unit: &str) -> bool {
+    let unit = unit
+        .strip_prefix(['s', 'l', 'd'])
+        .filter(|u| u.starts_with('v'))
+        .unwrap_or(unit);
+    matches!(unit, "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax")
 }
 
 /// A style size at or below the tracker limit, for an `axis` (`width` or
@@ -1740,16 +1749,55 @@ fn tracker_hit(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<Tra
     Some(TrackerHit { domain, kind })
 }
 
-/// Whether an image with these attributes is tracker-sized or hidden, as the
-/// tracker test reads them: the quote split doesn't count it as content (#1376).
-pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)]) -> bool {
-    size_or_visibility(attrs, ancestors::Context::ROOT).is_some()
+/// What a child of an open element inherits or resolves its size against,
+/// for the quote split, which keeps its own stack of open elements (#2939).
+pub(crate) use ancestors::Context as SizeContext;
+
+/// Raw attributes, `width`, `height` and `style` at least, as the tracker
+/// pass reads them after cleaning (#2939): each `style` as the style filter
+/// leaves it, so a value it drops (`calc()`, `min()`, `var()`) prices nothing
+/// here either. Escaped again, as the cleaned output is, for the readers'
+/// `unescape`.
+fn read_as_cleaned<R>(
+    element: &str,
+    attrs: &[(&str, &str)],
+    read: impl FnOnce(&[(&str, &str)]) -> R,
+) -> R {
+    let element = element.to_ascii_lowercase();
+    let cleaned: Vec<(&str, Cow<'_, str>)> = attrs
+        .iter()
+        .filter_map(|&(name, raw)| {
+            if name != "style" {
+                return Some((name, Cow::Borrowed(raw)));
+            }
+            filter_attribute(&element, name, &unescape(raw), None)
+                .map(|style| (name, Cow::Owned(escape(&style))))
+        })
+        .collect();
+    let view: Vec<(&str, &str)> = cleaned.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+    read(&view)
+}
+
+/// The context element `name` with these raw attributes gives its children
+/// inside `parent`, as the tracker pass reads it (#2939).
+pub(crate) fn size_context(name: &str, attrs: &[(&str, &str)], parent: SizeContext) -> SizeContext {
+    read_as_cleaned(name, attrs, |attrs| {
+        ancestors::context_of(name, attrs, parent)
+    })
+}
+
+/// Whether an image with these raw attributes inside `parent` is
+/// tracker-sized or hidden, as the tracker pass reads it: the quote split
+/// doesn't count it as content (#1376, #2939).
+pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)], parent: SizeContext) -> bool {
+    read_as_cleaned("img", attrs, |attrs| {
+        size_or_visibility(attrs, parent).is_some()
+    })
 }
 
 /// The size and visibility rules for one image's attributes inside `parent`,
-/// the context its open ancestors give (#2932, #2933). `quote.rs` keeps its
-/// own stack of open elements but doesn't resolve sizes on it, so it passes the root's
-/// (#2939 reuses that stack).
+/// the context its open ancestors give (#2932, #2933): the tracker pass's
+/// stack, or the quote split's (#2939).
 fn size_or_visibility(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<TrackerKind> {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
@@ -2133,10 +2181,13 @@ mod tests {
             let style = format!("font-family:'x{nl};width:1px;height:1px");
             assert_eq!(filter_style(&style, true), "width:1px;height:1px", "{nl:?}");
             assert!(
-                is_tracker_sized(&[
-                    ("src", "https://example.com/p.gif"),
-                    ("style", style.as_str())
-                ]),
+                is_tracker_sized(
+                    &[
+                        ("src", "https://example.com/p.gif"),
+                        ("style", style.as_str())
+                    ],
+                    SizeContext::ROOT
+                ),
                 "{nl:?}"
             );
             // Escaped, the newline is part of the string, which stays open.
@@ -2167,7 +2218,10 @@ mod tests {
         ] {
             assert_eq!(split(style), Some((3, false)), "{style}");
             assert!(
-                is_tracker_sized(&[("src", "https://example.com/p.gif"), ("style", style)]),
+                is_tracker_sized(
+                    &[("src", "https://example.com/p.gif"), ("style", style)],
+                    SizeContext::ROOT
+                ),
                 "{style}"
             );
         }
@@ -2252,14 +2306,18 @@ mod tests {
             assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
             assert!(!out.html.contains("<img"), "{style}: {}", out.html);
         }
-        // The quote check reads the raw attributes: a comment in the value
-        // still reads as the size before it, as before.
+        // The quote check reads the attributes as the style filter leaves
+        // them (#2939): a comment in the value still reads as the size before
+        // it.
         for style in [
             "width:1px;height:1px;color:red/*x*/",
             "width:1px;height:1px/**/",
         ] {
             assert!(
-                is_tracker_sized(&[("src", "https://example.com/p.gif"), ("style", style)]),
+                is_tracker_sized(
+                    &[("src", "https://example.com/p.gif"), ("style", style)],
+                    SizeContext::ROOT
+                ),
                 "{style}"
             );
         }

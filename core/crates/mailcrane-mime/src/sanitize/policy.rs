@@ -288,6 +288,12 @@ pub(super) const CSS_FUNCTIONS: &[&str] = &["rgb", "rgba", "hsl", "hsla"];
 /// direction.
 pub(super) const TRACKER_MAX_PX: u32 = 2;
 
+/// The viewport the tracker check prices viewport units at (#2939, the
+/// lead's decision): the narrowest plausible phone, 320 px, so `1vw` is
+/// 3.2 px. A lower bound, right for "is this tiny?"; the reach cap uses
+/// [`REACH_VIEWPORT_PX`], an upper one.
+pub(super) const TRACKER_VIEWPORT_PX: f32 = 320.0;
+
 /// Past this many pixels away, even to the right or down, content is out of
 /// reach (#1114): browsers clamp layout to about 33.5 million px, and no real
 /// email lays out further than 25 phone screens, so nobody scrolls there.
