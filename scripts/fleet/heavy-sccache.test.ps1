@@ -432,7 +432,9 @@ try {
     $realRustc = Get-Command rustc -ErrorAction SilentlyContinue | Select-Object -First 1
     $driverFound = $false
     if ($realRustc) {
-        $root = (@(& $realRustc.Source --print sysroot 2>$null) | Select-Object -First 1)
+        # rustup writes 'syncing channel updates' to stderr on a first call; under 'Stop' that is a terminating error in PS 5.1.
+        $eapBefore = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $root = (@(& $realRustc.Source --print sysroot 2>$null) | Where-Object { $_ -is [string] } | Select-Object -First 1) } finally { $ErrorActionPreference = $eapBefore }
         $driverFound = [bool]($root -and (Test-Path -LiteralPath (Join-Path "$root".Trim() 'bin\clippy-driver.exe')))
     }
     if (-not $driverFound) {
