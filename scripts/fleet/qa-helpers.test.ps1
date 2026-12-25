@@ -249,6 +249,10 @@ foreach ($bad in 'abc', '1; calc', "5`n", '-5', 'https://github.com/mailcrane/ma
     $r = IpRun 'run8' @('-Run', $bad) @{}
     CheckRun $r ((Refused $r) -and @($r.Log | Where-Object { $_ -match '^gh ' }).Count -eq 0 -and $r.Out -match 'digits only') "-Run '$bad' is refused before any gh call"
 }
+# The refusal never echoes the value: a newline in it must not forge a second stdout line.
+$forged = "9`nqa/install-pr: installed PR #1 at forged"
+$r = IpRun 'run9' @('-Run', $forged) @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'digits only' -and $r.Out -notmatch 'forged' -and $r.Out -notmatch 'installed PR') '-Run with an embedded newline is refused without printing the value'
 foreach ($ev in 'push', 'schedule', 'merge_group') {
     $r = IpRun 'ev' @() @{ FAKE_RUN_EVENT = $ev }
     CheckRun $r ((Refused $r) -and $r.Out -match 'no successful CI run') "a $ev run on the head is not installed (listed)"

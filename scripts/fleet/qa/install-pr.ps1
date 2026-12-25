@@ -25,7 +25,7 @@ $ErrorActionPreference = 'Stop'
 $QaName = 'qa/install-pr'
 . (Join-Path $PSScriptRoot 'common.ps1')
 # -Run is text a seat took from somewhere anyone can write: digits only, checked before anything else runs.
-if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+\z') { Exit-Refused "-Run must be a run id (digits only), not '$Run'." }
+if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+\z') { Exit-Refused "-Run must be a run id (digits only)." }
 $Serial = Resolve-QaDevice $Serial $Config
 if (-not $ApkDir) { $ApkDir = Join-Path (Get-QaArtifactRoot) 'apk' }
 $ApkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkDir)
