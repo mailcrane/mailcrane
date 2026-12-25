@@ -1,6 +1,7 @@
 package app.mailcrane.ui
 
 import android.os.SystemClock
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.BoundsTransform
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -183,9 +184,7 @@ fun MailHome(
         if (result is ComposeResult.Scheduled) {
             notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
         }
-        if (result is ComposeResult.Queued) {
-            notice = resources.getString(R.string.compose_queued)
-        }
+        queuedNotice(result)?.let { notice = resources.getString(it) }
         if (result is ComposeResult.SavedDraft) {
             notice = resources.getString(R.string.compose_draft_saved)
         }
@@ -472,3 +471,12 @@ internal data class PendingSend(
     /** What is left at [now] of the wait; 0 once the message is on its way (#656). */
     fun timeLeft(now: Long): Long = undoTimeLeft(sentAt, now, seconds * 1_000L)
 }
+
+/** The notice for a queued [result] (#2928): a locked secret store says so, not "back online"; null otherwise. */
+@StringRes
+internal fun queuedNotice(result: ComposeResult): Int? =
+    when (result) {
+        ComposeResult.Queued -> R.string.compose_queued
+        ComposeResult.QueuedLocked -> R.string.compose_queued_locked
+        else -> null
+    }

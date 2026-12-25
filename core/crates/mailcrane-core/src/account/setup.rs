@@ -286,6 +286,14 @@ pub(crate) fn name_to_store(name: &str) -> Result<String, AddAccountError> {
     })
 }
 
+/// What is wrong with the sender name `name`, or `None` when a save would
+/// store it (#1839). The check [`name_to_store`] makes, with no account: the
+/// app asks it before Sign in with Google opens the browser, instead of
+/// hearing the refusal after the whole sign-in.
+pub fn sender_name_problem(name: &str) -> Option<FieldProblem> {
+    name_has_invalid_characters(name).then_some(FieldProblem::InvalidCharacters)
+}
+
 fn check_host(host: &str, field: Field, errors: &mut Vec<FieldError>) {
     let problem = if host.is_empty() {
         Some(FieldProblem::Empty)
