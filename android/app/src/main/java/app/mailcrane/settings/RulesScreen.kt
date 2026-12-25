@@ -514,6 +514,11 @@ class RulesViewModel
         /** Values from stored mail for the condition field that last asked (#2333). */
         val suggestions: StateFlow<RuleSuggestions?> = _suggestions.asStateFlow()
 
+        private val _quick = MutableStateFlow<QuickSave>(QuickSave.Idle)
+
+        /** The quick sheet's save (#2334): state, so a rotation keeps it and a second tap makes no second rule. */
+        val quick: StateFlow<QuickSave> = _quick.asStateFlow()
+
         init {
             viewModelScope.launch { reloadAll() }
             viewModelScope.launch { previews() }
@@ -628,11 +633,6 @@ class RulesViewModel
             }
             return true
         }
-
-        private val _quick = MutableStateFlow<QuickSave>(QuickSave.Idle)
-
-        /** The quick sheet's save (#2334): state, so a rotation keeps it and a second tap makes no second rule. */
-        val quick: StateFlow<QuickSave> = _quick.asStateFlow()
 
         /**
          * The quick sheet's Save (#2334): stores [draft] as a new rule, and with [applyNow] runs the saved rule on
