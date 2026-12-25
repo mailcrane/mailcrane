@@ -92,6 +92,36 @@ class SearchNoResultsTest {
     }
 
     @Test
+    fun fromAllInboxesWithAServerToAskItOffersToSearchTheServers() {
+        // #1573: All inboxes asks each account's server about its Inbox.
+        var serverSearches = 0
+        show(nothingFound.copy(everyAccount = true), onSearchServer = { serverSearches++ })
+        compose.onNodeWithText(string(R.string.search_no_results_on_phone)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_only_downloaded)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_only_downloaded_every_account)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_servers)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun fromAllInboxesOnlyOnceEveryServerAnsweredItSaysNoMatchesInAnyInbox() {
+        // #1573: never "in this folder", and never before every server answered.
+        show(nothingFound.copy(everyAccount = true, serverSearched = true))
+        compose.onNodeWithText(string(R.string.search_no_matches_every_inbox)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.no_results_body)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_matches_anywhere)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_servers)).assertDoesNotExist()
+    }
+
+    @Test
+    fun fromAllInboxesWithOnlyDraftsAfterEveryServerAnsweredItSaysNoMessagesInAnyInbox() {
+        show(onlyADraft.copy(everyAccount = true, serverSearched = true))
+        compose.onNodeWithText(string(R.string.search_no_messages_every_inbox)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_messages_anywhere)).assertDoesNotExist()
+    }
+
+    @Test
     fun aJmapFolderOffersNoServerButtonThatCouldNeverWork() {
         // #1339 review: only an IMAP account has a server search to ask.
         show(nothingFound.copy(canSearchServer = false))

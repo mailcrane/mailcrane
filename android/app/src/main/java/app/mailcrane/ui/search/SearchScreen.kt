@@ -90,6 +90,7 @@ import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.SearchFilters
 import app.mailcrane.core.SearchFlag
+import app.mailcrane.core.SearchInbox
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
@@ -125,6 +126,9 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -242,6 +246,19 @@ private class LocalRows(
     val asked: Int,
 )
 
+/**
+ * The server's answer to a search (#1339), or every account's together from All inboxes (#1573): [matches] newest
+ * first; [asked] when every server there is answered for the query, so nothing is left unasked; [failed] when one
+ * couldn't be asked (offline or refused) while another answered; [notAsked] when every server answered that it
+ * wasn't asked.
+ */
+private class ServerAnswer(
+    val asked: Boolean,
+    val matches: List<MessageSummary>,
+    val failed: Boolean,
+    val notAsked: Boolean,
+)
+
 /** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
 private fun SearchState.withQuery(query: String): SearchState =
     if (query.trim() == this.query.trim()) {
@@ -312,6 +329,12 @@ class SearchViewModel
         /** The check whether [folderId] has a server to ask; a folder shown since replaces it (#1390). */
         private var checking: Job? = null
 
+        /**
+         * From All inboxes, the Inbox of each account with a server to ask (#1573), signed-out ones too: they
+         * aren't asked, but the search hasn't asked every server while there is one. Set by [checkServer].
+         */
+        private var servers: List<SearchInbox> = emptyList()
+
         /** One-off messages, as string resources, held until shown: an Undo that came too late (#1369). */
         val notices = PendingEvents<Int>()
 
@@ -337,7 +360,8 @@ class SearchViewModel
                     delay(RESULTS_REFRESH_MS)
                     // A JMAP account has a server to ask only once its first sync kept a state (#1572 review): a
                     // new account's folder is asked again as its mail arrives, so the button shows without reopening.
-                    if (!everyAccount && !_state.value.canSearchServer) checkServer()
+                    // So is a new account's Inbox from All inboxes (#1573).
+                    if (!_state.value.canSearchServer) checkServer()
                     val query = _state.value.query.trim()
                     if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
                 }
@@ -351,9 +375,9 @@ class SearchViewModel
             }
         }
 
-        // Only an IMAP or JMAP account's folder has a server search to offer (#1339 review, #1572).
+        // Only an IMAP or JMAP account's folder has a server search to offer (#1339 review, #1572); All inboxes has
+        // one when an account's Inbox has (#1573).
         private fun checkServer() {
-            if (everyAccount) return
             val folder = folderId
             // The new check is in place before the last one is cancelled: a search waiting on that one resumes
             // when it is, and must find this one to wait for (#1390 review).
@@ -361,14 +385,37 @@ class SearchViewModel
             checking =
                 viewModelScope.launch {
                     val can =
-                        try {
-                            core.canSearchServer(folder)
-                        } catch (_: SyncFailure) {
-                            false
+                        if (everyAccount) {
+                            val found = inboxesWithServers()
+                            servers = found
+                            found.any { !it.signedOut }
+                        } else {
+                            try {
+                                core.canSearchServer(folder)
+                            } catch (_: SyncFailure) {
+                                false
+                            }
                         }
                     if (folder == folderId) _state.update { it.copy(canSearchServer = can) }
                 }
             last?.cancel()
+        }
+
+        /** Each account's Inbox with a server to ask (#1573); an account the check failed for is left out. */
+        private suspend fun inboxesWithServers(): List<SearchInbox> {
+            val inboxes =
+                try {
+                    core.searchInboxes()
+                } catch (_: SyncFailure) {
+                    return emptyList()
+                }
+            return inboxes.filter {
+                try {
+                    core.canSearchServer(it.folderId)
+                } catch (_: SyncFailure) {
+                    false
+                }
+            }
         }
 
         /**
@@ -444,21 +491,16 @@ class SearchViewModel
                         check?.join()
                     } while (check !== checking)
                     val folder = folderId
-                    // The Unified Inbox is no one folder to ask the server about, nor is a local account's folder
-                    // (#1339 review).
-                    if (everyAccount || !_state.value.canSearchServer) return@launch
+                    // A local account's folder has no server to ask (#1339 review); All inboxes asks each account's
+                    // Inbox (#1573).
+                    if (!_state.value.canSearchServer) return@launch
                     if (!fromButton && !asksUnasked(query, folder)) return@launch
                     _state.update {
                         // Asked for this query only: one typed meanwhile is still unasked (#2052 review).
                         val auto = !fromButton && it.query.trim() == query
                         it.copy(searchingServer = true, serverAutoAsked = it.serverAutoAsked || auto)
                     }
-                    val found =
-                        try {
-                            core.searchServer(folder, query)
-                        } catch (_: SyncFailure) {
-                            null
-                        }
+                    val found = askServer(folder, query)
                     // Another folder shown meanwhile ([showFolder], #1390): this answer is for the last one.
                     if (folder != folderId) return@launch
                     if (found == null) {
@@ -467,13 +509,23 @@ class SearchViewModel
                         // (#1339 review); the search key doesn't, as it never promised the server.
                         val current = _state.value.query.trim() == query
                         _state.update { it.copy(searchingServer = false) }
-                        if (fromButton && current) notices.post(R.string.search_server_failed)
+                        if (fromButton && current) {
+                            notices.post(if (everyAccount) R.string.search_servers_failed else R.string.search_server_failed)
+                        }
                         return@launch
                     }
                     // The folder wasn't asked: nothing in the query the server can search, or its in: or account:
                     // leaves the folder out. Search the server says so rather than seem to do nothing (#1339 review).
-                    if (!found.asked && fromButton && _state.value.query.trim() == query && folder == folderId) {
-                        notices.post(R.string.search_server_not_asked)
+                    // From All inboxes, one account's server failed while another's answered: its matches show, and
+                    // Search the server says the search wasn't complete (#1573).
+                    if (fromButton && _state.value.query.trim() == query && folder == folderId) {
+                        if (found.failed) {
+                            notices.post(R.string.search_some_servers_failed)
+                        } else if (found.notAsked) {
+                            notices.post(
+                                if (everyAccount) R.string.search_servers_not_asked else R.string.search_server_not_asked,
+                            )
+                        }
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
                     val localFound = findLocal(query, pagesFor(query))
@@ -557,8 +609,67 @@ class SearchViewModel
             if (now.failed && now.results == null) return core.searchMayAskServer()
             if (now.resultsQuery != query) return false
             if (now.results?.isEmpty() != true || now.unsearched <= 0) return false
-            if (core.unsearchedTextCount(accountId, query, folder) <= 0) return false
+            val unasked =
+                if (everyAccount) {
+                    // From All inboxes, the Inboxes the servers are asked about (#1573).
+                    servers.filterNot { it.signedOut }.sumOf { core.unsearchedTextCount(it.accountId, query, it.folderId) }
+                } else {
+                    core.unsearchedTextCount(accountId, query, folder)
+                }
+            if (unasked <= 0) return false
             return core.searchMayAskServer()
+        }
+
+        /**
+         * Asks the server about [query] in [folder] (#1339), or from All inboxes each account's Inbox side by side
+         * (#1573): null when none could be asked (offline or refused).
+         */
+        private suspend fun askServer(
+            folder: Long,
+            query: String,
+        ): ServerAnswer? {
+            if (!everyAccount) {
+                val found =
+                    try {
+                        core.searchServer(folder, query)
+                    } catch (_: SyncFailure) {
+                        return null
+                    }
+                return ServerAnswer(found.asked, found.matches, failed = false, notAsked = !found.asked)
+            }
+            val servers = servers
+            val asking = servers.filterNot { it.signedOut }
+            // Every answer is merged once, when the last has come or failed (#1573).
+            val answers =
+                coroutineScope {
+                    asking
+                        .map { inbox ->
+                            async {
+                                try {
+                                    inbox to core.searchServer(inbox.folderId, query)
+                                } catch (_: SyncFailure) {
+                                    null
+                                }
+                            }
+                        }.awaitAll()
+                }
+            val answered = answers.filterNotNull()
+            if (answered.isEmpty()) return null
+            // Each account's matches name their account, should the rows not be read again ([matchesNow]); the same
+            // message in two accounts is two messages. At most a page of them, newest first.
+            val matches =
+                answered
+                    .flatMap { (inbox, found) -> found.matches.map { it.copy(accountId = inbox.accountId) } }
+                    .sortedWith(NEWEST_FIRST)
+                    .take(LIMIT)
+            val failed = answered.size < answers.size
+            return ServerAnswer(
+                // A signed-out account's server, or a failed one, wasn't asked: the search isn't complete.
+                asked = !failed && answered.size == servers.size && answered.all { it.second.asked },
+                matches = matches,
+                failed = failed,
+                notAsked = !failed && answered.none { it.second.asked },
+            )
         }
 
         /**
@@ -738,7 +849,12 @@ class SearchViewModel
                 emptyList()
             } else {
                 try {
-                    core.searchMatchesNow(accountId, query, ids, local.map { it.id })
+                    if (everyAccount) {
+                        // Every account's server matches, each row naming its account (#1573).
+                        core.searchMatchesNowEveryAccount(query, ids, local.map { it.id })?.take(LIMIT)
+                    } else {
+                        core.searchMatchesNow(accountId, query, ids, local.map { it.id })
+                    }
                 } catch (_: SyncFailure) {
                     null
                 }
@@ -1139,7 +1255,7 @@ fun SearchContent(
                                 focusManager.clearFocus()
                             },
                             modifier = Modifier.padding(horizontal = 16.dp),
-                        ) { Text(stringResource(R.string.search_the_server)) }
+                        ) { Text(stringResource(serverButton(state.everyAccount))) }
                     }
                 }
                 results == null -> Unit
@@ -1155,7 +1271,7 @@ fun SearchContent(
                                 focusManager.clearFocus()
                             },
                             modifier = Modifier.padding(horizontal = 16.dp),
-                        ) { Text(stringResource(R.string.search_the_server)) }
+                        ) { Text(stringResource(serverButton(state.everyAccount))) }
                     }
                 }
                 results.isEmpty() && state.drafts.isEmpty() && !state.searchingServer -> {
@@ -1280,7 +1396,7 @@ private fun UnsearchedLine(
         }
         if (state.canSearchServer && !state.serverSearched) {
             Button(onClick = onSearchServer) {
-                Text(stringResource(R.string.search_the_server))
+                Text(stringResource(serverButton(state.everyAccount)))
             }
         }
     }
@@ -1439,7 +1555,9 @@ private fun NoMessagesFound(
         if (!datesUnread && !state.failed) {
             Text(
                 stringResource(
-                    if (state.serverSearched) {
+                    if (state.serverSearched && state.everyAccount) {
+                        R.string.search_no_messages_every_inbox
+                    } else if (state.serverSearched) {
                         R.string.search_no_messages_anywhere
                     } else {
                         R.string.search_no_messages_on_phone
@@ -1461,7 +1579,7 @@ private fun NoMessagesFound(
         }
         if (state.canSearchServer && !state.serverSearched) {
             Button(onClick = onSearchServer, modifier = Modifier.padding(top = 12.dp)) {
-                Text(stringResource(R.string.search_the_server))
+                Text(stringResource(serverButton(state.everyAccount)))
             }
         }
     }
@@ -1744,6 +1862,10 @@ internal fun DateNotUnderstood(dates: List<String>) {
  * from the Unified Inbox ([everyAccount]), which asks no server, it says to open one account's folder. Only after
  * the server was asked and answered is it "no matches", with the spelling hint.
  */
+/** Search the server, or from All inboxes, which asks each account's (#1573), Search the servers. */
+private fun serverButton(everyAccount: Boolean) =
+    if (everyAccount) R.string.search_the_servers else R.string.search_the_server
+
 @Composable
 internal fun SearchNoResultsState(
     serverSearched: Boolean,
@@ -1757,7 +1879,10 @@ internal fun SearchNoResultsState(
     when {
         serverSearched -> {
             NoResultsState(
-                title = stringResource(R.string.search_no_matches_anywhere),
+                title =
+                    stringResource(
+                        if (everyAccount) R.string.search_no_matches_every_inbox else R.string.search_no_matches_anywhere,
+                    ),
                 body = stringResource(R.string.no_results_body),
                 modifier = modifier,
             )
@@ -1767,7 +1892,7 @@ internal fun SearchNoResultsState(
                 title = stringResource(R.string.search_no_results_on_phone),
                 body = onlyDownloaded(unsearched, everyAccount = false),
                 modifier = modifier,
-                action = { Button(onClick = onSearchServer) { Text(stringResource(R.string.search_the_server)) } },
+                action = { Button(onClick = onSearchServer) { Text(stringResource(serverButton(everyAccount))) } },
             )
         }
         // A JMAP or local account's folder: nothing more to offer (#1339 review).

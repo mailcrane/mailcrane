@@ -12,6 +12,7 @@ import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.Priority
 import app.mailcrane.core.SearchFilters
 import app.mailcrane.core.SearchFlag
+import app.mailcrane.core.SearchInbox
 import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
@@ -135,12 +136,68 @@ private class FakeSearch : MailboxCore {
     ): ServerSearchResult {
         serverAsked++
         foldersAsked += folderId
-        serverGate?.await()
-        serverFailure?.let { throw SyncFailure.Failed(it) }
+        inFlight++
+        mostInFlight = maxOf(mostInFlight, inFlight)
+        try {
+            serverGate?.await()
+            folderGates[folderId]?.await()
+            serverFailure?.let { throw SyncFailure.Failed(it) }
+            if (folderId in failingFolders) throw SyncFailure.Failed(SyncErrorKind.NETWORK)
+        } finally {
+            inFlight--
+        }
         serverDone = true
-        val matches = server[query] ?: afterServer[query].orEmpty()
-        matches.forEach { stored[it.id] = it }
-        return ServerSearchResult(asked, afterServer[query]?.size?.toUInt() ?: 0u, matches)
+        val inbox = inboxes.firstOrNull { it.folderId == folderId }
+        val matches =
+            if (inbox != null) {
+                inboxServer[folderId]?.get(query).orEmpty()
+            } else {
+                server[query] ?: afterServer[query].orEmpty()
+            }
+        matches.forEach {
+            stored[it.id] = it
+            if (inbox != null) storedIn[it.id] = inbox.accountId
+        }
+        val folderAsked = notAskedFolders.isEmpty() || folderId !in notAskedFolders
+        return ServerSearchResult(asked && folderAsked, matches.size.toUInt(), matches)
+    }
+
+    /** Each account's Inbox, from All inboxes (#1573). */
+    var inboxes = listOf<SearchInbox>()
+
+    override suspend fun searchInboxes() = inboxes
+
+    /** Each Inbox's server matches per query (#1573), stored for the Inbox's account. */
+    var inboxServer = mapOf<Long, Map<String, List<MessageSummary>>>()
+
+    /** The account each server match was stored in (#1573). */
+    private val storedIn = mutableMapOf<Long, Long>()
+
+    /** Folders whose server search fails, offline (#1573). */
+    var failingFolders = setOf<Long>()
+
+    /** Folders whose server answers it wasn't asked (#1573). */
+    var notAskedFolders = setOf<Long>()
+
+    /** When set, that folder's server answers only once its gate completes (#1573). */
+    var folderGates = mapOf<Long, CompletableDeferred<Unit>>()
+
+    /** Server searches asked and not yet answered, and the most at once (#1573). */
+    private var inFlight = 0
+    var mostInFlight = 0
+
+    var everyAccountMatchesRead = 0
+
+    override suspend fun searchMatchesNowEveryAccount(
+        query: String,
+        messageIds: List<Long>,
+        shownIds: List<Long>,
+    ): List<MessageSummary> {
+        everyAccountMatchesRead++
+        return messageIds
+            .filter { it !in gone && it !in filteredOut && copyOf[it] !in shownIds }
+            .mapNotNull { id -> stored[id]?.copy(accountId = storedIn[id] ?: 0L) }
+            .sortedWith(compareByDescending<MessageSummary> { it.date }.thenByDescending { it.id })
     }
 
     /** Whether the server was asked: false for a query it can't search or that leaves the folder out (#1339 review). */
@@ -1108,6 +1165,181 @@ class SearchViewModelTest {
         assertTrue(core.everywhereAsked > 0)
         assertEquals(0, core.serverAsked)
         assertFalse(vm.state.value.searchingServer)
+    }
+
+    /** All inboxes over two IMAP accounts (#1573): account 1's Inbox is folder 10, account 2's folder 20. */
+    private fun twoAccounts(
+        local: List<MessageSummary> = emptyList(),
+        one: List<MessageSummary> = listOf(summary(5, date = 2_000)),
+        two: List<MessageSummary> = listOf(summary(6, date = 3_000)),
+    ) = FakeSearch().apply {
+        inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20))
+        everywhere = mapOf("lunch" to local)
+        inboxServer = mapOf(10L to mapOf("lunch" to one), 20L to mapOf("lunch" to two))
+    }
+
+    private fun SearchViewModel.accounts() = state.value.results?.map { it.id to it.accountId }
+
+    @Test
+    fun allInboxesAsksEachAccountsServerSideBySideAndListsEachMatchUnderItsAccount() {
+        // #1573: the oracle is the fixtures, newest first, each server match with the account it was stored in.
+        val core = twoAccounts(local = listOf(summary(1, date = 1_000)))
+        val gates = mapOf(10L to CompletableDeferred<Unit>(), 20L to CompletableDeferred())
+        core.folderGates = gates
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.canSearchServer)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        // Both asked before either answered.
+        assertEquals(2, core.mostInFlight)
+        assertEquals(listOf(10L, 20L), core.foldersAsked.sorted())
+        gates.getValue(10L).complete(Unit)
+        scheduler.runCurrent()
+        // Merged once, when every server has answered.
+        assertEquals(listOf(1L to 0L), vm.accounts())
+        assertTrue(vm.state.value.searchingServer)
+        gates.getValue(20L).complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(6L to 2L, 5L to 1L, 1L to 0L), vm.accounts())
+        assertTrue(vm.state.value.serverSearched)
+        assertFalse(vm.state.value.searchingServer)
+        assertEquals(1, core.everyAccountMatchesRead)
+        assertEquals(emptyList<Int>(), notices(vm))
+    }
+
+    @Test
+    fun allInboxesShowsTheAnswersThatCameWhenOneServerIsOffline() {
+        // #1573: account 2 is offline. Account 1's match shows; the search isn't complete, and the button says so.
+        val core = twoAccounts().apply { failingFolders = setOf(20L) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(5L to 1L), vm.accounts())
+        assertFalse(vm.state.value.serverSearched)
+        assertEquals(listOf(app.mailcrane.R.string.search_some_servers_failed), notices(vm))
+    }
+
+    @Test
+    fun allInboxesSaysTheServerFailedWhenEveryServerIsOffline() {
+        val core = twoAccounts().apply { failingFolders = setOf(10L, 20L) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(emptyList<Pair<Long, Long>>(), vm.accounts())
+        assertFalse(vm.state.value.serverSearched)
+        assertFalse(vm.state.value.searchingServer)
+        assertEquals(listOf(app.mailcrane.R.string.search_servers_failed), notices(vm))
+    }
+
+    @Test
+    fun allInboxesHasSearchedTheServersWhenEveryOneAnsweredWithNothing() {
+        val core = twoAccounts(one = emptyList(), two = emptyList())
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(emptyList<Pair<Long, Long>>(), vm.accounts())
+        assertTrue(vm.state.value.serverSearched)
+        assertEquals(emptyList<Int>(), notices(vm))
+    }
+
+    @Test
+    fun allInboxesCountsOnlyTheServersThereAreToAsk() {
+        // #1573: data class Case(name, setup, asked folders, serverSearched). A local account has no server and is
+        // left out of the count; a signed-out one, or one that wasn't asked, keeps the search incomplete.
+        data class Case(
+            val name: String,
+            val folders: List<Long>,
+            val searched: Boolean,
+            val setup: FakeSearch.() -> Unit,
+        )
+        val cases =
+            listOf(
+                Case("one IMAP account and one local", listOf(10L), searched = true) { imapFolders = setOf(10L) },
+                Case("account 2 signed out", listOf(10L), searched = false) {
+                    inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20, signedOut = true))
+                },
+                Case("account 2's server not asked", listOf(10L, 20L), searched = false) {
+                    notAskedFolders = setOf(20L)
+                },
+            )
+        for (case in cases) {
+            val core = twoAccounts().apply(case.setup)
+            val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+            vm.onQueryChange("lunch")
+            vm.searchServer()
+            scheduler.runCurrent()
+            assertEquals(case.name, case.folders, core.foldersAsked.sorted())
+            assertEquals(case.name, case.searched, vm.state.value.serverSearched)
+            assertEquals(case.name, emptyList<Int>(), notices(vm))
+        }
+    }
+
+    @Test
+    fun allInboxesOffersNoServerWhenEveryAccountIsLocalOrSignedOut() {
+        val core =
+            twoAccounts().apply {
+                imapFolders = setOf(20L)
+                inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20, signedOut = true))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.canSearchServer)
+        assertEquals(0, core.serverAsked)
+    }
+
+    @Test
+    fun allInboxesIgnoresLateAnswersForAnOldQuery() {
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.folderGates = mapOf(20L to gate)
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.onQueryChange("dinner")
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals("dinner", vm.state.value.query)
+        assertTrue(vm.state.value.results.orEmpty().none { it.id == 5L || it.id == 6L })
+        assertFalse(vm.state.value.serverSearched)
+        assertFalse(vm.state.value.searchingServer)
+    }
+
+    @Test
+    fun allInboxesListsAServerMatchThatIsAlsoALocalResultOnce() {
+        val core = twoAccounts(local = listOf(summary(5, date = 2_000).copy(accountId = 1)))
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(6L to 2L, 5L to 1L), vm.accounts())
+    }
+
+    @Test
+    fun allInboxesSearchKeyAsksTheServersWhenNothingWasFoundHere() {
+        // #2052's rule from All inboxes (#1573): nothing found here, text unsearched in an Inbox the servers are
+        // asked about.
+        val core = twoAccounts()
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(6L to 2L, 5L to 1L), vm.accounts())
+        core.foldersAsked.clear()
+        // Every Inbox's text searched: the key doesn't ask.
+        val searched = twoAccounts().apply { unsearchedInFolder = 0 }
+        val other = SearchViewModel(searched, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        other.onQueryChange("lunch")
+        other.submit()
+        scheduler.runCurrent()
+        assertEquals(0, searched.serverAsked)
     }
 
     @Test
