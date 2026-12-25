@@ -22,6 +22,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.assertTouchHeightIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -70,6 +71,39 @@ class ComposeContentTest {
         state: ComposeUiState,
         actions: ComposeActions = ComposeActions(),
     ) = compose.setContent { MailcraneTheme { ComposeContent(state, actions) } }
+
+    /**
+     * #3019: "Forgot the attachment?" shows its question with its title as a heading; "Add attachment" and "Send
+     * anyway" each do their own thing, and each has a 48 dp touch target.
+     */
+    @Test
+    fun forgotAttachmentAsksAndEachButtonDoesItsThing() {
+        val done = mutableListOf<String>()
+        show(
+            ComposeUiState(accounts = one, fromAccountId = 1, forgotAttachment = ForgotAttachmentPrompt()),
+            ComposeActions(
+                onSendWithoutAttachment = { done += "send" },
+                onAddForgottenAttachment = { done += "add" },
+                onCancelForgotAttachment = { done += "cancel" },
+            ),
+        )
+        compose.onNodeWithTag("compose-forgot-attachment").assertIsDisplayed()
+        compose
+            .onNodeWithText("Forgot the attachment?")
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        for (label in listOf("Add attachment", "Send anyway")) {
+            compose.onNodeWithText(label).assertTouchHeightIsAtLeast(48.dp)
+        }
+        compose.onNodeWithText("Add attachment").performClick()
+        compose.onNodeWithText("Send anyway").performClick()
+        assertEquals(listOf("add", "send"), done)
+    }
+
+    @Test
+    fun noForgotAttachmentQuestionWithoutAPrompt() {
+        show(ComposeUiState(accounts = one, fromAccountId = 1))
+        compose.onNodeWithTag("compose-forgot-attachment").assertDoesNotExist()
+    }
 
     @Test
     fun sendIsDisabledWithoutAValidRecipient() {

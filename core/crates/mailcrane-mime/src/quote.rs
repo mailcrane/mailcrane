@@ -78,17 +78,35 @@ fn is_forward(quote: &str) -> bool {
         n -= 1;
     }
     let head = quote.get(..n).unwrap_or_default().to_lowercase();
-    [
-        "forwarded message",
-        "----------",
-        "weitergeleitete",
-        "message transféré",
-        "mensaje reenviado",
-        "messaggio inoltrato",
-        "doorgestuurd bericht",
-    ]
-    .iter()
-    .any(|m| head.contains(m))
+    FORWARD_MARKERS.iter().any(|m| head.contains(m))
+}
+
+/// What marks a forwarded message, lowercase, in the languages
+/// [`is_forward`] knows.
+const FORWARD_MARKERS: [&str; 7] = [
+    "forwarded message",
+    "----------",
+    "weitergeleitete",
+    "message transféré",
+    "mensaje reenviado",
+    "messaggio inoltrato",
+    "doorgestuurd bericht",
+];
+
+/// The byte offset where the first line that marks a forwarded message
+/// starts (the same markers [`split_plain_quote`] uses to keep a forward
+/// whole), or `None` when no line does. What follows it is the forwarded
+/// message, not the writer's own text (#3019). Linear in the text.
+pub fn forward_marker_start(text: &str) -> Option<usize> {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let lower = line.to_lowercase();
+        if FORWARD_MARKERS.iter().any(|m| lower.contains(m)) {
+            return Some(start);
+        }
+        start += line.len();
+    }
+    None
 }
 
 /// Whether an attribution line ends with a colon (ASCII or full-width),
@@ -1588,6 +1606,18 @@ mod tests {
             rest.into_unsanitised_string(),
             quote.map(UnsanitisedHtml::into_unsanitised_string),
         )
+    }
+
+    /// The forward's first line is where the writer's own text ends
+    /// (#3019), in any of the known languages and in any case.
+    #[test]
+    fn forward_marker_start_finds_the_first_marker_line() {
+        let text = "See below.\n\n---------- Forwarded message ---------\nFrom: a@example.org\n";
+        assert_eq!(forward_marker_start(text), Some(12));
+        assert_eq!(forward_marker_start("Hi\nMESSAGE TRANSFÉRÉ\nx"), Some(3));
+        assert_eq!(forward_marker_start("Hi\nDoorgestuurd bericht:"), Some(3));
+        assert_eq!(forward_marker_start("Hi\nno marker here\n"), None);
+        assert_eq!(forward_marker_start(""), None);
     }
 
     #[test]
