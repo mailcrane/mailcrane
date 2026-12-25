@@ -462,15 +462,13 @@ pub(crate) async fn finish_half_done(
             }
         }
         let saved = if unfinished {
-            store.drop_op_messages(op.id, &finished).and_then(|_| {
-                // Copied but not finished while others never were (#2238):
-                // they are in both folders, so they leave the step-0 op
-                // for one at the copied step, which the reset reports as
-                // half-done and not as never sent. Only then: with every
-                // message copied the step was saved above.
-                if !unfinished_copy {
-                    return Ok(());
-                }
+            // Copied but not finished while others never were (#2238): they
+            // are in both folders, so they leave the step-0 op for one at
+            // the copied step, which the reset reports as half-done and not
+            // as never sent. Only then: with every message copied the step
+            // was saved above. Before the finished ones are dropped, so a
+            // failure in between leaves them in the op to be found again.
+            let split = if unfinished_copy {
                 let copied_unfinished: Vec<MessageId> = op
                     .messages
                     .iter()
@@ -481,7 +479,10 @@ pub(crate) async fn finish_half_done(
                 store
                     .split_op_messages(op.id, &copied_unfinished, STEP_COPIED)
                     .map(|_| ())
-            })
+            } else {
+                Ok(())
+            };
+            split.and_then(|()| store.drop_op_messages(op.id, &finished).map(|_| ()))
         } else {
             done = done.saturating_add(1);
             store.complete_op(op.id, false)
