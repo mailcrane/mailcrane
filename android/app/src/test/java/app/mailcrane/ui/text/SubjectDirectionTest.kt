@@ -85,6 +85,13 @@ class SubjectDirectionTest {
         assertEquals(TextDirection.Rtl, subjectDirection("Re(3): $arabic"))
         assertEquals(TextDirection.Rtl, subjectDirection("\u200ERe: $arabic"))
         assertEquals(TextDirection.Rtl, subjectDirection("\u200FFwd: $arabic"))
+        // Every word of the core's threading list (threading/links.rs PREFIXES), as a German, Swedish or Turkish
+        // client writes them (#2985 review).
+        val words = "AW WG SV VS Antw TR RIF R RES ENC ODP PD YNT ATB".split(' ')
+        for (word in words) {
+            assertEquals(word, TextDirection.Rtl, subjectDirection("$word: $arabic"))
+        }
+        assertEquals(TextDirection.Rtl, subjectDirection("AW: Re [2]: $arabic"))
     }
 
     @Test
@@ -107,6 +114,8 @@ class SubjectDirectionTest {
         assertNull(subjectDirection("Rent $arabic"))
         // Nothing strong after the prefix.
         assertNull(subjectDirection("Re: 123"))
+        // A word that only starts like a prefix is the subject itself, colon or not.
+        assertNull(subjectDirection("Rent: $arabic"))
         assertNull(subjectDirection(""))
     }
 

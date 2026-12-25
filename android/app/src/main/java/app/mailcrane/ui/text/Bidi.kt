@@ -233,13 +233,14 @@ internal fun withoutBidiControls(text: String): String =
 internal fun ownDirection(): TextStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
 
 /**
- * A reply or forward prefix, repeated or not ("Re: ", "Fwd: Re: ", "FW:", "Re[2]: "), as the core adds and recognises
- * them (compose/reply.rs), with the spaces and any bidi marks or controls around it (a sender's client may lead with
- * an LRM or RLM). The controls are escaped: lint's BidiSpoofing rejects them raw in source.
+ * A reply or forward prefix, repeated or not ("Re: ", "Fwd: Re: ", "AW:", "Re[2]: "), with the spaces and any bidi
+ * marks or controls around it (a sender's client may lead with an LRM or RLM). The words are the core's threading
+ * list (threading/links.rs `PREFIXES`, other languages' "Re" and "Fwd" included): keep the two in step. The controls
+ * are escaped: lint's BidiSpoofing rejects them raw in source.
  */
 private val SUBJECT_PREFIX =
     Regex(
-        """^(?:[\s\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]*(?:re|fwd?)(?:\[\d+]|\(\d+\))?\s*:)+\s*""",
+        """^(?:[\s\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]*(?:re|fwd?|aw|wg|sv|vs|antw|tr|rif|r|res|enc|odp|pd|ynt|atb)\s*(?:\[\d+]|\(\d+\))?\s*:)+\s*""",
         RegexOption.IGNORE_CASE,
     )
 
