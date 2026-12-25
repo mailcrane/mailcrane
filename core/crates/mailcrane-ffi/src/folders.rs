@@ -364,9 +364,17 @@ impl Look {
 /// Numbers the rows the app shows as "Unnamed folder" when two or more of a
 /// sibling group read alike (#2757): blanks, or a blank name whose server
 /// name shows nothing more (`Work/  ` and `Work/   ` both read `Work/`).
-/// Their names are left empty for the app to translate; each gets its place
-/// in list order, from 1. A lone one keeps 0, and so does a row with a role.
+/// Their names are left empty for the app to translate; each gets the next
+/// number in list order, from 1. The count runs over the whole list, not per
+/// parent, so no two numbered rows read alike in a flat list such as the
+/// move picker or the rules' folder menu (#2757 review), and it skips a
+/// number a row already reads as (`Unnamed folder 1`, [`taken_number`]). A
+/// lone one keeps 0, and so does a row with a role.
 fn number_unnamed(rows: &mut [FolderSummary], looks: &[Look]) {
+    let taken: HashSet<u32> = rows
+        .iter()
+        .filter_map(|r| taken_number(&r.display_name))
+        .collect();
     let mut sizes: HashMap<(&[String], &str), usize> = HashMap::new();
     for look in looks.iter().filter(|l| l.unnamed || l.blank) {
         let n = sizes
@@ -374,17 +382,37 @@ fn number_unnamed(rows: &mut [FolderSummary], looks: &[Look]) {
             .or_default();
         *n = n.saturating_add(1);
     }
-    let mut next: HashMap<(&[String], &str), u32> = HashMap::new();
+    let mut next = 0_u32;
     for (row, look) in rows.iter_mut().zip(looks) {
         let group = (look.parent.as_slice(), look.key.as_str());
         if !(look.unnamed || look.blank) || sizes.get(&group).copied().unwrap_or(0) < 2 {
             continue;
         }
-        let n = next.entry(group).or_insert(0);
-        *n = n.saturating_add(1);
+        next = next.saturating_add(1);
+        while taken.contains(&next) && next < u32::MAX {
+            next = next.saturating_add(1);
+        }
         row.display_name = String::new();
-        row.unnamed_number = *n;
+        row.unnamed_number = next;
     }
+}
+
+/// The `N` of a shown name that reads as "Unnamed folder N" in any language
+/// ([`UNNAMED_NAMES`]), case aside: a number the app's own numbered name
+/// would collide with.
+fn taken_number(shown: &str) -> Option<u32> {
+    let lower = shown.trim().to_lowercase();
+    UNNAMED_NAMES.iter().find_map(|name| {
+        let rest = lower.strip_prefix(name.to_lowercase().as_str())?;
+        let digits = rest.trim_start();
+        if rest.len() == digits.len()
+            || digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse().ok()
+    })
 }
 
 /// What two shown names are compared by (#1399, #1408): blanks at the ends
@@ -2158,8 +2186,56 @@ mod tests {
         ]);
         assert_eq!(
             shown_and_numbered(&path, account),
-            [unnamed(1), unnamed(2), named("Unnamed folder 1")]
+            [unnamed(2), unnamed(3), named("Unnamed folder 1")]
         );
+    }
+
+    #[test]
+    fn numbers_run_over_the_whole_list_not_per_parent() {
+        // Two parents each with two blanks: the move picker and the rules
+        // menu show no indent, so every numbered row needs its own number.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Work", "Work", None),
+            ("Work/ ", "Work/ ", None),
+            ("Work/  ", "Work/  ", None),
+            ("Home", "Home", None),
+            ("Home/ ", "Home/ ", None),
+            ("Home/  ", "Home/  ", None),
+        ]);
+        let numbers: Vec<u32> = shown_and_numbered(&path, account)
+            .into_iter()
+            .map(|(_, n)| n)
+            .filter(|n| *n > 0)
+            .collect();
+        let mut unique = numbers.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(numbers.len(), unique.len(), "{numbers:?}");
+        assert!(numbers.len() >= 2, "{numbers:?}");
+    }
+
+    #[test]
+    fn a_numbered_name_never_reads_like_a_sibling_that_has_it() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Unnamed folder 2", "Unnamed folder 2", None),
+            ("unnamed folder  1", "unnamed folder  1", None),
+            ("  ", "  ", None),
+            ("   ", "   ", None),
+        ]);
+        let shown = shown_and_numbered(&path, account);
+        let free: Vec<u32> = shown.iter().map(|(_, n)| *n).filter(|n| *n > 0).collect();
+        assert_eq!(free, [3, 4], "{shown:?}");
+    }
+
+    #[test]
+    fn taken_number_reads_the_numbered_form_only() {
+        assert_eq!(taken_number("Unnamed folder 7"), Some(7));
+        assert_eq!(taken_number("UNNAMED FOLDER   12"), Some(12));
+        assert_eq!(taken_number("Unnamed folder"), None);
+        assert_eq!(taken_number("Unnamed folder7"), None);
+        assert_eq!(taken_number("Unnamed folder 7a"), None);
+        assert_eq!(taken_number("Unnamed folder 99999999999"), None);
+        assert_eq!(taken_number("Work 3"), None);
     }
 
     #[test]
