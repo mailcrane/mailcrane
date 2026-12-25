@@ -54,10 +54,14 @@ $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 
 # What looks like a secret, replaced before anything is written. Longest and most specific first.
 $secretPatterns = @(
-    @('(?i)(authorization\s*[:=]\s*)\S+(\s+\S+)?', '${1}[redacted]'),
+    @('(?i)((?:proxy-)?authorization\s*[:=]\s*).*', '${1}[redacted]'),
+    @('(?i)((?:set-)?cookie\s*:\s*).*', '${1}[redacted]'),
     @('(?i)(\b(?:bearer|basic|xoauth2|oauth)\s+)[A-Za-z0-9._~+/=-]{8,}', '${1}[redacted]'),
-    @('(?i)(\b(?:password|passwd|pwd|passphrase|secret|client_secret|token|access_token|refresh_token|id_token|api[_-]?key|apikey)\b["'']?\s*[:=]\s*)"[^"]*"', '${1}[redacted]'),
-    @('(?i)(\b(?:password|passwd|pwd|passphrase|secret|client_secret|token|access_token|refresh_token|id_token|api[_-]?key|apikey)\b["'']?\s*[:=]\s*)[^\s,;&"'']+', '${1}[redacted]'),
+    @('(?i)(://[^/\s:@]+:)[^/\s@]+@', '${1}[redacted]@'),
+    @('(?i)([?&](?:code|sig|signature|key|state|access_token)=)[^&\s]+', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)\\?"[^"\\]*\\?"', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)''[^'']*''', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)[^\s,;&"''\\}]+', '${1}[redacted]'),
     @('(?i)(\b(?:login|authenticate\s+plain|auth\s+plain)\s+)\S+(\s+\S+)?', '${1}[redacted]'),
     @('\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*', '[redacted]'),
     @('(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/=_-])', '[redacted]')
@@ -73,6 +77,8 @@ function Hide-Secrets([string[]] $Lines) {
         $new
     }
 }
+
+function Get-Safe([string] $Text) { (@(Hide-Secrets @("$Text".Trim() -split "`r?`n")) -join ' ').Trim() }
 
 function Get-DevicePid {
     $r = Invoke-Adb $Serial @('shell', 'pidof', $QaPackage)
@@ -118,23 +124,29 @@ if ($tags.Count -eq 0 -or $ThreadDump) {
 
 # The thread dump first, so the log read after it holds the runtime's lines about it too.
 if ($ThreadDump) {
-    # run-as works on a debuggable build; plain kill is the fallback. The pid is digits, taken from pidof.
+    # The pid is digits, taken from pidof, and read again just before the signal: a pid that changed means the app
+    # died or restarted, and nothing is signalled. run-as works on a debuggable build and reaches the app's own uid
+    # only; plain kill (the adb shell user, root on some emulators) is used only when run-as says the package is not
+    # debuggable, never for any other failure.
+    if ((Get-DevicePid) -ne $appPid) { Write-Output "${QaName}: the pid of $QaPackage changed: no signal sent"; exit 1 }
+    $before = @([regex]::Matches("$((Invoke-Adb $Serial @('logcat', '-d', '-v', 'threadtime', "--pid=$appPid")).Out)", "----- pid $appPid at ")).Count
     $k = Invoke-Adb $Serial @('shell', 'run-as', $QaPackage, 'kill', '-3', $appPid)
-    if ($k.Code -ne 0) { $k = Invoke-Adb $Serial @('shell', 'kill', '-3', $appPid) }
-    if ($k.Code -ne 0) { Write-Output "${QaName}: kill -3 $appPid failed: $("$($k.Out)".Trim())"; exit 1 }
+    if ($k.Code -ne 0 -and "$($k.Out)" -match 'not debuggable|not an application|unknown package') { $k = Invoke-Adb $Serial @('shell', 'kill', '-3', $appPid) }
+    if ($k.Code -ne 0) { Write-Output "${QaName}: kill -3 $appPid failed: $(Get-Safe $k.Out)"; exit 1 }
     $section = @()
     for ($try = 0; $try -lt 10 -and $section.Count -eq 0; $try++) {
         if ($try -gt 0) { Start-Sleep -Seconds 1 }
         $r = Invoke-Adb $Serial @('logcat', '-d', '-v', 'threadtime', "--pid=$appPid")
-        if ($r.Code -ne 0) { Write-Output "${QaName}: logcat failed: $("$($r.Out)".Trim())"; exit 1 }
+        if ($r.Code -ne 0) { Write-Output "${QaName}: logcat failed: $(Get-Safe $r.Out)"; exit 1 }
         $inside = $false
         $section = @()
+        $starts = 0
         foreach ($l in @("$($r.Out)" -split "`r?`n")) {
-            if (-not $inside -and $l -match "----- pid $appPid at ") { $inside = $true; $section = @() }
+            if (-not $inside -and $l -match "----- pid $appPid at ") { $inside = $true; $section = @(); $starts++ }
             if ($inside) { $section += $l }
             if ($inside -and $l -match "----- end $appPid -----") { $inside = $false }
         }
-        if ($inside) { $section = @() }
+        if ($inside -or $starts -le $before) { $section = @() }
     }
     if ($section.Count -eq 0) { Write-Output "${QaName}: no thread dump of pid $appPid in logcat"; $code = 1 }
     else { Write-Capture "threads-$stampName.txt" $section }
@@ -143,8 +155,9 @@ if ($ThreadDump) {
 $logArgs = @('logcat', '-d', '-v', 'threadtime')
 if ($tags.Count -gt 0) { $logArgs += @($tags | ForEach-Object { "${_}:V" }) + '*:S' } else { $logArgs += "--pid=$appPid" }
 $r = Invoke-Adb $Serial $logArgs
-if ($r.Code -ne 0) { Write-Output "${QaName}: logcat failed: $("$($r.Out)".Trim())"; exit 1 }
-$lines = @(Select-Recent @("$($r.Out)" -split "`r?`n"))
+if ($r.Code -ne 0) { Write-Output "${QaName}: logcat failed: $(Get-Safe $r.Out)"; exit 1 }
+$lines = @(Select-Recent @("$($r.Out)" -split "`r?`n") | Where-Object { $_.Trim() })
+if ($lines.Count -eq 0) { Write-Output "${QaName}: no log lines in the last $Minutes minute(s)"; exit 1 }
 $what = if ($tags.Count -gt 0) { ($tags -join '+') } else { "pid$appPid" }
 Write-Capture "logcat-$stampName-$what.txt" $lines
 exit $code

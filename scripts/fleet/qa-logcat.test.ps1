@@ -33,7 +33,7 @@ elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } els
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($j -eq 'shell pidof app.mailcrane.debug') { if ($env:FAKE_PID) { $env:FAKE_PID } else { exit 1 } }
 elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'date') { if ($env:FAKE_NOW) { $env:FAKE_NOW } else { exit 1 } }
-elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'run-as' -and $rest[3] -eq 'kill') { if ($env:FAKE_KILL_FAIL_RUNAS) { 'run-as: package not debuggable'; exit 1 } else { Add-Content -LiteralPath $env:FAKE_KILLED -Value 'x' } }
+elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'run-as' -and $rest[3] -eq 'kill') { if ($env:FAKE_KILL_FAIL_RUNAS) { if ($env:FAKE_KILL_FAIL_RUNAS -eq '1') { 'run-as: package not debuggable' } else { $env:FAKE_KILL_FAIL_RUNAS }; exit 1 } else { Add-Content -LiteralPath $env:FAKE_KILLED -Value 'x' } }
 elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'kill') { Add-Content -LiteralPath $env:FAKE_KILLED -Value 'x' }
 elseif ($rest[0] -eq 'logcat') {
     Get-Content -LiteralPath $env:FAKE_LOGCAT
@@ -57,6 +57,11 @@ $logcatText = @(
     '12-24 23:56:10.500  4242  4300 D Auth    : {"access_token":"ya29.a0AfH6SMBx"}',
     '12-24 23:57:10.600  4242  4300 D Jwt     : eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N',
     '12-24 23:58:10.700  4242  4300 D Blob    : key 0123456789abcdef0123456789abcdef0123456789abcdef end',
+    '12-24 23:59:11.000  4242  4300 D Camel   : refreshToken=1//0gAbCdEf and mailPassword=pw-camel',
+    "12-24 23:59:11.100  4242  4300 D Quote   : password='sq secret' body={\`"password\`":\`"jsonsecret\`"}",
+    '12-24 23:59:11.200  4242  4300 D Http    : Cookie: SID=cookiesecret; other=1',
+    '12-24 23:59:11.300  4242  4300 D Url     : imaps://alice:urlsecret@mail.example.org/INBOX?code=oauthcode1',
+    '12-24 23:59:11.400  4242  4300 D Digest  : Proxy-Authorization: Digest username="bob", response="deadbeef"',
     '12-24 23:59:10.800  4242  4300 D Plain   : nothing secret here at all'
 )
 Set-Content -LiteralPath (Join-Path $dir 'logcat.txt') -Value $logcatText -Encoding utf8
@@ -127,11 +132,11 @@ try {
     $t = if ($f) { Text $f } else { '' }
     Check ($t -match 'inbox synced' -and $t -match 'nothing secret here at all') 'ordinary lines are kept'
     Check ($t -notmatch 'too old' -and $t -notmatch 'NewYear') 'a line older than 120 minutes, or later than now, is dropped'
-    foreach ($secret in 'hunter2secret', 'abc123.def456.ghi789', 'correct-horse', 'ya29.a0AfH6SMBx', 'dozjgNryP4J3jVmNHl0w5N', '0123456789abcdef0123456789abcdef') {
+    foreach ($secret in 'hunter2secret', 'abc123.def456.ghi789', 'correct-horse', 'ya29.a0AfH6SMBx', 'dozjgNryP4J3jVmNHl0w5N', '0123456789abcdef0123456789abcdef', '1//0gAbCdEf', 'pw-camel', 'sq secret', 'jsonsecret', 'cookiesecret', 'urlsecret', 'oauthcode1', 'deadbeef') {
         Check ($t -notmatch [regex]::Escape($secret)) "redacted: $secret"
     }
     Check ($t -match 'user=alice' -and $t -match 'ImapClient: A1 LOGIN \[redacted\]') 'the rest of a redacted line stays readable'
-    Check ($r.Out -match '6 changed by the redaction|\b[5-9] changed by the redaction') 'the output counts the lines changed'
+    Check ($r.Out -match '\b1[0-9] changed by the redaction') 'the output counts the lines changed'
 
     # ---- -Minutes narrows the window; a stamp later than now is last year's
     $r = Run @('-Minutes', '10', '-Serial', $S)
@@ -177,7 +182,13 @@ try {
     $r = Run @('-ThreadDump', '-Serial', $S) @{ FAKE_DUMP = (Join-Path $dir 'dump.txt'); FAKE_KILL_FAIL_RUNAS = '1' }
     CheckRun $r ($r.Code -eq 0 -and $r.Killed -and ($r.Log -contains "adb -s $S shell kill -3 4242")) 'a failed run-as falls back to plain kill of the same pid'
     $r = Run @('-ThreadDump', '-Serial', $S)
-    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no thread dump') 'no section in logcat is exit 1' 
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no thread dump') 'no section in logcat is exit 1'
+    $r = Run @('-ThreadDump', '-Serial', $S) @{ FAKE_LOGCAT = (Join-Path $dir 'dump.txt') }
+    CheckRun $r ($r.Code -eq 1 -and $r.Killed -and $r.Out -match 'no thread dump') 'a dump already in logcat before the kill is not taken for the new one'
+    $r = Run @('-ThreadDump', '-Serial', $S) @{ FAKE_DUMP = (Join-Path $dir 'dump.txt'); FAKE_KILL_FAIL_RUNAS = 'run-as: Could not set capabilities' }
+    CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -contains "adb -s $S shell kill -3 4242")) 'plain kill is not used for a run-as failure other than not debuggable'
+    $r = Run @('-Minutes', '1', '-Serial', $S) @{ FAKE_NOW = '12-25 12:00:00' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no log lines' -and $r.Files.Count -eq 0) 'an empty window is exit 1 and writes no file'
 
     # ---- no kill outside -ThreadDump, and no other package is named
     $r = Run @('-Serial', $S)
