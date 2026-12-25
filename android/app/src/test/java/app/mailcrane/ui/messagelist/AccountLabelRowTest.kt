@@ -245,7 +245,10 @@ class AccountLabelRowTest {
     fun aCompactRowShowsItsAccountAfterTheSubject() {
         showRow(MailboxDensity.COMPACT)
         assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
-        assertEquals(listOf("Dev Mail 2 · 4  ${fsi("Shall we meet at noon?")}", lri("test2@example.org")), rowLinesShown())
+        assertEquals(
+            listOf("Dev Mail 2 · 4  ${fsi("Shall we meet at noon?")}", lri("test2@example.org")),
+            rowLinesShown(),
+        )
     }
 
     /** The drawn preview line, [line]: found in the unmerged tree by its text, for its layout. */
