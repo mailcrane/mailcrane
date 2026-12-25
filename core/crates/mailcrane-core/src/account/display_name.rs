@@ -62,13 +62,7 @@ pub fn clean_display_name(name: &str) -> Result<&str, DisplayNameError> {
 /// see. Nothing is written back: every read cleans it. A name stored before
 /// the length limit is shown whole.
 pub fn shown_display_name(stored: &str) -> String {
-    let clean = mailcrane_mime::strip_name_reordering(stored);
-    let clean = clean.trim();
-    if name_is_blank(clean) {
-        String::new()
-    } else {
-        clean.to_owned()
-    }
+    mailcrane_mime::shown_name(stored)
 }
 
 /// Checks and saves account `id`'s sender name, returning it as stored.

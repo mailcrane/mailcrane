@@ -1632,6 +1632,59 @@ try {
     Check (Test-EmuHasStatus $fakeEmu) 'an emu.ps1 whose verbs include status is detected'
 } finally { Remove-Item -Force -LiteralPath $fakeEmu -ErrorAction SilentlyContinue }
 
+# #2640: GAP and REPORT DUE when the machine was unavailable between two live sweeps.
+$gNow = [datetime]::Parse('2026-12-21T15:19:00Z').ToUniversalTime()
+Check (@(Get-GapRows $null $gNow).Count -eq 0) 'no previous sweep: no GAP row'
+$g = @(Get-GapRows $gNow.AddHours(-3) $gNow)
+Check ($g.Count -eq 1 -and $g[0].Flag -eq 'GAP' -and $g[0].Detail -match 'no sweep for 180 min \(3\.0 h\) since 2026-12-21 12:19') "3 h back gives a GAP row: $($g | Out-String)"
+Check (@(Get-GapRows $gNow.AddMinutes(-10) $gNow).Count -eq 0) '10 minutes back: no row'
+Check (@(Get-GapRows $gNow.AddMinutes(-60) $gNow).Count -eq 0) 'exactly 60 minutes: no row'
+Check (@(Get-GapRows $gNow.AddMinutes(-61) $gNow).Count -eq 1) '61 minutes: a GAP row'
+Check (@(Get-GapRows $gNow.AddHours(1) $gNow).Count -eq 0) 'a previous time in the future gives no row'
+$inc = @(Get-GapRows ([datetime]::Parse('2026-12-20T21:03:00Z').ToUniversalTime()) $gNow)
+Check ($inc.Count -eq 2 -and $inc[0].Detail -match '\(18\.3 h\) since 2026-12-20 21:03' -and $inc[1].Flag -eq 'REPORT DUE' -and $inc[1].Detail -match 'pr-sweep\.ps1 -Report -Edition daily') "the incident gap gives GAP and REPORT DUE: $($inc | Out-String)"
+$d8 = [datetime]::Parse('2026-12-21T08:00:00Z').ToUniversalTime()
+Check (@(Get-GapRows $d8 $d8.AddHours(3)).Count -eq 1) 'a 3 h gap from 08:00 to 11:00 has no REPORT DUE'
+$d7 = [datetime]::Parse('2026-12-21T07:00:00Z').ToUniversalTime()
+Check (@(Get-GapRows $d7 $d7.AddHours(3) | Where-Object Flag -eq 'REPORT DUE').Count -eq 0) 'a gap starting exactly at 07:00 does not include it (open at the start)'
+$d6 = $d7.AddHours(-3)
+Check (@(Get-GapRows $d6 $d7 | Where-Object Flag -eq 'REPORT DUE').Count -eq 1) 'a gap ending exactly at 07:00 includes it (closed at the end)'
+$multi = @(Get-GapRows $d8 $d8.AddDays(3) | Where-Object Flag -eq 'REPORT DUE')
+Check ($multi.Count -eq 1 -and $multi[0].Detail -match '3 missed') 'several days still give one REPORT DUE row, with the count'
+$gFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-gap-$PID\sub\last.json"
+try {
+    Check ($null -eq (Update-SweepGapState $gFile $gNow)) 'no state file: no previous time (the directory is created)'
+    Check ((Update-SweepGapState $gFile $gNow.AddHours(3)) -eq $gNow) 'the state file keeps the time of the last sweep'
+    Check ((Update-SweepGapState $gFile $gNow.AddHours(4)) -eq $gNow.AddHours(3)) 'the state file is written on every sweep'
+    Check ($null -eq (Update-SweepGapState $gFile $gNow)) 'a state file from the future gives no previous time'
+    Set-Content -LiteralPath $gFile -Value 'not json {'
+    Check ($null -eq (Update-SweepGapState $gFile $gNow)) 'a corrupt state file gives no previous time and no error'
+    Set-Content -LiteralPath $gFile -Value ''
+    Check ($null -eq (Update-SweepGapState $gFile $gNow)) 'an empty state file gives no previous time and no error'
+    Check ($null -eq (Update-SweepGapState (Join-Path ([IO.Path]::GetTempPath()) 'no:such*dir\x.json') $gNow)) 'an unwritable path gives no error'
+} finally { Remove-Item -Recurse -Force -LiteralPath (Split-Path (Split-Path $gFile)) -ErrorAction SilentlyContinue }
+# Two seats sweep after the same gap: each has its own state file, so both see the rows.
+$sd = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-seats-$PID"
+try {
+    $fa = Get-SweepGapStatePath $sd 'lead'; $fb = Get-SweepGapStatePath $sd 'dev1'
+    Check ($fa -ne $fb -and (Get-SweepGapStatePath $sd '') -notmatch 'last-run-') 'each seat has its own gap file; no seat gives the per-user one'
+    $null = Update-SweepGapState $fa $gNow.AddHours(-5); $null = Update-SweepGapState $fb $gNow.AddHours(-5)
+    $pa = Update-SweepGapState $fa $gNow
+    $pb = Update-SweepGapState $fb $gNow
+    Check (@(Get-GapRows $pa $gNow).Count -eq 1 -and @(Get-GapRows $pb $gNow).Count -eq 1) 'two seats sweeping after a gap both see the GAP row'
+    Check (@(Get-GapRows (Update-SweepGapState $fa $gNow.AddMinutes(10)) $gNow.AddMinutes(10)).Count -eq 0) 'the next sweep of a seat has no gap'
+} finally { Remove-Item -Recurse -Force -LiteralPath $sd -ErrorAction SilentlyContinue }
+$gapDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-gapfix-$PID"
+New-Item -ItemType Directory -Force $gapDir | Out-Null
+try {
+    $gapFix = Join-Path $gapDir 'prs.json'
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
+        alertInputs = @{ nightlyRuns = @(); openIssues = @(); tunnel = @{ down = $false }; lastSweep = '2026-12-20T21:03:00Z' } } |
+        ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $gapFix -Encoding utf8
+    $gapOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $gapFix -Now '2026-12-21T15:19:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($gapOut -match 'no sweep for 1096 min \(18\.3 h\)' -and $gapOut -match 'REPORT DUE' -and $LASTEXITCODE -eq 1) "the sweep prints GAP and REPORT DUE and fails: $gapOut"
+} finally { Remove-Item -Recurse -Force -LiteralPath $gapDir -ErrorAction SilentlyContinue }
+
 # #1464: MAIN PUSH FAILED and SEAT-BLOCKED.
 $mpFail = @{ databaseId = 21; status = 'completed'; conclusion = 'cancelled'; url = 'https://github.com/o/n/actions/runs/21'; createdAt = '2026-12-12T10:00:00Z'; headSha = '0123456789abcdef0123456789abcdef01234567' }
 $mpOk = @{ databaseId = 20; status = 'completed'; conclusion = 'success'; url = 'https://github.com/o/n/actions/runs/20'; createdAt = '2026-12-12T09:00:00Z'; headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
@@ -2376,6 +2429,49 @@ try {
         Check ($held -eq $case.Want -and ($case.Want -or $row92 -match 'READY-TO-QUEUE')) "the newer PR of an OVERLAP row is not flagged READY-TO-QUEUE/UNQUEUED ($($case.Files)): $row92"
     }
 } finally { Remove-Item -LiteralPath $ovFile -Force -ErrorAction SilentlyContinue }
+# #2859: GitHub refuses a query whose estimated node count (the nested first:/last: sizes multiplied, summed over every
+# connection) is over its limit; the one query for 100 open PRs was, so the sweep exited 2 on every run. This estimate
+# is a lower bound of GitHub's (the old query scored 266,887 here and was refused at its 500,000), so each request must
+# stay under 150,000 here: far from the limit, with room for the repo to grow.
+function Get-NodeEstimate([string] $Query) {
+    $q = [regex]::Replace($Query, '(?m)^\s*#.*$', '')
+    $q = [regex]::Replace($q, 'orderBy:\s*\{[^}]*\}', '')
+    $stack = [System.Collections.Generic.Stack[long]]::new()
+    $cur = [long]1; $pending = [long]1; $total = [long]0
+    foreach ($m in [regex]::Matches($q, '\{|\}|\b(?:first|last):\s*(\d+)')) {
+        if ($m.Value -eq '{') { $stack.Push($cur); $cur = $cur * $pending; $total += $cur; $pending = 1 }
+        elseif ($m.Value -eq '}') { $cur = $stack.Pop(); $pending = 1 }
+        else { $pending = [long]$m.Groups[1].Value }
+    }
+    $total
+}
+$sweepQueries = [ordered]@{ main = $query; prPage = $prPageQuery; readyPage = $readyPageQuery; boardPage = $boardPageQuery; numberedBoard = $numberedBoardQuery }
+foreach ($k in $sweepQueries.Keys) {
+    $est = Get-NodeEstimate $sweepQueries[$k]
+    Check ($est -gt 0 -and $est -lt 150000) "#2859: the $k query's worst-case node estimate stays under 150,000 (got $est)"
+}
+# The check is not vacuous: the shape that failed (the open PRs, 100 in the main query with the same fields) is over it.
+$oldShape = $query.Replace('repository(owner: $o, name: $n) {', 'repository(owner: $o, name: $n) {' + "`n" + $prPageQuery.Substring($prPageQuery.IndexOf('pullRequests(')).Replace("first: $prPageSize,", 'first: 100,').Replace('after: $after, ', '').TrimEnd().TrimEnd('}').TrimEnd().TrimEnd('}'))
+Check ((Get-NodeEstimate $oldShape) -gt 150000) "#2859: the old shape of 100 PRs in the main query is over the bound (got $(Get-NodeEstimate $oldShape))"
+Check ($query -notmatch 'states: OPEN, first: 100' -and $query -notmatch 'files\(first') '#2859: the main query no longer carries the open PRs'
+# Merge-PrPages follows the cursor and sets the PRs on the repository; an unreadable page is a failure.
+$prData = [pscustomobject]@{ data = [pscustomobject]@{ repository = [pscustomobject]@{} } }
+$prAsked = [System.Collections.Generic.List[string]]::new()
+$prOk = Merge-PrPages $prData {
+    param($After)
+    $prAsked.Add($After)
+    if (-not $After) { [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $true; endCursor = 'p1' }; nodes = @([pscustomobject]@{ number = 1 }, [pscustomobject]@{ number = 2 }) } }
+    else { [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $false; endCursor = '' }; nodes = @([pscustomobject]@{ number = 3 }) } }
+}
+Check ($prOk -and (($prData.data.repository.pullRequests.nodes | ForEach-Object { $_.number }) -join ',') -eq '1,2,3' -and ($prAsked -join '|') -eq '|p1') '#2859: open PRs are read page by page by cursor and merged'
+$prData2 = [pscustomobject]@{ data = [pscustomobject]@{ repository = [pscustomobject]@{} } }
+$n = 0
+$prBad = Merge-PrPages $prData2 { param($After) $script:n++; if ($script:n -eq 1) { [pscustomobject]@{ pageInfo = [pscustomobject]@{ hasNextPage = $true; endCursor = 'x' }; nodes = @() } } else { $null } }
+Check (-not $prBad) '#2859: a page of PRs that can''t be read fails the read'
+Check (-not (Merge-PrPages $prData2 { param($After) $null })) '#2859: no first page fails the read'
+Check (-not (Merge-PrPages ([pscustomobject]@{ data = $null }) { param($After) [pscustomobject]@{ pageInfo = $null; nodes = @() } })) '#2859: an answer with no repository fails the read, not throws'
+Check ($oldShape -match 'first: 100' -and $oldShape -match 'files\(first: 100\)') '#2859: the old shape was built (it holds the 100 PRs and their files)'
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

@@ -77,19 +77,20 @@ if (-not $bash -or -not $python -or -not $jq) {
     [IO.File]::WriteAllText("$tmp/bin/gh", (@'
 #!/bin/sh
 case "$*" in
-  *"/logs"*) [ -f "$FIX/log.txt" ] || exit 1; cat "$FIX/log.txt" ;;
+  *"/logs"*) [ -n "$SLOW" ] && sleep "$SLOW"; [ -f "$FIX/log.txt" ] || exit 1; cat "$FIX/log.txt" ;;
   *"/jobs"*) jq -c '.jobs[]' "$FIX/jobs.json" ;;
   *) exit 1 ;;
 esac
 '@ -replace "`r", ''))
-    function Run-Tail([string] $Name, [string] $Jobs, $Log) {
+    function Run-Tail([string] $Name, $Jobs, $Log, [string] $Extra = '', [string] $SummaryPath = '') {
         $fix = "$tmp/$Name"
         $null = New-Item -ItemType Directory -Path $fix -Force
-        [IO.File]::WriteAllText("$fix/jobs.json", $Jobs)
+        if ($null -ne $Jobs) { [IO.File]::WriteAllText("$fix/jobs.json", $Jobs) }
         if ($null -ne $Log) { [IO.File]::WriteAllText("$fix/log.txt", $Log) }
         $summary = "$fix/summary.md"
+        $target = if ($SummaryPath) { $SummaryPath } else { $summary }
         $script = @"
-export PATH="$(ToBash $tmp)/bin:`$PATH" FIX="$(ToBash $fix)" GITHUB_STEP_SUMMARY="$(ToBash $summary)" REPO=o/r RUN=1 ATTEMPT=2 WORKFLOW=Maestro
+export PATH="$(ToBash $tmp)/bin:`$PATH" FIX="$(ToBash $fix)" GITHUB_STEP_SUMMARY="$(ToBash $target)" REPO=o/r RUN=1 ATTEMPT=2 WORKFLOW=Maestro FAILURE_TAIL_TIMEOUT=600 $Extra
 cd "$(ToBash $tmp)/work"
 bash base/scripts/ci/run_failure_tail.sh
 "@
@@ -115,11 +116,14 @@ bash base/scripts/ci/run_failure_tail.sh
     # Fixture 1: one passed, one failed, one cancelled.
     $one = @{ jobs = @((Job 10 'lint' 'success' @((Step 'x' 'success'))), $flows, (Job 12 'other' 'cancelled' @((Step 'y' 'cancelled')))) } | ConvertTo-Json -Depth 6
     $r = Run-Tail 'one' $one $log
+    # What a failed check prints: the exit code, the script's stdout and the first 20 lines of the summary (#2760).
+    function Describe($r) { "(exit $($r.Code); stdout: $(($r.Out -split "`n" | Select-Object -First 5) -join ' | '); summary: $((($r.Summary -split "`n") | Select-Object -First 20) -join ' | '))" }
+    $got = Describe $r
     Check ($r.Code -eq 0) "a failed run: the script exits 0 (got $($r.Code))"
-    Check ($r.Summary -match 'flows > Run the flows on an API 34 emulator') "the summary names flows > Run the flows on an API 34 emulator"
-    Check ($r.Summary -match 'Assertion is false: "Inbox" is visible') "the summary shows the assertion line"
-    Check ($r.Summary -notmatch '##\[' -and $r.Summary -notmatch '(?m)^::') "the summary holds no ##[ or leading :: text"
-    Check ($r.Summary -match '```') "the tail is in a fence"
+    Check ($r.Summary -match 'flows > Run the flows on an API 34 emulator') "the summary names flows > Run the flows on an API 34 emulator $got"
+    Check ($r.Summary -match 'Assertion is false: "Inbox" is visible') "the summary shows the assertion line $got"
+    Check ($r.Summary -notmatch '##\[' -and $r.Summary -notmatch '(?m)^::') "the summary holds no ##[ or leading :: text $got"
+    Check ($r.Summary -match '```') "the tail is in a fence $got"
     Check ($r.Summary -notmatch 'other failed jobs') "one failed job: no 'other failed jobs' line"
     Check ($r.Out -notmatch 'Assertion is false|forged') "the script prints no log text to stdout"
 
@@ -132,7 +136,25 @@ bash base/scripts/ci/run_failure_tail.sh
     $r = Run-Tail 'nolog' $one $null
     Check ($r.Code -eq 0) "a missing log: exit 0 (got $($r.Code))"
     Check ($r.Out -match '::warning::') "a missing log: a warning"
-    Check ($r.Summary -eq '') "a missing log: nothing written"
+    Check ($r.Summary -match "(?m)^### Maestro: the failure tail could not be fetched" -and $r.Summary -match "Couldn't read the failed job's log") "a missing log: the summary says the tail couldn't be fetched and why (exit $($r.Code); summary: $($r.Summary))"
+    Check ($r.Summary -notmatch '##\[|forged' -and $r.Out -notmatch 'forged') "a missing log: no log text anywhere"
+
+    # Fixture 3b: the jobs listing fails too (the stub answers nothing for it).
+    $r = Run-Tail 'nojobs' $null $null
+    Check ($r.Code -eq 0 -and $r.Summary -match "Couldn't list the run's jobs") "a failed jobs listing: exit 0 and the summary says why (exit $($r.Code); summary: $($r.Summary))"
+
+    # Fixture 3c: a slow log fetch (the stub answers after the script's limit, #2760): exit 0, and the summary
+    # says the tail couldn't be fetched rather than staying empty. A slow fetch inside the limit still works.
+    $r = Run-Tail 'slow' $one $log 'FAILURE_TAIL_TIMEOUT=1 SLOW=4'
+    Check ($r.Code -eq 0 -and $r.Summary -match "(?m)^### Maestro: the failure tail could not be fetched" -and $r.Summary -match "Couldn't read the failed job's log") "a fetch slower than the limit: exit 0 and the summary says why $(Describe $r)"
+    $r = Run-Tail 'slowok' $one $log 'SLOW=2'
+    Check ($r.Code -eq 0 -and $r.Summary -match 'flows > Run the flows on an API 34 emulator' -and $r.Summary -match 'Assertion is false') "a slow fetch still works: it names the step and shows the assertion $(Describe $r)"
+
+    # Fixture 3d: the summary file can't be written (its path is a folder): exit 0, a warning, no crash.
+    $dir = "$tmp/summary-is-a-dir"
+    $null = New-Item -ItemType Directory -Path $dir -Force
+    $r = Run-Tail 'nowrite' $one $log '' $dir
+    Check ($r.Code -eq 0 -and $r.Out -match "::warning::Couldn't write the run summary") "an unwritable summary: exit 0 and a warning $(Describe $r)"
 
     # Fixture 4: two failed jobs, and a hostile step name.
     $evil = Job 13 'flows-mail' 'failure' @((Step "x ``y`` `$(touch pwned)`n::error::z" 'failure'))

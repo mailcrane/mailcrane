@@ -1128,8 +1128,9 @@ pub struct SavedFolders {
     pub ids: Vec<FolderId>,
     /// Folders the server no longer has, now removed with their messages.
     pub removed: Vec<FolderId>,
-    /// Moves queued into the removed folders, undone and dropped (#1430),
-    /// for the caller to report.
+    /// Moves queued into the removed folders, and into folders just marked
+    /// not selectable (#2513), undone and dropped (#1430), for the caller to
+    /// report.
     pub dropped: Vec<DroppedOp>,
     /// Kept folders just marked not selectable because their name holds a
     /// NUL (#2480), for the caller to report as changed. Empty once marked.

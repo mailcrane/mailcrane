@@ -173,8 +173,7 @@ fun ManageFoldersContent(
         is FolderDialog.Rename ->
             NameDialog(
                 title = stringResource(R.string.folders_rename_title, isolate(folderName(dialog.folder))),
-                // The folder's own name when it shows another (#2653 review).
-                initial = dialog.folder.editableName ?: dialog.folder.displayName,
+                initial = dialog.folder.displayName,
                 confirm = stringResource(R.string.folders_rename),
                 state = state,
                 onConfirm = onConfirmRename,

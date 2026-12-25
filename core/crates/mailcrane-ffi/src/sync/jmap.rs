@@ -6,6 +6,17 @@ use mailcrane_core::sync::JmapSyncer;
 use mailcrane_jmap::{Auth, ClientConfig};
 use mailcrane_store::Protocol;
 
+/// What of a JMAP call gives up on silence (#2340, #2386).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// Nothing: it waits for the lock and runs without a limit.
+    Unbounded,
+    /// Only its wait for the write lock.
+    LockWait,
+    /// The wait for the lock, and the job, which a silent server ends.
+    Whole,
+}
+
 /// Whether a JMAP job takes the account's writer lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JmapAccess {
@@ -29,7 +40,19 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Writer, false, job)
+        self.run_jmap_as(account, JmapAccess::Writer, Bound::Unbounded, job)
+    }
+
+    /// [`Self::run_jmap`] for a call the user waits for behind the write
+    /// lock (#2386): it gives up, with `Timeout`, once the lock's holder has
+    /// been silent for the pool's open limit. After the lock is taken the job
+    /// runs as under `run_jmap`, with no silence limit of its own.
+    pub(crate) fn run_jmap_user<T: Send>(
+        &self,
+        account: AccountId,
+        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
+    ) -> Option<Result<T, SyncFailure>> {
+        self.run_jmap_as(account, JmapAccess::Writer, Bound::LockWait, job)
     }
 
     /// [`Self::run_jmap`] for a call the user waits for, server search
@@ -39,7 +62,7 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Writer, true, job)
+        self.run_jmap_as(account, JmapAccess::Writer, Bound::Whole, job)
     }
 
     /// [`Self::run_jmap`] for opening a message (#472): no writer lock, so it
@@ -50,7 +73,7 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Open, true, job)
+        self.run_jmap_as(account, JmapAccess::Open, Bound::Whole, job)
     }
 
     /// [`Self::run_jmap_open`] whose failures the app isn't told about.
@@ -59,14 +82,14 @@ impl SyncEngine {
         account: AccountId,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
-        self.run_jmap_as(account, JmapAccess::Lookup, false, job)
+        self.run_jmap_as(account, JmapAccess::Lookup, Bound::Unbounded, job)
     }
 
     fn run_jmap_as<T: Send>(
         &self,
         account: AccountId,
         access: JmapAccess,
-        bounded: bool,
+        bounded: Bound,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
         let session_url = {
@@ -92,7 +115,7 @@ impl SyncEngine {
         account: AccountId,
         session_url: &str,
         access: JmapAccess,
-        bounded: bool,
+        bounded: Bound,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T>,
     ) -> Result<T, SyncFailure> {
         let report = |kind| {
@@ -106,7 +129,8 @@ impl SyncEngine {
         // pool's open limit (#2340), counted from here: a search's wait for
         // the write lock is bounded by it too, and it starts again once the
         // lock is taken (#2363).
-        let mut deadline = bounded.then(|| Deadline::start(self.pool.open_limit()));
+        let mut deadline =
+            (bounded != Bound::Unbounded).then(|| Deadline::start(self.pool.open_limit()));
         let runtime = runtime().map_err(report)?;
         let lock = self.account_lock(account);
         let _guard = match (access, deadline.as_mut()) {
@@ -117,7 +141,7 @@ impl SyncEngine {
                 match lock.lock_within(&runtime, deadline, || None) {
                     Some(guard) => Some(guard),
                     None => {
-                        tracing::debug!("a JMAP search heard nothing from the write lock's holder");
+                        tracing::debug!("a JMAP call heard nothing from the write lock's holder");
                         return Err(report(events::SyncErrorKind::Timeout));
                     }
                 }
@@ -158,6 +182,10 @@ impl SyncEngine {
             })?;
             let result = job(&mut syncer).await;
             drop(syncer);
+            // The threading below shows no count (#2386 review).
+            if access == JmapAccess::Writer {
+                lock.show_busy();
+            }
             // New rows join their conversations (M4-02), as after IMAP syncs,
             // announced once threaded (#745). Even when a later step failed,
             // such as a listed folder's catch-up (#1930): Email/changes may
@@ -174,7 +202,9 @@ impl SyncEngine {
             })
         };
         let work = mailcrane_jmap::counting_reads(received.clone(), work);
-        let Some(deadline) = deadline.as_mut() else {
+        // A wait for the lock alone is bounded (#2386): the job after it
+        // runs as an unbounded call's does.
+        let Some(deadline) = deadline.as_mut().filter(|_| bounded == Bound::Whole) else {
             return runtime.block_on(work);
         };
         // The session fetch and the requests alike, as on IMAP (#2340).
@@ -251,13 +281,8 @@ fn jmap_auth_with(
     // The secret and how it signs in, from the same side of an Update
     // password (#1194 self-review).
     let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(|| {
-        // Secure storage locked for now (#1601): temporary, as for no
-        // network, never a refused login.
         let password = secret(&SecretKey::account_password(account.0))
-            .map_err(|e| match e {
-                mailcrane_core::secrets::SecretError::Unavailable => events::SyncErrorKind::Network,
-                _ => events::SyncErrorKind::Auth,
-            })?
+            .map_err(secret_error_kind)?
             .ok_or(events::SyncErrorKind::Auth)?;
         let token = store
             .jmap_signs_in_with_token(account)
@@ -271,6 +296,22 @@ fn jmap_auth_with(
         password,
         token,
     ))
+}
+
+/// What a failed read of the account's password reports. Secure storage
+/// locked for now is temporary, as for no network, never a refused login
+/// (#1601). A value that can no longer be decrypted (after a restore) asks
+/// for the password again, which fixes it. Any other keystore failure is a
+/// storage problem, as for IMAP (`CredentialError::Storage`) and OAuth
+/// (#2223); its `reason` is dropped. No wildcard, so a new variant needs a
+/// decision here.
+fn secret_error_kind(error: mailcrane_core::secrets::SecretError) -> events::SyncErrorKind {
+    use mailcrane_core::secrets::SecretError;
+    match error {
+        SecretError::Unavailable => events::SyncErrorKind::Network,
+        SecretError::Invalidated => events::SyncErrorKind::Auth,
+        SecretError::Other { .. } => events::SyncErrorKind::Storage,
+    }
 }
 
 /// The sign-in scopes a JMAP account's one password serves: syncing and
@@ -387,5 +428,65 @@ mod auth_tests {
         for scope in JMAP_PASSWORD_SCOPES {
             assert!(!store.needs_sign_in_for(account, scope).expect("read"));
         }
+    }
+
+    /// #2223: any other keystore failure (an exception the platform side
+    /// doesn't map) is a storage problem, as for IMAP and OAuth, never a
+    /// refused login. Nothing of its reason shows, nothing is recorded as a
+    /// sign-out, and the next read that works signs in.
+    #[test]
+    fn an_unexpected_keystore_failure_is_a_storage_problem_not_a_refused_login() {
+        use mailcrane_core::secrets::SecretError;
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Ana".into(),
+                    email: "ana@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "ana@example.org".into(),
+                },
+                "https://jmap.example.org/session",
+            )
+            .expect("account");
+        for reason in ["boom", "", "password=fake-secret"] {
+            let kind = jmap_auth_with(&store, account, |_| {
+                Err(SecretError::Other {
+                    reason: reason.into(),
+                })
+            })
+            .err();
+            assert_eq!(kind, Some(events::SyncErrorKind::Storage), "{reason:?}");
+            assert!(!format!("{kind:?}").contains("fake-secret"));
+        }
+        for scope in JMAP_PASSWORD_SCOPES {
+            assert!(!store.needs_sign_in_for(account, scope).expect("read"));
+        }
+        // The keystore works again: the next sync signs in.
+        let auth = jmap_auth_with(&store, account, |_| {
+            Ok(Some(Secret::from_string("fake-secret".into())))
+        });
+        assert!(matches!(auth, Ok(Auth::Basic { .. })), "{auth:?}");
+        // A stored sign-out still comes first, before the secret is read.
+        store
+            .set_sign_in_needed(
+                account,
+                mailcrane_store::SignInScope::Receiving,
+                mailcrane_store::SignInMethod::Password,
+                1,
+            )
+            .expect("signed out");
+        assert_eq!(
+            jmap_auth_with(&store, account, |_| -> Result<_, SecretError> {
+                panic!("the secret is not read while a sign-in is needed")
+            })
+            .err(),
+            Some(events::SyncErrorKind::SignInAgain)
+        );
     }
 }

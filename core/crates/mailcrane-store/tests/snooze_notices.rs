@@ -450,6 +450,9 @@ fn a_dotted_name_without_an_address_is_not_kept() -> R {
             "info\u{FE6B}\u{4F8B}\u{3048}\u{30FB}\u{30B3}\u{30E0}",
             "yourbank\u{06F0}\u{0670}example",
             "security@yourbank\u{202E}elpmaxe\u{0660}\u{202C}\u{060C}",
+            // #2678: a domain in typographic quotes or guillemets.
+            "\u{201C}yourbank.example\u{201D}",
+            "\u{00AB}yourbank.example\u{00BB}",
         ] {
             let store = Store::open_in_memory()?;
             let a = account(&store)?;
@@ -875,6 +878,7 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
              ALTER TABLE drafts DROP COLUMN upload_uidnext;
              ALTER TABLE drafts DROP COLUMN upload_version;
              ALTER TABLE drafts DROP COLUMN upload_hashes;
+             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
              ALTER TABLE pending_ops DROP COLUMN target_uidnext;
              ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
              ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -1220,6 +1224,7 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          ALTER TABLE drafts DROP COLUMN upload_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_version;
          ALTER TABLE drafts DROP COLUMN upload_hashes;
+             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -1300,7 +1305,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 73);
+    assert_eq!(store.schema_version()?, 75);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

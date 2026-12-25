@@ -44,6 +44,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -217,7 +218,8 @@ internal val wakeScheduleGate = WakeScheduleGate()
  *
  * Posted with content, the gate is read again afterwards (#2581): hiding turned on between the first
  * read and the post may have been swept by [app.mailcrane.notify.NewMailChecker] before this notice was
- * there, which does not hold [noticeLock], so this takes away what it just showed itself.
+ * there, which does not hold [noticeLock], so this takes away what it just showed itself. That read
+ * follows [AppSettings.readContentHidden]: a settings file unreadable by then takes nothing away.
  */
 internal fun gatedSnoozeNotices(
     context: Context,
@@ -230,7 +232,9 @@ internal fun gatedSnoozeNotices(
             // Not cancellable: a stop here would skip notifyAndAck's ack, and the notice would alert again
             // (#2633 review).
             withContext(NonCancellable) {
-                if (settings.notificationGate().hideContent) SnoozeNotifier.withdrawShownContent(context)
+                // What the file says, not the unread default (#2716 review): one failed read here would
+                // otherwise take away this notice and every one shown before it, all acked.
+                if (settings.readContentHidden.first() == true) SnoozeNotifier.withdrawShownContent(context)
             }
         }
         handled

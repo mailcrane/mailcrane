@@ -861,7 +861,7 @@ jobs:
         with:
           cache-key: android-lint
 
-      - run: cargo xtask ci --strict --only android-lint
+      - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
@@ -1018,7 +1018,7 @@ jobs:
       # android-release` checks it locally, and `gh workflow run ci.yml --ref <branch>` in CI.
       # nightly.yml and release.yml build release through a plain `ci`.
       - if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        run: cargo xtask ci --strict --only android-release
+        run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-release
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 

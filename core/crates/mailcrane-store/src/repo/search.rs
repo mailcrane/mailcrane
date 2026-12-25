@@ -347,7 +347,8 @@ fn conditions(filter: &SearchFilter, args: &mut Vec<Value>) -> String {
             &mut sql,
             " AND {F}.account_id IN (SELECT id FROM accounts WHERE \
              lower(email) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
-             lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
+             lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
+             lower(shown_name(display_name)) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
             Value::Text(like_literal(name)),
         );
     }

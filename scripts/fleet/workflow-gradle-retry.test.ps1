@@ -64,6 +64,24 @@ Check ([regex]::Matches($ja.Groups[1].Value, '(?m)^\s*- run: .*gradle-retry\.sh'
 Check ($ja.Groups[1].Value -match '(?m)^      - run: bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android-apk\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml android-apk wraps cargo xtask ci --only android-apk and keeps its env'
 Check ($ja.Groups[1].Value -notmatch 'continue-on-error') 'ci.yml android-apk has no continue-on-error'
 
+# Every `--only android-*` step in both workflows goes through the wrapper (#2745); android-release keeps its env block.
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    foreach ($l in ($pair[1] -split "`n")) {
+        if ($l -match 'cargo xtask ci .*--only android-' -and $l -notmatch '^\s*#') {
+            Check ($l -match 'bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci') "$($pair[0]): step not wrapped in gradle-retry.sh: $($l.Trim())"
+        }
+    }
+    foreach ($t in @('android-lint', 'android-test')) {
+        Check ($pair[1] -match "gradle-retry\.sh \d+ -- cargo xtask ci --strict --only $t\b") "$($pair[0]) wraps $t"
+    }
+}
+Check ($ci -match 'gradle-retry\.sh 60 -- cargo xtask ci --strict --only android-release\s*\n\s+env:\s*\n\s+ANDROID_NDK_HOME:') 'ci.yml wraps android-release and keeps its env'
+foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
+    $all = [regex]::Matches($pair[1], '(?m)^[^#\n]*--only android-').Count
+    $wrapped = [regex]::Matches($pair[1], '(?m)^[^#\n]*gradle-retry\.sh \d+ -- cargo xtask ci [^\n]*--only android-').Count
+    Check ($all -eq $wrapped) "$($pair[0]): $all --only android-* uses, $wrapped wrapped"
+}
+
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $bash) {
@@ -146,8 +164,28 @@ exit 0
     $r429 = "> Task :app:mergeDebugUnitTestManifest FAILED`nFAILURE: Build failed with an exception.`n* What went wrong:`nExecution failed for task ':app:mergeDebugUnitTestManifest'.`n> Could not resolve all files for configuration ':app:debugUnitTestRuntimeClasspath'.`n   > Could not download roborazzi-1.79.0.aar (io.github.takahirom.roborazzi:roborazzi:1.79.0)`n      > Could not get resource 'https://repo.maven.apache.org/maven2/io/github/takahirom/roborazzi/roborazzi/1.79.0/roborazzi-1.79.0.aar'.`n         > Could not GET 'https://repo.maven.apache.org/maven2/io/github/takahirom/roborazzi/roborazzi/1.79.0/roborazzi-1.79.0.aar'. Received status code 429 from server: Too Many Requests`n"
     $r = Run-Retry 'status429' @($r429, "BUILD SUCCESSFUL`n") @(1, 0)
     Check ($r.Code -eq 0 -and $r.Count -eq 2) "a 429 while resolving roborazzi is retried once (got $($r.Code), $($r.Count))"
-    $r = Run-Retry 'status429-twice' @($r429, $r429) @(1, 1)
-    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a second 429 after the wait fails: two runs, no loop'
+    $r = Run-Retry 'status429-always' @($r429, $r429, $r429, $r429) @(1, 1, 1, 7)
+    Check ($r.Code -eq 1 -and $r.Count -eq 3) "a 429 every time: three runs, no fourth, the third run's exit code (got $($r.Code), $($r.Count))"
+    Check ($r.Out -match '429 from the repository, retrying after 0 s' -and $r.Out -match '429 again, retrying after 0 s') 'a 429 prints its own two warnings'
+    $r = Run-Retry 'status429-waits' @($r429, $r429, $r429) @(1, 1, 5) '10'
+    $slept = @((Get-Content "$tmp/status429-waits/slept") | ForEach-Object { $_.Trim() })
+    Check ($r.Code -eq 5 -and $slept.Count -eq 2 -and $slept[0] -eq '10' -and $slept[1] -eq '20') "the waits are N then 2N, passed in (got $($slept -join ','))"
+    $r = Run-Retry 'status429-third-ok' @($r429, $r429, "BUILD SUCCESSFUL`n") @(1, 1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a 429 on attempt 2 followed by success on attempt 3: exit 0, three runs'
+    $r = Run-Retry 'status429-then-kotlin' @($r429, $kotlin) @(1, 1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a 429, then a real compile error on attempt 2: no third attempt'
+    $r = Run-Retry 'status429-then-plugin' @($r429, $plugin, "ok`n") @(1, 1, 0)
+    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a 429, then a non-429 resolution error on attempt 2: no third attempt'
+    $r = Run-Retry 'status429-hard' @($r429 + $kotlin) @(1)
+    Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a 429 beside a hard marker: not retried'
+    $crlf429 = $r429.Replace("`n", "`r`n")
+    $r = Run-Retry 'status429-crlf' @($crlf429, $crlf429, "ok`r`n") @(1, 1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a CRLF 429 log gets three attempts'
+    $toomany = "Could not GET 'https://repo.example/x'. Too Many Requests`n"
+    $r = Run-Retry 'toomany' @($toomany, $toomany, "ok`n") @(1, 1, 0)
+    Check ($r.Code -eq 0 -and $r.Count -eq 3) 'the words Too Many Requests alone also count as a rate limit'
+    $r = Run-Retry 'non429-twice' @($plugin, $plugin, "ok`n") @(1, 1, 0)
+    Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a non-429 resolution error keeps exactly one retry'
     $shot = "Could not GET 'https://repo.example/x'`n> Task :app:verifyRoborazziDebug FAILED`nThere were failing tests. See the report`n"
     $r = Run-Retry 'screenshot-diff' @($shot) @(1)
     Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a screenshot-diff failure is never retried'
