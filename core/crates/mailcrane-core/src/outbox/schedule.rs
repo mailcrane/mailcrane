@@ -106,13 +106,12 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 /// - Once the server has accepted a hold, recording it is tried up to
 ///   [`RECORD_PAUSES`]` + 1` times (#1978). If every try fails, the error is
 ///   returned and the message stays `sending` and undecided, which the next
-///   recovery takes for a cut-off hand-over and gives to the device: the
-///   FFI ([`decide_scheduled_marking`]'s `unrecorded`) keeps it from
-///   recovery and records it on a later pass, but a process killed between
-///   the server's accept and the write still gives at most one extra copy,
-///   never a lost one. This function itself passes no `unrecorded`, so a
-///   caller of it (or of [`super::send_due`]) that runs recovery later can
-///   still send such a message twice: only the FFI tracks them.
+///   recovery takes for a cut-off hand-over and gives to the device: a
+///   process killed between the server's accept and the write still gives
+///   at most one extra copy, never a lost one. Core keeps it
+///   ([`super::is_unrecorded`], #2001) for every caller: recovery run later
+///   in the process leaves it alone, and the next [`super::send_pass`] (or
+///   [`super::send_due`]) records it.
 /// - A recovery run beside the pass that `mark` didn't keep out (core's own
 ///   callers pass none) may give a message to the device mid-hand-over:
 ///   the record takes it back while nothing has tried it since, so only a
@@ -126,16 +125,7 @@ pub async fn decide_scheduled(
     options: &SendOptions,
     now: i64,
 ) -> Result<(), StoreError> {
-    decide_scheduled_marking(
-        store,
-        secrets,
-        account,
-        options,
-        now,
-        &|_| (),
-        &|_, _, _| (),
-    )
-    .await
+    decide_scheduled_marking(store, secrets, account, options, now, &|_| ()).await
 }
 
 /// The pauses between tries of recording a hold the server accepted
@@ -152,11 +142,11 @@ pub const RECORD_PAUSES: [Duration; 2] = [Duration::from_millis(100), Duration::
 /// the device while the server takes it.
 ///
 /// When the server accepted a hold but every try to record it failed
-/// (#1978), `unrecorded` gets the message, the recipients the server
-/// refused and the hand-over time, while `mark`'s value is still held, and
-/// the store error is returned. The FFI keeps them, so recovery doesn't
-/// hand the message to the device, and records them later with
-/// [`record_held`].
+/// (#1978), the message, the recipients the server refused and the
+/// hand-over time are kept ([`super::is_unrecorded`], #2001) while `mark`'s
+/// value is still held, and the store error is returned. Recovery then
+/// doesn't hand the message to the device, and the next pass records it
+/// ([`super::record_unrecorded`]) with [`record_held`].
 pub async fn decide_scheduled_marking<G>(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -164,7 +154,6 @@ pub async fn decide_scheduled_marking<G>(
     options: &SendOptions,
     now: i64,
     mark: &dyn Fn(OutboxId) -> G,
-    unrecorded: &dyn Fn(&OutboxMessage, &[String], i64),
 ) -> Result<(), StoreError> {
     let mut undecided = Vec::new();
     for message in store.undecided_scheduled(account)? {
@@ -319,7 +308,12 @@ pub async fn decide_scheduled_marking<G>(
                             account = account.0,
                             "couldn't record a hold the server accepted"
                         );
-                        unrecorded(message, &report.rejected, now);
+                        super::unrecorded::keep_held(
+                            store.cache_scope(),
+                            message,
+                            &report.rejected,
+                            now,
+                        );
                         // The rest wait for the next pass: the store is
                         // failing, so their holds couldn't be recorded either.
                         return Err(error);

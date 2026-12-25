@@ -37,7 +37,10 @@ impl JmapSyncer<'_> {
         now: i64,
         in_flight: &(dyn Fn(OutboxId) -> bool + Sync),
     ) -> Result<usize, SyncError> {
-        recover_interrupted_holds(self.store, self.account, now, in_flight)?;
+        // What this process keeps unrecorded is left alone too (#2001).
+        let scope = self.store.cache_scope().to_owned();
+        let in_flight = |id| crate::outbox::leaves_alone(&scope, id, in_flight);
+        recover_interrupted_holds(self.store, self.account, now, &in_flight)?;
         let interrupted: Vec<OutboxMessage> = self
             .store
             .interrupted_outbox(self.account)?

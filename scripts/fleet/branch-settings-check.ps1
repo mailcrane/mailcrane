@@ -199,6 +199,8 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
     $localFailed = $false
     $checkout = @('.claude')
     $targets = Get-LocalRestoreTargets $LocalSource
+    # On purpose (#2811): said once, for the file a seat's saved "don't ask again" rule would change.
+    $keepNote = ". This is on purpose (#2811): .claude/settings.local.json belongs to start-fleet and any change to it, a saved ""don't ask again"" rule too, is reverted. A rule to keep goes into the main checkout's .claude/settings.local.json, then start-fleet -Restart for this seat."
     foreach ($t in $targets) {
         $tracked = "$(& git -C $Worktree ls-files -- $t.Git 2>$null)".Trim()
         # A tracked restored file differs from HEAD, so the one-call way out resets it too (never an untracked path: git refuses it).
@@ -209,7 +211,7 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
                     $restored = $true
                     $why = if ($tracked) { "the branch tracks $($t.Git)" } else { "$($t.Git) differed from start-fleet's" }
                     $problems += "$why, which would replace $($t.What)"
-                    $notes.Add("$why; restored $($t.What) over it (never committed)")
+                    $notes.Add("$why; restored $($t.What) over it (never committed)$(if ($t.Git -eq '.claude/settings.local.json') { $keepNote })")
                 }
             } catch {
                 # Reported, not refused (#2796, review): a link or a locked file would otherwise refuse every call, the git switch
@@ -351,7 +353,7 @@ try {
                 }
             }
         }
-        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings, Synapse wiring (.mcp.json, .synapse/config.json) or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- ' + $(if ($r.Checkout) { $r.Checkout } else { '.claude' }) + ' ; gh pr checkout <n>'); $code = 2 }
+        elseif ($r.Restored) { [Console]::Error.WriteLine('branch-settings-check: this call was refused because the branch changed the settings, local settings, Synapse wiring (.mcp.json, .synapse/config.json) or agent files, and the trusted copies are back. Run it again. To check out a PR that also edits them, do both in ONE call: git checkout -- ' + $(if ($r.Checkout) { $r.Checkout } else { '.claude' }) + ' ; gh pr checkout <n>. A change to .claude/settings.local.json is reverted on purpose (#2811): it belongs to start-fleet, so a rule to keep goes into the main checkout''s settings.local.json, then start-fleet -Restart'); $code = 2 }
     }
 } catch { [Console]::Error.WriteLine("branch-settings-check: $($_.Exception.Message)") }
 exit $code

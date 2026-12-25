@@ -24,6 +24,7 @@
 //! a large image (`direction:rtl`, floats with huge widths, inherited spacing)
 //! are out of scope.
 
+mod ancestors;
 mod colour;
 mod css_number;
 mod hidden;
@@ -1594,20 +1595,20 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A CSS length of at most [`policy::TRACKER_MAX_PX`] pixels, in any unit
-/// (#1003 self-review: `max-width:0`, `width:0em` and `0.1in` shrink an image
-/// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
-/// phone.
-/// A style size in pixels (any CSS length unit, a viewport-sized `%`), or
-/// `None` for anything else. Finite for a clamped number (#1105).
-fn css_size_px(value: &str) -> Option<f32> {
-    dimension_px(&css_number::single(value)?)
-}
-
-/// One number and unit in pixels, by the same table as `css_size_px`: a lower
-/// bound (a 16 px font, a 400 px phone), right for "is this tiny?". The reach
+/// One number and unit in pixels at the root's 16 px font, a lower bound (a
+/// 400 px phone), right for "is this tiny?". The reach
 /// cap wants an upper bound and uses [`reach_px`] (#1123).
 fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
+    dimension_px_at(d, ancestors::Context::ROOT.font_px)
+}
+
+/// [`dimension_px`] for an element whose font is `font_px` (#2932): `em`, `ex`,
+/// `ch`, `cap` and `ic` are shares of it (`ex`, `ch`, `cap` and `ic` at half
+/// an `em`, the lower bound), `rem` and the other root units stay at 16 px
+/// (a message can't set the root's font). A zero is 0 px in any unit that is
+/// a length, so `0lh` and `0svw` are as tiny as `0px`; a non-zero value of
+/// one the table can't price stays `None` (not tiny).
+fn dimension_px_at(d: &css_number::Dimension, font_px: f32) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
         "" | "px" => n,
@@ -1617,36 +1618,64 @@ fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
         "cm" => n * 96.0 / 2.54,
         "mm" => n * 96.0 / 25.4,
         "q" => n * 96.0 / 101.6,
-        "em" | "rem" => n * 16.0,
-        "ex" | "ch" => n * 8.0,
+        "em" => n * font_px,
+        "rem" => n * 16.0,
+        "ex" | "ch" | "cap" | "ic" => n * font_px / 2.0,
+        "rex" | "rch" | "rcap" | "ric" => n * 8.0,
         "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
+        "lh" | "rlh" | "vi" | "vb" | "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax" | "lvw"
+        | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" | "dvw" | "dvh" | "dvi" | "dvb" | "dvmin"
+        | "dvmax" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax"
+            if n == 0.0 =>
+        {
+            0.0
+        }
         _ => return None,
     };
     Some(css_number::saturate(px))
 }
 
-/// A style size at or below the tracker limit. A negative size is invalid in
-/// CSS, so a browser ignores it and the image keeps its own size: not tiny
-/// (#1109 review: `width:-1e39px` isn't a tracker).
-fn tiny_length(value: &str) -> bool {
+/// A style size at or below the tracker limit, for an `axis` (`width` or
+/// `height`) of an image inside `parent`, in any unit (#1003 self-review:
+/// `max-width:0`, `width:0em` and `0.1in` shrink an image as surely as
+/// `width:1px`). `em` and its kin are shares of the image's own font
+/// `font_px`. A `%` is a share of the nearest ancestor's definite size on that
+/// axis (#2933); with none, a `%` width keeps its old reading (4 px a percent,
+/// a lower bound for a 400 px phone) and a `%` height is not a size at all:
+/// against an auto-height parent it computes to `auto` (#1013 review). A
+/// negative size is invalid in CSS, so a browser ignores it and the image
+/// keeps its own size: not tiny (#1109 review: `width:-1e39px` isn't a
+/// tracker).
+fn tiny_length(value: &str, axis: &str, parent: ancestors::Context, font_px: f32) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
-    css_size_px(value).is_some_and(|px| (0.0..=max).contains(&px))
+    let Some(d) = css_number::single(value) else {
+        return false;
+    };
+    let px = if d.unit == "%" {
+        let of = if axis == "height" {
+            parent.height_px
+        } else {
+            parent.width_px
+        };
+        match of {
+            Some(of) => Some(css_number::saturate(d.value * of / 100.0)),
+            None if axis == "height" => None,
+            None => dimension_px_at(&d, font_px),
+        }
+    } else {
+        dimension_px_at(&d, font_px)
+    };
+    px.is_some_and(|px| (0.0..=max).contains(&px))
 }
 
-/// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
+/// An HTML `width`/`height` attribute is read by HTML's rules for parsing
 /// dimension values (HTML §2.3.4.4; #1100 review): leading ASCII whitespace
 /// skipped, an optional `+`, digits with an optional fraction, and whatever
 /// follows ignored, so `0.5&nbsp;`, `1px` and `2pt` are 0.5, 1 and 2 pixels.
-/// A percentage isn't a size in pixels: `None`, as is no leading number. The
-/// CSS reader (`css_number`) is for style values, whose rules differ.
-fn html_dimension_px(value: &str) -> Option<f32> {
-    html_dimension(value).and_then(|(n, percent)| (!percent).then_some(n))
-}
-
-/// An HTML dimension value (HTML §2.3.4.4) as its number and whether it is a
-/// percentage: the number as [`html_dimension_px`] reads it, a percentage
-/// when a `%` follows it, or follows a `.` with no digits after (`800.%`),
+/// The CSS reader (`css_number`) is for style values, whose rules differ.
+///
+/// Returns the number and whether it is a percentage: a `%` follows it, or follows a `.` with no digits after (`800.%`),
 /// whatever comes after the `%` (#1123 self-review).
 fn html_dimension(value: &str) -> Option<(f32, bool)> {
     let v = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -1698,7 +1727,7 @@ fn list_number(value: &str) -> Option<i32> {
 
 /// Why an `<img>` is a tracker, if it is one: a known service first, then
 /// the size and visibility rules.
-fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
+fn tracker_hit(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<TrackerHit> {
     let src = attrs
         .iter()
         .find(|(name, _)| *name == "src")
@@ -1707,7 +1736,7 @@ fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
     if let Some(hit) = known_tracker(&src) {
         return Some(hit);
     }
-    let kind = size_or_visibility(attrs)?;
+    let kind = size_or_visibility(attrs, parent)?;
     let domain = host_and_path(&src)
         .map(|(host, _)| host)
         .unwrap_or_default();
@@ -1717,19 +1746,34 @@ fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
 /// Whether an image with these attributes is tracker-sized or hidden, as the
 /// tracker test reads them: the quote split doesn't count it as content (#1376).
 pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)]) -> bool {
-    size_or_visibility(attrs).is_some()
+    size_or_visibility(attrs, ancestors::Context::ROOT).is_some()
 }
 
-fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
+/// The size and visibility rules for one image's attributes inside `parent`,
+/// the context its open ancestors give (#2932, #2933). `quote.rs` keeps its
+/// own stack of open elements but doesn't resolve sizes on it, so it passes the root's
+/// (#2939 reuses that stack).
+fn size_or_visibility(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<TrackerKind> {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
-    let tiny = |v: &str| html_dimension_px(v).is_some_and(|px| px <= max);
+    // The image's own font, for its `em` sizes: its `font-size` is relative to the parent's.
+    let font_px = ancestors::context_of("img", attrs, parent).font_px;
+    // `width="100%"` is a share of the nearest ancestor's definite width or height.
+    let tiny = |axis: &str, v: &str| match html_dimension(v) {
+        Some((n, false)) => n <= max,
+        Some((n, true)) => match axis {
+            "width" => parent.width_px,
+            _ => parent.height_px,
+        }
+        .is_some_and(|of| css_number::saturate(n * of / 100.0) <= max),
+        None => false,
+    };
     for (name, raw) in attrs {
         let value = unescape(raw);
         match *name {
             // `width="0.5"` too (#1013 review): an attribute's number is pixels, read by HTML's
             // rules, not CSS's (#1100 review: `0.5&nbsp;` is 0.5px to a browser).
-            "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
+            "width" | "height" if tiny(name, &value) => return Some(TrackerKind::Tiny),
             "style" => {
                 // Split as a browser splits (#2459): a `;` inside a quoted string
                 // doesn't end a declaration, and one left open is dropped, as the
@@ -1765,13 +1809,11 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                         "height" => held_height,
                         _ => false,
                     };
-                    let auto_height = axis == "height" && val.trim_end().ends_with('%');
                     if matches!(
                         prop.as_str(),
                         "width" | "height" | "max-width" | "max-height"
-                    ) && tiny_length(val)
+                    ) && tiny_length(val, axis, parent, font_px)
                         && !held_open
-                        && !auto_height
                     {
                         return Some(TrackerKind::Tiny);
                     }
@@ -1794,9 +1836,14 @@ fn process_images(
 ) -> String {
     let mut out = String::with_capacity(html.len());
     let mut pos = 0;
+    // The open elements, for the size an image resolves against (#2932, #2933).
+    let mut open = ancestors::Stack::default();
     while let Some(rel) = html.get(pos..).and_then(|rest| rest.find('<')) {
         let lt = pos.saturating_add(rel);
         out.push_str(html.get(pos..lt).unwrap_or_default());
+        if let Some(name) = close_tag_name(html, lt) {
+            open.close(name);
+        }
         let Some(tag) = parse_tag(html, lt) else {
             // Not a tag we understand; keep the `<` and move on.
             out.push('<');
@@ -1807,9 +1854,11 @@ fn process_images(
         pos = tag.end;
         if !tag.name.eq_ignore_ascii_case("img") {
             out.push_str(whole);
+            let context = ancestors::context_of(tag.name, &tag.attrs, open.top());
+            open.open(tag.name, context);
             continue;
         }
-        if let Some(hit) = tracker_hit(&tag.attrs) {
+        if let Some(hit) = tracker_hit(&tag.attrs, open.top()) {
             counts.trackers = counts.trackers.saturating_add(1);
             push_unique(&mut counts.hits, hit);
             continue;
@@ -1847,6 +1896,18 @@ fn process_images(
     }
     out.push_str(html.get(pos..).unwrap_or_default());
     out
+}
+
+/// The name in a close tag (`</div>`) starting at `lt`, if it is one.
+fn close_tag_name(html: &str, lt: usize) -> Option<&str> {
+    let rest = html.get(lt.checked_add(2)?..)?;
+    if html.as_bytes().get(lt.checked_add(1)?) != Some(&b'/') {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    rest.get(..end).filter(|name| !name.is_empty())
 }
 
 /// The content id inside a `cid:` URL, without `cid:` or angle brackets. The
@@ -2013,7 +2074,7 @@ mod tests {
         );
         assert_eq!(kept, "width:1px;height:1px");
         assert_eq!(
-            size_or_visibility(&[("style", kept.as_str())]),
+            size_or_visibility(&[("style", kept.as_str())], ancestors::Context::ROOT),
             Some(TrackerKind::Tiny)
         );
     }
@@ -2149,14 +2210,17 @@ mod tests {
             assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
             assert!(!out.html.contains("<img"), "{style}: {}", out.html);
             assert_eq!(
-                size_or_visibility(&[("style", style)]),
+                size_or_visibility(&[("style", style)], ancestors::Context::ROOT),
                 Some(TrackerKind::Tiny),
                 "{style}"
             );
         }
         // A real `min-` beside the string still holds the image open.
         let style = "font-family:'a;b';width:1px;height:1px;min-width:50px;min-height:50px";
-        assert_eq!(size_or_visibility(&[("style", style)]), None);
+        assert_eq!(
+            size_or_visibility(&[("style", style)], ancestors::Context::ROOT),
+            None
+        );
     }
 
     /// #2459: an escaped quote doesn't end a string in the splitter, and the
@@ -3306,13 +3370,25 @@ mod tests {
     fn a_long_image_style_checks_in_linear_time() {
         let style = "color:red;".repeat(20_000);
         let start = std::time::Instant::now();
-        assert!(tracker_hit(&[("src", "cid:a"), ("style", &style)]).is_none());
+        assert!(tracker_hit(
+            &[("src", "cid:a"), ("style", &style)],
+            ancestors::Context::ROOT
+        )
+        .is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         // A held-open size still counts once, wherever the `min-` is.
         let style = format!("width:1px;{}min-width:200px", "color:red;".repeat(20_000));
-        assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_none());
+        assert!(tracker_hit(
+            &[("src", "https://t.example/p"), ("style", &style)],
+            ancestors::Context::ROOT
+        )
+        .is_none());
         let style = format!("{}width:1px", "color:red;".repeat(20_000));
-        assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_some());
+        assert!(tracker_hit(
+            &[("src", "https://t.example/p"), ("style", &style)],
+            ancestors::Context::ROOT
+        )
+        .is_some());
     }
 
     /// #1267: the issue's whole message opens quickly.
