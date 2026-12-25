@@ -19,15 +19,17 @@ Creating a folder that exists, or deleting one that doesn't, is not an error: it
 Refused (exit 2, the reason named): dev-mail isn't running (`emu.ps1 dev-mail status` isn't 0), -MailHost isn't 127.0.0.1,
 a bad -Account (a `<name>@example.org` dev account), no -Name or an empty one (spaces are a name; nothing is not), a
 -Name or -Parent that is longer than 200 characters, holds anything but printable ASCII (space to ~), or holds a quote or a
-backslash (they could end the quoted string), or is INBOX. Exit 1: the server said NO, the login was refused, or the
+backslash (they could end the quoted string), or a -Name that is INBOX in any case (a child of it, -Parent INBOX, is fine). Exit 1: the server said NO, the login was refused, or the
 connection failed. Exit 0: it prints what it did.
 
 The server's certificate is checked (AGENTS.md rule 5) by the same Open-DevMailTls as qa/dev-mail-thread.ps1 (loaded from
 dev-mail-folder.ps1): the chain must end at dev-mail's own CA file, for 127.0.0.1, in date. There is no way to skip TLS or
 the check. LOGIN sends the account and the password as atoms (the testkit server keeps a quoted token's quotes).
 
-Test hooks: QA_EMU swaps emu.ps1 for a fake. QA_DEVMAIL_CA names another CA file to pin; QA_DEVMAIL_PORT swaps port 1993
-and is refused unless QA_DEVMAIL_CA is set too, so the real CA is never paired with another port.
+Test hooks: QA_EMU swaps emu.ps1 for a fake. QA_DEVMAIL_CA names another CA file to pin and QA_DEVMAIL_PORT swaps port 1993;
+each is refused without the other, so the real port always has the real CA and a swapped CA is never used on it.
+The delimiter the server names must be one printable character other than a quote or a backslash.
+Creating an existing folder or deleting a missing one is told by the response code or by 'already exists' / 'no such' / 'does not exist'.
 
 .EXAMPLE
 powershell -NoProfile -File <trusted>/qa/dev-mail-folder.ps1 -Name '   '
@@ -60,10 +62,10 @@ function Test-Part([string] $Text, [string] $What) {
     if ($Text.Length -gt 200) { Exit-Refused "$What must be at most 200 characters." }
     if ($Text -cnotmatch '\A[\x20-\x7e]+\z') { Exit-Refused "$What must be printable ASCII (modified UTF-7 for anything else, e.g. Caf&AOk-)." }
     if ($Text -match '["\\]') { Exit-Refused "$What must not hold a quote or a backslash." }
-    if ($Text -ceq 'INBOX') { Exit-Refused "$What must not be INBOX." }
 }
 if (-not $hasName) { Exit-Refused '-Name is required.' }
 Test-Part $Name '-Name'
+if ($Name -ieq 'INBOX') { Exit-Refused '-Name must not be INBOX (any case): the inbox is not a folder to make or delete. A child of it is -Name <child> -Parent INBOX.' }
 if ($hasParent) { Test-Part $Parent '-Parent' }
 
 $port = 1993
@@ -71,6 +73,7 @@ if ($env:QA_DEVMAIL_PORT) {
     if (-not $env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_PORT is a test hook that needs QA_DEVMAIL_CA too.' }
     $port = [int]$env:QA_DEVMAIL_PORT
 }
+elseif ($env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_CA is a test hook that needs QA_DEVMAIL_PORT too: the real port is pinned to the real CA.' }
 
 # ---- dev-mail must be running (emu.ps1's own check: keeper alive, server listed, port listening)
 $emu = if ($env:QA_EMU) { $env:QA_EMU } else { Join-Path $PSScriptRoot '..\emu.ps1' }
@@ -130,6 +133,7 @@ try {
         $delim = $null
         foreach ($l in $list) { $m = [regex]::Match($l, '^\* LIST \([^)]*\) "(?<d>[^"\\]|\\.)" '); if ($m.Success) { $delim = $m.Groups['d'].Value -replace '^\\', '' } }
         if (-not $delim) { Say "the server names no folder delimiter (LIST returned: $(($list -join ' | '))), so there is no nested name to make."; exit 1 }
+        if ($delim -cnotmatch '\A[\x21-\x7e]\z' -or $delim -match '["\\]') { Say "the server names a folder delimiter that can't be used in a quoted name ('$delim'), so there is no nested name to make."; exit 1 }
         $wire = $Parent + $delim + $Name
         if ($wire.Length -gt 400) { Say 'the nested name is longer than 400 characters.'; exit 1 }
     }
@@ -138,8 +142,8 @@ try {
     try { $null = Invoke-Imap "$verb `"$wire`"" }
     catch {
         $why = $_.Exception.Message
-        if (-not $Delete -and $why -match '\[ALREADYEXISTS\]') { $result = "the folder '$wire' already exists for $Account." }
-        elseif ($Delete -and $why -match '\[NONEXISTENT\]') { $result = "the folder '$wire' was not there for $Account." }
+        if (-not $Delete -and $why -match '\[ALREADYEXISTS\]|already exists') { $result = "the folder '$wire' already exists for $Account." }
+        elseif ($Delete -and $why -match '\[NONEXISTENT\]|no such|does not exist') { $result = "the folder '$wire' was not there for $Account." }
         else { Say "dev-mail refused $verb of '$wire': $why"; exit 1 }
     }
     try { $null = Invoke-Imap 'LOGOUT' } catch { }

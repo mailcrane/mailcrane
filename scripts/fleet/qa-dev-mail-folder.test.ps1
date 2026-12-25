@@ -13,7 +13,6 @@ Prints one line per check and exits 0, or 1 when any check failed.
 $qa = Join-Path $PSScriptRoot 'qa'
 $script = Join-Path $qa 'dev-mail-folder.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "qa-dev-mail-folder-test-$PID"
-$dir = Join-Path ([IO.Path]::GetTempPath()) "qa-dev-mail-thread-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
 function Check([bool] $ok, [string] $what) {
@@ -76,7 +75,9 @@ while ($true) {
             elseif ($cmd -eq 'CREATE' -or $cmd -eq 'DELETE') {
                 $name = $q.Groups[1].Value
                 $entry = "$($name.Length):$name"
-                if ($env:FAKE_NO) { Send $s "$tag NO [CANNOT] not today`r`n" }
+                if ($env:FAKE_NOCODE -and $cmd -eq 'CREATE' -and $have -contains $entry) { Send $s "$tag NO mailbox already exists`r`n" }
+                elseif ($env:FAKE_NOCODE -and $cmd -eq 'DELETE' -and $have -notcontains $entry) { Send $s "$tag NO no such mailbox`r`n" }
+                elseif ($env:FAKE_NO) { Send $s "$tag NO [CANNOT] not today`r`n" }
                 elseif ($cmd -eq 'CREATE' -and $have -contains $entry) { Send $s "$tag NO [ALREADYEXISTS] folder exists`r`n" }
                 elseif ($cmd -eq 'CREATE') { Add-Content -LiteralPath $file -Value $entry -Encoding UTF8; Send $s "$tag OK CREATE completed`r`n" }
                 elseif ($have -notcontains $entry) { Send $s "$tag NO [NONEXISTENT] no such folder`r`n" }
@@ -154,6 +155,8 @@ try {
         @{ n = 'a name with a tab'; a = @('-Name', "a`tb"); m = 'printable ASCII' },
         @{ n = 'a non-ASCII name'; a = @('-Name', "caf$([char]0xE9)"); m = 'printable ASCII' },
         @{ n = 'INBOX'; a = @('-Name', 'INBOX'); m = 'must not be INBOX' },
+        @{ n = 'inbox in lower case'; a = @('-Name', 'inbox', '-Delete'); m = 'must not be INBOX' },
+        @{ n = 'Inbox in mixed case'; a = @('-Name', 'Inbox'); m = 'must not be INBOX' },
         @{ n = 'a 201-character name'; a = @('-Name', ('a' * 201)); m = 'at most 200' },
         @{ n = 'a parent with a quote'; a = @('-Name', 'x', '-Parent', 'p\"q'); m = 'quote or a backslash' },
         @{ n = 'a host that is not 127.0.0.1'; a = @('-Name', 'x', '-MailHost', 'mail.example.com'); m = 'must be 127.0.0.1' },
@@ -216,11 +219,33 @@ try {
     Start-Server
     $r = Invoke-Folder @('-Name', '  ', '-Parent', 'Top')
     CheckRun $r ($r.Code -eq 0 -and (Get-Folders) -contains '6:Top.  ') '-Parent uses the delimiter the server names ("."), a spaces-only child'
+    $env:FAKE_DELIM = '\"'
+    Start-Server
+    $r = Invoke-Folder @('-Name', 'Child', '-Parent', 'Top')
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't be used in a quoted name" -and @(Get-Folders).Count -eq 0) 'a delimiter that is a quote: exit 1, nothing created, nothing injected'
     $env:FAKE_DELIM = 'nil'
     Start-Server
     $r = Invoke-Folder @('-Name', 'Child', '-Parent', 'Top')
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'names no folder delimiter' -and @(Get-Folders).Count -eq 0) 'a server that names no delimiter: exit 1, says why, nothing created'
     Remove-Item Env:\FAKE_DELIM
+
+    # ---- a child of INBOX is fine; a server that answers without response codes is still idempotent
+    Remove-Item Env:\FAKE_DELIM -ErrorAction SilentlyContinue
+    $env:FAKE_NOCODE = '1'
+    Start-Server
+    $r = Invoke-Folder @('-Name', 'Child', '-Parent', 'INBOX')
+    CheckRun $r ($r.Code -eq 0 -and (Get-Folders) -contains '11:INBOX/Child') '-Parent INBOX makes a child of the inbox'
+    $r = Invoke-Folder @('-Name', 'Child', '-Parent', 'INBOX')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'already exists') 'a NO "already exists" without a response code is still not an error'
+    $r = Invoke-Folder @('-Name', 'Gone', '-Delete')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'was not there') 'a NO "no such mailbox" without a response code is still not an error'
+    Remove-Item Env:\FAKE_NOCODE
+
+    # ---- the CA hook alone, on the real port, is refused
+    Remove-Item Env:\QA_DEVMAIL_PORT
+    $r = Invoke-Folder @('-Name', 'x')
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'needs QA_DEVMAIL_PORT') 'QA_DEVMAIL_CA without QA_DEVMAIL_PORT is refused (exit 2): the real port keeps the real CA'
+    $env:QA_DEVMAIL_PORT = "$port"
 
     # ---- the server says NO; an account it does not know
     $env:FAKE_NO = '1'
@@ -236,7 +261,7 @@ try {
 }
 finally {
     if ($serverProc) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
-    Remove-Item Env:\QA_EMU, Env:\QA_DEVMAIL_PORT, Env:\QA_DEVMAIL_CA, Env:\FAKE_EMU_DOWN, Env:\FAKE_DELIM, Env:\FAKE_NO -ErrorAction SilentlyContinue
+    Remove-Item Env:\QA_EMU, Env:\QA_DEVMAIL_PORT, Env:\QA_DEVMAIL_CA, Env:\FAKE_EMU_DOWN, Env:\FAKE_DELIM, Env:\FAKE_NO, Env:\FAKE_NOCODE -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 200
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
