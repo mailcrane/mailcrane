@@ -11,15 +11,20 @@ and writes the last -Minutes minutes (default 120, at most 720) to <OutDir>/logc
 defaults to .worktrees/qa-artifacts/logcat/. Without -Tag, only the debug app's own process (`logcat --pid`
 of `pidof app.mailcrane.debug`) is read, and the app not running exits 1; with -Tag, only those tags (any
 process), at any level. Before the file is written, anything that looks like a token or a password is
-replaced by [redacted]: Bearer, Basic and OAuth tokens, an Authorization header, password=, passwd=, secret=,
-token=, api_key= and passphrase= values, an IMAP LOGIN or AUTHENTICATE line, a JWT, and any run of 32 or more
-hex or base64 characters. The raw text is never written to disk. The output says how many lines it changed.
+replaced by [redacted]: Bearer, Basic and OAuth tokens, an Authorization header, a Cookie, password=, passwd=,
+secret=, token=, api_key= and passphrase= values (a quoted one whole, spaces and escaped quotes included), the
+rest of an IMAP LOGIN or AUTHENTICATE line, credentials in a URL, a JWT, and any run of 32 or more letters,
+digits, + / _ or - (a letters-only run too). The raw text is never written to disk. The output says how many lines it changed.
 A file keeps the newest 50000 lines.
 
 -ThreadDump first sends `kill -3` (SIGQUIT) to the debug app's pid only (through `run-as app.mailcrane.debug`, which
-a debuggable build allows, then plain `kill`), waits for the runtime to write the dump to logcat, and
-writes the section from `----- pid <pid> at ...` to `----- end <pid> -----` to <OutDir>/threads-<time>.txt,
-redacted the same way; the log file is written after it as usual. No section found is exit 1. The app is not restarted and nothing else is signalled.
+a debuggable build allows; plain `kill` only when run-as says the package is not debuggable). The runtime writes
+its dump through tombstoned to a file under /data/anr, not to logcat, so the newest trace_* or anr_* file there is
+read (as the adb shell user, then through run-as, then through `su 0` on a userdebug or google_apis image) and the
+section from `----- pid <pid> at <time>` to `----- end <pid> -----` that is dated at or after the kill (by the
+device clock) is written to <OutDir>/threads-<time>.txt, redacted the same way; the log file is written after it
+as usual. When /data/anr can't be read by any of the three, or no new section is there, it says so and exits 1:
+no empty file. The app is not restarted and nothing else is signalled. The adb text is read as UTF-8.
 
 Exits 0 when every file asked for was written, 1 when the app is not running, a read failed or no thread
 dump was found, 2 when the device isn't an emulator or an argument is wrong.
@@ -38,6 +43,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $QaName = 'qa/logcat'
 . (Join-Path $PSScriptRoot 'common.ps1')
+try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { $null = $_ }
 $maxMinutes = 720
 $maxLines = 50000
 if ($Minutes -lt 1 -or $Minutes -gt $maxMinutes) { Exit-Refused "-Minutes is 1 to $maxMinutes." }
@@ -59,12 +65,13 @@ $secretPatterns = @(
     @('(?i)(\b(?:bearer|basic|xoauth2|oauth)\s+)[A-Za-z0-9._~+/=-]{8,}', '${1}[redacted]'),
     @('(?i)(://[^/\s:@]+:)[^/\s@]+@', '${1}[redacted]@'),
     @('(?i)([?&](?:code|sig|signature|key|state|access_token)=)[^&\s]+', '${1}[redacted]'),
-    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)\\?"[^"\\]*\\?"', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)\\"[^"\\]*\\"', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)"(?:[^"\\]|\\.)*"', '${1}[redacted]'),
     @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)''[^'']*''', '${1}[redacted]'),
     @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)[^\s,;&"''\\}]+', '${1}[redacted]'),
-    @('(?i)(\b(?:login|authenticate\s+plain|auth\s+plain)\s+)\S+(\s+\S+)?', '${1}[redacted]'),
+    @('(?i)(\b(?:login|authenticate\s+plain|auth\s+plain)\s+).*', '${1}[redacted]'),
     @('\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*', '[redacted]'),
-    @('(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/=_-])', '[redacted]')
+    @('(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/=_-])', '[redacted]')
 )
 # Compiled once, with replacement strings (a script-block evaluator costs about 1 ms a call, minutes on a full dump).
 $secretRegexes = @($secretPatterns | ForEach-Object { , @([regex]::new($_[0], [Text.RegularExpressions.RegexOptions]::Compiled), $_[1]) })
@@ -87,21 +94,66 @@ function Get-DevicePid {
     return $first
 }
 
+# The device's clock as a datetime, or $null. One shell argument: adb joins its arguments with spaces, so the format
+# with its space has to be quoted for the device's shell.
+function Get-DeviceNow {
+    $r = Invoke-Adb $Serial @('shell', "date '+%Y %m-%d %H:%M:%S'")
+    $stamp = @("$($r.Out)" -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d{4} \d\d-\d\d \d\d:\d\d:\d\d$' }) | Select-Object -First 1
+    if ($r.Code -ne 0 -or -not $stamp) { return $null }
+    return [datetime]::ParseExact($stamp, 'yyyy MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertTo-Stamp([int] $Year, [string] $MonthDayTime) {
+    try { return [datetime]::ParseExact("$Year $MonthDayTime", 'yyyy MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) } catch { return $null }
+}
+
 # The lines of `logcat -d` that carry a time of the last $Minutes minutes by the device's own clock, or all of
-# them when the clock can't be read.
+# them when the clock can't be read. A logcat line has no year: it is this year's, or last year's when that would
+# be later than now.
 function Select-Recent([string[]] $Lines) {
-    $r = Invoke-Adb $Serial @('shell', 'date', '+%m-%d %H:%M:%S')
-    $stamp = @("$($r.Out)" -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d\d-\d\d \d\d:\d\d:\d\d$' }) | Select-Object -First 1
-    if ($r.Code -ne 0 -or -not $stamp) { [Console]::Out.WriteLine("${QaName}: the device clock could not be read: no time filter"); return $Lines }
-    # Year 2024 is a leap year, so 02-29 parses; a line later than now is from the year before.
-    $now = [datetime]::ParseExact("2024 $stamp", 'yyyy MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $now = Get-DeviceNow
+    if (-not $now) { [Console]::Out.WriteLine("${QaName}: the device clock could not be read: no time filter"); return $Lines }
     $cutoff = $now.AddMinutes(-$Minutes)
     foreach ($l in $Lines) {
         if ($l -notmatch '^(\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ ') { continue }
-        try { $t = [datetime]::ParseExact("2024 $($Matches[1])", 'yyyy MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) } catch { continue }
-        if ($t -gt $now) { $t = $t.AddYears(-1) }
-        if ($t -ge $cutoff) { $l }
+        $t = ConvertTo-Stamp $now.Year $Matches[1]
+        if ($t -and $t -gt $now) { $t = ConvertTo-Stamp ($now.Year - 1) $Matches[1] }
+        if ($t -and $t -ge $cutoff) { $l }
     }
+}
+
+# Reads the newest trace files of /data/anr, as the shell user, then through run-as, then through su 0, and returns
+# the sections of the app's pid dated at or after $Since. $script:anrReadable says whether any of the three could list it.
+$script:anrReadable = $false
+function Get-AnrSections([string] $Pid_, [datetime] $Since) {
+    $found = @()
+    foreach ($prefix in @(@(), @('run-as', $QaPackage), @('su', '0'))) {
+        $ls = Invoke-Adb $Serial (@('shell') + $prefix + @('ls', '-t', '/data/anr'))
+        if ($ls.Code -ne 0) { continue }
+        $names = @("$($ls.Out)" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(?:trace_|anr_)[A-Za-z0-9._-]*$' }) | Select-Object -First 5
+        if ($names.Count -eq 0 -and "$($ls.Out)".Trim()) { continue }
+        $script:anrReadable = $true
+        foreach ($name in $names) {
+            $cat = Invoke-Adb $Serial (@('shell') + $prefix + @('cat', "/data/anr/$name"))
+            if ($cat.Code -ne 0) { continue }
+            $inside = $false; $section = @(); $startedAt = $null
+            foreach ($l in @("$($cat.Out)" -split "`r?`n")) {
+                if ($l -match "----- pid $Pid_ at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)") {
+                    $inside = $true; $section = @(); $startedAt = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+                }
+                if ($inside) { $section += $l }
+                if ($inside -and $l -match "----- end $Pid_ -----") {
+                    $inside = $false
+                    if ($startedAt -ge $Since) { $found += , @($startedAt, $section) }
+                }
+            }
+        }
+        if ($found.Count -gt 0) { break }
+    }
+    if ($found.Count -eq 0) { return @() }
+    $best = $found[0]
+    foreach ($f in $found) { if ($f[0] -ge $best[0]) { $best = $f } }
+    return $best[1]
 }
 
 function Write-Capture([string] $Name, [string[]] $Lines) {
@@ -122,40 +174,42 @@ if ($tags.Count -eq 0 -or $ThreadDump) {
     if (-not $appPid) { Write-Output "${QaName}: $QaPackage is not running on $Serial"; exit 1 }
 }
 
-# The thread dump first, so the log read after it holds the runtime's lines about it too.
+# The thread dump first, so its file is written even when the log read after it fails.
 if ($ThreadDump) {
     # The pid is digits, taken from pidof, and read again just before the signal: a pid that changed means the app
     # died or restarted, and nothing is signalled. run-as works on a debuggable build and reaches the app's own uid
     # only; plain kill (the adb shell user, root on some emulators) is used only when run-as says the package is not
-    # debuggable, never for any other failure.
+    # debuggable, never for any other failure, and the pid is checked once more right before it.
     if ((Get-DevicePid) -ne $appPid) { Write-Output "${QaName}: the pid of $QaPackage changed: no signal sent"; exit 1 }
-    $before = @([regex]::Matches("$((Invoke-Adb $Serial @('logcat', '-d', '-v', 'threadtime', "--pid=$appPid")).Out)", "----- pid $appPid at ")).Count
-    $k = Invoke-Adb $Serial @('shell', 'run-as', $QaPackage, 'kill', '-3', $appPid)
-    if ($k.Code -ne 0 -and "$($k.Out)" -match 'not debuggable|not an application|unknown package') { $k = Invoke-Adb $Serial @('shell', 'kill', '-3', $appPid) }
+    $killedAt = Get-DeviceNow
+    if (-not $killedAt) { Write-Output "${QaName}: the device clock could not be read: no signal sent"; exit 1 }
+    $k = Invoke-Adb $Serial @('shell', 'run-as', $QaPackage, 'kill', '-3', $appPid) -KeepErr
+    if ($k.Code -ne 0 -and "$($k.Out)" -match 'not debuggable') {
+        if ((Get-DevicePid) -ne $appPid) { Write-Output "${QaName}: the pid of $QaPackage changed: no signal sent"; exit 1 }
+        $k = Invoke-Adb $Serial @('shell', 'kill', '-3', $appPid) -KeepErr
+    }
     if ($k.Code -ne 0) { Write-Output "${QaName}: kill -3 $appPid failed: $(Get-Safe $k.Out)"; exit 1 }
     $section = @()
-    for ($try = 0; $try -lt 10 -and $section.Count -eq 0; $try++) {
-        if ($try -gt 0) { Start-Sleep -Seconds 1 }
-        $r = Invoke-Adb $Serial @('logcat', '-d', '-v', 'threadtime', "--pid=$appPid")
-        if ($r.Code -ne 0) { Write-Output "${QaName}: logcat failed: $(Get-Safe $r.Out)"; exit 1 }
-        $inside = $false
-        $section = @()
-        $starts = 0
-        foreach ($l in @("$($r.Out)" -split "`r?`n")) {
-            if (-not $inside -and $l -match "----- pid $appPid at ") { $inside = $true; $section = @(); $starts++ }
-            if ($inside) { $section += $l }
-            if ($inside -and $l -match "----- end $appPid -----") { $inside = $false }
-        }
-        if ($inside -or $starts -le $before) { $section = @() }
+    for ($try = 0; $try -lt 5 -and $section.Count -eq 0; $try++) {
+        Start-Sleep -Seconds 1
+        $section = @(Get-AnrSections $appPid $killedAt)
     }
-    if ($section.Count -eq 0) { Write-Output "${QaName}: no thread dump of pid $appPid in logcat"; $code = 1 }
+    if ($section.Count -eq 0 -and -not $script:anrReadable) {
+        Write-Output "${QaName}: /data/anr can't be read here (the adb shell user, run-as and su 0 were all refused): the thread dump is on the device only"
+        $code = 1
+    }
+    elseif ($section.Count -eq 0) { Write-Output "${QaName}: no thread dump of pid $appPid in /data/anr dated after $($killedAt.ToString('yyyy-MM-dd HH:mm:ss'))"; $code = 1 }
     else { Write-Capture "threads-$stampName.txt" $section }
 }
 
 $logArgs = @('logcat', '-d', '-v', 'threadtime')
 if ($tags.Count -gt 0) { $logArgs += @($tags | ForEach-Object { "${_}:V" }) + '*:S' } else { $logArgs += "--pid=$appPid" }
 $r = Invoke-Adb $Serial $logArgs
-if ($r.Code -ne 0) { Write-Output "${QaName}: logcat failed: $(Get-Safe $r.Out)"; exit 1 }
+if ($r.Code -ne 0) {
+    # stderr isn't kept on the read itself, so its text doesn't end up in the log; the reason is asked for again.
+    $why = Invoke-Adb $Serial $logArgs -KeepErr
+    Write-Output "${QaName}: logcat failed: $(Get-Safe $why.Out)"; exit 1
+}
 $lines = @(Select-Recent @("$($r.Out)" -split "`r?`n") | Where-Object { $_.Trim() })
 if ($lines.Count -eq 0) { Write-Output "${QaName}: no log lines in the last $Minutes minute(s)"; exit 1 }
 $what = if ($tags.Count -gt 0) { ($tags -join '+') } else { "pid$appPid" }
