@@ -2857,3 +2857,165 @@ fn a_hide_stamped_in_the_future_still_ages() -> R {
     assert!(shows(&f.store, copy_arrives(&f, projects, 5)?, Work)?);
     Ok(())
 }
+
+/// A message in `f.inbox` whose server keyword list is `keywords_json`.
+fn with_keywords(
+    f: &Fixture,
+    uid: u32,
+    keywords_json: &str,
+) -> Result<OpMessage, Box<dyn std::error::Error>> {
+    let mut h = header(f.inbox, uid);
+    h.keywords_json = keywords_json.into();
+    let message_id = f.store.upsert_message_header(&h)?;
+    Ok(OpMessage { message_id, uid })
+}
+
+/// Sets (`on`) or clears `label` on `m` as a queued action does, and returns the stored list.
+fn colour_op(
+    f: &Fixture,
+    m: OpMessage,
+    label: ColourLabel,
+    on: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let kind = if on {
+        OpKind::AddKeyword(label)
+    } else {
+        OpKind::RemoveKeyword(label)
+    };
+    f.store
+        .queue_op(f.account, kind, f.inbox, None, &[m], 100)?;
+    Ok(f.store
+        .get_message_header(m.message_id)?
+        .ok_or("exists")?
+        .details
+        .keywords_json)
+}
+
+fn has(list: &str, label: ColourLabel) -> bool {
+    colour_mask(list.as_bytes()) & colour_bit(label) != 0
+}
+
+/// #1124 item 2: setting a colour leaves the scanner every reader uses seeing it, whatever the
+/// stored list looks like; clearing drops every copy; other keywords behave as before.
+#[test]
+fn a_colour_set_is_seen_by_the_scanner_whatever_the_list_holds() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let l3 = ColourLabel::ALL[2];
+    // Already there: unchanged.
+    let m = with_keywords(&f, 10, r#"["$label3"]"#)?;
+    assert_eq!(colour_op(&f, m, l3, true)?, r#"["$label3"]"#);
+    // Upper case counts as the same keyword, so nothing is added.
+    let m = with_keywords(&f, 11, r#"["$LABEL3"]"#)?;
+    assert_eq!(colour_op(&f, m, l3, true)?, r#"["$LABEL3"]"#);
+    // 300 other keywords: the colour goes to the front, inside what the scanner reads.
+    let junk: Vec<String> = (0..300).map(|i| format!("\"k{i}\"")).collect();
+    let m = with_keywords(&f, 12, &format!("[{}]", junk.join(",")))?;
+    let list = colour_op(&f, m, l3, true)?;
+    assert!(has(&list, l3), "{list:.60}");
+    assert!(list.starts_with(r#"["$label3","k0""#), "{list:.60}");
+    // Past the scanner's cap, `$label3` is in the list but unseen: the set still makes it seen.
+    let mut past: Vec<String> = (0..300).map(|i| format!("\"k{i}\"")).collect();
+    past.push("\"$label3\"".into());
+    let m = with_keywords(&f, 13, &format!("[{}]", past.join(",")))?;
+    assert!(!has(&format!("[{}]", past.join(",")), l3));
+    assert!(has(&colour_op(&f, m, l3, true)?, l3));
+    // An escaped spelling is not a label to the scanner: the set adds a plain one.
+    let m = with_keywords(&f, 14, r#"["\u0024label3"]"#)?;
+    let list = colour_op(&f, m, l3, true)?;
+    assert!(has(&list, l3), "{list}");
+    // A clear drops every copy, in any case and spelling.
+    let m = with_keywords(&f, 15, r#"["$label3","x","$LABEL3","$label3"]"#)?;
+    assert_eq!(colour_op(&f, m, l3, false)?, r#"["x"]"#);
+    // Other element types survive the rebuild as they were.
+    let m = with_keywords(&f, 18, r#"["a",{"x":1},null,2]"#)?;
+    assert_eq!(
+        colour_op(&f, m, l3, true)?,
+        r#"["$label3","a",{"x":1},null,2]"#
+    );
+    // Unreadable JSON is no keywords.
+    let m = with_keywords(&f, 16, "not json")?;
+    assert_eq!(colour_op(&f, m, l3, true)?, r#"["$label3"]"#);
+    // A keyword that is no colour keeps today's behaviour: appended, matched without case.
+    let m = with_keywords(&f, 17, r#"["a"]"#)?;
+    f.store
+        .queue_op(f.account, OpKind::MarkMdnSent, f.inbox, None, &[m], 100)?;
+    let list = f
+        .store
+        .get_message_header(m.message_id)?
+        .ok_or("x")?
+        .details
+        .keywords_json;
+    assert_eq!(list, r#"["a","$MDNSent"]"#);
+    Ok(())
+}
+
+/// #1124 item 2: random lists (plain and escaped labels, junk, 0 to 400 elements, malformed):
+/// after a set or a clear of a random label, `colour_mask` agrees with the action.
+#[test]
+fn random_lists_agree_with_the_last_colour_action() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    for round in 0..120u32 {
+        let len = if next(4) == 0 { next(400) } else { next(12) } as usize;
+        let mut items: Vec<String> = Vec::new();
+        for i in 0..len {
+            items.push(match next(7) {
+                0 => format!("\"$label{}\"", next(5) + 1),
+                1 => format!("\"$LABEL{}\"", next(5) + 1),
+                2 => format!("\"\\u0024label{}\"", next(5) + 1),
+                3 => "null".into(),
+                4 => format!("{{\"a\":{i}}}"),
+                _ => format!("\"k{i}\""),
+            });
+        }
+        let json = if next(10) == 0 {
+            format!("[{}", items.join(","))
+        } else {
+            format!("[{}]", items.join(","))
+        };
+        let label = ColourLabel::ALL[next(5) as usize];
+        let on = next(2) == 0;
+        let m = with_keywords(&f, 100 + round, &json)?;
+        let list = colour_op(&f, m, label, on)?;
+        assert_eq!(has(&list, label), on, "round {round}, on={on}: {json:.80}");
+    }
+    Ok(())
+}
+
+/// #1124: one row with an unreadable keyword list doesn't fail the folder's keyword query.
+#[test]
+fn one_malformed_keyword_list_leaves_the_prefix_query_working() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let good = with_keywords(&f, 20, r#"["$mc-a","x"]"#)?;
+    with_keywords(&f, 21, "not json")?;
+    with_keywords(&f, 22, r#"{"$mc-b":1}"#)?;
+    let found = f.store.messages_with_keyword_prefix(f.inbox, "$mc-")?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, good.message_id);
+    assert_eq!(found[0].keywords, ["$mc-a"]);
+    Ok(())
+}
+
+/// #1124 (self-review of the colour-set rebuild): a keyword list that is valid JSON but not an array (an
+/// object, a scalar, `null`) reads as empty, so setting a colour leaves a valid array holding it.
+#[test]
+fn a_colour_set_on_a_list_that_is_not_an_array_starts_a_new_one() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let l3 = ColourLabel::ALL[2];
+    for (uid, stored) in [
+        (20, r#"{"$mc-b":1}"#),
+        (21, "null"),
+        (22, "5"),
+        (23, r#""x""#),
+    ] {
+        let m = with_keywords(&f, uid, stored)?;
+        assert_eq!(colour_op(&f, m, l3, true)?, r#"["$label3"]"#, "{stored}");
+    }
+    Ok(())
+}
