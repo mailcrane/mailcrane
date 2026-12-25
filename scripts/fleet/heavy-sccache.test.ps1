@@ -75,6 +75,9 @@ $longProbe = '90'
     '>> "%MAILCRANE_FAKE_SCCACHE_LOG%" echo %* ^| job=%job%',
     'if "%~1"=="--start-server" >> "%MAILCRANE_FAKE_SCCACHE_ENVLOG%" echo ERRLOG=[%SCCACHE_ERROR_LOG%] LOG=[%SCCACHE_LOG%]',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG_STOP if "%~1"=="--stop-server" ping -n 8 127.0.0.1 >nul',
+    'if /i "%~nx1"=="clippy-driver.exe" if defined MAILCRANE_FAKE_SCCACHE_HANG_CLIPPY ping -n 8 127.0.0.1 >nul',
+    'if /i "%~nx1"=="clippy-driver.exe" if defined MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY (echo sccache: error: Compiler not supported: "%~1" 1>&2 & exit /b 2)',
+    'if /i "%~nx1"=="clippy-driver.exe" exit /b 0',
     'if not "%~1"=="rustc" exit /b 0',
     '>> "%MAILCRANE_FAKE_SCCACHE_PROBELOG%" echo [%MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS%]',
     'if defined MAILCRANE_FAKE_SCCACHE_HANG ping -n 6 127.0.0.1 >nul',
@@ -117,7 +120,7 @@ function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepSt
     if (-not $KeepStamp) { Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).sccache-skip" -ErrorAction SilentlyContinue }
     Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*' | Remove-Item -Force -ErrorAction SilentlyContinue
     foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_ERROR_LOG', 'SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM',
-        'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES') {
+        'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY', 'MAILCRANE_FAKE_SCCACHE_HANG_CLIPPY', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
     if (-not $EnvVars.ContainsKey('MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS')) { $env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = $longProbe }
@@ -198,14 +201,14 @@ try {
     Check (($r.Probe -join ' ') -eq "[$longProbe]") "a case that sets no probe timeout probes under the test's long one ($longProbe s; got $($r.Probe -join ' '))" (Format-Case $r)
 
     # 5. The probe fails once, then passes: one restart, and the job keeps the wrapper.
-    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeCargo, 'clippy')
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeCargo, 'check')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV') 'fails once: exactly one --stop-server and one more --start-server, then the probe again' (Format-Case $r)
     Check ($r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $withWrapper) 'fails once: the job runs with the wrapper' (Format-Case $r)
     Check ($r.Out -match [regex]::Escape("heavy: sccache didn't answer (sccache: error: failed to execute compile); sccache-seat is restarting its server once.") -and $r.Out -match 'answers after the restart') 'fails once: the log names the restart, the error line and the seat' (Format-Case $r)
     Check (Test-BeforeJob $r) 'fails once: the restart comes before the job object' (Format-Case $r)
 
     # 6. The probe fails twice: one restart only, then the job runs without the wrapper, with its own exit code.
-    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; CARGO_BUILD_RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '5'; MAILCRANE_FAKE_CARGO_EXIT = '7' } @($fakeCargo, 'clippy')
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; CARGO_BUILD_RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '5'; MAILCRANE_FAKE_CARGO_EXIT = '7' } @($fakeCargo, 'check')
     Check (((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV') 'fails twice: one restart only' (Format-Case $r)
     Check ($r.Code -eq 7 -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $noWrapper) "fails twice: the job runs without either wrapper, and exits with its own code (7; got $($r.Code))" (Format-Case $r)
     Check ($r.Out -match [regex]::Escape("heavy: sccache isn't answering (sccache: error: failed to execute compile); running this job without it.")) 'fails twice: the log has the "isn''t answering" line with the first error line' (Format-Case $r)
@@ -244,7 +247,7 @@ try {
 
     # 7c2. Pre-push's budget (prepush-clippy: 120 s) with the default probe timeout (15 s, set here: the test's
     # long one would make a restart cost more than 120 s): the restart happens.
-    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '120'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '15' } @($fakeCargo, 'clippy')
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '120'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '15' } @($fakeCargo, 'check')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper -and $r.Out -match 'answers after the restart') 'pre-push budget (120 s), default probe timeout: the server is restarted' (Format-Case $r)
     Check (($r.Probe -join ' ') -eq '[15] [15]') "pre-push budget: both probes ran under 15 s (got $($r.Probe -join ' '))" (Format-Case $r)
 
@@ -423,11 +426,68 @@ try {
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server' -and (Test-BeforeJob $r)) 'a non-cargo command, wrapper = a path named sccache.exe: --start-server, before the job record' (Format-Case $r)
     $r = Invoke-Case @{ RUSTC_WRAPPER = (Join-Path $toolDir 'other.exe') } @('cmd.exe', '/c', 'exit 0')
     Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0) 'a non-cargo command, wrapper not named sccache: no server start' (Format-Case $r)
+
+    # 9. (#1799) cargo clippy: the form clippy calls is probed too, once the slot is held. The sysroot is the
+    # real rustc's; without one (no rustup here) the cases are skipped.
+    $realRustc = Get-Command rustc -ErrorAction SilentlyContinue | Select-Object -First 1
+    $driverFound = $false
+    if ($realRustc) {
+        # rustup writes 'syncing channel updates' to stderr on a first call; under 'Stop' that is a terminating error in PS 5.1.
+        $eapBefore = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $root = (@(& $realRustc.Source --print sysroot 2>$null) | Where-Object { $_ -is [string] } | Select-Object -First 1) } finally { $ErrorActionPreference = $eapBefore }
+        $driverFound = [bool]($root -and (Test-Path -LiteralPath (Join-Path "$root".Trim() 'bin\clippy-driver.exe')))
+    }
+    if (-not $driverFound) {
+        Write-Host 'skip the clippy probe cases: no rustc sysroot with clippy-driver.exe on this machine'
+    } else {
+        $isDriverCall = { param($l) $l -match 'clippy-driver\.exe"? .*rustc\.exe"? -vV' }
+        # 9a. Both forms answer: the wrapper stays, one clippy probe, the line is not printed.
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'clippy', '--workspace')
+        Check ($r.Code -eq 0 -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $withWrapper -and $r.Out -notmatch "didn't answer for clippy") 'clippy, both forms answer: the wrapper is kept and nothing is said' (Format-Case $r)
+        Check (@($r.Sccache | Where-Object { & $isDriverCall $_ }).Count -eq 1) 'clippy: the clippy-driver form is probed once' (Format-Case $r)
+        # 9b. The clippy form is turned away: the job runs without the wrapper, one line says so, no restart.
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, 'clippy', '--workspace')
+        Check ($r.Code -eq 0 -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $noWrapper) 'clippy, the clippy form fails: cargo runs without the wrapper' (Format-Case $r)
+        Check ($r.Out -match [regex]::Escape("heavy: sccache didn't answer for clippy (") -and $r.Out -match 'running this job without it') 'clippy, the clippy form fails: the log says so' (Format-Case $r)
+        Check (-not (Get-Calls $r | Where-Object { $_ -match '--stop-server' }) -and @(Get-Calls $r | Where-Object { $_ -eq '--start-server' }).Count -eq 1) 'clippy, the clippy form fails: the shared server is not restarted' (Format-Case $r)
+        $rec = @(Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*.json' | ForEach-Object { Get-Content -Raw $_.FullName })
+        Check (-not ($rec | Where-Object { $_ -match '"sccache":\s*true' })) 'clippy, the clippy form fails: no job record says sccache' ($rec -join "`n")
+        # 9c. Other cargo commands never run the clippy probe, even when it would fail.
+        foreach ($sub in 'build', 'test', 'check') {
+            $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, $sub)
+            Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper -and -not ($r.Sccache | Where-Object { & $isDriverCall $_ })) "cargo $sub : no clippy probe, the wrapper is kept" (Format-Case $r)
+        }
+        # 9d. A hanging answer is abandoned within the probe's seconds.
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_HANG_CLIPPY = '1'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '2' } @($fakeCargo, 'clippy')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match "didn't answer for clippy" -and $r.Seconds -lt 40) 'clippy, a hanging clippy form is abandoned and the job runs without the wrapper' (Format-Case $r)
+        # 9d2. A global option with a value before the subcommand: still clippy.
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, '--manifest-path', 'x\Cargo.toml', 'clippy')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper) 'clippy after a global option with a value: probed, runs without the wrapper' (Format-Case $r)
+        # 9d3. (review of #2885) xtask commands that run clippy themselves: `xtask ci` and `xtask lint` are probed, `xtask test` is not.
+        foreach ($x in @(@('xtask', 'ci'), @('xtask', 'lint'), @('xtask', 'ci', '--strict'))) {
+            $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } (@($fakeCargo) + $x)
+            Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match "didn't answer for clippy") "cargo $($x -join ' '): the clippy form is probed, the job runs without the wrapper" (Format-Case $r)
+        }
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } @($fakeCargo, 'xtask', 'test')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper -and -not ($r.Sccache | Where-Object { & $isDriverCall $_ })) 'cargo xtask test: no clippy probe' (Format-Case $r)
+        # 9d4. The word clippy as an argument of another subcommand is not a clippy run.
+        foreach ($x in @(@('test', 'clippy'), @('test', '-p', 'clippy'), @('build', '--features', 'clippy'), @('test', '--', 'clippy'))) {
+            $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY = '1' } (@($fakeCargo) + $x)
+            Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper -and -not ($r.Sccache | Where-Object { & $isDriverCall $_ })) "cargo $($x -join ' '): no clippy probe, the wrapper is kept" (Format-Case $r)
+        }
+        # 9d5. A +toolchain before the subcommand is still clippy, and the sysroot comes from that toolchain: a toolchain that is not
+        # installed gives no sysroot, so the probe says it found no clippy-driver (the default toolchain's would have been found).
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, '+mailcrane-no-such-toolchain', 'clippy')
+        Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match "couldn't find clippy-driver") 'cargo +toolchain clippy: the sysroot is asked of that toolchain, not the default one' (Format-Case $r)
+        # 9e. Without the wrapper (sccache not used), nothing is probed.
+        $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'clippy')
+        Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0) 'clippy with the switch: sccache is never called' (Format-Case $r)
+    }
 } finally {
     $env:PATH = $savedPath
     $env:PATHEXT = $savedPathExt
     if ($fakeServer -and -not $fakeServer.HasExited) { $fakeServer.Kill() }
-    foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES',
+    foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_SCCACHE_HANG_STOP', 'MAILCRANE_FAKE_SCCACHE_FAIL_CLIPPY', 'MAILCRANE_FAKE_SCCACHE_HANG_CLIPPY', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_HEAVY_SCCACHE_SKIP_MINUTES',
         'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG', 'MAILCRANE_FAKE_SCCACHE_ENVLOG', 'MAILCRANE_FAKE_SCCACHE_PROBELOG') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
