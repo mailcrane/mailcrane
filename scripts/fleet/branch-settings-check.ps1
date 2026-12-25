@@ -215,12 +215,12 @@ function Add-LocalSettingsRestore($Result, [string] $Worktree, [string] $LocalSo
                 # Reported, not refused (#2796, review): a link or a locked file would otherwise refuse every call, the git switch
                 # that leaves the branch too. start-fleet still opens no window (LocalFailed).
                 $localFailed = $true
-                $notes.Add("could not restore $($t.Git): $($_.Exception.Message). The branch's file is still in place; leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat")
+                $notes.Add("could not restore $($t.Git): $($_.Exception.Message). The branch's file is still in place; leave the branch (git switch --detach refs/remotes/origin/main), then run start-fleet -Restart for this seat")
             }
         } elseif ($tracked) {
             # Not a failure (#2776, review): the hook runs on every call, so refusing would lock the seat out of the git switch
             # that leaves the branch. The call goes through with this warning; a restart of the seat writes the copies.
-            $notes.Add("the branch tracks $($t.Git), which would replace $($t.What), and there is no copy of it to restore from ($($t.Source)). Leave the branch (git switch --detach origin/main), then run start-fleet -Restart for this seat to write the copies")
+            $notes.Add("the branch tracks $($t.Git), which would replace $($t.What), and there is no copy of it to restore from ($($t.Source)). Leave the branch (git switch --detach refs/remotes/origin/main), then run start-fleet -Restart for this seat to write the copies")
         }
     }
     return [pscustomobject]@{ Problems = $problems; Restored = $restored; Failed = $failed; LocalFailed = $localFailed; Checkout = ($checkout -join ' '); Unreadable = $Result.Unreadable; Notes = $notes.ToArray() }
