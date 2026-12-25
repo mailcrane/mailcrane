@@ -16,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.RuleActionInfo
@@ -81,6 +83,30 @@ class RulesListTest {
         // With no actions left it can't be switched on; the other rule can be switched.
         compose.onNodeWithTag("rule-switch-1", useUnmergedTree = true).assertIsNotEnabled()
         compose.onNodeWithTag("rule-switch-2", useUnmergedTree = true).assertIsEnabled()
+    }
+
+    @Test
+    fun aRemovedFolderWithAnEmptyNameIsAnUnnamedFolder() {
+        // #2871: the line read "the folder “” it moved mail to was removed".
+        val res = ApplicationProvider.getApplicationContext<Application>().resources
+        compose.setContent {
+            MailcraneTheme {
+                RulesList(
+                    state = RulesState(rules = listOf(rule(1, "")), loading = false),
+                    snackbar = SnackbarHostState(),
+                    onBack = {},
+                    onAdd = {},
+                    onOpen = {},
+                    onEnabled = { _, _ -> },
+                    onMove = { _, _ -> },
+                )
+            }
+        }
+        compose
+            .onNodeWithTag("rule-missing-folder-1", useUnmergedTree = true)
+            .assertTextEquals(
+                res.getString(R.string.rules_missing_folder, "\u2068${res.getString(R.string.folder_unnamed)}\u2069"),
+            )
     }
 
     @Test

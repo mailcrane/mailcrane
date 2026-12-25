@@ -380,7 +380,6 @@ async fn a_retry_sends_only_the_bcc_copies_not_yet_accepted() {
             bcc_refused: vec![],
         },
         NOW,
-        &|_| (),
     )
     .await
     .unwrap();
@@ -591,7 +590,6 @@ async fn a_retry_counts_the_copies_an_earlier_attempt_delivered() {
             bcc_refused: vec![],
         },
         NOW,
-        &|_| (),
     )
     .await
     .unwrap();
@@ -653,7 +651,6 @@ async fn a_retry_reports_a_copy_refused_earlier_and_doesnt_send_it_again() {
             bcc_refused: vec![0],
         },
         NOW,
-        &|_| (),
     )
     .await
     .unwrap();
