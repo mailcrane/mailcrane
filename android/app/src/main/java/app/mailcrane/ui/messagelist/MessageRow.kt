@@ -316,11 +316,12 @@ fun MessageRow(
                 Text(
                     text = subjectLine,
                     modifier = Modifier.weight(1f),
-                    // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
+                    // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868), and with no prefix the
+                    // text's own first strong character does, not the layout's (#3000).
                     style =
-                        MaterialTheme.typography.bodyMedium.let { style ->
-                            subjectDirection(subject)?.let { style.copy(textDirection = it) } ?: style
-                        },
+                        MaterialTheme.typography.bodyMedium.copy(
+                            textDirection = subjectDirection(subject) ?: TextDirection.Content,
+                        ),
                     fontWeight = weight,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
