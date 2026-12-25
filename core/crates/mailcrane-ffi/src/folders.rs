@@ -979,11 +979,19 @@ fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
                 .and_then(|r| r.get(i).copied())
                 .unwrap_or(s.as_ref());
             // Sorted as shown: a name that shows nothing by its encoded
-            // form ([`shown_name`], #2653 review). A kept non-joiner draws
-            // nothing, so it doesn't sort (#2551 review); a kept ZWJ still
-            // does, as it did.
+            // form ([`shown_name`], #2653 review), and one that cleans to
+            // blanks by its fallback, the server's own segment (IMAP shows
+            // the server name; for JMAP that is the raw name again, which
+            // sorts as "", the app's "Unnamed folder", #2871). A kept
+            // non-joiner draws nothing, so it doesn't sort (#2551 review); a
+            // kept ZWJ still does, as it did.
             let line = folder_name_line(s);
             let line = shown_encoding(s, &line).unwrap_or(line);
+            let line = if line.trim().is_empty() {
+                folder_name_line(exact)
+            } else {
+                line
+            };
             let folded: String = line.chars().filter(|&c| c != ZWNJ).collect();
             (folded.to_lowercase(), exact.to_owned())
         })
@@ -1768,6 +1776,20 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].editable_name, None);
+    }
+
+    /// #2758 review: an IMAP folder that cleans to blanks shows its server
+    /// name, `&IAs-`, so it sorts by that, after `!Foo` and `#Bar`, as
+    /// shown; a JMAP one shows "" and sorts first (the test above).
+    #[test]
+    fn an_imap_folder_that_cleans_to_nothing_sorts_by_the_server_name_it_shows() {
+        let zwsp = mailcrane_imap::mutf7::encode("\u{200B}");
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{200B}", zwsp.as_str(), None),
+            ("#Bar", "#Bar", None),
+            ("!Foo", "!Foo", None),
+        ]);
+        assert_eq!(shown_names(&path, account), ["!Foo", "#Bar", "&IAs-"]);
     }
 
     /// #2653 self-review: a marks-only name that a rename would refuse as
