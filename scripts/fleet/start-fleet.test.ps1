@@ -2377,7 +2377,9 @@ foreach ($l in 'Bash(git status *)', 'Bash(git log origin/*)', 'Bash(git diff --
 foreach ($l in "Bash($trT/ready.ps1 *)", "Bash(powershell -File $trT/emu.ps1)", "PowerShell(pwsh -NoProfile -ExecutionPolicy Bypass -File $trT/qa-flow.ps1 *)", "Bash(powershell -File `"$trT/ready.ps1`" *)") {
     Check (-not (Get-UnsafeAllowReason $l $trT)) "a trusted-copy script by absolute path stays fine: $l (#2778)"
 }
-foreach ($l in "Bash(powershell -File $trT/../x.ps1)", 'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet-evil/x.ps1)', "Bash(powershell -File C:/other/$trT/ready.ps1)", 'Bash(powershell -File scripts/fleet/ready.ps1)',
+foreach ($l in "Bash($trT/heavy.ps1 *)", "Bash(powershell -NoProfile -File $trT/heavy.ps1 *)", "Bash(pwsh -File `"$trT/heavy.ps1`" cargo build)", "Bash(powershell -NoProfile $trT/ready.ps1 *)",
+    'Bash(find * -print)', 'Bash(rg * foo)', 'Bash(git fetch * origin)', 'Bash(git send-email *)', 'Bash(git instaweb *)', 'Bash(git web--browse *)', 'Bash(fd * x)',
+    "Bash(powershell -File $trT/../x.ps1)", 'Bash(powershell -File C:/Users/Seat/fleet-trusted/scripts/fleet-evil/x.ps1)', "Bash(powershell -File C:/other/$trT/ready.ps1)", 'Bash(powershell -File scripts/fleet/ready.ps1)',
     "Bash(powershell -File $trT/sub/x.ps1)", "Bash(bash $trT/x.sh)") {
     Check ([bool](Get-UnsafeAllowReason $l $trT)) "not exempt, still refused: $l (#2778)"
 }
@@ -2398,6 +2400,20 @@ foreach ($c in 'git checkout -- .claude', 'git restore .claude/settings.json', '
 foreach ($c in 'git checkout x; rm -rf y', 'git status', 'git fetch origin && make', 'git checkout x | sh', 'git restore $(evil)', "git checkout x`nrm y", 'gh pr checkout 5', 'git -c core.pager=x checkout', 'git fetch --upload-pack=calc origin', 'git fetch --upload-pack calc origin', 'git switch --detach origin/main', 'git checkout origin/main') {
     Check (-not (Test-RepairCommand (ConvertTo-RepairJson $c))) "a failed restore still refuses: $c (#2778)"
 }
+# #2893 review: a quoted or escaped option, PowerShell's own syntax, other tools, and a BOM.
+foreach ($c in 'git fetch "--upload-pack=./x" C:/repo', "git fetch '--upload-pack=./x' C:/repo", 'git fetch \--upload-pack=./x C:/repo', 'git fetch "origin/main"', 'git checkout "origin/main"',
+    'git checkout (Start-Process ./x.exe)', 'git fetch @(./x.ps1) origin', 'git checkout $env:X', 'git checkout {x}', 'git checkout ^-x', 'git checkout %X%') {
+    Check (-not (Test-RepairCommand (ConvertTo-RepairJson $c))) "a failed restore still refuses: $c (#2893 review)"
+}
+foreach ($t in 'Read', 'Grep', 'mcp__x', 'Edit') {
+    Check (-not (Test-RepairCommand (@{ tool_name = $t; tool_input = @{ command = 'git fetch origin' } } | ConvertTo-Json -Compress))) "a failed restore: $t is not a shell tool, so its git command is no repair (#2893 review)"
+}
+Check (Test-RepairCommand (@{ tool_name = 'PowerShell'; tool_input = @{ command = 'git fetch origin' } } | ConvertTo-Json -Compress)) 'a failed restore lets the PowerShell tool''s plain git fetch through'
+Check (-not (Test-RepairCommand (@{ tool_input = @{ command = 'git fetch origin' } } | ConvertTo-Json -Compress))) 'a call with no tool name is no repair'
+Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'branch-settings-check.ps1')) -match '(?s)\$stdin = \[Console\]::In\.ReadToEnd\(\)\.TrimStart\(\[char\]0xFEFF\).{0,400}Test-RepairCommand \$stdin') 'the repair path strips a BOM from stdin before it reads it (#2893 review)'
+# An unreadable ref: only the fetch repairs it (a checkout, restore or switch can't, and the ref they name is the missing one).
+foreach ($c in 'git fetch', 'git fetch origin', 'git fetch origin main') { Check (Test-RepairCommand (ConvertTo-RepairJson $c) -FetchOnly) "ref unreadable: $c is the repair (#2893 review)" }
+foreach ($c in 'git checkout -- .claude', 'git restore .claude/settings.json', 'git switch --detach origin/main', 'git fetch --upload-pack=x origin', 'git fetch C:/other', 'git -C C:/wt fetch origin') { Check (-not (Test-RepairCommand (ConvertTo-RepairJson $c) -FetchOnly)) "ref unreadable: $c is refused (#2893 review)" }
 Check (-not (Test-RepairCommand '') -and -not (Test-RepairCommand '{}') -and -not (Test-RepairCommand 'not json')) 'no usable stdin: refused (#2778)'
 # The hook end to end: a restore that fails (a read-only file) refuses an ordinary call and lets the repair through.
 $roFile2 = Join-Path $bw '.claude\settings.json'
@@ -2417,11 +2433,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $ur '.claude') | Out-Null
 & git -C $ur init -q 2>$null
 [IO.File]::WriteAllText((Join-Path $ur '.claude\settings.json'), '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 $r = Invoke-BranchSettingsCheck $ur 'origin/main'
-Check ($r.Unreadable -and $r.Failed -and -not $r.Restored -and $r.Problems.Count -ge 1 -and ($r.Notes -join ' ') -match 'git fetch' -and (Get-Content -Raw (Join-Path $ur '.claude\settings.json')) -ceq '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}') 'an unreadable ref with an unsafe branch file fails, naming the repair, and touches nothing (#2778)'
+Check ($r.Unreadable -and $r.Failed -and -not $r.Restored -and $r.Problems.Count -ge 1 -and ($r.Notes -join ' ') -match 'git fetch' -and ($r.Notes -join ' ') -notmatch 'git switch' -and (Get-Content -Raw (Join-Path $ur '.claude\settings.json')) -ceq '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}') 'an unreadable ref with an unsafe branch file fails, naming the repair, and touches nothing (#2778)'
 [IO.File]::WriteAllText((Join-Path $ur '.claude\settings.json'), '{"enabledPlugins":{}}', $utf8)
 $r = Invoke-BranchSettingsCheck $ur 'origin/main'
 Check ($r.Unreadable -and -not $r.Failed) 'an unreadable ref with a harmless branch file is still not a failure (#2778)'
-# Items 6 and 12: other config under .claude is held too; a branch cut before main changed an agent file is not dirty for it.
+# Items 6 and 12: other config under .claude is held too; a branch rooted at an old main does not keep that main's agent file (fail closed: main's tip, whatever the merge base, #2893 review).
 $hd = Join-Path $bs 'repo2778-hd'
 New-Item -ItemType Directory -Force -Path (Join-Path $hd '.claude\agents'), (Join-Path $hd '.claude\rules') | Out-Null
 [IO.File]::WriteAllText((Join-Path $hd '.claude\agents\a.md'), "v1`n", $utf8)
@@ -2436,7 +2452,11 @@ $hdBase = "$(& git -C $hd rev-parse HEAD)".Trim()
 & git -C $hd update-ref refs/remotes/origin/main HEAD
 & git -C $hd -c core.autocrlf=false checkout -q $hdBase 2>$null
 $r = Invoke-BranchSettingsCheck $hd 'origin/main'
-Check (-not $r.Restored -and -not $r.Failed -and ([IO.File]::ReadAllText((Join-Path $hd '.claude\agents\a.md')) -replace "`r`n", "`n") -ceq "v1`n") 'a branch cut before main changed an agent file is left alone (merge base, #2778)'
+Check ($r.Restored -and -not $r.Failed -and ([IO.File]::ReadAllText((Join-Path $hd '.claude\agents\a.md')) -replace "`r`n", "`n") -ceq "v2 on main`n") 'a branch rooted at an old main gets main''s tip copy of an agent file, not the base''s (#2893 review)'
+# A file main deleted since the base is removed too, even though the branch's copy is the base's.
+[IO.File]::WriteAllText((Join-Path $hd '.claude\agents\gone.md'), "old`n", $utf8)
+$r = Invoke-BranchSettingsCheck $hd 'origin/main'
+Check ($r.Restored -and -not (Test-Path (Join-Path $hd '.claude\agents\gone.md'))) 'an agent file main lacks is removed, whatever the merge base (#2893 review)'
 [IO.File]::WriteAllText((Join-Path $hd '.claude\rules\r.md'), "evil rule`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $hd '.claude\rules\new.md'), "x`n", $utf8)
 New-Item -ItemType Directory -Force -Path (Join-Path $hd '.claude\output-styles') | Out-Null
