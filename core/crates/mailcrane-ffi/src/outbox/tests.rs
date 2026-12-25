@@ -105,7 +105,8 @@ async fn send_goes_out_at_once_when_it_can() {
         SendResult {
             rejected: vec![],
             queued: false,
-            partly_failed: false
+            partly_failed: false,
+            queued_reason: None,
         }
     );
     assert_eq!(s.smtp.sent().await.len(), 1);
@@ -400,6 +401,8 @@ async fn a_server_that_cannot_be_reached_keeps_it_queued_on_both_paths() {
                 .await
                 .unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(result.queued, "{case}");
+            // The usual "back online" text (#2928): no reason given.
+            assert_eq!(result.queued_reason, None, "{case}");
             let sent = list_outbox(s.db_path.clone(), account).expect("list")[0].id;
 
             d.subject = "Undo".into();
@@ -414,6 +417,43 @@ async fn a_server_that_cannot_be_reached_keeps_it_queued_on_both_paths() {
                 assert!(temporary.contains(&code.as_str()), "{case}: {code}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_locked_secret_store_queues_it_and_says_why() {
+    // #2928: compose's Send with the secret store locked for now (#1601)
+    // keeps the message queued and says it's the lock, not the network,
+    // on SMTP and JMAP. The server is down too: the lock is read first,
+    // so nothing connects and the reason is still the lock.
+    let s = setup(&[]).await;
+    for kind in [Kind::Tls, Kind::Jmap] {
+        let account = account_at(&s, kind, down_port(false));
+        let mut d = draft(&s, "Locked");
+        d.account_id = account;
+        s.secrets
+            .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+        let result = send_via_outbox_with(&s.db_path, &s.secrets, d, &options(&s)).await;
+        s.secrets.fail_with(None);
+        assert_eq!(
+            result,
+            Ok(SendResult {
+                rejected: vec![],
+                queued: true,
+                partly_failed: false,
+                queued_reason: Some(QueuedReason::SecretsUnavailable),
+            }),
+            "{kind:?}"
+        );
+        let listed = list_outbox(s.db_path.clone(), account).expect("list");
+        assert_eq!(listed.len(), 1, "{kind:?}");
+        let m = stored(&s, listed[0].id);
+        assert_eq!(m.state, OutboxState::Queued, "{kind:?}");
+        assert_eq!(
+            m.last_error.as_deref(),
+            Some("secrets_unavailable"),
+            "{kind:?}"
+        );
     }
 }
 
@@ -1521,7 +1561,8 @@ async fn compose_send_accepted_but_unrecorded_says_sent() {
         SendResult {
             rejected: vec![],
             queued: false,
-            partly_failed: false
+            partly_failed: false,
+            queued_reason: None,
         }
     );
     assert!(!nothing_in_flight(&s), "kept to record");
