@@ -663,6 +663,9 @@ fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
         // Where html5ever moves what the split would have hidden.
         ("", "<ul><li style=\"display:none\">a<li>MARK", false),
         ("", "<svg><p>MARK</p></svg>", false),
+        // A self-closing `<svg/>` holds nothing.
+        ("", "<svg width=\"16\"/> MARK", false),
+        ("", "<math/><a>MARK</a>", false),
         (
             "",
             "<ruby><p style=\"display:none\">a<rt>MARK</rt></ruby>",

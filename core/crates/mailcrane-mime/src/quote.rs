@@ -1184,7 +1184,9 @@ impl Tree {
             let name = node.name.as_str();
             node.cleaned = sanitize::cleans_content(name) && !IGNORED_IN_BODY.contains(&name);
             node.hiding = sanitize::hiding(name, &attrs);
-            if VOID.contains(&b.tree.nodes[n].name.as_str()) || (tag.self_closing && foreign) {
+            // A self-closing `<svg/>` or `<math/>` closes too (#2961 review).
+            let closes = tag.self_closing && b.tree.nodes[n].foreign;
+            if VOID.contains(&b.tree.nodes[n].name.as_str()) || closes {
                 b.tree.close(n, i, !b.diverged);
             } else if !foreign && RAW_TEXT.contains(&b.tree.nodes[n].name.as_str()) {
                 let name = b.tree.nodes[n].name.clone();
