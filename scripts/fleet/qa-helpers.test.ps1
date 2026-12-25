@@ -74,8 +74,31 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     if ($n -gt 1 -and $env:FAKE_HEAD2) { $head = $env:FAKE_HEAD2 }
     '{"headRefOid":"' + $head + '","isCrossRepository":' + $(if ($env:FAKE_FORK) { 'true' } else { 'false' }) + ',"state":"OPEN"}'
 }
-elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') { '[{"databaseId":777,"headSha":"' + $env:FAKE_RUN_SHA + '"}]' }
-elseif ($args[0] -eq 'api') { if (-not $env:FAKE_NOAPK) { 'android-debug-apk' } }
+elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') {
+    $skip = if ($env:FAKE_SKIP) { (1..[int]$env:FAKE_SKIP | ForEach-Object { '{"databaseId":' + (800 + $_) + ',"headSha":"' + ('c' * 40) + '","event":"push","headBranch":"main"},' }) -join '' } else { '' }
+    $two = if ($env:FAKE_TWO) { ',{"databaseId":778,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"pull_request","headBranch":"x"}' } else { '' }
+    '[' + $skip + '{"databaseId":777,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"' + $(if ($env:FAKE_EVENT) { $env:FAKE_EVENT } else { 'push' }) + '","headBranch":"' + $(if ($env:FAKE_BRANCH) { $env:FAKE_BRANCH } else { 'main' }) + '"}' + $two + ']'
+}
+elseif ($args[0] -eq 'api' -and "$args" -match 'commits/main') { if (-not $env:FAKE_MAIN_FAIL) { $env:FAKE_MAIN } }
+elseif ($args[0] -eq 'api' -and "$args" -match '--jq') { if (-not $env:FAKE_NOAPK -and ("$args" -match 'runs/777/' -or -not $env:FAKE_SKIP)) { 'android-debug-apk' } }
+elseif ($args[0] -eq 'api' -and "$args" -match 'actions/runs/(\d+)/artifacts$') {
+    # install-pr reads artifact objects: FAKE_NOAPK_IDS is a regex of run ids with no artifact, FAKE_ART_SHA the sha the artifact says.
+    $id = $Matches[1]
+    if ($env:FAKE_NOAPK -or ($env:FAKE_NOAPK_IDS -and $id -match $env:FAKE_NOAPK_IDS)) { '{"artifacts":[]}' }
+    else { '{"artifacts":[{"name":"android-debug-apk","expired":' + $(if ($env:FAKE_ART_EXPIRED) { 'true' } else { 'false' }) + ',"workflow_run":{"head_sha":"' + $(if ($env:FAKE_ART_SHA) { $env:FAKE_ART_SHA } else { $env:FAKE_RUN_SHA }) + '"}}]}' }
+}
+elseif ($args[0] -eq 'api' -and "$args" -match 'actions/runs/(\d+)$') {
+    # One run, from the FAKE_RUN_* variables; FAKE_RUN_BODY replaces the whole answer (empty, bad JSON, null fields).
+    $id = $Matches[1]
+    if ($env:FAKE_RUN_404 -and $id -match $env:FAKE_RUN_404) { exit 1 }
+    if ($null -ne $env:FAKE_RUN_BODY) { $env:FAKE_RUN_BODY; exit 0 }
+    $repo = if ($env:FAKE_RUN_REPO) { $env:FAKE_RUN_REPO } else { 'mailcrane/mailcrane' }
+    $hrepo = if ($env:FAKE_RUN_HEADREPO) { $env:FAKE_RUN_HEADREPO } else { 'mailcrane/mailcrane' }
+    $ev = if ($env:FAKE_RUN_EVENT) { $env:FAKE_RUN_EVENT } else { 'pull_request' }
+    if ($env:FAKE_RUN_EVENT_778 -and $id -eq '778') { $ev = $env:FAKE_RUN_EVENT_778 }
+    '{"id":' + $id + ',"path":"' + $(if ($env:FAKE_RUN_PATH) { $env:FAKE_RUN_PATH } else { '.github/workflows/ci.yml' }) + '","head_sha":"' + $env:FAKE_RUN_SHA + '","status":"' + $(if ($env:FAKE_RUN_STATUS) { $env:FAKE_RUN_STATUS } else { 'completed' }) + '","conclusion":"' + $(if ($env:FAKE_RUN_CONCL) { $env:FAKE_RUN_CONCL } else { 'success' }) + '","event":"' + $ev + '","repository":{"full_name":"' + $repo + '"},"head_repository":' + $(if ($hrepo -eq 'null') { 'null' } else { '{"full_name":"' + $hrepo + '"}' }) + '}'
+}
+elseif ($args[0] -eq 'api') { }
 elseif ($args[0] -eq 'run' -and $args[1] -eq 'download') {
     $d = $args[$args.IndexOf('-D') + 1]
     Set-Content -LiteralPath (Join-Path $d 'app-debug.apk') -Value 'apk'
@@ -104,7 +127,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -126,7 +149,9 @@ $helpers = @(
     @{ File = 'foreground.ps1'; Args = @('-Serial', $S) },
     @{ File = 'modes.ps1'; Args = @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'phone-out')) },
     @{ File = 'install-pr.ps1'; Args = @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'phone-apk')) },
-    @{ File = 'teardown.ps1'; Args = @('-Serial', $S) }
+    @{ File = 'install-main.ps1'; Args = @('-Serial', $S, '-ApkDir', (Join-Path $dir 'phone-apk2')) },
+    @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
+    @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
@@ -191,6 +216,125 @@ $r = Run 'install-pr.ps1' @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $di
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'new head' -and -not ($r.Log -match 'install -r')) 'install-pr.ps1 refuses when the PR got a new head during the download'
 $r = Run 'install-pr.ps1' @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'apk6')) @{ FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha; FAKE_INSTALL_FAIL = '1' }
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'install failed') 'install-pr.ps1 reports a failed install'
+# #2934: a dispatched run, -Run, and the checks every run goes through.
+$ip = @('-Serial', $S, '-Pr', '5')
+$base = @{ FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
+function IpRun([string] $tag, [string[]] $more, [hashtable] $env) {
+    $a = $ip + @('-ApkDir', (Join-Path $dir "ip-$tag")) + $more
+    $e = $base.Clone(); foreach ($k in $env.Keys) { $e[$k] = $env[$k] }
+    return (Run 'install-pr.ps1' $a $e)
+}
+function Refused($r) { return ($r.Code -eq 2 -and -not ($r.Log -match 'install -r')) }
+$r = IpRun 'disp' @() @{ FAKE_RUN_EVENT = 'workflow_dispatch' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "run 777, workflow_dispatch" -and $r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $dir 'ip-disp') "$sha.apk")") 'install-pr.ps1 installs the head built only by a workflow_dispatch run, and names the run and event'
+Check (@($r.Log | Where-Object { $_ -match '^gh run list' -and $_ -notmatch '--event' -and $_ -match '--limit 20 ' }).Count -eq 1) 'install-pr.ps1 lists runs of any event, 20 of them'
+$r = IpRun 'run1' @('-Run', '51658055075') @{ FAKE_RUN_EVENT = 'workflow_dispatch' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 51658055075, workflow_dispatch' -and $r.Log -contains 'gh api repos/mailcrane/mailcrane/actions/runs/51658055075' -and -not ($r.Log -match 'run list')) 'install-pr.ps1 -Run installs a successful ci.yml run on the head, without listing runs'
+$r = IpRun 'run2' @('-Run', '51658055075') @{ FAKE_RUN_SHA = $other; FAKE_HEAD = $sha }
+CheckRun $r ((Refused $r) -and $r.Out -match 'not for the PR') '-Run for a run on another sha is refused'
+foreach ($p in '.github/workflows/nightly.yml') {
+    $r = IpRun 'run3' @('-Run', '9') @{ FAKE_RUN_PATH = $p }
+    CheckRun $r ((Refused $r) -and $r.Out -match 'not a run of') "-Run for a run of $p (which uploaded android-debug-apk) is refused"
+}
+foreach ($c in @(@('completed', 'failure'), @('in_progress', ''), @('completed', 'skipped'))) {
+    $r = IpRun 'run4' @('-Run', '9') @{ FAKE_RUN_STATUS = $c[0]; FAKE_RUN_CONCL = $c[1] }
+    CheckRun $r ((Refused $r) -and $r.Out -match 'not a completed success') "-Run for a run that is $($c[0]) / $($c[1]) is refused"
+}
+$r = IpRun 'run5' @('-Run', '9') @{ FAKE_RUN_HEADREPO = 'someone/mailcrane' }
+CheckRun $r ((Refused $r) -and $r.Out -match 'fork') '-Run for a run whose head repository is a fork is refused'
+$r = IpRun 'run6' @('-Run', '9') @{ FAKE_RUN_REPO = 'someone/else' }
+CheckRun $r ((Refused $r) -and $r.Out -match 'another repository') '-Run for a run of another repository is refused'
+$r = IpRun 'run7' @('-Run', '9') @{ FAKE_RUN_HEADREPO = 'null' }
+CheckRun $r (Refused $r) '-Run for a run whose head repository is null (a deleted fork) is refused'
+foreach ($bad in 'abc', '1; calc', "5`n", '-5', 'https://github.com/mailcrane/mailcrane/actions/runs/9') {
+    $r = IpRun 'run8' @('-Run', $bad) @{}
+    CheckRun $r ((Refused $r) -and @($r.Log | Where-Object { $_ -match '^gh ' }).Count -eq 0 -and $r.Out -match 'digits only') "-Run '$bad' is refused before any gh call"
+}
+# The refusal never echoes the value: a newline in it must not forge a second stdout line.
+$forged = "9`nqa/install-pr: installed PR #1 at forged"
+$r = IpRun 'run9' @('-Run', $forged) @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'digits only' -and $r.Out -notmatch 'forged' -and $r.Out -notmatch 'installed PR') '-Run with an embedded newline is refused without printing the value'
+foreach ($ev in 'push', 'schedule', 'merge_group') {
+    $r = IpRun 'ev' @() @{ FAKE_RUN_EVENT = $ev }
+    CheckRun $r ((Refused $r) -and $r.Out -match 'no successful CI run') "a $ev run on the head is not installed (listed)"
+    $r = IpRun 'ev' @('-Run', '9') @{ FAKE_RUN_EVENT = $ev }
+    CheckRun $r ((Refused $r) -and $r.Out -match 'only pull_request and workflow_dispatch') "a $ev run given by -Run is refused"
+}
+foreach ($body in ' ', 'null') {
+    $r = IpRun 'run9' @('-Run', '9') @{ FAKE_RUN_BODY = $body }
+    CheckRun $r (Refused $r) "-Run with an unreadable run answer ('$body') is refused"
+}
+$r = IpRun 'run10' @('-Run', '9') @{ FAKE_RUN_404 = '^9$' }
+CheckRun $r ((Refused $r) -and $r.Out -match "can't read run 9") '-Run for a run id the repo does not have is refused'
+$r = IpRun 'run11' @('-Run', '9') @{ FAKE_NOAPK = '1' }
+CheckRun $r (Refused $r) '-Run for a run with no android-debug-apk is refused'
+$r = IpRun 'run12' @('-Run', '9') @{ FAKE_ART_SHA = $other }
+CheckRun $r (Refused $r) 'an artifact that says it came from another sha is refused, whatever its name'
+$r = IpRun 'run13' @('-Run', '9') @{ FAKE_ART_EXPIRED = '1' }
+CheckRun $r (Refused $r) 'an expired artifact is refused'
+$r = IpRun 'run14' @('-Run', '9') @{ FAKE_HEAD2 = $other }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'new head' -and -not ($r.Log -match 'install -r')) '-Run is also refused when the head moves during the download'
+$r = IpRun 'run15' @('-Run', '9') @{ FAKE_FORK = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'fork' -and -not ($r.Log -match 'actions/runs')) 'a fork PR is refused before any run is read, with -Run too'
+# Two runs on the head: the newest without the artifact falls through to the older one.
+$r = IpRun 'two' @() @{ FAKE_TWO = '1'; FAKE_NOAPK_IDS = '^777$'; FAKE_RUN_EVENT = 'workflow_dispatch'; FAKE_RUN_EVENT_778 = 'pull_request' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 778, pull_request') 'a newer run without the artifact falls through to the older run that has it'
+$r = IpRun 'two2' @() @{ FAKE_TWO = '1'; FAKE_RUN_EVENT = 'workflow_dispatch'; FAKE_RUN_EVENT_778 = 'pull_request' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 777, workflow_dispatch') 'with both a dispatched and a pull_request run, the newest one with the artifact is used'
+
+# ---- install-main.ps1 (#2884)
+$apkM = Join-Path $dir 'apkm1'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', $apkM) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha" -and $r.Out -notmatch 'note:' -and ($r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $apkM "main-$($sha.Substring(0, 7))") "main-$sha.apk")")) 'install-main.ps1 installs the APK of the newest run on main, saved in a main-<sha7> folder disk-sweep covers'
+Check (@($r.Log | Where-Object { $_ -match '^gh run list .*--branch main .*--limit 100 ' }).Count -eq 1 -and -not ($r.Log -match 'uninstall|pm clear')) 'install-main.ps1 asks for push runs on main, and never uninstalls or clears'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm2')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $other }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha" -and $r.Out -match "main's head is now $other" -and $r.Out -notmatch 'run this again') 'install-main.ps1 names the build and says main has moved on, without promising a build'
+# #2884 review: ten runs with no APK (fleet and docs merges) don't hide an older run that has one; a schedule run counts.
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm8')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_SKIP = '12' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha \(run 777\)") 'install-main.ps1 looks past 12 runs without an APK'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm9')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_EVENT = 'schedule' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha") 'install-main.ps1 accepts the daily schedule run on main'
+# An older main-<sha7> folder is removed after an install, the newest stays.
+$old = Join-Path (Join-Path $dir 'apkm10') 'main-0000000'
+New-Item -ItemType Directory -Force $old | Out-Null; Set-Content (Join-Path $old 'main-x.apk') 'x'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm10')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha }
+CheckRun $r ($r.Code -eq 0 -and -not (Test-Path $old) -and (Test-Path (Join-Path (Join-Path $dir 'apkm10') "main-$($sha.Substring(0, 7))"))) 'install-main.ps1 removes older main-* APK folders after an install'
+foreach ($bad in @(@{ FAKE_EVENT = 'pull_request' }, @{ FAKE_EVENT = 'merge_group'; FAKE_BRANCH = 'gh-readonly-queue/main/pr-1' }, @{ FAKE_BRANCH = 'feature' })) {
+    $bad['FAKE_RUN_SHA'] = $sha; $bad['FAKE_MAIN'] = $sha
+    $r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm3')) $bad
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'none of the last 100' -and -not ($r.Log -match 'install -r|run download')) "install-main.ps1 refuses a run that isn't a push to main ($(($bad.Keys | Where-Object { $_ -in 'FAKE_EVENT', 'FAKE_BRANCH' } | ForEach-Object { "$_=$($bad[$_])" }) -join ' '))"
+}
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm4')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_NOAPK = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'install -r|run download')) 'install-main.ps1 refuses a run with no android-debug-apk'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm5')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN_FAIL = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match "can't read main's head" -and -not ($r.Log -match 'run list|install -r')) 'install-main.ps1 refuses when main''s head is unreadable'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm6')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_INSTALL_FAIL = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'install failed') 'install-main.ps1 reports a failed install'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm7')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_OFFLINE = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match '^gh ')) 'install-main.ps1 refuses an offline device before any gh call'
+
+# ---- lock.ps1 (#2819)
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set tries --old 1234 first and stops when that works'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings clear --old 1234") -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear clears it with --old 1234'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin --old' }
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set on a device with no PIN falls back to the plain set-pin'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'set-pin failed') 'lock.ps1 -Set exits 1 when the lock command fails'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_FAIL = 'locksettings clear' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'clear failed') 'lock.ps1 -Clear exits 1 when the lock command fails'
+foreach ($a in @(@('-Set'), @('-Clear'))) {
+    $r = Run 'lock.ps1' (@('-Serial', $S) + $a) @{ FAKE_PHONE = '1' }
+    $calls = @($r.Log | Where-Object { $_ -match '^adb ' })
+    CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'locksettings') -and $calls.Count -gt 0) "lock.ps1 $($a[0]) refuses a phone before any lock command"
+}
+foreach ($a in @(@(), @('-Set', '-Clear'))) {
+    $r = Run 'lock.ps1' (@('-Serial', $S) + $a)
+    CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "lock.ps1 with '$($a -join ' ')' is refused before any adb call"
+}
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set', '-Pin', '9999')
+CheckRun $r (-not ($r.Log -match '9999') -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234")) 'lock.ps1 has no PIN parameter: another PIN is never sent'
 
 # ---- teardown.ps1
 $r = Run 'teardown.ps1' @('-Serial', 'emulator-5554')
@@ -280,7 +424,7 @@ try {
 }
 
 # ---- no helper names another package
-$names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
+$names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -CaseSensitive -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
 Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.debug$' }).Count -eq 0)) "no helper names a package but app.mailcrane.debug (found: $($names -join ', '))"
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

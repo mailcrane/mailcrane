@@ -37,6 +37,12 @@ interface MailboxCore {
     /** Fetches the newest messages of the folder from the server. */
     suspend fun syncFolder(folderId: Long)
 
+    /**
+     * [syncFolder] for a refresh nobody waits for (the folder worker, the sign-in's catch-up): it never gives up
+     * on a busy account with a Timeout the user didn't ask for (#2386).
+     */
+    suspend fun syncFolderInBackground(folderId: Long) = syncFolder(folderId)
+
     /** Fetches up to [count] messages older than the oldest stored one; returns how many were stored. */
     suspend fun loadOlder(
         folderId: Long,
@@ -45,6 +51,9 @@ interface MailboxCore {
 
     /** Lists and saves the account's folders; returns the inbox's folder id, if it has one. */
     suspend fun refreshFolders(accountId: Long): Long?
+
+    /** [refreshFolders] for a refresh nobody waits for; see [syncFolderInBackground]. */
+    suspend fun refreshFoldersInBackground(accountId: Long): Long? = refreshFolders(accountId)
 
     /** The account's stored folders in display order, with unread counts. */
     suspend fun listFolders(accountId: Long): List<FolderSummary>
@@ -272,13 +281,15 @@ interface MailboxCore {
     ): List<ThreadSummary> = emptyList()
 
     /**
-     * Every message of a conversation across folders, oldest first. Opened from a conversation row of a Trash or
-     * Spam folder ([originFolderId], #2150), that folder's messages of it instead, as the row counted them; null
-     * (the Unified Inbox, search) or any other folder reads across folders.
+     * A conversation's messages across folders, oldest first: the newest 500 by arrival, and up to 250 older ones
+     * that are unread or in [keep] (#2905), so a message the screen shows doesn't leave once it is read. Opened from
+     * a conversation row of a Trash or Spam folder ([originFolderId], #2150), that folder's messages of it instead,
+     * as the row counted them; null (the Unified Inbox, search) or any other folder reads across folders.
      */
     suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long? = null,
+        keep: List<Long> = emptyList(),
     ): List<MessageSummary> = emptyList()
 
     /**
@@ -419,6 +430,13 @@ class UniffiMailboxCore(
         }
 
     override suspend fun refreshFolders(accountId: Long): Long? = withContext(io) { engine.refreshFolders(accountId) }
+
+    override suspend fun syncFolderInBackground(folderId: Long) {
+        withContext(io) { engine.syncFolderInBackground(folderId) }
+    }
+
+    override suspend fun refreshFoldersInBackground(accountId: Long): Long? =
+        withContext(io) { engine.refreshFoldersInBackground(accountId) }
 
     override suspend fun getMessage(
         messageId: Long,
@@ -642,7 +660,8 @@ class UniffiMailboxCore(
     override suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long?,
-    ): List<MessageSummary> = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId) }
+        keep: List<Long>,
+    ): List<MessageSummary> = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId, keep) }
 
     override suspend fun stillListed(
         folderId: Long?,

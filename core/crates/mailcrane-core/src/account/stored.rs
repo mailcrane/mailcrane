@@ -186,14 +186,21 @@ fn record_sign_out_with(
 /// (`SendError::SignInAgain`). A JMAP account sends and receives with one
 /// password, so it is signed out for both, as a 401 on its sync is
 /// (#1814 review); other accounts only for sending (#766).
-pub fn record_send_sign_out(store: &Store, account: AccountId) {
-    record_sign_out(store, account, SignInScope::Sending);
+///
+/// `epoch` is [`Store::sign_in_epoch`] taken before the send read its
+/// credential: nothing is recorded if the account signed in again since,
+/// as for a sync's rejection (#1873, #1820). Returns `false` then (or when
+/// the account is gone), so the caller reports
+/// [`crate::compose::settle_sign_out`]'s error, not a sign-in prompt.
+pub fn record_send_sign_out(store: &Store, account: AccountId, epoch: SignInEpoch) -> bool {
+    let recorded = record_sign_out_since(store, account, SignInScope::Sending, epoch);
     if matches!(
         store.account_protocol(account),
         Ok(Some(mailcrane_store::Protocol::Jmap { .. }))
     ) {
-        record_sign_out(store, account, SignInScope::Receiving);
+        record_sign_out_since(store, account, SignInScope::Receiving, epoch);
     }
+    recorded
 }
 
 /// Saves a new password for password account `account` once it logs in to

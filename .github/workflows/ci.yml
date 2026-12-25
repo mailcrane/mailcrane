@@ -287,6 +287,8 @@ jobs:
                   if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
                   ;;
                 android/*) android=true ;;
+                # qa-pgp-fixture.test.ps1 serves these fixtures to the script it tests.
+                core/crates/mailcrane-pgp/tests/fixtures/qa/*) core=true; fleet_reads=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
                 scripts/fleet/fixtures/actionlint/*) actionlint=true ;;

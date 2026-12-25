@@ -396,6 +396,32 @@ async fn condstore_without_changes_skips_the_flag_fetch() {
 }
 
 #[tokio::test]
+async fn a_flags_line_over_the_line_cap_does_not_stop_the_folder_syncing() {
+    // #1795: a server's `* FLAGS` line of about 96 KiB failed every SELECT
+    // with `LineTooLong`, and the fallback sent the same SELECT, so the
+    // folder never synced. Each strategy selects the folder.
+    for (quirk, strategy) in STRATEGIES {
+        let mut builder = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder(INBOX, raws(10))
+            .quirk(Quirk::HugeFlagsLine);
+        if let Some(quirk) = quirk {
+            builder = builder.quirk(quirk);
+        }
+        let imap = builder.start().await.expect("fake imap starts");
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        imap.mailbox().add_flag(INBOX, 2, "\\Seen").await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, strategy);
+        assert_eq!(store_state(&store, folder), server_state(&imap).await);
+        assert!(!session.is_poisoned());
+    }
+}
+
+#[tokio::test]
 async fn nomodseq_falls_back_to_comparing_and_forgets_the_modseq() {
     let imap = fake(10, None, &[]).await;
     let (store, account, folder) = setup();
