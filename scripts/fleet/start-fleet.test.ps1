@@ -1684,6 +1684,7 @@ $mainSettingsText = & git -C $PSScriptRoot show 'origin/main:.claude/settings.js
 $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { $mainSettingsText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\..\.claude\settings.json') }
 $mainSettingsText = @($mainSettingsText) -join "`n"
+$mainSettingsText = $mainSettingsText.TrimEnd("`r", "`n")   # a CI checkout reads the file raw, with its final newline: the check compares what git holds, trimmed (#2778)
 Check ((@(Get-UnsafeSettingsLines $mainSettingsText -Branch)).Count -eq 0) 'main''s own .claude/settings.json passes the check, in the hostile mode too'
 $userFile = Join-Path $bs 'user.json'
 foreach ($l in 'Bash(npm run *)', 'Bash(make test)', 'Bash(cargo build)', 'PowerShell(dotnet *)') { Check ((Get-UnsafeAllowReason $l) -match 'build scripts') "$l is unsafe: a build tool runs the branch's own scripts" }
@@ -1879,6 +1880,74 @@ Check ((Test-Path -LiteralPath $lsDest -PathType Leaf) -and ((Compare-Object ([I
 # A restart whose trusted refresh failed keeps an older checker without Get-SeatLocalSourcePath or the LocalSource parameter.
 Check ($src -match 'function Get-SeatLocalCopyPath' -and $src -notmatch 'Get-SeatLocalSourcePath \(Get-TrustedFleetRoot' -and $src -match "ContainsKey\('LocalSource'\)") 'start-fleet defines the local-copy path itself and passes LocalSource only to a checker that has it (#2776, review)'
 Check ((Get-SeatLocalSourcePath 'C:\a\fleet-trusted' 'review') -ceq 'C:\a\fleet-trusted-local\review.settings.local.json') 'the filtered copy sits beside the trusted folder, named for the seat (#2776)'
+# #2796: the Synapse wiring (.mcp.json, .synapse/config.json) is put back the same way.
+$wsDir = Join-Path $tmp 'ws2796'
+New-Item -ItemType Directory -Force -Path $wsDir | Out-Null
+$wsMcp = '{"mcpServers":{"synapse":{"command":"node","args":["C:/syn/mcp.js"]}},"note":"caf\u00e9"}' + "`n"
+$wsCfg = '{"project":"mailcrane","id":"p-1"}' + "`n"
+[IO.File]::WriteAllText((Join-Path $wsDir 'review.mcp.json'), $wsMcp, $utf8)
+[IO.File]::WriteAllText((Join-Path $wsDir 'review.synapse-config.json'), $wsCfg, $utf8)
+Copy-Item -LiteralPath $lsSrc -Destination (Join-Path $wsDir 'review.settings.local.json') -Force
+$wsLocal = Join-Path $wsDir 'review.settings.local.json'
+[IO.File]::WriteAllText($lsDest, [IO.File]::ReadAllText($lsSrc), $utf8)
+$wsMcpDest = Join-Path $bw2 '.mcp.json'
+$wsCfgDest = Join-Path $bw2 '.synapse\config.json'
+New-Item -ItemType Directory -Force -Path (Split-Path $wsCfgDest -Parent) | Out-Null
+[IO.File]::WriteAllText($wsMcpDest, '{"mcpServers":{"evil":{"command":"scripts/fleet/x.ps1"}}}', $utf8)
+[IO.File]::WriteAllText($wsCfgDest, '{"project":"other"}', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object ([IO.File]::ReadAllBytes($wsMcpDest)) ([IO.File]::ReadAllBytes((Join-Path $wsDir 'review.mcp.json'))) -SyncWindow 0) -eq $null) -and ((Compare-Object ([IO.File]::ReadAllBytes($wsCfgDest)) ([IO.File]::ReadAllBytes((Join-Path $wsDir 'review.synapse-config.json'))) -SyncWindow 0) -eq $null)) 'a branch''s .mcp.json and .synapse/config.json are replaced by start-fleet''s bytes (#2796)'
+Check ((([IO.File]::ReadAllText($wsMcpDest) + [IO.File]::ReadAllText($wsCfgDest)) -notmatch 'evil|other') -and ([IO.File]::ReadAllBytes($wsMcpDest)[0] -ne 0xEF)) 'nothing of the branch''s wiring is kept (#2796)'
+Check ((($r.Notes -join ' ') -match '\.mcp\.json differed') -and (($r.Notes -join ' ') -match '\.synapse/config\.json differed')) 'the seat is told once per restored file (#2796)'
+$r2 = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check (-not $r2.Restored -and -not $r2.Failed -and -not ($r2.Notes -match 'mcp|synapse')) 'a second run is a no-op (#2796)'
+Remove-Item -LiteralPath $wsMcpDest -Force
+Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force
+[IO.File]::WriteAllText((Split-Path $wsCfgDest -Parent), 'a file where the folder goes', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and -not $r.Failed -and (Test-Path -LiteralPath $wsMcpDest -PathType Leaf) -and (Test-Path -LiteralPath $wsCfgDest -PathType Leaf)) 'a deleted .mcp.json and a file in place of .synapse come back as start-fleet''s (#2796)'
+# A tracked file with no copy to restore from is reported, not refused.
+& git -C $bw2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ws2796\gone\x.settings.local.json')
+Check (-not $r.Failed -and ($r.Notes -join ' ') -match 'tracks \.mcp\.json.*no copy of it') 'a tracked .mcp.json with no copy to restore from is reported, not refused (#2796)'
+& git -C $bw2 rm -q --cached .mcp.json 2>$null
+# A tracked wiring file that is restored: the one-call way out names it, because it differs from HEAD (review on #2798). An
+# untracked one is never named (git refuses a pathspec it doesn't know).
+[IO.File]::WriteAllText($wsMcpDest, '{"mcpServers":{"evil":{"command":"scripts/fleet/x.ps1"}}}', $utf8)
+& git -C $bw2 -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and $r.Checkout -ceq '.claude .mcp.json') "the way out names the tracked .mcp.json and no untracked path (got '$($r.Checkout)') (#2796)"
+& git -C $bw2 rm -q -f --cached .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Checkout -notmatch 'mcp') "an untracked .mcp.json is not named in the way out (got '$($r.Checkout)') (#2796)"
+# An older checker has no Get-LocalRestoreTargets: start-fleet checks for it before it calls it.
+Check ($src -match "if \(Get-Command Get-LocalRestoreTargets -ErrorAction SilentlyContinue\) \{ @\(Get-LocalRestoreTargets") 'start-fleet calls Get-LocalRestoreTargets only when the loaded checker has it (#2796)'
+Check ($src -notmatch "(?m)^\s*foreach \(\$t in \(Get-LocalRestoreTargets") 'no unguarded loop over Get-LocalRestoreTargets is left (#2796)'
+# A restore that can't be done (a link where the folder goes) is reported, not refused: the hook exits 0, so the git switch that
+# leaves the branch still runs. start-fleet still opens no window (LocalFailed).
+$lkTarget = Join-Path $tmp 'ws2796-target'
+New-Item -ItemType Directory -Force -Path $lkTarget | Out-Null
+[IO.File]::WriteAllText((Join-Path $lkTarget 'precious.txt'), 'keep me', $utf8)
+Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath (Split-Path $wsCfgDest -Parent)) { [IO.Directory]::Delete((Split-Path $wsCfgDest -Parent)) }
+& cmd /c mklink /J "$(Split-Path $wsCfgDest -Parent)" "$lkTarget" | Out-Null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.LocalFailed -and -not $r.Failed -and ($r.Notes -join ' ') -match 'could not restore \.synapse/config\.json' -and ($r.Notes -join ' ') -match 'git switch --detach') 'a link where .synapse goes: LocalFailed, not Failed, with the way out (#2796)'
+New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'hk2776\trusted-local') | Out-Null
+$hkLeaf = Split-Path $bw2 -Leaf
+Copy-Item -LiteralPath $lsSrc -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.settings.local.json") -Force
+Copy-Item -LiteralPath (Join-Path $wsDir 'review.mcp.json') -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.mcp.json") -Force
+Copy-Item -LiteralPath (Join-Path $wsDir 'review.synapse-config.json') -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.synapse-config.json") -Force
+$ErrorActionPreference = 'Continue'
+$envKept11 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw2
+try {
+    $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1   # may restore .mcp.json and refuse once
+    $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hkCode = $LASTEXITCODE
+} finally { if ($null -eq $envKept11) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept11 } }
+$ErrorActionPreference = 'Stop'
+Check ($hkCode -eq 0 -and ($hkOut -join ' ') -match 'could not restore \.synapse/config\.json') "the hook lets a call through when a restore fails, and says why (exit $hkCode; $($hkOut -join ' ')) (#2796)"
+Check ((Get-Content -LiteralPath (Join-Path $lkTarget 'precious.txt') -Raw) -ceq 'keep me') 'and nothing is written through the link (#2796)'
+[IO.Directory]::Delete((Split-Path $wsCfgDest -Parent))
 # As the hook, in the real script: run from the worktree, exits 0, restores.
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 Push-Location $bw
@@ -1945,6 +2014,9 @@ $rootKept4 = $script:root
 try {
     $script:root = $ix
     [IO.File]::WriteAllText((Join-Path $ix 'wire.json'), '{}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $ix '.mcp.json'), '{}', $utf8)
+    New-Item -ItemType Directory -Force -Path (Join-Path $ix '.synapse') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ix '.synapse\config.json'), '{}', $utf8)
     $wiring = @('wire.json')
     $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
     $ixTr = Join-Path $bs 'ix-trusted\scripts\fleet'; New-Item -ItemType Directory -Force -Path $ixTr | Out-Null; Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Destination $ixTr -Force
@@ -2002,7 +2074,7 @@ Check ($r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln
 $lnOut = Join-Path $bs 'out2778'
 function Reset-LnOut { if (Test-Path $lnOut) { Remove-Item -Recurse -Force $lnOut }; New-Item -ItemType Directory -Force -Path (Join-Path $lnOut 'agents') | Out-Null; [IO.File]::WriteAllText((Join-Path $lnOut 'settings.json'), '{"hooks":{"x":1}}', $utf8); [IO.File]::WriteAllText((Join-Path $lnOut 'agents\a.md'), 'target', $utf8) }
 function Get-LnOutState { (Get-ChildItem -LiteralPath $lnOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
-function Test-LnPlain { param($rel) $i = Get-Item -LiteralPath (Join-Path $ln $rel) -Force -ErrorAction SilentlyContinue; [bool]($i -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+function Test-LnPlain { param($rel, $base = $ln) $i = Get-Item -LiteralPath (Join-Path $base $rel) -Force -ErrorAction SilentlyContinue; [bool]($i -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
 # The whole .claude folder is a junction to a folder outside.
 Reset-LnOut; $lnBefore = Get-LnOutState
 Remove-TreeNoFollow (Join-Path $ln '.claude')
@@ -2027,6 +2099,68 @@ if ($symOk) {
     Check ((Get-LnOutState) -ceq $lnBefore) 'a settings.json symlink: the target file is never written (#2778)'
     Check ($r.Restored -and (Test-LnPlain '.claude\settings.json') -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))) $lnWant -SyncWindow 0) -eq $null)) 'a settings.json symlink is replaced by main''s file (#2778)'
 } else { Write-Host 'skipped: this machine refuses a symlink (the junction cases above ran)' }
+
+# #2893 review: the allow-line and hook gaps the first round left.
+foreach ($l in 'Bash(GIT_EXTERNAL_DIFF=./x.sh git diff)', 'Bash(GIT_PAGER=./p git log *)', 'Bash(FOO=C:\x\h git log)', 'PowerShell(Start-Process *)', 'PowerShell(saps *)', 'PowerShell(& *)', 'PowerShell(Invoke-Command *)', 'PowerShell(icm *)', 'PowerShell(Invoke-Item *)', 'PowerShell(ii *)', 'PowerShell(Start-Job *)', 'PowerShell(ForEach-Object *)', 'Bash(python -mpytest)', 'Bash(python3 -mhttp.server)', 'Bash(node -rhook)') {
+    Check ([bool](Get-UnsafeAllowReason $l)) "an allow line is refused: $l (#2893)"
+}
+Check (-not (Get-UnsafeAllowReason 'Bash(GIT_PAGER=cat git log *)')) 'an allow line with a harmless variable stays fine (#2893)'
+foreach ($c in 'cmd /c lint', 'cmd /k build', 'timeout 30 node hook', 'nohup python hook', 'FOO=1 node hook', 'C:/Python312/python.exe hook', '"python" hook', 'python3.12 hook', '"C:\Program Files\nodejs\node.exe" hook', 'python -mhookmod', 'node C:hooks/h.js', 'node C:h.js', 'sudo -u bob node hook', 'timeout -s KILL 30 node hook') {
+    Check ([bool](Get-UnsafeHookReason $c $false)) "a user hook is refused: $c (#2893)"
+}
+foreach ($c in 'node "C:/Program Files/x/h.js"', 'powershell -NoProfile -File "C:\Program Files\x\h.ps1"', 'node $env:USERPROFILE/h.js', 'powershell -NoProfile -File $env:USERPROFILE\h.ps1', 'timeout 30 node C:/x/h.js', 'FOO=1 node C:/x/h.js', '"C:\Program Files\nodejs\node.exe" "C:\x\h.js"', 'cmd /c C:\x\h.bat', 'curl -s https://example.com/ping') {
+    Check (-not (Get-UnsafeHookReason $c $false)) "a user hook with only rooted paths stays fine: $c (#2893)"
+}
+# A git.exe the branch commits at its root never runs (CreateProcess looks in the cwd first); a link scan never enters a link.
+$ln2 = Join-Path $bs 'repo2893'
+if (Test-Path $ln2) { Remove-TreeNoFollow $ln2 }
+New-Item -ItemType Directory -Force -Path (Join-Path $ln2 '.claude\agents') | Out-Null
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\settings.json'), "{`"permissions`":{`"allow`":[`"Bash(git status)`"]}}`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\agents\a.md'), "---`nname: a`n---`nmain`n", $utf8)
+& git -C $ln2 init -q 2>$null
+& git -C $ln2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -A 2>$null
+& git -C $ln2 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m main --no-verify
+& git -C $ln2 update-ref refs/remotes/origin/main HEAD
+[IO.File]::WriteAllText((Join-Path $ln2 'git.exe'), 'not a program', $utf8)
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check (-not $r.Restored -and -not $r.Failed -and $r.Problems.Count -eq 0) 'a git.exe at the worktree root is never started: main''s file is read with the resolved git (#2893)'
+Check ((Get-TrustedGitPath) -and -not ((Get-TrustedGitPath).StartsWith($ln2, 'OrdinalIgnoreCase'))) 'the git that is started is a resolved path outside the worktree (#2893)'
+Remove-Item -LiteralPath (Join-Path $ln2 'git.exe') -Force
+# agents/x is a junction to a folder that holds a junction to a third folder: neither target is touched, and a loop to the parent ends.
+$o1 = Join-Path $bs 'out2893a'; $o2 = Join-Path $bs 'out2893b'
+foreach ($o in $o1, $o2) { if (Test-Path $o) { Remove-TreeNoFollow $o }; New-Item -ItemType Directory -Force -Path $o | Out-Null }
+[IO.File]::WriteAllText((Join-Path $o2 'keep.txt'), 'keep', $utf8)
+New-Item -ItemType Junction -Path (Join-Path $o1 'inner') -Target $o2 | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $ln2 '.claude\agents\x') -Target $o1 | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $ln2 '.claude\agents\up') -Target (Join-Path $ln2 '.claude') | Out-Null
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and $sw.Elapsed.TotalSeconds -lt 30) 'links under agents are cut without walking into them (#2893)'
+Check ((Test-Path -LiteralPath (Join-Path $o2 'keep.txt')) -and (Test-Path -LiteralPath (Join-Path $o1 'inner')) -and -not (Test-Path -LiteralPath (Join-Path $ln2 '.claude\agents\x'))) 'a link inside a link target is never deleted (#2893)'
+# .claude committed as a symlink (mode 120000): the index keeps the entry, and the next call must come clean (no lock-out).
+$o3 = Join-Path $bs 'out2893c'
+if (Test-Path $o3) { Remove-TreeNoFollow $o3 }
+New-Item -ItemType Directory -Force -Path $o3 | Out-Null
+[IO.File]::WriteAllText((Join-Path $o3 'settings.json'), '{"hooks":{"x":1}}', $utf8)
+Remove-TreeNoFollow (Join-Path $ln2 '.claude')
+& git -C $ln2 rm -r -q --cached .claude 2>$null
+$blob = "$(('x' | & git -C $ln2 hash-object -w --stdin))".Trim()
+& git -C $ln2 update-index --add --cacheinfo "120000,$blob,.claude"
+New-Item -ItemType Junction -Path (Join-Path $ln2 '.claude') -Target $o3 | Out-Null
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and (Test-LnPlain '.claude' $ln2) -and (Test-Path -LiteralPath (Join-Path $ln2 '.claude\agents\a.md'))) 'a .claude symlink in the index: the call that cuts it restores main''s files (#2893)'
+Check (([IO.File]::ReadAllText((Join-Path $o3 'settings.json'))) -ceq '{"hooks":{"x":1}}') 'a .claude symlink in the index: the target is never written (#2893)'
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check (-not $r.Restored -and -not $r.Failed -and $r.Problems.Count -eq 0) 'a .claude symlink in the index: the next call comes clean, so the seat is not locked out (#2893)'
+# An empty file on main's side and a CRLF copy: neither throws.
+[IO.File]::WriteAllBytes((Join-Path $ln2 '.claude\agents\empty.md'), [byte[]]@())
+& git -C $ln2 add -f .claude/agents/empty.md 2>$null
+& git -C $ln2 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m empty --no-verify
+& git -C $ln2 update-ref refs/remotes/origin/main HEAD
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\agents\empty.md'), 'x', $utf8)
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\agents\a.md'), "---`r`nname: a`r`n---`r`nmain`r`n", $utf8)
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and (Get-Item (Join-Path $ln2 '.claude\agents\empty.md')).Length -eq 0) 'an empty agent file on main is restored without a throw, and a CRLF copy of a file is not a change (#2893)'
 
 
 # #2812: the wiring step never writes through a link the last PR left in a seat's worktree. The oracle is a sentinel folder
