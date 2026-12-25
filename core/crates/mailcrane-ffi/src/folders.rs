@@ -281,8 +281,7 @@ fn list_folders_with(
             unread_count: u32::try_from(unread).unwrap_or(u32::MAX),
             can_change: manageable && folder_admin::can_change(&folders, folder),
             can_hold_subfolders: folder_admin::can_hold_subfolders(folder),
-            editable_name: shows_nothing(&folder_name_line(&place.name))
-                .then(|| place.name.clone()),
+            editable_name: editable_name(folder, &place.name),
         });
     }
     tell_apart(&mut rows, &looks, role_names);
@@ -331,8 +330,7 @@ impl Look {
         // the row of marks `&AwEDAQ-` stands for. A name that cleans to
         // blanks only is left to the app's "Unnamed folder" and never
         // encoded (#2871).
-        let falls_back =
-            !shows && !shown.trim().is_empty() && readable_encoding(&place.name).is_some();
+        let falls_back = shown_encoding(&place.name, &shown).is_some();
         let cleaned = falls_back
             || (shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i)));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
@@ -648,10 +646,8 @@ fn shown_name(place: &Place) -> String {
     if !shows_nothing(&shown) {
         return shown;
     }
-    if !shown.trim().is_empty() {
-        if let Some(encoded) = readable_encoding(&place.name) {
-            return encoded;
-        }
+    if let Some(encoded) = shown_encoding(&place.name, &shown) {
+        return encoded;
     }
     let fallback = folder_name_line(&place.fallback);
     if shows_nothing(&fallback) {
@@ -659,6 +655,43 @@ fn shown_name(place: &Place) -> String {
     } else {
         fallback
     }
+}
+
+/// What a row named `name`, cleaned into `shown`, shows in its place: its
+/// encoding ([`readable_encoding`]) when `shown` shows nothing but isn't
+/// blank, non-spacing marks with no letter to sit on (#2653). `None` for a
+/// name that shows something, and for one that cleans to blanks only, which
+/// is left to its fallback or the app's "Unnamed folder" and never encoded
+/// (#2871). [`shown_name`], [`Look::of`] and [`path_key`] all ask this, so a
+/// row sorts and is told apart by the name it shows.
+fn shown_encoding(name: &str, shown: &str) -> Option<String> {
+    if shows_nothing(shown) && !shown.trim().is_empty() {
+        readable_encoding(name)
+    } else {
+        None
+    }
+}
+
+/// What a Rename field starts with for `folder`, named `name`, when the row
+/// shows something else ([`shown_encoding`], #2653): its own name, when
+/// that is a valid folder name as it is, so a Rename left as it was plans
+/// no change; otherwise nothing, so the user types a name rather than
+/// saving a long one or one with bidi controls that a rename refuses
+/// ([`folder_admin::clean_folder_name`], #2653 review). `None` for every
+/// other row: its field starts with the name it shows.
+fn editable_name(folder: &Folder, name: &str) -> Option<String> {
+    shown_encoding(name, &folder_name_line(name))?;
+    let delimiter = folder
+        .details
+        .delimiter
+        .as_deref()
+        .and_then(|d| d.chars().next());
+    let valid = folder_admin::clean_folder_name(name, delimiter).is_ok_and(|c| c == name);
+    Some(if valid {
+        name.to_owned()
+    } else {
+        String::new()
+    })
 }
 
 /// `name` encoded ([`encoded_name`]) and cleaned, when that shows
@@ -950,11 +983,7 @@ fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
             // nothing, so it doesn't sort (#2551 review); a kept ZWJ still
             // does, as it did.
             let line = folder_name_line(s);
-            let line = if shows_nothing(&line) {
-                readable_encoding(s).unwrap_or(line)
-            } else {
-                line
-            };
+            let line = shown_encoding(s, &line).unwrap_or(line);
             let folded: String = line.chars().filter(|&c| c != ZWNJ).collect();
             (folded.to_lowercase(), exact.to_owned())
         })
@@ -1712,6 +1741,48 @@ mod tests {
             .unwrap_or(&marks.display_name);
         let plan = folder_admin::plan_rename(&folders, ids[0], start).expect("plan");
         assert!(plan.is_noop(), "{plan:?}");
+    }
+
+    /// #2653 self-review of the #2871 merge: a name that cleans to nothing
+    /// is an "Unnamed folder" (#2871): it sorts by the empty name it lists
+    /// with, first, not by an encoding it never shows, and its Rename field
+    /// starts empty, not with the invisible characters.
+    #[test]
+    fn a_folder_that_cleans_to_nothing_sorts_and_renames_as_unnamed() {
+        let (_dir, path, store, account) = jmap_setup();
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "#Bar", "#Bar"),
+                jmap_folder(account, "!Foo", "!Foo"),
+                jmap_folder(account, "\u{200B}", "\u{200B}"),
+            ])
+            .expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                (String::new(), 0),
+                ("!Foo".to_string(), 0),
+                ("#Bar".to_string(), 0)
+            ]
+        );
+        assert_eq!(rows[0].editable_name, None);
+    }
+
+    /// #2653 self-review: a marks-only name that a rename would refuse as
+    /// it is, with a bidi control or too long, starts its Rename field
+    /// empty, so the user types a name instead of saving one that fails.
+    #[test]
+    fn a_marks_folder_a_rename_would_refuse_starts_its_rename_empty() {
+        let long = "\u{301}".repeat(folder_admin::MAX_FOLDER_NAME_CHARS + 1);
+        for name in ["\u{202E}\u{332}\u{332}", long.as_str()] {
+            let remote = mailcrane_imap::mutf7::encode(name);
+            let (_dir, path, account, _) = setup_remote(&[(name, remote.as_str(), None)]);
+            let rows = list_folders(path, account.0).expect("list");
+            assert_eq!(rows[0].display_name, folder_name_line(&remote), "{name:?}");
+            assert_eq!(rows[0].editable_name.as_deref(), Some(""), "{name:?}");
+        }
     }
 
     /// #2653 review: a marks-only folder sorts by the name it shows,
