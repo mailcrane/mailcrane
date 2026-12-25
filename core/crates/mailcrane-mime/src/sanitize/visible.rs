@@ -233,15 +233,65 @@ fn len_of(d: &Dimension) -> Option<Len> {
     })
 }
 
+/// A font size, as an element's own declaration or `<font size>` gives it.
+/// The tracker size check (`ancestors`) reads it here too, so the two never
+/// disagree on a font (#2945).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum FontSize {
+pub(super) enum FontSize {
     Px(f32),
     /// A multiple of the parent's size (`em`, `%`, `smaller`).
     Times(f32),
 }
 
+impl FontSize {
+    /// In px, for an element whose parent's font is `parent_px`.
+    pub(super) fn px(self, parent_px: f32) -> f32 {
+        match self {
+            Self::Px(p) => p,
+            Self::Times(t) => saturate(parent_px * t),
+        }
+    }
+}
+
+/// What one `font-size` or `font` declaration does to the font size (#2945).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum FontSet {
+    /// Sets this size.
+    Size(FontSize),
+    /// Takes the parent's: `inherit`, `unset`, `revert`, `math`.
+    Parent,
+    /// Sets one this can't read: `calc()`, `var()`, a system font
+    /// (`font:caption`), or a value this reads as invalid but a browser may
+    /// not.
+    Unknown,
+}
+
+/// The font size one declaration sets, read the one way the visible-text
+/// check and the tracker size check share (#2945). `None` when it sets none:
+/// another property, or a `font` shorthand a browser drops (`font:0px` with
+/// no family, `font:100 serif` with no size).
+pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
+    let value = trim_css(value).to_ascii_lowercase();
+    if name == "font" && !matches!(declared(name, &value), Declared::Kept(_) | Declared::Inherit) {
+        return None;
+    }
+    let read = match name {
+        "font-size" => parse_font_size,
+        "font" => font_shorthand_size,
+        _ => return None,
+    };
+    Some(match font_global(&value) {
+        Some(Some(size)) => FontSet::Size(size),
+        Some(None) => FontSet::Parent,
+        None => read(&value).map_or(FontSet::Unknown, FontSet::Size),
+    })
+}
+
 /// A `font-size` value. Percentages go through `parse_len` like every other
-/// length (#1096): `1 %` and `5.%` aren't sizes.
+/// length (#1096): `1 %` and `5.%` aren't sizes. Units the visible-text
+/// table lacks are priced as the tracker check prices them (#2945): `cap`
+/// and `ic` at half an `em`, the root units at the 16 px root, and a zero in
+/// any length unit (`0lh`, `0svw`) is 0.
 fn parse_font_size(v: &str) -> Option<FontSize> {
     let v = trim_css(v);
     let keyword = match v {
@@ -260,11 +310,18 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
     keyword.or_else(|| {
         // A negative size is invalid: a browser drops it and keeps the inherited
         // size (#1114). `-0` is 0, which is valid.
-        parse_len(v)
+        let d = super::css_number::single(v)?;
+        len_of(&d)
             .map(|l| match l {
                 Len::Px(p) => FontSize::Px(p),
                 Len::Em(e) => FontSize::Times(e),
                 Len::Percent(p) => FontSize::Times(p / 100.0),
+            })
+            .or_else(|| match d.unit.as_str() {
+                // A unitless non-zero size is invalid.
+                "" => None,
+                "cap" | "ic" => Some(FontSize::Times(saturate(d.value / 2.0))),
+                _ => super::dimension_px_at(&d, DEFAULT_FONT_PX).map(FontSize::Px),
             })
             .filter(|s| match s {
                 FontSize::Px(n) | FontSize::Times(n) => *n >= 0.0,
@@ -388,7 +445,7 @@ fn font_shorthand_size(v: &str) -> Option<FontSize> {
 /// size (HTML §15.3.4; #1100 review): leading ASCII whitespace skipped, an
 /// optional `+` or `-` (relative to 3), the digits, and whatever follows
 /// ignored, clamped to 1 to 7. So `7&nbsp;` and `7x` are 7, and `+1` is 4.
-fn font_attr_size(v: &str) -> Option<FontSize> {
+pub(super) fn font_attr_size(v: &str) -> Option<FontSize> {
     let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (sign, rest) = match v.as_bytes().first() {
         Some(b'+') => (1, v.get(1..)?),
@@ -1180,16 +1237,14 @@ impl Frame {
                 }
             }
         }
+        // A `font` a browser drops sets no size either (#1716 self-review);
+        // one this can't read leaves the size as it was.
+        match font_set(name, value) {
+            Some(FontSet::Size(size)) => self.font = Some(size),
+            Some(FontSet::Parent) => self.font = None,
+            Some(FontSet::Unknown) | None => {}
+        }
         match name {
-            "font-size" => {
-                self.font =
-                    font_global(value).unwrap_or_else(|| parse_font_size(value).or(self.font));
-            }
-            // A `font` a browser drops sets no size either (#1716 self-review).
-            "font" if kept => {
-                self.font =
-                    font_global(value).unwrap_or_else(|| font_shorthand_size(value).or(self.font));
-            }
             // A valid colour replaces the earlier one even when this can't
             // compute it (#2401); no colour at all is dropped, as a browser
             // drops the declaration. `currentcolor` on `color` is `inherit`
@@ -1697,11 +1752,7 @@ impl Visibility {
     /// Sets `frame`'s font size from its own and the top of the stack's.
     fn set_font_px(&self, frame: &mut Frame) {
         let parent_px = self.stack.last().map_or(DEFAULT_FONT_PX, |f| f.font_px);
-        frame.font_px = match frame.font {
-            Some(FontSize::Px(p)) => p,
-            Some(FontSize::Times(t)) => parent_px * t,
-            None => parent_px,
-        };
+        frame.font_px = frame.font.map_or(parent_px, |f| f.px(parent_px));
     }
 
     /// Appends the part of `text` (already unescaped) a reader can see when
@@ -1767,7 +1818,7 @@ impl Visibility {
             .iter()
             .fold(DEFAULT_FONT_PX, |px, f| match f.font {
                 Some(FontSize::Px(p)) => p,
-                Some(FontSize::Times(t)) => px * t,
+                Some(FontSize::Times(t)) => saturate(px * t),
                 None => px,
             })
             .max(0.0)
@@ -2103,6 +2154,55 @@ mod tests {
         );
     }
 
+    /// #2945: the visible-text check and the tracker check read one font
+    /// size from the same element, through the same readers. Each row is a
+    /// wrapper under a 10 px parent: (element, `size`, `style`).
+    #[test]
+    fn font_reader_agrees() {
+        use super::super::ancestors::{context_of, Context};
+        let rows = [
+            ("div", "", ""),
+            ("div", "", "font-size:0"),
+            ("div", "", "font-size:2em"),
+            ("div", "", "font-size:50%"),
+            ("div", "", "font-size:large"),
+            ("div", "", "font-size:smaller"),
+            ("div", "", "font-size:larger"),
+            ("div", "", "font-size:inherit"),
+            ("div", "", "font-size:unset"),
+            ("div", "", "font-size:2ex"),
+            ("div", "", "font-size:2cap"),
+            ("div", "", "font-size:1rem"),
+            ("div", "", "font-size:1in"),
+            ("div", "", "font:bold 12px/1.5 serif"),
+            ("div", "", "font:0px serif"),
+            ("div", "", "font:0px"),
+            ("div", "", "font:inherit"),
+            ("div", "", "font-size:0 !important;font-size:12px"),
+            ("div", "", "font-size:0;font-size:12px"),
+            ("font", "1", ""),
+            ("font", "7", ""),
+            ("font", "+1", ""),
+            ("font", "-1", ""),
+            ("font", "7", "font-size:0"),
+            ("font", "1", "font:0px"),
+            ("font", "1", "font-size:inherit"),
+        ];
+        for (name, size, style) in rows {
+            let mut attrs = vec![("style", style.to_owned())];
+            if !size.is_empty() {
+                attrs.push(("size", size.to_owned()));
+            }
+            let mut v = Visibility::default();
+            v.open("div", &[("style", "font-size:10px".to_owned())]);
+            v.open(name, &attrs);
+            let parent = context_of("div", &[("style", "font-size:10px")], Context::ROOT);
+            let borrowed: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let ancestors = context_of(name, &borrowed, parent).font_px;
+            assert_eq!(v.font_px(), ancestors, "{name} size={size:?} style={style:?}");
+        }
+    }
+
     /// #1100 review: `<font size>` by HTML's legacy font size rules.
     #[test]
     fn font_size_attributes_follow_html() {
@@ -2263,7 +2363,7 @@ mod tests {
                 for (i, (frame, (_, past))) in v.stack.iter().zip(&old.0).enumerate() {
                     px = match frame.font {
                         Some(FontSize::Px(p)) => p,
-                        Some(FontSize::Times(t)) => px * t,
+                        Some(FontSize::Times(t)) => saturate(px * t),
                         None => px,
                     };
                     prop_assert_eq!(frame.font_px.to_bits(), px.to_bits(), "{:?}", steps);
