@@ -2119,8 +2119,7 @@ mod tests {
 
     #[test]
     fn a_single_blank_folder_is_left_unnumbered() {
-        let (_dir, path, account, _) =
-            setup_remote(&[("Work", "Work", None), ("  ", "  ", None)]);
+        let (_dir, path, account, _) = setup_remote(&[("Work", "Work", None), ("  ", "  ", None)]);
         assert_eq!(
             shown_and_numbered(&path, account),
             [unnamed(0), named("Work")]
@@ -2145,14 +2144,9 @@ mod tests {
     #[test]
     fn a_blank_folder_with_a_role_is_not_counted() {
         // The app shows the role's name for it, so it doesn't read alike.
-        let (_dir, path, account, _) = setup_remote(&[
-            ("  ", "  ", Some(StoreRole::Trash)),
-            ("   ", "   ", None),
-        ]);
-        assert_eq!(
-            shown_and_numbered(&path, account),
-            [unnamed(0), unnamed(0)]
-        );
+        let (_dir, path, account, _) =
+            setup_remote(&[("  ", "  ", Some(StoreRole::Trash)), ("   ", "   ", None)]);
+        assert_eq!(shown_and_numbered(&path, account), [unnamed(0), unnamed(0)]);
     }
 
     #[test]
@@ -2174,10 +2168,7 @@ mod tests {
         let longer = " ".repeat(1001);
         let (_dir, path, account, _) =
             setup_remote(&[(&long, &long, None), (&longer, &longer, None)]);
-        assert_eq!(
-            shown_and_numbered(&path, account),
-            [unnamed(1), unnamed(2)]
-        );
+        assert_eq!(shown_and_numbered(&path, account), [unnamed(1), unnamed(2)]);
     }
 
     #[test]
