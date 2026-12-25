@@ -325,6 +325,12 @@ class SearchViewModel
         /** Notices for swipes refused after their screen had gone. */
         val handedNotices: StateFlow<HandedNotice?> = offers.notices
 
+        /**
+         * The index of the last row on screen (#2176), drafts and server matches counted too, so a bound that errs
+         * towards reading more; unknown (everything read counts) until the list reports.
+         */
+        private var shownUpTo = Int.MAX_VALUE
+
         init {
             checkServer()
             // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
@@ -799,12 +805,6 @@ class SearchViewModel
             val now = _state.value
             return if (now.resultsQuery == query) now.localRead else 0
         }
-
-        /**
-         * The index of the last row on screen (#2176), drafts and server matches counted too, so a bound that errs
-         * towards reading more; unknown (everything read counts) until the list reports.
-         */
-        private var shownUpTo = Int.MAX_VALUE
 
         /** The list reports the index of its last visible result, so a refresh reads no further than that (#2176). */
         fun onShown(lastIndex: Int) {
