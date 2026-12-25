@@ -1275,14 +1275,23 @@ class MessageViewModel
         /**
          * Writes an attachment into [dir] (created if needed) and returns the file, or null if it couldn't
          * be written (M2-04). A decrypted message's attachment goes to this screen's own folder under
-         * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526).
+         * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526), once the message has
+         * loaded: a save-as result back after a process death comes before the load, and until the load's unlock
+         * is answered the core refuses a part whose key is behind the screen lock (#1871 review). A load that
+         * fails (the unlock refused) can't save it either.
          */
         suspend fun attachmentFile(
             partId: String,
             dir: java.io.File,
         ): java.io.File? =
             try {
-                if (isProtectedPart(partId)) decryptedFile(partId, dir) else savedFile(partId, dir)
+                if (!isProtectedPart(partId)) {
+                    savedFile(partId, dir)
+                } else if (state.first { it !is MessageState.Loading } is MessageState.Ready) {
+                    decryptedFile(partId, dir)
+                } else {
+                    null
+                }
             } catch (_: app.mailcrane.core.AttachmentFailure) {
                 null
             }

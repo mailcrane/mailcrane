@@ -56,8 +56,10 @@ import app.mailcrane.work.FolderRefresher
 import app.mailcrane.work.SnoozeWakeSchedule
 import app.mailcrane.work.SnoozeWaker
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
@@ -176,6 +178,10 @@ private class FakeMessageCore(
     // Runs while a save is under way, before the file is written (#526).
     var duringSave: () -> Unit = {}
 
+    /** The key is behind the screen lock until a read of the message unlocks it, as the core's (#2222). */
+    @Volatile
+    var keyLocked = false
+
     // The core's answer to "does opening this ask first?" (#1264): name, saved name, type.
     var asksFirst: (String, String, String) -> Boolean = { _, _, _ -> false }
 
@@ -192,6 +198,7 @@ private class FakeMessageCore(
         destDir: String,
     ): String {
         duringSave()
+        if (keyLocked) throw AttachmentFailure.AuthenticationRequired()
         java.io.File(destDir).mkdirs()
         return java.io
             .File(destDir, partId.substringAfterLast('/') + ".txt")
@@ -272,6 +279,7 @@ private class FakeMessageCore(
             holdGet = null
             it.await()
         }
+        keyLocked = false
         // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
         if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         getFailure?.let { throw SyncFailure.Failed(it) }
@@ -3308,6 +3316,58 @@ class MessageViewModelTest {
                 assertTrue(again.exists())
                 vm.closeDecryptedAttachments { it.deleteRecursively() }
                 assertFalse(again.exists())
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun aDecryptedAttachmentWaitsForTheMessageToLoad() =
+        runTest {
+            // #1871 review: after a process death the save-as result comes back before the message has loaded, and
+            // the core refuses a part whose key is behind the screen lock until the load has unlocked it.
+            val cache =
+                kotlin.io.path
+                    .createTempDirectory("attachments")
+                    .toFile()
+            try {
+                val gate = CompletableDeferred<Unit>()
+                val core =
+                    FakeMessageCore().apply {
+                        holdGet = gate
+                        keyLocked = true
+                    }
+                val vm = messageViewModel(core)
+                val file = async(start = CoroutineStart.UNDISPATCHED) { vm.attachmentFile("pgp/2", cache) }
+                assertFalse("written before the load", file.isCompleted)
+                gate.complete(Unit)
+                val written = withContext(Dispatchers.Default) { withTimeoutOrNull(10_000) { file.await() } }
+                assertNotNull("not written once the message loaded", written)
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun aDecryptedAttachmentIsNotSavedWhenTheLoadFails() =
+        runTest {
+            val cache =
+                kotlin.io.path
+                    .createTempDirectory("attachments")
+                    .toFile()
+            try {
+                val core =
+                    FakeMessageCore().apply {
+                        getFailure = SyncErrorKind.MESSAGE_GONE
+                        keyLocked = true
+                    }
+                val vm = messageViewModel(core)
+                val written =
+                    withContext(Dispatchers.Default) {
+                        withTimeoutOrNull(10_000) { vm.attachmentFile("pgp/2", cache) }
+                    }
+                assertNull(written)
+                assertTrue("answered, not timed out", vm.state.value is MessageState.Failed)
             } finally {
                 cache.deleteRecursively()
             }
