@@ -15,7 +15,7 @@ pub mod push;
 mod search;
 pub mod text_index;
 mod write_lock;
-pub use search::{drop_other_copies, query_keeps_folder, server_match_keeps, ServerSearch};
+pub use search::{drop_other_copies, server_match_keeps, server_search_would_ask, ServerSearch};
 
 pub use incremental::{Strategy, SyncReport};
 pub use initial::{log_failure, repair_snippets, FailureLog, FolderSyncer, SyncConfig, SyncError};

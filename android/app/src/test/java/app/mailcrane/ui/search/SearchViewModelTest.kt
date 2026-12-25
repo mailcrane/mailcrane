@@ -165,7 +165,13 @@ private class FakeSearch : MailboxCore {
     /** Each account's Inbox, from All inboxes (#1573). */
     var inboxes = listOf<SearchInbox>()
 
-    override suspend fun searchInboxes() = inboxes
+    /** Reading the Inboxes fails (#1573 review): the database busy for a moment. */
+    var inboxesFail = false
+
+    override suspend fun searchInboxes(): List<SearchInbox> {
+        if (inboxesFail) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+        return inboxes
+    }
 
     /** Each Inbox's server matches per query (#1573), stored for the Inbox's account. */
     var inboxServer = mapOf<Long, Map<String, List<MessageSummary>>>()
@@ -182,7 +188,7 @@ private class FakeSearch : MailboxCore {
     /** Folders the query's account: or in: leaves out (#1573 review); every other one it keeps. */
     var leftOutByQuery = setOf<Long>()
 
-    override suspend fun searchQueryKeepsFolder(
+    override suspend fun searchServerWouldAsk(
         query: String,
         folderId: Long,
     ) = folderId !in leftOutByQuery
@@ -1390,6 +1396,37 @@ class SearchViewModelTest {
         assertFalse(vm.state.value.canSearchServer)
         assertFalse(vm.state.value.serverSearched)
         assertFalse(vm.state.value.searchingServer)
+    }
+
+    @Test
+    fun allInboxesThatCantReadTheAccountsSaysTheSearchFailedAndKeepsTheButton() {
+        // #1573 review: the accounts can't be read for a moment. A failure, not "no account to ask".
+        val core = twoAccounts()
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        scheduler.runCurrent()
+        core.inboxesFail = true
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(app.mailcrane.R.string.search_servers_failed), notices(vm))
+        assertTrue(vm.state.value.canSearchServer)
+        assertFalse(vm.state.value.serverSearched)
+    }
+
+    @Test
+    fun allInboxesShownAgainBringsTheButtonBackOnceAnAccountSignsIn() {
+        // #1573 review: every account was signed out, then one signs in elsewhere with no new mail.
+        val core =
+            twoAccounts().apply {
+                inboxes = listOf(SearchInbox(1, 10, signedOut = true), SearchInbox(2, 20, signedOut = true))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.canSearchServer)
+        core.inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20, signedOut = true))
+        vm.shownAgain()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.canSearchServer)
     }
 
     @Test

@@ -188,7 +188,7 @@ interface MailboxCore {
      * Whether [query]'s `in:` and `account:` keep [folderId] (#1573 review): search from All inboxes counts an Inbox
      * the server search didn't ask as searched only when they leave it out. True when it can't tell.
      */
-    suspend fun searchQueryKeepsFolder(
+    suspend fun searchServerWouldAsk(
         query: String,
         folderId: Long,
     ): Boolean = true
@@ -764,10 +764,10 @@ class UniffiMailboxCore(
             }
         }
 
-    override suspend fun searchQueryKeepsFolder(
+    override suspend fun searchServerWouldAsk(
         query: String,
         folderId: Long,
-    ): Boolean = withContext(io) { searchQueryKeepsFolder(dbPath, wellFormedUtf16(query), folderId) }
+    ): Boolean = withContext(io) { searchServerWouldAsk(dbPath, wellFormedUtf16(query), folderId) }
 
     override suspend fun searchAllAccounts(
         query: String,

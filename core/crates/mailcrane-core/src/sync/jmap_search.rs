@@ -34,7 +34,7 @@ const LOOKUP_CHUNK: usize = 500;
 /// `sentAt`, and imported mail has the two years apart, so a `before:` sent
 /// would leave out mail the local search finds (#2319). `in:` and
 /// `account:` are not the server's to ask.
-fn jmap_search(query: &SearchQuery) -> JmapSearch {
+pub(super) fn jmap_search(query: &SearchQuery) -> JmapSearch {
     JmapSearch {
         words: query
             .words

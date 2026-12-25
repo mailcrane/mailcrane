@@ -13,7 +13,7 @@ use mailcrane_core::search::{
     format_day, label_key, local_search_all_from, local_search_from, parse_query, unsearched_count,
     with_filter, Filter,
 };
-use mailcrane_core::sync::{drop_other_copies, query_keeps_folder, server_match_keeps};
+use mailcrane_core::sync::{drop_other_copies, server_match_keeps, server_search_would_ask};
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
 
 /// Most results returned at once: the cap on one page, not on a search
@@ -284,18 +284,19 @@ pub fn search_matches_now(
         .collect())
 }
 
-/// Whether `query`'s `in:` and `account:` filters keep `folder_id` (#1573
-/// review): search from All inboxes counts an Inbox `search_server` didn't
-/// ask (`asked` false) as searched only when they leave it out; one they
-/// keep (a JMAP account or folder not synced yet) wasn't searched. True when
-/// it can't tell, so a search is never said to be complete when it may not
-/// be. Reads only the database.
+/// Whether `search_server` asks `folder_id`'s server about `query` once it
+/// can (#1573 review): the query's `in:` and `account:` keep the folder, and
+/// it has something that server searches. Search from All inboxes counts an
+/// Inbox it didn't ask (`asked` false) as searched only when this is false;
+/// otherwise the Inbox wasn't searched (a JMAP account or folder not synced
+/// yet). True when it can't tell, so a search is never said to be complete
+/// when it may not be. Reads only the database.
 #[uniffi::export]
-pub fn search_query_keeps_folder(db_path: String, query: String, folder_id: i64) -> bool {
+pub fn search_server_would_ask(db_path: String, query: String, folder_id: i64) -> bool {
     let Ok(store) = Store::open(&db_path) else {
         return true;
     };
-    query_keeps_folder(&store, FolderId(folder_id), &parse_query(&query)).unwrap_or(true)
+    server_search_would_ask(&store, FolderId(folder_id), &parse_query(&query)).unwrap_or(true)
 }
 
 /// [`search_matches_now`] for the server matches of every account's Inbox,
@@ -1359,28 +1360,33 @@ mod tests {
     }
 
     /// #1573 review: `account:` and `in:` leave an Inbox out or keep it, as
-    /// the server search decides; no filter keeps every one; a missing
-    /// folder isn't kept; a database that can't be opened says kept.
+    /// the server search decides; no filter keeps every one; a query its
+    /// account's server can't search leaves it out; a missing folder isn't
+    /// kept; a database that can't be opened says kept.
     #[test]
-    fn a_query_keeps_the_folders_its_filters_name() {
+    fn the_server_search_would_ask_the_folders_a_query_keeps() {
         use mailcrane_store::{FolderRole, NewAccount, NewFolder, Security};
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("k.db").to_string_lossy().into_owned();
         let store = Store::open(&path).expect("store");
-        let inbox = |email: &str| {
-            let account = store
-                .insert_account(&NewAccount {
-                    display_name: "Ana".into(),
-                    email: email.into(),
-                    imap_host: "imap.example.org".into(),
-                    imap_port: 993,
-                    imap_security: Security::Tls,
-                    smtp_host: "smtp.example.org".into(),
-                    smtp_port: 465,
-                    smtp_security: Security::Tls,
-                    username: email.into(),
-                })
-                .expect("account");
+        let inbox = |email: &str, jmap: bool| {
+            let new = NewAccount {
+                display_name: "Ana".into(),
+                email: email.into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: email.into(),
+            };
+            let account = if jmap {
+                store.insert_jmap_account(&new, "https://jmap.example.com/session")
+            } else {
+                store.insert_account(&new)
+            }
+            .expect("account");
             store
                 .upsert_folder(&NewFolder {
                     account_id: account,
@@ -1398,20 +1404,28 @@ mod tests {
                 .expect("folder")
                 .0
         };
-        let ann = inbox("ann@example.org");
-        let ben = inbox("ben@example.com");
-        let keeps = |q: &str, f: i64| search_query_keeps_folder(path.clone(), q.into(), f);
+        let ann = inbox("ann@example.org", false);
+        let ben = inbox("ben@example.com", true);
+        let keeps = |q: &str, f: i64| search_server_would_ask(path.clone(), q.into(), f);
         assert!(keeps("lunch", ann) && keeps("lunch", ben));
         assert!(keeps("lunch account:ann", ann));
         assert!(!keeps("lunch account:ann", ben));
         assert!(keeps("lunch in:inbox", ben));
         assert!(!keeps("lunch in:archive", ben));
         assert!(!keeps("lunch", i64::MAX), "no such folder");
+        // Filters only checked here ask neither server; with a word, both.
+        for only_here in ["has:attachment", "before:2024-01-01"] {
+            assert!(
+                !keeps(only_here, ann) && !keeps(only_here, ben),
+                "{only_here}"
+            );
+        }
+        assert!(keeps("lunch has:attachment", ann) && keeps("lunch has:attachment", ben));
         let missing = dir
             .path()
             .join("no/such/dir/x.db")
             .to_string_lossy()
             .into_owned();
-        assert!(search_query_keeps_folder(missing, "lunch".into(), ann));
+        assert!(search_server_would_ask(missing, "lunch".into(), ann));
     }
 }

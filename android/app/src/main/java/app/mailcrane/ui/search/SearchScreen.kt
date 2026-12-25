@@ -395,7 +395,7 @@ class SearchViewModel
                 viewModelScope.launch {
                     val can =
                         if (everyAccount) {
-                            val found = inboxesWithServers()
+                            val found = inboxesWithServers().orEmpty()
                             servers = found
                             found.any { !it.signedOut }
                         } else {
@@ -410,22 +410,16 @@ class SearchViewModel
             last?.cancel()
         }
 
-        /** Each account's Inbox with a server to ask (#1573); an account the check failed for is left out. */
-        private suspend fun inboxesWithServers(): List<SearchInbox> {
-            val inboxes =
-                try {
-                    core.searchInboxes()
-                } catch (_: SyncFailure) {
-                    return emptyList()
-                }
-            return inboxes.filter {
-                try {
-                    core.canSearchServer(it.folderId)
-                } catch (_: SyncFailure) {
-                    false
-                }
+        /**
+         * Each account's Inbox with a server to ask (#1573), or null when the accounts couldn't be read: a failure,
+         * not "none to ask" (#1573 review).
+         */
+        private suspend fun inboxesWithServers(): List<SearchInbox>? =
+            try {
+                core.searchInboxes().filter { core.canSearchServer(it.folderId) }
+            } catch (_: SyncFailure) {
+                null
             }
-        }
 
         /**
          * Search is opened from [folder] now (#1390): the model is kept per account, as its query and results
@@ -636,6 +630,7 @@ class SearchViewModel
                     // servers does: an account added, signed back in or removed since the last check counts as it is
                     // now (#1573 review).
                     inboxesWithServers()
+                        .orEmpty()
                         .filterNot { it.signedOut }
                         .sumOf { core.unsearchedTextCount(it.accountId, query, it.folderId) }
                 } else {
@@ -662,7 +657,7 @@ class SearchViewModel
                     }
                 return ServerAnswer(found.asked, found.matches, failed = false, notAsked = !found.asked)
             }
-            val servers = inboxesWithServers()
+            val servers = inboxesWithServers() ?: return null
             this.servers = servers
             val asking = servers.filterNot { it.signedOut }
             if (asking.isEmpty()) {
@@ -710,7 +705,7 @@ class SearchViewModel
             // search, or names no Inbox: said as not asked.
             val unasked =
                 servers.filter { it.signedOut } + answered.filterNot { it.second.asked }.map { it.first }
-            val leftOut = anyAsked && unasked.any { core.searchQueryKeepsFolder(query, it.folderId) }
+            val leftOut = anyAsked && unasked.any { core.searchServerWouldAsk(query, it.folderId) }
             return ServerAnswer(
                 // A failed server, or an Inbox left out, wasn't searched: the search isn't complete.
                 asked = !failed && !leftOut && anyAsked,
@@ -786,6 +781,8 @@ class SearchViewModel
          * saved, sent or discarded meanwhile shows as it is now. Nothing before a first search.
          */
         fun shownAgain() {
+            // An account signed in again elsewhere brings the button back (#1573 review).
+            if (!_state.value.canSearchServer) checkServer()
             val query = _state.value.query.trim()
             if (query.isEmpty() || _state.value.results == null) return
             viewModelScope.launch { searchLocal(query) }
@@ -1103,7 +1100,7 @@ fun SearchScreen(
     val resources = LocalResources.current
     CollectPending(viewModel.notices) {
         // A notice saying the servers weren't all searched is the only sign of it: it stays for the long time, with a
-        // close button (#1573 QA). Not until closed, as it would hold back the reader's Undo queued behind it.
+        // close button (#1573 QA). Not until closed: the reader's Undo, which also makes it give way, may queue.
         val server = it != R.string.swipe_undo_too_late
         snackbar.showSnackbar(
             resources.getString(it),
@@ -1116,7 +1113,14 @@ fun SearchScreen(
         followUndoOffers(
             offers = viewModel.undoOffer,
             timeLeft = viewModel::undoTimeLeft,
-            show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
+            show = { offer, timeLeft ->
+                // A server notice shown for the long time gives way, so the Undo's few seconds aren't spent behind
+                // it (#1573 review).
+                snackbar.currentSnackbarData
+                    ?.takeIf { it.visuals.actionLabel == null && it.visuals.withDismissAction }
+                    ?.dismiss()
+                showListUndo(snackbar, resources, offer, timeLeft)
+            },
             onUndo = viewModel::undoOnce,
             onDone = viewModel::undoOfferDone,
             dismissShowing = snackbar::dismissShownUndo,
