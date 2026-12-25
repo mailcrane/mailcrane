@@ -414,9 +414,13 @@ class SearchViewModel
          * Each account's Inbox with a server to ask (#1573), or null when the accounts couldn't be read: a failure,
          * not "none to ask" (#1573 review).
          */
-        private suspend fun inboxesWithServers(): List<SearchInbox>? =
+        private suspend fun inboxesWithServers(): List<SearchInbox>? = readInboxes()?.second
+
+        /** Every account's Inbox, and those with a server to ask (#1573 review); null as [inboxesWithServers]. */
+        private suspend fun readInboxes(): Pair<List<SearchInbox>, List<SearchInbox>>? =
             try {
-                core.searchInboxes().filter { core.canSearchServer(it.folderId) }
+                val all = core.searchInboxes()
+                all to all.filter { core.canSearchServer(it.folderId) }
             } catch (_: SyncFailure) {
                 null
             }
@@ -657,7 +661,7 @@ class SearchViewModel
                     }
                 return ServerAnswer(found.asked, found.matches, failed = false, notAsked = !found.asked)
             }
-            val servers = inboxesWithServers() ?: return null
+            val (inboxes, servers) = readInboxes() ?: return null
             this.servers = servers
             val asking = servers.filterNot { it.signedOut }
             if (asking.isEmpty()) {
@@ -699,12 +703,15 @@ class SearchViewModel
                     .take(LIMIT)
             val failed = answered.size < answers.size
             val anyAsked = answered.any { it.second.asked }
-            // An Inbox not searched, a signed-out account's or one that answered it wasn't asked, counts as searched
-            // only when the query's account: or in: leaves it out (#1573 review): an answer that wasn't asked may also
-            // be a JMAP account or folder not synced yet. When none was asked, the query has nothing a server can
-            // search, or names no Inbox: said as not asked.
+            // An Inbox not searched counts as searched only when the server wouldn't ask it anyway (#1573 review): a
+            // local account's, or one the query's account: or in: leaves out. A signed-out account's, one that answered
+            // it wasn't asked, or one with no server to ask yet (a JMAP account before its first sync) wasn't
+            // searched. When none was asked, the query has nothing a server can search, or names no Inbox: said as
+            // not asked.
+            val withServer = servers.map { it.folderId }.toSet()
             val unasked =
-                servers.filter { it.signedOut } + answered.filterNot { it.second.asked }.map { it.first }
+                inboxes.filterNot { it.folderId in withServer } + servers.filter { it.signedOut } +
+                    answered.filterNot { it.second.asked }.map { it.first }
             val leftOut = anyAsked && unasked.any { core.searchServerWouldAsk(query, it.folderId) }
             return ServerAnswer(
                 // A failed server, or an Inbox left out, wasn't searched: the search isn't complete.

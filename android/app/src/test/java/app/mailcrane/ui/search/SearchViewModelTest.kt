@@ -185,7 +185,7 @@ private class FakeSearch : MailboxCore {
     /** Folders whose server answers it wasn't asked (#1573). */
     var notAskedFolders = setOf<Long>()
 
-    /** Folders the query's account: or in: leaves out (#1573 review); every other one it keeps. */
+    /** Folders the server search would never ask (#1573 review): left out by account: or in:, or a local account. */
     var leftOutByQuery = setOf<Long>()
 
     override suspend fun searchServerWouldAsk(
@@ -1283,7 +1283,19 @@ class SearchViewModelTest {
         )
         val cases =
             listOf(
-                Case("one IMAP account and one local", listOf(10L), searched = true) { imapFolders = setOf(10L) },
+                // A local account's Inbox: no server to ask, and none it would ask (the core says so, #1573 review).
+                Case("one IMAP account and one local", listOf(10L), searched = true) {
+                    imapFolders = setOf(10L)
+                    leftOutByQuery = setOf(20L)
+                },
+                // #1573 review round 2: a JMAP account before its first sync has no server to ask yet, though the
+                // query is for its Inbox: it wasn't searched.
+                Case(
+                    "account 2 JMAP, no first sync yet",
+                    listOf(10L),
+                    searched = false,
+                    notices = listOf(app.mailcrane.R.string.search_some_inboxes_not_searched),
+                ) { imapFolders = setOf(10L) },
                 // #1573 review: a signed-out account the query is for makes Search the servers say so, rather than
                 // seem to do nothing.
                 Case(

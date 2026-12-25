@@ -1369,7 +1369,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("k.db").to_string_lossy().into_owned();
         let store = Store::open(&path).expect("store");
-        let inbox = |email: &str, jmap: bool| {
+        let inbox = |email: &str, kind: &str| {
             let new = NewAccount {
                 display_name: "Ana".into(),
                 email: email.into(),
@@ -1381,10 +1381,10 @@ mod tests {
                 smtp_security: Security::Tls,
                 username: email.into(),
             };
-            let account = if jmap {
-                store.insert_jmap_account(&new, "https://jmap.example.com/session")
-            } else {
-                store.insert_account(&new)
+            let account = match kind {
+                "jmap" => store.insert_jmap_account(&new, "https://jmap.example.com/session"),
+                "local" => store.insert_local_account(&new),
+                _ => store.insert_account(&new),
             }
             .expect("account");
             store
@@ -1404,8 +1404,12 @@ mod tests {
                 .expect("folder")
                 .0
         };
-        let ann = inbox("ann@example.org", false);
-        let ben = inbox("ben@example.com", true);
+        let ann = inbox("ann@example.org", "imap");
+        // Ben's JMAP account has had no sync: no Email state, its Inbox no
+        // UIDVALIDITY, so `can_search_server` says no, yet it would be asked.
+        let ben = inbox("ben@example.com", "jmap");
+        let cy = inbox("cy@example.net", "local");
+        assert!(!can_search_server(path.clone(), ben));
         let keeps = |q: &str, f: i64| search_server_would_ask(path.clone(), q.into(), f);
         assert!(keeps("lunch", ann) && keeps("lunch", ben));
         assert!(keeps("lunch account:ann", ann));
@@ -1413,6 +1417,7 @@ mod tests {
         assert!(keeps("lunch in:inbox", ben));
         assert!(!keeps("lunch in:archive", ben));
         assert!(!keeps("lunch", i64::MAX), "no such folder");
+        assert!(!keeps("lunch", cy), "a local account has no server");
         // Filters only checked here ask neither server; with a word, both.
         for only_here in ["has:attachment", "before:2024-01-01"] {
             assert!(

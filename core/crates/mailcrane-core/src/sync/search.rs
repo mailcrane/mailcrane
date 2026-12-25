@@ -334,12 +334,12 @@ impl FolderSyncer<'_> {
 }
 
 /// Whether the server search would ask `folder` about `query` once it can
-/// (#1573 review): its `in:` and `account:` keep the folder ([`in_scope`]),
-/// and the query has something its account's server searches (IMAP and
-/// JMAP differ: JMAP searches `has:attachment`, IMAP doesn't). A folder the
-/// search didn't ask although this is true wasn't searched: its account is
-/// signed out, or it or its JMAP account isn't synced yet. False for a
-/// folder that doesn't exist.
+/// (#1573 review): its account has a server (not a local account), its
+/// `in:` and `account:` keep the folder ([`in_scope`]), and the query has
+/// something that server searches (`has:attachment` and dates only narrow,
+/// for IMAP and JMAP alike). A folder the search didn't ask although this is
+/// true wasn't searched: its account is signed out, or it or its JMAP
+/// account isn't synced yet. False for a folder that doesn't exist.
 pub fn server_search_would_ask(
     store: &Store,
     folder: FolderId,
@@ -349,6 +349,9 @@ pub fn server_search_would_ask(
         return Ok(false);
     };
     let account = found.details.account_id;
+    if store.is_local_account(account)? {
+        return Ok(false);
+    }
     let searchable = match store.account_protocol(account)? {
         Some(Protocol::Jmap { .. }) => super::jmap::server_searches(query),
         _ => !imap_keys(query).is_empty(),
