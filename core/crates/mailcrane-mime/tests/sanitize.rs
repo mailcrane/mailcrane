@@ -3684,10 +3684,11 @@ fn a_min_size_in_em_is_read_at_the_element_font() {
         format!("<div style=\"font-size:0\">{}</div>", img(src, style))
     };
     let cases: Vec<(String, u32)> = vec![
-        (under_zero(PIXEL, "width:1px;height:1px;min-width:1em"), 1),
-        (under_zero(PIXEL, "width:1px;height:1px;min-height:1em"), 1),
-        (under_zero(PIXEL, "width:1px;height:1px;min-width:fit-content(1em)"), 1),
-        (img(PIXEL, "font-size:0;width:1px;height:1px;min-width:1em"), 1),
+        // Both axes held by an em minimum, so each row fails without #2944
+        // (at 16 px a 1em minimum held the image open).
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:fit-content(1em);min-height:1em"), 1),
+        (img(PIXEL, "font-size:0;width:1px;height:1px;min-width:1em;min-height:1em"), 1),
         // A 20 px font: 1em is 20 px, the image is held open.
         (img(HERO, "font-size:20px;width:1px;height:1px;min-width:1em;min-height:1em"), 0),
         // `rem` is the root's 16 px, whatever the element's font.
