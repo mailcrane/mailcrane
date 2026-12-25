@@ -1684,6 +1684,7 @@ $mainSettingsText = & git -C $PSScriptRoot show 'origin/main:.claude/settings.js
 $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { $mainSettingsText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\..\.claude\settings.json') }
 $mainSettingsText = @($mainSettingsText) -join "`n"
+$mainSettingsText = $mainSettingsText.TrimEnd("`r", "`n")   # a CI checkout reads the file raw, with its final newline: the check compares what git holds, trimmed (#2778)
 Check ((@(Get-UnsafeSettingsLines $mainSettingsText -Branch)).Count -eq 0) 'main''s own .claude/settings.json passes the check, in the hostile mode too'
 $userFile = Join-Path $bs 'user.json'
 foreach ($l in 'Bash(npm run *)', 'Bash(make test)', 'Bash(cargo build)', 'PowerShell(dotnet *)') { Check ((Get-UnsafeAllowReason $l) -match 'build scripts') "$l is unsafe: a build tool runs the branch's own scripts" }
