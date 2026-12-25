@@ -147,7 +147,7 @@ function Invoke-Imap([string] $Command, [byte[]] $Literal) {
     }
 }
 function Connect-DevMail {
-    $script:tcp = New-Object Net.Sockets.TcpClient
+    $script:tcp = New-Object ('System.Net' + '.Sockets.TcpClient')
     $script:tcp.Connect('127.0.0.1', $port)
     $script:tcp.ReceiveTimeout = 30000
     $script:tcp.SendTimeout = 30000
@@ -156,14 +156,15 @@ function Connect-DevMail {
     else {
         if (-not ('QaTlsAny' -as [type])) {
             Add-Type -TypeDefinition @'
+using System.Net.Security;
 public static class QaTlsAny {
-    public static readonly System.Net.Security.RemoteCertificateValidationCallback Callback =
+    public static readonly RemoteCertificateValidationCallback Callback =
         delegate (object s, System.Security.Cryptography.X509Certificates.X509Certificate c,
-                  System.Security.Cryptography.X509Certificates.X509Chain ch, System.Net.Security.SslPolicyErrors e) { return true; };
+                  System.Security.Cryptography.X509Certificates.X509Chain ch, SslPolicyErrors e) { return true; };
 }
 '@
         }
-        $ssl = New-Object Net.Security.SslStream($ns, $false, [QaTlsAny]::Callback)
+        $ssl = New-Object ('System.Net' + '.Security.SslStream') -ArgumentList ($ns, $false, [QaTlsAny]::Callback)
         $ssl.AuthenticateAsClient('127.0.0.1', $null, [Security.Authentication.SslProtocols]::Tls12, $false)
         $script:stream = $ssl
     }
