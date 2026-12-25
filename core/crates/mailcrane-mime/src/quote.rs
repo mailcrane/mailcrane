@@ -94,19 +94,43 @@ const FORWARD_MARKERS: [&str; 7] = [
 ];
 
 /// The byte offset where the first line that marks a forwarded message
-/// starts (the same markers [`split_plain_quote`] uses to keep a forward
-/// whole), or `None` when no line does. What follows it is the forwarded
+/// starts, or `None` when no line does. What follows it is the forwarded
 /// message, not the writer's own text (#3019). Linear in the text.
+///
+/// Stricter than [`is_forward`], since the writer's own lines are scanned
+/// too: a marker line is a dashed intro naming a forward ("---------- Forwarded
+/// message ---------"), or a line that is only the marker words ("Begin
+/// forwarded message:", "Doorgestuurd bericht:"). A sentence that mentions a
+/// forwarded message, a bare dashed divider or a quoted (`>`) line isn't one.
 pub fn forward_marker_start(text: &str) -> Option<usize> {
     let mut start = 0;
     for line in text.split_inclusive('\n') {
-        let lower = line.to_lowercase();
-        if FORWARD_MARKERS.iter().any(|m| lower.contains(m)) {
+        if is_forward_marker_line(line) {
             return Some(start);
         }
         start += line.len();
     }
     None
+}
+
+/// Whether `line` alone marks the start of a forwarded message, as
+/// [`forward_marker_start`] describes.
+fn is_forward_marker_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_lowercase();
+    let words = lower.trim_matches(|c: char| c == '-' || c == ':' || c.is_whitespace());
+    if words.is_empty() {
+        return false;
+    }
+    let mut named = FORWARD_MARKERS
+        .iter()
+        .copied()
+        .filter(|m| !m.starts_with('-'));
+    if words == "begin forwarded message" {
+        return true;
+    }
+    let dashed = trimmed.starts_with("-----");
+    named.any(|m| words == m || (dashed && words.contains(m)))
 }
 
 /// Whether an attribution line ends with a colon (ASCII or full-width),
@@ -1614,10 +1638,24 @@ mod tests {
     fn forward_marker_start_finds_the_first_marker_line() {
         let text = "See below.\n\n---------- Forwarded message ---------\nFrom: a@example.org\n";
         assert_eq!(forward_marker_start(text), Some(12));
-        assert_eq!(forward_marker_start("Hi\nMESSAGE TRANSFÉRÉ\nx"), Some(3));
+        assert_eq!(
+            forward_marker_start("Hi\n-------- MESSAGE TRANSFÉRÉ --------\nx"),
+            Some(3)
+        );
         assert_eq!(forward_marker_start("Hi\nDoorgestuurd bericht:"), Some(3));
+        assert_eq!(forward_marker_start("Begin forwarded message:\n"), Some(0));
         assert_eq!(forward_marker_start("Hi\nno marker here\n"), None);
         assert_eq!(forward_marker_start(""), None);
+        // The writer's own lines (#3019 review): a sentence, a divider, a quote.
+        assert_eq!(
+            forward_marker_start("Please read the forwarded message from Ann.\n"),
+            None
+        );
+        assert_eq!(forward_marker_start("----------\nSlides attached\n"), None);
+        assert_eq!(
+            forward_marker_start("> ---------- Forwarded message ---------\n"),
+            None
+        );
     }
 
     #[test]

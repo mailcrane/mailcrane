@@ -374,8 +374,12 @@ class ComposeViewModelTest {
         var forgot: (ComposeDraft) -> Boolean = { false }
         val forgotAsked = mutableListOf<ComposeDraft>()
 
+        /** When set, [forgotAttachment] waits for it: a slow check (#3019 review). */
+        var forgotGate: CompletableDeferred<Unit>? = null
+
         override suspend fun forgotAttachment(draft: ComposeDraft): Boolean {
             forgotAsked += draft
+            forgotGate?.await()
             return forgot(draft)
         }
     }

@@ -1,9 +1,9 @@
 //! "Forgot the attachment?" (#3019): whether a draft's own text says it
 //! carries a file while nothing is attached.
 //!
-//! Only what the user wrote counts: the subject, and the body less its
-//! quotes (and the attribution line above each), its signature and a
-//! forwarded message. So a mention in someone else's words never asks.
+//! Only what the user wrote counts: a new message's subject (a reply's or
+//! forward's is the original's), and the body less its quotes (and the
+//! attribution line above each), its signature and a forwarded message. So a mention in someone else's words never asks.
 //! Rich text is judged on its plain `body_text`. Every step is linear in the
 //! text, with no regular expressions.
 
@@ -26,10 +26,21 @@ pub fn forgot_attachment(store: &Store, draft: &ComposeDraft) -> Result<bool, Se
     Ok(!has_attachment(store, draft)?)
 }
 
-/// Whether the draft's subject, or its own body text, mentions a file.
+/// Whether the draft's own subject, or its own body text, mentions a file.
 pub fn mentions_attachment(draft: &ComposeDraft) -> bool {
-    mentions_attachment_text(&draft.subject)
+    (own_subject(draft) && mentions_attachment_text(&draft.subject))
         || mentions_attachment_text(&own_text(&draft.body_text))
+}
+
+/// Whether the subject is the user's own (#3019 review): not a reply's or a
+/// forward's, which carries the original's words ("Re: Invoice attached").
+/// Those are known by the draft's link to the original, or by a `Re:` /
+/// `Fwd:` prefix (a forward of a message with no files has no link).
+fn own_subject(draft: &ComposeDraft) -> bool {
+    draft.in_reply_to.is_none()
+        && draft.forward_attachments_of.is_none()
+        && crate::threading::strip_reply_prefixes(&draft.subject).len()
+            == draft.subject.trim().len()
 }
 
 /// Whether the draft goes with a file: one of its own, or one of a
@@ -197,6 +208,11 @@ mod tests {
             ("", "Hi, I attached the report.", true, false),
             ("", "", false, false),
             ("Attachment", "", false, true),
+            // A reply's or forward's subject is the original's words (#3019 review).
+            ("Re: Invoice attached", "Thanks!", false, false),
+            ("Fwd: Invoice attached", "FYI", false, false),
+            ("AW: Invoice attached", "Danke", false, false),
+            ("Re: Invoice", "I attached it.", false, true),
             ("", "The file is in the shared folder.", false, true),
             ("", "Please find attached the minutes.", false, true),
             ("", "ENCLOSED you'll find the invoice.", false, true),
@@ -270,6 +286,18 @@ mod tests {
             let got = mentions_attachment(&d) && d.attachments.is_empty();
             assert_eq!(got, *asks, "subject {subject:?}, body {body:?}");
         }
+    }
+
+    /// A reply keeps the original's subject even with no prefix left: its
+    /// link to the original says so (#3019 review).
+    #[test]
+    fn a_replys_subject_is_not_the_users() {
+        let mut d = draft("Invoice attached", "Thanks!");
+        assert!(mentions_attachment(&d));
+        d.in_reply_to = Some("<1@example.org>".into());
+        assert!(!mentions_attachment(&d));
+        d.body_text = "Thanks, attached the receipt.".into();
+        assert!(mentions_attachment(&d));
     }
 
     #[test]

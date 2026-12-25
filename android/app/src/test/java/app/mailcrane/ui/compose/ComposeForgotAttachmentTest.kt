@@ -3,6 +3,7 @@ package app.mailcrane.ui.compose
 import app.mailcrane.core.ComposeAttachment
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -10,6 +11,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -158,5 +160,34 @@ class ComposeForgotAttachmentTest {
         vm.send()
         assertNull(vm.state.value.forgotAttachment)
         assertEquals(1, core.sentCount)
+    }
+
+    @Test
+    fun sendAndScheduleAreOffWhileTheCheckRuns() {
+        val gate = CompletableDeferred<Unit>()
+        val core = core().apply { forgot = { false }; forgotGate = gate }
+        val vm = written(core)
+        vm.send()
+        assertTrue(vm.state.value.checkingAttachment)
+        assertFalse(vm.state.value.canSend)
+        // A Schedule tap meanwhile isn't taken as a second request.
+        vm.schedule(1_900_000_000_000)
+        assertEquals("asked once", 1, core.forgotAsked.size)
+        gate.complete(Unit)
+        assertFalse(vm.state.value.checkingAttachment)
+        assertEquals(1, core.sentCount)
+    }
+
+    @Test
+    fun discardWhileTheCheckRunsSendsNothing() {
+        val gate = CompletableDeferred<Unit>()
+        val core = core().apply { forgot = { false }; forgotGate = gate }
+        val vm = written(core)
+        vm.send()
+        vm.requestDiscard()
+        gate.complete(Unit)
+        assertEquals(0, core.sentCount)
+        assertFalse(vm.state.value.checkingAttachment)
+        assertNull(vm.state.value.forgotAttachment)
     }
 }

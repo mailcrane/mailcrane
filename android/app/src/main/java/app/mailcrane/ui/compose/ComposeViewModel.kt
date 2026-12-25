@@ -433,6 +433,8 @@ data class ComposeUiState(
     val adviceRound: Int = 0,
     /** Send or Schedule waits for the recipients' encryption advice (#529): neither can be tapped meanwhile. */
     val checkingKeys: Boolean = false,
+    /** Send or Schedule waits for the core's "Forgot the attachment?" check (#3019): neither can be tapped meanwhile. */
+    val checkingAttachment: Boolean = false,
     /** A reply to an encrypted message (#529): starts encrypted, and turning that off asks first. */
     val replyToEncrypted: Boolean = false,
     /**
@@ -471,6 +473,7 @@ data class ComposeUiState(
         get() =
             !sending &&
                 !checkingKeys &&
+                !checkingAttachment &&
                 !loadingContent &&
                 !readsPending &&
                 fromAccountId != null &&
@@ -751,6 +754,7 @@ class ComposeViewModel
                             adviceFailedFor = null,
                             adviceRound = it.adviceRound + 1,
                             checkingKeys = false,
+                            checkingAttachment = false,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
@@ -1328,6 +1332,7 @@ class ComposeViewModel
                 adviceFailedFor = null,
                 adviceRound = adviceRound + 1,
                 checkingKeys = false,
+                checkingAttachment = false,
             )
         }
 
@@ -2014,7 +2019,7 @@ class ComposeViewModel
             then: () -> Unit,
         ) {
             if (attachmentCheck?.isActive == true) return
-            _state.value = committed
+            _state.value = committed.copy(checkingAttachment = true)
             val opening = messageGeneration
             val draft = committed.toDraft(accountId, allowUnencrypted = false)
             attachmentCheck =
@@ -2028,9 +2033,10 @@ class ComposeViewModel
                             } catch (_: Exception) {
                                 false
                             }
-                    if (opening != messageGeneration || _state.value.sending || _state.value.result != null) {
-                        return@launch
-                    }
+                    if (opening != messageGeneration) return@launch
+                    _state.update { it.copy(checkingAttachment = false) }
+                    val now = _state.value
+                    if (now.sending || now.result != null || now.confirmingDiscard) return@launch
                     if (forgot) {
                         _state.update { it.copy(forgotAttachment = ForgotAttachmentPrompt(sendAt)) }
                     } else {
@@ -2135,6 +2141,9 @@ class ComposeViewModel
          * save still runs. A new round also reads the advice again, as for a new message.
          */
         private fun stopAdviceWait() {
+            // The attachment check too (#3019 review): a Send waiting on it never goes out after Close or Discard.
+            attachmentCheck?.cancel()
+            _state.update { if (it.checkingAttachment) it.copy(checkingAttachment = false) else it }
             _state.update {
                 if (it.checkingKeys) it.copy(checkingKeys = false, adviceRound = it.adviceRound + 1) else it
             }
@@ -2176,7 +2185,10 @@ class ComposeViewModel
          */
         private var attachmentWaivedFor: Pair<String, String>? = null
 
-        /** The "Forgot the attachment?" check running for a Send or Schedule tap (#3019): a second tap waits for it. */
+        /**
+         * The "Forgot the attachment?" check running for a Send or Schedule tap (#3019): both are off meanwhile
+         * ([ComposeUiState.checkingAttachment]), and Close or Discard cancels it.
+         */
         private var attachmentCheck: Job? = null
 
         fun send() = send(allowUnencrypted = false)
