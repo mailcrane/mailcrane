@@ -153,6 +153,7 @@ import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.subjectDirection
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
@@ -227,6 +228,8 @@ fun MessageScreen(
     // Back from the share sheet or the print dialog (#1407 QA): Share and Print take a tap again. Until then a second
     // quick tap, landing while the sheet opens, opens no second one.
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { viewModel.onScreenPaused() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.onScreenStopped() }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { viewModel.onScreenStarted() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.onScreenResumed() }
     // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
@@ -331,6 +334,12 @@ fun MessageScreen(
                     allowRemote = effect.allowRemote,
                     inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
                     onNotStarted = { viewModel.printNotStarted(effect) },
+                    onTimedOut = {
+                        snackbarScope.launch {
+                            snackbar.showSnackbar(resources.getString(R.string.message_print_timed_out))
+                        }
+                    },
+                    onStarted = { viewModel.printDialogOpened(effect) },
                     stillWanted = { viewModel.printStillWanted(effect) },
                 )
         }
@@ -725,7 +734,7 @@ internal fun MessageBodyContent(
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
     // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
-    if (CryptoUi.enabled) CryptoBanner(cryptoBannerOf(message.crypto, message.from.email.trim()))
+    if (CryptoUi.enabled) CryptoBanner(cryptoBannerFor(message))
     message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     receipt?.let { answering -> message.receiptRequest?.let { ReadReceiptBanner(it, answering) } }
     state.unsubscribe?.let {
@@ -832,7 +841,11 @@ internal fun Headers(
         SelectionContainer {
             Text(
                 text = message.subject.ifBlank { stringResource(R.string.message_no_subject) },
-                style = MaterialTheme.typography.headlineSmall,
+                // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
+                style =
+                    MaterialTheme.typography.headlineSmall.let { style ->
+                        subjectDirection(message.subject)?.let { style.copy(textDirection = it) } ?: style
+                    },
                 maxLines = if (expanded) Int.MAX_VALUE else COLLAPSED_SUBJECT_LINES,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.semantics { heading() },

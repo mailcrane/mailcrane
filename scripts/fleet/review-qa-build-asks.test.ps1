@@ -202,7 +202,7 @@ $matrix = @(
 # Controls: commands review and QA run today with no prompt, which must stay that way.
 $controls = @(
     @{ Cmd = 'gh pr view 1'; Glob = 'allow' },
-    @{ Cmd = 'git diff origin/main...HEAD'; Glob = 'allow' },
+    @{ Cmd = 'git diff refs/remotes/origin/main...HEAD'; Glob = 'allow' },
     @{ Cmd = "$trusted/emu.ps1 install -Apk x.apk"; Glob = 'allow' },
     @{ Cmd = "powershell -NoProfile -File $trusted/emu.ps1 install -Apk x.apk"; Glob = 'allow' },
     @{ Cmd = 'gh run download 1 -n android-debug-apk'; Glob = 'allow' },
@@ -213,7 +213,7 @@ $controls = @(
     @{ Cmd = 'cat scripts/fleet/heavy.ps1'; Glob = 'none' },
     @{ Cmd = "$trusted/emu.ps1 dev-mail start"; Glob = 'allow' },
     # The spec's leading-wildcard globs also match a path: reading core/xtask asks (the hook doesn't).
-    @{ Cmd = 'git diff origin/main...HEAD -- core/xtask/src/apk.rs'; Glob = 'ask' }
+    @{ Cmd = 'git diff refs/remotes/origin/main...HEAD -- core/xtask/src/apk.rs'; Glob = 'ask' }
 )
 
 # --- Layer 1: the generated settings ------------------------------------------------------------------------------
@@ -274,7 +274,8 @@ $roleScripts = @{
         'review-comment-prefix.ps1 -Pr 1 -Since 2026-01-01T00:00:00Z', 'merge-check.ps1 -Pr 1 -ReviewedHead abc')
     qa = @('wake-gate.ps1 -Seat qa', 'merge-check.ps1 -Pr 1 -ReviewedHead abc', 'qa-pass.ps1 -Pr 1 -Sha abc -Level verified',
         'qa-shots.ps1 -Pr 1 -Sha abc', 'qa/device.ps1', 'qa/foreground.ps1 -Serial 127.0.0.1:5557', 'qa/phone-sync.ps1 -Pr 1',
-        'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/teardown.ps1 -Gradle')
+        'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/push-files.ps1 -Count 60', 'qa/dev-mail-thread.ps1 -Account test@example.org -Count 600 -Subject Long -Unseen 5', 'qa/slow-image.ps1 -Account test@example.org -Seconds 60', 'qa/pgp-fixture.ps1 -Only key', 'qa/pgp-fixture.ps1 -Clear', 'qa/teardown.ps1 -Gradle',
+        'qa/lock.ps1 -Set', 'qa/lock.ps1 -Clear', 'dev-mail-folder.ps1 -Name Zeta', "dev-mail-folder.ps1 -Name '&AwEDAQ-' -User test2@example.org", 'dev-mail-folder.ps1 -CodePoints 0301,0301')
 }
 foreach ($seat in 'review', 'qa') {
     $s = Get-SeatPermissionSettings $seat
@@ -343,7 +344,7 @@ foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
     }
     foreach ($cmd in @("gh pr comment 1 --body 'run $trusted/heavy.ps1 cargo test'", 'git log --grep "cargo test"',
             "grep -n Cancel $trusted/heavy.ps1", "Get-Content $trusted/heavy.ps1", 'cat scripts/fleet/prepush.sh',
-            'git diff origin/main...HEAD -- scripts/fleet/heavy-guard.ps1 core/build.rs', 'gh pr diff 1',
+            'git diff refs/remotes/origin/main...HEAD -- scripts/fleet/heavy-guard.ps1 core/build.rs', 'gh pr diff 1',
             'gh pr comment 1 --body "ran scripts/fleet/prepush.sh and cargo test"')) {
         Check (-not (Test-BranchBuildCommand $cmd $seat)) "hook control: $seat '$cmd' only names it, isn't asked"
     }

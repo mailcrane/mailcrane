@@ -170,6 +170,7 @@ impl JmapSyncer<'_> {
             asked: true,
             stored,
             matches,
+            refreshed_partly: false,
         })
     }
 
