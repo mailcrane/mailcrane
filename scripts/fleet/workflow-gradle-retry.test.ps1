@@ -178,7 +178,8 @@ exit 0
     Check ($r.Code -eq 1 -and $r.Count -eq 2) 'a 429, then a non-429 resolution error on attempt 2: no third attempt'
     $r = Run-Retry 'status429-hard' @($r429 + $kotlin) @(1)
     Check ($r.Code -eq 1 -and $r.Count -eq 1) 'a 429 beside a hard marker: not retried'
-    $r = Run-Retry 'status429-crlf' @($r429.Replace("`n", "``n"), $r429.Replace("`n", "``n"), "ok``n") @(1, 1, 0)
+    $crlf429 = $r429.Replace("`n", "`r`n")
+    $r = Run-Retry 'status429-crlf' @($crlf429, $crlf429, "ok`r`n") @(1, 1, 0)
     Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a CRLF 429 log gets three attempts'
     $toomany = "Could not GET 'https://repo.example/x'. Too Many Requests`n"
     $r = Run-Retry 'toomany' @($toomany, $toomany, "ok`n") @(1, 1, 0)

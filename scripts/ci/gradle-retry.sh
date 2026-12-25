@@ -108,7 +108,7 @@ if ! tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
   echo "gradle-retry.sh: the second attempt was not rate limited; not retrying again (exit $code)" >&2
   exit "$code"
 fi
-third_wait=$((wait_s * 2))
+third_wait=$((10#$wait_s * 2))
 echo "::warning title=Gradle resolution error::429 again, retrying after $third_wait s"
 sleep "$third_wait"
 log="$log_dir/attempt3.log"
