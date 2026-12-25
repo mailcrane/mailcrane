@@ -81,6 +81,7 @@ pub use repo::{
     AutocryptPeer, AutocryptPeerKey, AutocryptSeen, PeerKeySource, PeerUpdate,
     MAX_AUTOCRYPT_KEY_BYTES, MAX_PEER_KEYS_PAGE,
 };
+pub use repo::{BlockInsert, BlockKind, BlockedSender, MAX_BLOCKED_SENDERS};
 pub use repo::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,

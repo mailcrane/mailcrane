@@ -569,6 +569,7 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
         db.execute_batch(
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
+             DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
              ALTER TABLE drafts DROP COLUMN upload_folder_id;

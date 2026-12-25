@@ -32,6 +32,9 @@ pub struct RulesReport {
     pub matched: usize,
     /// Actions applied.
     pub actions: usize,
+    /// Messages from a blocked sender (#3017) the device moved to the Trash
+    /// (or marked read, with no Trash). Not counted in `checked`.
+    pub blocked: usize,
 }
 
 /// Runs the enabled rules on new inbox mail of `account`, once per message.
@@ -53,13 +56,38 @@ pub fn apply_new(
         .collect();
     // Rules the server already ran on this mail (no double moves).
     let on_server = server::on_server(store, account)?;
+    // The block list (#3017) runs first, once per message. When the server
+    // ran it, a message it matched has been binned there: nothing here.
+    let blocked = crate::blocked::conditions(store, account)?;
+    let blocked_on_server = !blocked.is_empty() && server::blocked_on_server(store, account)?;
+    let bin = if blocked.is_empty() || blocked_on_server {
+        None
+    } else {
+        Some(match crate::blocked::trash(store, account)? {
+            Some(to) => Action::Move { to },
+            // No Trash: marked read, left in the inbox.
+            None => Action::MarkRead,
+        })
+    };
     for (header, list_id) in pending {
         let mid = header.details.message_id_header.clone();
         let already = match mid.as_deref() {
             Some(m) => store.rules_seen(account, m)?,
             None => false,
         };
-        if !already && !rules.is_empty() {
+        let is_blocked = !already
+            && !blocked.is_empty()
+            && engine::any_matches(&blocked, &MessageFacts::new(&header, None, now, true));
+        if is_blocked {
+            if let Some(action) = bin {
+                match apply_action(store, &[header.id], action, now, listener) {
+                    Ok(_) => report.blocked += 1,
+                    Err(crate::actions::ActionError::Store(e)) => return Err(e),
+                    // A Trash that can't take mail: the message stays put.
+                    Err(_) => tracing::warn!(?action, "a blocked sender's message was not moved"),
+                }
+            }
+        } else if !already && !rules.is_empty() {
             report.checked += 1;
             let n = run_rules(
                 store,

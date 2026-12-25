@@ -26,6 +26,13 @@ pub enum RuleCondition {
     /// Older than this many days (only meaningful when running a rule on
     /// existing mail; new mail never matches).
     OlderThanDays(u32),
+    /// The From address is exactly this one (normalised: lower case, the
+    /// domain as A-labels), never the display name (#3017). Used by the
+    /// block list.
+    FromAddress(String),
+    /// The From address's domain is this one or one of its subdomains
+    /// (normalised as for [`RuleCondition::FromAddress`]; #3017).
+    FromDomain(String),
 }
 
 /// What a rule does.
@@ -99,6 +106,8 @@ fn condition_parts(c: &RuleCondition) -> (&'static str, String) {
         RuleCondition::HasAttachment => ("has_attachment", String::new()),
         RuleCondition::ListId(v) => ("list_id", v.clone()),
         RuleCondition::OlderThanDays(d) => ("older_than_days", d.to_string()),
+        RuleCondition::FromAddress(v) => ("from_address", v.clone()),
+        RuleCondition::FromDomain(v) => ("from_domain", v.clone()),
     }
 }
 
@@ -114,6 +123,8 @@ fn condition_from(kind: &str, value: String) -> Result<RuleCondition, StoreError
                 .parse()
                 .map_err(|_| StoreError::Corrupt { column: "value" })?,
         ),
+        "from_address" => RuleCondition::FromAddress(value),
+        "from_domain" => RuleCondition::FromDomain(value),
         _ => return Err(StoreError::Corrupt { column: "kind" }),
     })
 }

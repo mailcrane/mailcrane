@@ -11,6 +11,12 @@
 //! ([`on_server`]); a rule edited since the last upload runs locally until
 //! the new script is up. A failed upload leaves the server's old script in
 //! place and changes nothing locally.
+//!
+//! The account's blocked senders (#3017) go first in the script, in groups
+//! of [`script::BLOCK_GROUP`]: a match is filed into the Trash and stops
+//! there. They are no rows in the user's rules. The device leaves the block
+//! list to the server only while the active script is the one for the
+//! current list and rules ([`blocked_on_server`]).
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
 use crate::account::autoconfig::mx::{held_by, site};
@@ -20,7 +26,7 @@ use mailcrane_sieve::script::{self, Field, Flag, Moving, ScriptRule, Test};
 pub use mailcrane_sieve::{Secret, SieveError};
 use mailcrane_sieve::{Session, SieveConfig, DEFAULT_PORT};
 use mailcrane_store::{
-    AccountId, FolderRole, NewRule, RuleAction, RuleCondition, RuleId, ServerRules,
+    AccountId, BlockKind, FolderRole, NewRule, RuleAction, RuleCondition, RuleId, ServerRules,
     ServerRulesState, Store, StoreError,
 };
 use std::collections::{HashMap, HashSet};
@@ -46,13 +52,18 @@ pub struct Plan {
     pub server: Vec<(RuleId, ScriptRule, String)>,
     /// Enabled rules that stay on the device.
     pub device: Vec<RuleId>,
+    /// The block list (#3017), put before the rules; empty when it stays
+    /// on the device (no Trash, no `fileinto`, or no room in the script).
+    pub blocked: Vec<script::Blocked>,
+    /// The Trash folder's name, for the block list.
+    pub trash: String,
 }
 
 impl Plan {
     /// The script for the server rules.
     pub fn script(&self, ext: &Extensions) -> Result<String, script::ScriptError> {
         let rules: Vec<ScriptRule> = self.server.iter().map(|(_, r, _)| r.clone()).collect();
-        script::compile(&rules, ext)
+        script::compile_with_blocked(&self.blocked, &self.trash, &rules, ext)
     }
 
     fn fingerprints(&self) -> Vec<(RuleId, String)> {
@@ -130,6 +141,8 @@ fn to_script_rule(rule: &NewRule, folders: &Folders) -> Option<ScriptRule> {
             RuleCondition::ToCc(t) => (Field::ToCc, t),
             RuleCondition::Subject(t) => (Field::Subject, t),
             RuleCondition::ListId(t) => (Field::ListId, t),
+            RuleCondition::FromAddress(t) => (Field::FromAddress, t),
+            RuleCondition::FromDomain(t) => (Field::FromDomain, t),
             // Needs the MIME structure, or only applies to existing mail.
             RuleCondition::HasAttachment | RuleCondition::OlderThanDays(_) => return None,
         };
@@ -256,7 +269,65 @@ pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan,
             }
         }
     }
+    if let Some(trash) = folders.trash.filter(|_| ext.fileinto) {
+        plan.blocked = script_blocked(store, account)?;
+        plan.trash = trash;
+        // A list too large for the script stays on the device, so the rules
+        // can still go up.
+        if !plan.blocked.is_empty() && plan.script(ext).is_err() {
+            plan.blocked.clear();
+        }
+    }
     Ok(plan)
+}
+
+/// The block list for the script: each entry as stored (A-labels), and an
+/// IDN domain once more in its Unicode form, since the server compares the
+/// From header as it came (RFC 6532 allows UTF-8 there).
+fn script_blocked(store: &Store, account: AccountId) -> Result<Vec<script::Blocked>, StoreError> {
+    let mut out = Vec::new();
+    for b in store.blocked_senders(account)? {
+        let unicode = |domain: &str| {
+            let u = url::quirks::domain_to_unicode(domain);
+            (!u.is_empty() && u != domain).then_some(u)
+        };
+        match b.kind {
+            BlockKind::Address => {
+                let other = b
+                    .value
+                    .rsplit_once('@')
+                    .and_then(|(local, d)| unicode(d).map(|u| format!("{local}@{u}")));
+                out.push(script::Blocked::Address(b.value));
+                out.extend(other.map(script::Blocked::Address));
+            }
+            BlockKind::Domain => {
+                let other = unicode(&b.value);
+                out.push(script::Blocked::Domain(b.value));
+                out.extend(other.map(script::Blocked::Domain));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the server runs the account's block list right now (#3017), so
+/// the device doesn't: Mailcrane's script is active and is the one for the
+/// current block list and rules, with the block list in it. Until a change
+/// is uploaded, or after a failed upload, the device runs it.
+pub fn blocked_on_server(store: &Store, account: AccountId) -> Result<bool, StoreError> {
+    let Some(state) = store.server_rules(account)? else {
+        return Ok(false);
+    };
+    if state.state != ServerRulesState::Active {
+        return Ok(false);
+    }
+    let ext = Extensions::from_list(&state.extensions);
+    let plan = plan(store, account, &ext)?;
+    if plan.blocked.is_empty() {
+        return Ok(false);
+    }
+    let hash = plan.script(&ext).ok().map(|s| fnv(&s));
+    Ok(hash.is_some() && state.script_hash == hash)
 }
 
 /// The rules the server runs for `account` right now, so the device
@@ -577,7 +648,7 @@ async fn talk(
     let hash = fnv(&script);
     let ours_active = active.as_deref() == Some(SCRIPT_NAME);
     let ours_exists = scripts.iter().any(|s| s.name == SCRIPT_NAME);
-    if plan.server.is_empty() && !ours_exists {
+    if plan.server.is_empty() && plan.blocked.is_empty() && !ours_exists {
         // Nothing for the server: don't create a script, or touch anything.
         row.state = if active.is_some() {
             row.other_script = active.as_deref().map(clean_name);

@@ -13,6 +13,10 @@ pub struct MessageFacts {
     list_id: Option<String>,
     age_secs: i64,
     new_mail: bool,
+    /// The From address alone (never the display name), lower case with an
+    /// A-label domain, for the exact conditions (#3017); `None` when the
+    /// message has none or it isn't a usable address.
+    from_addr: Option<String>,
 }
 
 impl MessageFacts {
@@ -35,6 +39,10 @@ impl MessageFacts {
             list_id: list_id.map(str::to_ascii_lowercase),
             age_secs: now.saturating_sub(d.date),
             new_mail,
+            from_addr: d
+                .from_addr
+                .as_deref()
+                .and_then(|a| crate::blocked::normalize(crate::blocked::BlockKind::Address, a)),
         }
     }
 }
@@ -53,7 +61,21 @@ fn one(c: &RuleCondition, f: &MessageFacts) -> bool {
         RuleCondition::OlderThanDays(days) => {
             !f.new_mail && f.age_secs > i64::from(*days).saturating_mul(86_400)
         }
+        RuleCondition::FromAddress(v) => f.from_addr.as_deref().is_some_and(|from| {
+            crate::blocked::normalize(crate::blocked::BlockKind::Address, v).as_deref()
+                == Some(from)
+        }),
+        RuleCondition::FromDomain(v) => f
+            .from_addr
+            .as_deref()
+            .is_some_and(|from| crate::blocked::address_in_domain(from, v)),
     }
+}
+
+/// Whether any of `conditions` matches, as a Match any rule would: the
+/// block list (#3017).
+pub(crate) fn any_matches(conditions: &[RuleCondition], facts: &MessageFacts) -> bool {
+    conditions.iter().any(|c| one(c, facts))
 }
 
 /// A List-Id condition: the text, without surrounding space or angle
@@ -213,6 +235,124 @@ mod tests {
         assert!(!yes(RuleCondition::OlderThanDays(30)));
         // Empty text never matches.
         assert!(!yes(RuleCondition::Subject("  ".into())));
+    }
+
+    fn from(addr: Option<&str>, name: &str) -> MessageFacts {
+        let mut h = header((name, ""), "[]", "s", false, NOW);
+        h.details.from_addr = addr.map(str::to_owned);
+        MessageFacts::new(&h, None, NOW, true)
+    }
+
+    /// #3017: the exact From conditions, from the test's own table of
+    /// (From address, display name, condition, matches).
+    #[test]
+    fn exact_from_address_and_domain() {
+        let address = |a: &str| RuleCondition::FromAddress(a.into());
+        let domain = |d: &str| RuleCondition::FromDomain(d.into());
+        let table: &[(Option<&str>, &str, RuleCondition, bool)] = &[
+            (
+                Some("ann@example.org"),
+                "",
+                address("ann@example.org"),
+                true,
+            ),
+            (
+                Some("Ann@Example.ORG"),
+                "",
+                address("ann@example.org"),
+                true,
+            ),
+            (
+                Some("ann@example.org"),
+                "",
+                address("ANN@example.org"),
+                true,
+            ),
+            // Exact, never "contains".
+            (
+                Some("joann@example.org"),
+                "",
+                address("ann@example.org"),
+                false,
+            ),
+            (
+                Some("ann@example.org.evil"),
+                "",
+                address("ann@example.org"),
+                false,
+            ),
+            (
+                Some("ann+news@example.org"),
+                "",
+                address("ann@example.org"),
+                false,
+            ),
+            (
+                Some("ann+news@example.org"),
+                "",
+                address("ann+news@example.org"),
+                true,
+            ),
+            // The display name never counts.
+            (
+                Some("eve@evil.example"),
+                "ann@example.org",
+                address("ann@example.org"),
+                false,
+            ),
+            (
+                Some("eve@evil.example"),
+                "x@example.org",
+                domain("example.org"),
+                false,
+            ),
+            (None, "ann@example.org", address("ann@example.org"), false),
+            (None, "", domain("example.org"), false),
+            (Some(""), "", address(""), false),
+            (Some("a@example.org"), "", domain("example.org"), true),
+            (Some("b@mail.example.org"), "", domain("example.org"), true),
+            (Some("b@MAIL.Example.Org"), "", domain("example.org"), true),
+            (Some("a@notexample.org"), "", domain("example.org"), false),
+            (Some("a@example.org.au"), "", domain("example.org"), false),
+            (Some("a@org"), "", domain("example.org"), false),
+            (Some("a@example.org"), "", domain("mail.example.org"), false),
+            (Some("a@example.org"), "", domain(""), false),
+            // An IDN domain in Unicode and punycode is the same entry.
+            (
+                Some("a@bücher.example"),
+                "",
+                domain("xn--bcher-kva.example"),
+                true,
+            ),
+            (
+                Some("a@xn--bcher-kva.example"),
+                "",
+                domain("bücher.example"),
+                true,
+            ),
+            (
+                Some("a@shop.BÜCHER.example"),
+                "",
+                domain("bücher.example"),
+                true,
+            ),
+            (
+                Some("ann@bücher.example"),
+                "",
+                address("ann@xn--bcher-kva.example"),
+                true,
+            ),
+            // A trailing dot on the stored domain changes nothing.
+            (Some("a@example.org"), "", domain("example.org."), true),
+        ];
+        for (addr, name, condition, want) in table {
+            let f = from(*addr, name);
+            assert_eq!(
+                evaluate(&rule(true, vec![condition.clone()]), &f),
+                *want,
+                "{addr:?} {name:?} {condition:?}"
+            );
+        }
     }
 
     /// #1366: the match table, from RFC 2919 (the id is inside `<>`) and

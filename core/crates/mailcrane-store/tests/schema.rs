@@ -26,6 +26,8 @@ fn every_table_and_index_exists() -> R {
             "attachments",
             // Autocrypt peer state (#528).
             "autocrypt_peers",
+            // Blocked senders (#3017).
+            "blocked_senders",
             "correspondents",
             // A draft's attachments (#975).
             "draft_attachments",
@@ -116,6 +118,8 @@ fn every_table_and_index_exists() -> R {
         "idx_moved_bodies_dest",
         "idx_smime_certs_source",
         "idx_smime_cert_addresses_address",
+        // Rebuilt with the rule conditions table (#3017).
+        "idx_rule_conditions_rule",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -147,7 +151,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 83);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -158,7 +162,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 83);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }
