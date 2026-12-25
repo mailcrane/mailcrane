@@ -81,6 +81,9 @@ $logcatText = @(
     '12-24 23:59:11.500  4242  4300 D Imap    : A2 LOGIN bob "pass word"',
     '12-24 23:59:11.600  4242  4300 D Quoted  : password="my pass phrase" and secret="ab\"cd" tail',
     '12-24 23:59:11.700  4242  4300 D Escaped : {\"password\":\"esc aped\",\"user\":\"x\"}',
+    '12-24 23:59:11.710  4242  4300 D Cut     : password="cutoffsecret and more',
+    '12-24 23:59:11.720  4242  4300 D Suffix  : password2=digitsecret secret-key=hyphensecret',
+    '12-24 23:59:11.730  4242  4300 D Screen  : login screen shown for account 3',
     '12-24 23:59:11.800  4242  4300 D Letters : blob abcdefghijklmnopqrstuvwxyzabcdefghijkl end',
     "12-24 23:59:11.900  4242  4300 D Utf8    : caf$([char]0xE9) stays",
     '02-28 23:30:00.100  4242  4242 I LeapEdge: a line of 28 February, 40 minutes before midnight',
@@ -154,11 +157,12 @@ try {
     $t = if ($f) { Text $f } else { '' }
     Check ($t -match 'inbox synced' -and $t -match 'nothing secret here at all') 'ordinary lines are kept'
     Check ($t -notmatch 'too old' -and $t -notmatch 'NewYear') 'a line older than 120 minutes, or later than now, is dropped'
-    foreach ($secret in 'hunter2secret', 'abc123.def456.ghi789', 'correct-horse', 'ya29.a0AfH6SMBx', 'dozjgNryP4J3jVmNHl0w5N', '0123456789abcdef0123456789abcdef', '1//0gAbCdEf', 'pw-camel', 'sq secret', 'jsonsecret', 'cookiesecret', 'urlsecret', 'oauthcode1', 'deadbeef') {
+    foreach ($secret in 'hunter2secret', 'abc123.def456.ghi789', 'correct-horse', 'ya29.a0AfH6SMBx', 'dozjgNryP4J3jVmNHl0w5N', '0123456789abcdef0123456789abcdef', '1//0gAbCdEf', 'pw-camel', 'sq secret', 'jsonsecret', 'cookiesecret', 'urlsecret', 'oauthcode1', 'deadbeef', 'pass word', 'my pass phrase', 'esc aped', 'cutoffsecret', 'digitsecret', 'hyphensecret') {
         Check ($t -notmatch [regex]::Escape($secret)) "redacted: $secret"
     }
     Check ($t -match 'user=alice' -and $t -match 'ImapClient: A1 LOGIN \[redacted\]') 'the rest of a redacted line stays readable'
-    Check ($r.Out -match '\b1[0-9] changed by the redaction') 'the output counts the lines changed'
+    Check ($t -match 'login screen shown for account 3') 'a plain line that says login is kept'
+    Check ($r.Out -match '\b[12][0-9] changed by the redaction') 'the output counts the lines changed'
 
     # ---- -Minutes narrows the window; a stamp later than now is last year's
     $r = Run @('-Minutes', '10', '-Serial', $S)

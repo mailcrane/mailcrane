@@ -65,11 +65,13 @@ $secretPatterns = @(
     @('(?i)(\b(?:bearer|basic|xoauth2|oauth)\s+)[A-Za-z0-9._~+/=-]{8,}', '${1}[redacted]'),
     @('(?i)(://[^/\s:@]+:)[^/\s@]+@', '${1}[redacted]@'),
     @('(?i)([?&](?:code|sig|signature|key|state|access_token)=)[^&\s]+', '${1}[redacted]'),
-    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)\\"[^"\\]*\\"', '${1}[redacted]'),
-    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)"(?:[^"\\]|\\.)*"', '${1}[redacted]'),
-    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)''[^'']*''', '${1}[redacted]'),
-    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z_]*\\?["'']?\s*[:=]\s*)[^\s,;&"''\\}]+', '${1}[redacted]'),
-    @('(?i)(\b(?:login|authenticate\s+plain|auth\s+plain)\s+).*', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z0-9_-]*\\?["'']?\s*[:=]\s*)\\"[^"\\]*\\"', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z0-9_-]*\\?["'']?\s*[:=]\s*)"(?:[^"\\]|\\.)*"', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z0-9_-]*\\?["'']?\s*[:=]\s*)''[^'']*''', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z0-9_-]*\\?["'']?\s*[:=]\s*)[^\s,;&"''\\}]+', '${1}[redacted]'),
+    @('(?i)([A-Za-z_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|pwd)[A-Za-z0-9_-]*\\?["'']?\s*[:=]\s*)["''].*$', '${1}[redacted]'),
+    @('((?:\b[A-Za-z]*\d[A-Za-z0-9.]*\s+(?i:login)|\bLOGIN)\s+).*', '${1}[redacted]'),
+    @('(?i)(\b(?:authenticate|auth)\s+plain\s+).*', '${1}[redacted]'),
     @('\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*', '[redacted]'),
     @('(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/=_-])', '[redacted]')
 )
@@ -130,9 +132,9 @@ function Get-AnrSections([string] $Pid_, [datetime] $Since) {
     foreach ($prefix in @(@(), @('run-as', $QaPackage), @('su', '0'))) {
         $ls = Invoke-Adb $Serial (@('shell') + $prefix + @('ls', '-t', '/data/anr'))
         if ($ls.Code -ne 0) { continue }
+        $script:anrReadable = $true
         $names = @("$($ls.Out)" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(?:trace_|anr_)[A-Za-z0-9._-]*$' }) | Select-Object -First 5
         if ($names.Count -eq 0 -and "$($ls.Out)".Trim()) { continue }
-        $script:anrReadable = $true
         foreach ($name in $names) {
             $cat = Invoke-Adb $Serial (@('shell') + $prefix + @('cat', "/data/anr/$name"))
             if ($cat.Code -ne 0) { continue }
