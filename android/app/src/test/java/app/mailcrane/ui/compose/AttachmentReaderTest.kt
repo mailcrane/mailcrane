@@ -410,7 +410,7 @@ class AttachmentReaderTest {
                     )
                 assertEquals(listOf("small.bin"), picked.files.map { it.filename })
                 assertEquals(
-                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.UNREADABLE) },
+                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.TIMED_OUT) },
                     picked.refused,
                 )
             } finally {
@@ -450,12 +450,118 @@ class AttachmentReaderTest {
                     )
                 assertEquals(listOf("small.bin"), picked.files.map { it.filename })
                 assertEquals(
-                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.UNREADABLE) },
+                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.TIMED_OUT) },
                     picked.refused,
                 )
             } finally {
                 release.countDown()
             }
+        }
+
+    /** Delivers [chunks] chunks of [size] bytes, [gapMillis] apart, then ends (a slow but steady provider). */
+    private class SlowStream(
+        private val chunks: Int,
+        private val gapMillis: Long,
+        private val size: Int = 10,
+    ) : InputStream() {
+        private var sent = 0
+
+        override fun read() = throw UnsupportedOperationException()
+
+        override fun read(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ): Int {
+            if (sent >= chunks) return -1
+            Thread.sleep(gapMillis)
+            sent++
+            b.fill(5, off, off + size)
+            return size
+        }
+    }
+
+    @Test
+    fun aPickThatKeepsDeliveringIsAttachedInFullBeyondTheStallTimeout() =
+        runBlocking {
+            // #2028: 10 chunks 120 ms apart take over 1.2 s, more than the 1 s stall timeout, yet no gap reaches it.
+            serve("slow") { SlowStream(chunks = 10, gapMillis = 120) }
+            val picked = readPickedFiles(app, listOf(uri("slow")), MAX_ATTACHMENT_BYTES, timeoutMillis = 1000)
+            assertEquals(emptyList<RefusedFile>(), picked.refused)
+            val bytes = picked.files.single().bytes
+            assertEquals(100, bytes.size)
+            assertTrue(bytes.all { it == 5.toByte() })
+        }
+
+    @Test
+    fun manyFilesTogetherSlowerThanTheStallTimeoutAreAllAttached() =
+        runBlocking {
+            // #2028: 10 files of 150 ms each, 1.5 s together, with a 1 s stall timeout: one budget no longer covers all.
+            serve("slow") { SlowStream(chunks = 1, gapMillis = 150) }
+            val picked = readPickedFiles(app, List(10) { uri("slow") }, MAX_ATTACHMENT_BYTES, timeoutMillis = 1000)
+            assertEquals(emptyList<RefusedFile>(), picked.refused)
+            assertEquals(10, picked.files.size)
+        }
+
+    @Test
+    fun aPickThatStallsMidFileLeavesOutThatFileAndTheRestAsTimedOut() =
+        runBlocking {
+            // #2028: the first file is read, the second sends bytes and then stops, the third was never reached.
+            val release = CountDownLatch(1)
+            serve("small") { CountingStream(23) }
+            serve("stalls") {
+                object : InputStream() {
+                    private var sent = false
+
+                    override fun read(): Int = throw UnsupportedOperationException()
+
+                    override fun read(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ): Int {
+                        if (!sent) {
+                            sent = true
+                            return 5
+                        }
+                        release.await()
+                        return -1
+                    }
+                }
+            }
+            try {
+                val picked =
+                    readPickedFiles(
+                        app,
+                        listOf(uri("small"), uri("stalls"), uri("exact")),
+                        MAX_ATTACHMENT_BYTES,
+                        timeoutMillis = 300,
+                    )
+                assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+                assertEquals(
+                    listOf("stalls", "exact").map { RefusedFile(it, RefusedReason.TIMED_OUT) },
+                    picked.refused,
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+
+    @Test
+    fun aTrickleThatNeverStallsIsStillGivenUpAtTheCeiling() =
+        runBlocking {
+            // #2028: a byte at a time, each well inside the stall timeout, can't keep Send off for ever.
+            serve("trickle") { SlowStream(chunks = 1000, gapMillis = 50, size = 1) }
+            val picked =
+                readPickedFiles(
+                    app,
+                    listOf(uri("trickle")),
+                    MAX_ATTACHMENT_BYTES,
+                    timeoutMillis = 400,
+                    ceilingMillis = 600,
+                )
+            assertEquals(emptyList<Any>(), picked.files)
+            assertEquals(listOf(RefusedFile("trickle", RefusedReason.TIMED_OUT)), picked.refused)
         }
 
     @Test
@@ -603,6 +709,9 @@ class AttachmentReaderTest {
                 "small" to ("small.bin" to 23L),
                 "broken" to ("re\uD800port.pdf" to 4L),
                 "unnamed" to ("" to -1L),
+                "slow" to ("slow.bin" to null),
+                "stalls" to ("stalls.bin" to null),
+                "trickle" to ("trickle.bin" to null),
             )
     }
 }

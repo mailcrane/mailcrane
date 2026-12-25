@@ -429,6 +429,55 @@ class ShareIntentsTest {
     }
 
     @Test
+    fun linksLeftOutAreCounted() {
+        // #1956: 60 short links keep 51 and drop 9; a link of exactly 1,024 characters is kept, 1,025 is dropped.
+        fun read(uris: List<Uri>) =
+            sharedUris(
+                Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris)),
+                multiple = true,
+            )
+        val sixty = read((1..60).map { Uri.parse("content://org.example.files/$it") })
+        assertEquals(MAX_KEPT_SHARED_URIS, sixty.kept.size)
+        assertEquals(9, sixty.dropped)
+        val prefix = "content://org.example.files/"
+        val edge = read(listOf(Uri.parse(prefix + "a".repeat(MAX_SHARED_URI_CHARS - prefix.length))))
+        assertEquals(1, edge.kept.size)
+        assertEquals(0, edge.dropped)
+        val long = Uri.parse(prefix + "a".repeat(MAX_SHARED_URI_CHARS - prefix.length + 1))
+        val three = read(listOf(Uri.parse(prefix + "1"), long, Uri.parse(prefix + "2")))
+        assertEquals(listOf(prefix + "1", prefix + "2"), three.kept)
+        assertEquals(1, three.dropped)
+        // A single share with one over-long link drops it.
+        val single =
+            sharedUris(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, long), multiple = false)
+        assertEquals(SharedUris(emptyList(), 1), single)
+        // None dropped: nothing to tell.
+        assertEquals(0, read((1..3).map { Uri.parse("$prefix$it") }).dropped)
+    }
+
+    @Test
+    fun theDroppedCountReachesThePrefillAndSurvivesRecreation() {
+        val uris = ArrayList((1..60).map { Uri.parse("content://org.example.files/$it") })
+        val read =
+            shareRequestOf(Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris))
+                as ShareRequest.Open
+        assertEquals(9, read.prefill.droppedFiles)
+        val out = Bundle()
+        saveShare(read.prefill, out)
+        val parcel = Parcel.obtain()
+        val restored =
+            try {
+                out.writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                Bundle.CREATOR.createFromParcel(parcel).apply { classLoader = ComposePrefill::class.java.classLoader }
+            } finally {
+                parcel.recycle()
+            }
+        val again = shareOnCreate(Intent(Intent.ACTION_SEND), restored) as ShareRequest.Open
+        assertEquals(9, again.prefill.droppedFiles)
+    }
+
+    @Test
     fun theLogLineHoldsCountsOnly() {
         val line =
             ShareRequest
@@ -492,6 +541,55 @@ class ShareIntentsTest {
         val saved = Bundle().also { saveShare(full, it) }
         assertNull(shareOnCreate(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY), saved))
         assertNull(shareOnCreate(Intent(Intent.ACTION_MAIN), null))
+    }
+
+    // #1957: a second share before the first has opened Compose replaces it, and says so.
+    @Test
+    fun aShareArrivingWhileOneWaitsReplacesItAndIsMarked() {
+        val first = ComposePrefill(to = "", body = "first", signature = true)
+        val second = ComposePrefill(to = "", body = "second", signature = true)
+        assertEquals(second, replaceWaiting(null, second))
+        assertFalse(replaceWaiting(null, second).replacedShare)
+        assertEquals(second.copy(replacedShare = true), replaceWaiting(first, second))
+        // Three in a row: still one flag, so one note. An identical second share counts too.
+        val third = ComposePrefill(to = "", body = "third", signature = true)
+        assertEquals(third.copy(replacedShare = true), replaceWaiting(replaceWaiting(first, second), third))
+        assertTrue(replaceWaiting(first, first).replacedShare)
+    }
+
+    @Test
+    fun theReplacedFlagSurvivesTheActivityBeingRecreated() {
+        val marked = ComposePrefill(to = "", body = "second", signature = true, replacedShare = true)
+        val out = Bundle()
+        saveShare(marked, out)
+        val parcel = Parcel.obtain()
+        val restored =
+            try {
+                out.writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                Bundle.CREATOR.createFromParcel(parcel).apply { classLoader = ComposePrefill::class.java.classLoader }
+            } finally {
+                parcel.recycle()
+            }
+        val read = shareOnCreate(Intent(Intent.ACTION_SEND), restored) as ShareRequest.Open
+        assertTrue(read.prefill.replacedShare)
+        assertEquals(marked, read.prefill)
+    }
+
+    @Test
+    fun theNotesOverComposeAreTheCutOneAndTheReplacedOneOnlyWhenSet() {
+        val res = app.resources
+        val replaced = "An earlier share hadn’t opened yet, so this one replaced it."
+        assertEquals(emptyList<String>(), shareNotes(ComposePrefill(to = ""), res))
+        assertEquals(listOf(replaced), shareNotes(ComposePrefill(to = "", replacedShare = true), res))
+        assertEquals(listOf(shareTextCutNote(res)), shareNotes(ComposePrefill(to = "", textCut = true), res))
+        assertEquals(
+            listOf(shareTextCutNote(res), replaced),
+            shareNotes(ComposePrefill(to = "", textCut = true, replacedShare = true), res),
+        )
+        // The first share's own cut note goes with it: the second's flags decide.
+        val second = replaceWaiting(ComposePrefill(to = "", textCut = true), ComposePrefill(to = ""))
+        assertEquals(listOf(replaced), shareNotes(second, res))
     }
 
     @Test
