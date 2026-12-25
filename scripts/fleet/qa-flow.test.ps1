@@ -287,7 +287,7 @@ Check ($r.Log.TrimEnd().EndsWith('accelerometer_rotation 1')) 'auto-rotate is pu
 $r = Run "rotate landscape`nkey BACK"
 Check ($r.Log -match 'user_rotation 1[\s\S]*user_rotation 0[\s\S]*accelerometer_rotation 1\s*$') 'a flow that ends in landscape gets portrait back, then auto-rotate'
 $r = Run "rotate sideways" 
-CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate needs portrait or landscape \(got ''sideways''\)' -and $r.Log -notmatch 'user_rotation') 'an unknown rotate value is refused before any setting'
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate needs portrait or landscape and optionally seconds, 1 to 10 \(got ''sideways''\)' -and $r.Log -notmatch 'user_rotation') 'an unknown rotate value is refused before any setting'
 $r = Run "rotate" 
 Check ($r.Code -eq 2) 'rotate with no value is refused'
 $r = Run "rotate landscape" @{ FAKE_PHONE = '1' }
@@ -302,6 +302,20 @@ foreach ($fmt in 'mRotation', 'number') {
 }
 $r = Run "rotate landscape" @{ FAKE_ACCEL_NULL = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read accelerometer_rotation' -and $r.Log -notmatch 'accelerometer_rotation (null|1)\s*$') 'an unreadable auto-rotate setting is warned about, not guessed'
+
+# 13. rotate with its own wait (#2957)
+$r = Run "rotate landscape 3`nrotate portrait 1"
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 2 steps') 'rotate takes optional seconds'
+foreach ($bad in 'rotate landscape 0', 'rotate landscape 11', 'rotate landscape x', 'rotate landscape 3 4') {
+    $r = Run $bad
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate' -and $r.Log -notmatch 'user_rotation') "'$bad' is refused before any setting"
+}
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run "rotate landscape 2" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '10' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'timeout after 2 s: dumpsys window never reported rotation 1') 'the seconds given, not the default, bound the wait'
+Check ($sw.Elapsed.TotalSeconds -lt 9) 'the failure came after the short wait, not the 10 s default'
+$r = Run "rotate landscape 5" @{ QA_FLOW_ROTATE_S = '1' }
+Check ($r.Code -eq 0) 'a rotation that shows at once returns without waiting for the full seconds'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
