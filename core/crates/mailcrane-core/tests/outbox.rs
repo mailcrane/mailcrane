@@ -271,6 +271,41 @@ async fn a_moved_or_signed_out_message_counts_its_day_from_then() {
     assert_eq!(state(&s, moved).state, OutboxState::Queued);
 }
 
+/// #2874 review: two messages wait for a sign-in. The pass stops at the
+/// first, so the second is never tried while signed out; its day starts
+/// again with the first's hold all the same, and its first failure after
+/// the sign-in is retried, not given up.
+#[tokio::test]
+async fn every_message_waiting_for_a_sign_in_gets_its_day_after_it() {
+    let s = setup(&[Fault::RejectLogin]).await;
+    let first = enqueue(&s.store, &draft(&s, "First"), 0, NOW).expect("queued");
+    let second = enqueue(&s.store, &draft(&s, "Second"), 0, NOW).expect("queued");
+    send_due_at(&s, NOW).await;
+    assert_eq!(
+        state(&s, first).last_error.as_deref(),
+        Some("sign_in_again")
+    );
+    assert_eq!(state(&s, second).last_error, None, "never tried");
+
+    // Still signed out two days on: the pass stops at the first again.
+    let held = NOW + 2 * GIVE_UP_AFTER_SECS;
+    send_due_at(&s, held).await;
+    assert_eq!(state(&s, second).give_up_from, held);
+
+    // Signed in, the server refuses for now: the first is retried and the
+    // pass stops there; the next pass tries the second, which fails for now
+    // too.
+    s.store.clear_sign_in_needed(s.account).expect("signed in");
+    s.smtp.set_faults(vec![Fault::TempFailure]);
+    send_due_at(&s, held + 60).await;
+    assert_eq!(state(&s, first).attempts, 1);
+    assert_eq!(state(&s, second).attempts, 0, "not tried yet");
+    let report = send_due_at(&s, held + 70).await;
+    assert_eq!(report.failed, 0, "not given up");
+    let m = state(&s, second);
+    assert_eq!((m.state, m.attempts), (OutboxState::Queued, 1));
+}
+
 #[tokio::test]
 async fn permanent_failures_fail_at_once_and_can_be_retried() {
     let s = setup(&[Fault::PermFailure]).await;

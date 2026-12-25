@@ -1175,10 +1175,14 @@ impl Store {
 
     /// It is held back for a sign-in (#766): its give-up day starts again
     /// at `now`, as the failure that follows the sign-in is the message's own
-    /// (#2804).
+    /// (#2804). So does every other queued message of its account due by
+    /// `now`: the send pass stops at this one, so they wait for the same
+    /// sign-in untried (#2874 review).
     pub fn outbox_held_for_sign_in(&self, id: OutboxId, now: i64) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE outbox SET give_up_from = max(give_up_from, ?2) WHERE id = ?1",
+            "UPDATE outbox SET give_up_from = max(give_up_from, ?2) WHERE id = ?1 \
+             OR (account_id = (SELECT account_id FROM outbox WHERE id = ?1) \
+             AND state = 'queued' AND not_before <= ?2)",
             params![id.0, now],
         )?;
         Ok(())
