@@ -98,15 +98,15 @@ class PlainBlocksTest {
     @Test
     fun textInsideAnIsolateIsSkipped() {
         // UAX #9 P2: the Latin name inside FSI..PDI doesn't count, so the block is Hebrew's.
-        val text = "\u2068Ann\u2069 $hebrew $hebrew\nAnn again"
+        val text = "\u2068Ann\u2069 $hebrew $hebrew\nAnn"
         assertEquals(listOf(true, true), lineDirections(text))
     }
 
     @Test
     fun aSurrogatePairAtTheStartIsReadAsOneCharacter() {
         // U+10900 PHOENICIAN LETTER ALF, a supplementary-plane right-to-left letter, then a combining mark. The short
-        // line ends with a soft line break, so the next continues it.
-        val text = "\uD802\uDD00\u0301 x \nLatin line"
+        // line ends with a soft line break, so the next continues it: one Latin word, which a wrapped line can be.
+        val text = "\uD802\uDD00\u0301 x \nLatin"
         assertEquals(listOf(true, true), lineDirections(text))
     }
 
@@ -120,10 +120,34 @@ class PlainBlocksTest {
     }
 
     @Test
+    fun aLineInTheOtherScriptEndsItsParagraph() {
+        // A notice in two languages, a sentence a line, each long enough to look wrapped: the translation holds no
+        // strong character of the block's direction, so it starts a block of its own and keeps its direction (#1344).
+        val english = "Your verification code is 123456 and expires soon."
+        val arabic = "رمز التحقق الخاص بك هو 123456 وتنتهي صلاحيته قريبا."
+        val text = "$english\n$arabic"
+        assertEquals(listOf(false, true), lineDirections(text))
+        assertTrue(plainBlocks(text).none { it.needsDirection })
+        assertEquals(listOf<Boolean?>(null), plainPieces(text).directions)
+        // An English sentence under an Arabic one too.
+        val reversed = "$arabic1\n$english1"
+        assertEquals(listOf(true, false), lineDirections(reversed))
+        assertTrue(plainBlocks(reversed).none { it.needsDirection })
+    }
+
+    @Test
     fun aLineLongerThanAWrapEndsItsParagraph() {
         // Never hard-wrapped, even when it ends with a space: the next line is a paragraph of its own.
         val text = "${"مرحبا ".repeat(20)}\nEnglish after."
         assertEquals(listOf(true, false), lineDirections(text))
+        // Nor does a long line join the wrapped line above it: an unwrapped English paragraph that names an Arabic
+        // word, and a long link, each under a line of an Arabic paragraph.
+        val paragraph = "This English paragraph was sent without wrapping and mentions عربي once, ".repeat(6)
+        val after = "$arabic1\n$paragraph"
+        assertEquals(listOf(true, false), lineDirections(after))
+        assertTrue(plainBlocks(after).none { it.needsDirection })
+        val link = "https://example.org/${"a".repeat(PLAIN_WRAP_MAX)}"
+        assertEquals(listOf(true, false), lineDirections("$arabic1\n$link"))
     }
 
     @Test

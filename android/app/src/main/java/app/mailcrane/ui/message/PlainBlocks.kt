@@ -29,7 +29,9 @@ internal data class PlainBlock(
  * code units (RFC 5322 §2.1.1 and RFC 3676 §4.2 ask for at most 78 characters), and either at least [PLAIN_WRAP_MIN]
  * or ending with a space, format=flowed's soft line break. A short line, such as a sentence of a
  * notice in two languages, or a long one that was never wrapped, ends its block, so the next line keeps its own
- * direction as before (#1344).
+ * direction as before (#1344). A line longer than [PLAIN_WRAP_MAX] never joins the block above it either, and a line
+ * with strong characters only of the other direction than the block's, more than one word, starts a block of its own:
+ * a notice whose sentences are long enough to look wrapped keeps its per-line directions too.
  *
  * A block also ends at a blank line (only white space, a CR of a CRLF too, or only quote markers: a quote's paragraph
  * break), and a new one starts where the quote depth changes (the count of leading `>`, spaces between them allowed)
@@ -69,7 +71,17 @@ internal fun plainBlocks(text: String): List<PlainBlock> {
         if (isBlank(text, quoteEnd(text, pos, lineEnd), lineEnd)) {
             close()
         } else {
-            if (blockStart >= 0 && (!wrapped || lineDepth != depth || isSignatureDelimiter(text, pos, lineEnd))) close()
+            if (blockStart >= 0 &&
+                (
+                    !wrapped ||
+                        tooLong(text, pos, lineEnd) ||
+                        lineDepth != depth ||
+                        isSignatureDelimiter(text, pos, lineEnd) ||
+                        otherScript(text, quoteEnd(text, pos, lineEnd), lineEnd, rtl)
+                )
+            ) {
+                close()
+            }
             if (blockStart < 0) {
                 blockStart = pos
                 depth = lineDepth
@@ -220,7 +232,17 @@ private fun looksWrapped(
     end: Int,
 ): Boolean {
     val stop = if (end > start && text[end - 1] == '\r') end - 1 else end
-    return stop - start <= PLAIN_WRAP_MAX && (stop - start >= PLAIN_WRAP_MIN || (stop > start && text[stop - 1] == ' '))
+    return !tooLong(text, start, end) && (stop - start >= PLAIN_WRAP_MIN || (stop > start && text[stop - 1] == ' '))
+}
+
+/** Whether the line is longer than [PLAIN_WRAP_MAX] without its CR: never hard-wrapped, so a paragraph of its own. */
+private fun tooLong(
+    text: String,
+    start: Int,
+    end: Int,
+): Boolean {
+    val stop = if (end > start && text[end - 1] == '\r') end - 1 else end
+    return stop - start > PLAIN_WRAP_MAX
 }
 
 /** How many `>` start the line, spaces between them allowed. */
@@ -236,6 +258,53 @@ private fun quoteDepth(
         i++
     }
     return depth
+}
+
+/**
+ * Whether the line from [start] to [end] is in the other script of a block whose direction is [rtl]: it holds a
+ * strong character, but none of [rtl]'s, outside isolates (#1867). Such a line, a sentence of a notice in two languages
+ * say, starts a block of its own and keeps its direction (#1344). A line of one word, a link or a name, still joins:
+ * a wrapped line can hold just that. A line that only starts with a word of the other script has [rtl]'s too.
+ */
+private fun otherScript(
+    text: String,
+    start: Int,
+    end: Int,
+    rtl: Boolean?,
+): Boolean {
+    if (rtl == null) return false
+    var other = false
+    var isolates = 0
+    var inWord = false
+    var words = 0
+    var at = start
+    while (at < end) {
+        val codePoint = Character.codePointAt(text, at)
+        if (Character.isWhitespace(codePoint)) {
+            inWord = false
+        } else if (!inWord) {
+            inWord = true
+            words++
+        }
+        when (Character.getDirectionality(codePoint)) {
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE,
+            Character.DIRECTIONALITY_FIRST_STRONG_ISOLATE,
+            -> isolates++
+            Character.DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE -> if (isolates > 0) isolates--
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
+            -> if (isolates == 0) if (rtl) other = true else return false
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
+            -> if (isolates == 0) if (rtl) return false else other = true
+        }
+        at += Character.charCount(codePoint)
+    }
+    return other && words > 1
 }
 
 /** Whether the line is `-- ` (RFC 3676 §4.3), with the CR of a CRLF. */
