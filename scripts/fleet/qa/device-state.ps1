@@ -13,12 +13,14 @@ Exactly one of -Reboot, -Idle, -Whitelist and -Dump per run, checked (exit 2) be
 the emulator check runs first, as in the other qa/ helpers: a phone is refused (exit 2) before anything is
 changed. Every adb call carries the serial the check returned. The only package named is the debug app, app.mailcrane.debug
 
--Reboot: `adb reboot`, then waits (up to -BootTimeoutSec, default 240) for the device to come back and for
-sys.boot_completed to be 1, then (up to -AppWaitSec, default 90) for the debug app's process to exist again, which
+-Reboot: `adb reboot`, then waits (up to -BootTimeoutSec, default 240) for the device to come back with a new
+boot id (/proc/sys/kernel/random/boot_id, so the old session shutting down doesn't count; a host:port serial is
+connected again) and for sys.boot_completed to be 1, then (up to -AppWaitSec, default 90) for the debug app's process to exist again, which
 is what "the push service came back" means after a reboot. Exit 0 when both happened, 1 when boot did not finish
 in time (nothing else was tried) or the app process did not return (the device is up; the output says so).
 
--Idle Force: `dumpsys deviceidle force-idle` (deep idle), then prints `deviceidle get deep` and `get light`.
+-Idle Force: `dumpsys deviceidle force-idle` (deep idle), then prints `deviceidle get deep` and `get light`, and
+exits 1 unless the deep state is IDLE (after Unforce: ACTIVE).
 -Idle Unforce: `dumpsys deviceidle unforce`, the same readback. Unforce also after a failed run: a forced idle
 state outlives the script.
 
@@ -28,9 +30,10 @@ after Remove. Remove puts the device back to the default.
 
 -Dump Notification: `dumpsys notification`, cut to the NotificationRecord blocks and lines that name the debug
 app. -Dump Services: `dumpsys activity services app.mailcrane.debug` (the foreground-service and bound-service
-state of the app). Both print to the output, at most 500 lines, after redaction: tokens, passwords, cookies and
-credentials in URLs, JWTs and long key-like runs are replaced by [redacted], and so are a notification's title
-and text extras (android.title, android.text and the like: they can hold a mail's subject or body). The
+state of the app; what dumpsys itself lists for that package, not cut further). Both print to the output, at most 500 lines, after redaction: tokens, passwords, cookies and
+credentials in URLs, JWTs and long key-like runs are replaced by [redacted], and a notification's content is hidden:
+under each record of the app only metadata lines (uid, channel, importance, flags, intents) are kept, never the extras,
+which can hold a mail's subject or body over several lines. The
 patterns are the ones of qa/logcat.ps1 (#2984). Read only: nothing on the device changes.
 
 Network loss: this script has no switch for it. Airplane mode does not cut dev-mail, which the emulator reaches
@@ -115,12 +118,18 @@ function Test-BootDone {
     return ($r.Code -eq 0 -and "$($r.Out)".Trim() -eq '1')
 }
 # The dumpsys block of the debug app's notifications: a NotificationRecord line naming the package and the deeper
-# indented lines under it, plus any other line that names the package.
+# indented lines under it, plus any other line that names the package. Under a record only an allowlist of
+# metadata lines is kept: everything else (the extras, with a mail's subject, text lines and messages, over
+# several lines) is dropped and counted, because a line-by-line redaction can't know which lines continue a text.
+$script:hidden = 0
 function Select-AppNotifications([string[]] $Lines) {
     $inRecord = $false; $indent = 0
     foreach ($l in $Lines) {
         $cur = $l.Length - $l.TrimStart().Length
-        if ($inRecord -and $l.Trim() -and $cur -gt $indent) { $l; continue }
+        if ($inRecord -and $l.Trim() -and $cur -gt $indent) {
+            if ($l -match '^\s*(?:uid|userId|opPkg|flags|pri|vis|category|channel|importance|groupKey|sortKey|number|foregroundServiceTypes?|fullscreenIntent|contentIntent|deleteIntent|actions)=') { $l } else { $script:hidden++ }
+            continue
+        }
         $inRecord = $false
         if ($l -match 'NotificationRecord\(' -and $l.Contains($QaPackage)) { $inRecord = $true; $indent = $cur; $l }
         elseif ($l.Contains($QaPackage)) { $l }
@@ -128,6 +137,7 @@ function Select-AppNotifications([string[]] $Lines) {
 }
 
 if ($Reboot) {
+    $bootId0 = "$((Invoke-Adb $Serial @('shell', 'cat', '/proc/sys/kernel/random/boot_id')).Out)".Trim()
     $r = Invoke-Adb $Serial @('reboot') -KeepErr
     if ($r.Code -ne 0) { [Console]::Out.WriteLine("${QaName}: adb reboot failed: $(Get-Safe $r.Out)"); exit 1 }
     [Console]::Out.WriteLine("${QaName}: rebooting $Serial")
@@ -135,7 +145,13 @@ if ($Reboot) {
     $deadline = (Get-Date).AddSeconds($BootTimeoutSec)
     $up = $false
     while ((Get-Date) -lt $deadline) {
-        if (Test-BootDone) { $up = $true; break }
+        # A device attached by host:port is dropped by the reboot and has to be connected again.
+        if ($Serial.Contains(':') -and -not (Test-DeviceState $Serial)) { Invoke-Native $adbExe @('connect', $Serial) | Out-Null }
+        # The old session answers for a few seconds while it shuts down: a boot counts only when the boot id changed.
+        if (Test-BootDone) {
+            $id = "$((Invoke-Adb $Serial @('shell', 'cat', '/proc/sys/kernel/random/boot_id')).Out)".Trim()
+            if (-not $bootId0 -or ($id -and $id -ne $bootId0)) { $up = $true; break }
+        }
         Start-Sleep -Milliseconds $pollMs
     }
     if (-not $up) { [Console]::Out.WriteLine("${QaName}: $Serial did not finish booting in $BootTimeoutSec s (sys.boot_completed)"); exit 1 }
@@ -153,10 +169,15 @@ if ($Idle) {
     $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'deviceidle', $verb) -KeepErr
     if ($r.Code -ne 0) { [Console]::Out.WriteLine("${QaName}: dumpsys deviceidle $verb failed: $(Get-Safe $r.Out)"); exit 1 }
     Write-Safe $r.Out
+    $deep = $null
     foreach ($mode in 'deep', 'light') {
         $g = Invoke-Adb $Serial @('shell', 'dumpsys', 'deviceidle', 'get', $mode)
-        [Console]::Out.WriteLine("${QaName}: $mode idle state: $(Get-Safe $g.Out)")
+        $state = Get-Safe $g.Out
+        if ($mode -eq 'deep') { $deep = if ($g.Code -eq 0) { $state } else { $null } }
+        [Console]::Out.WriteLine("${QaName}: $mode idle state: $state")
     }
+    $want = if ($Idle -eq 'Force') { 'IDLE' } else { 'ACTIVE' }
+    if ($deep -ne $want) { [Console]::Out.WriteLine("${QaName}: after $Idle the deep idle state is '$deep', not $want"); exit 1 }
     exit 0
 }
 
@@ -179,7 +200,7 @@ $cmd = if ($Dump -eq 'Notification') { @('shell', 'dumpsys', 'notification') } e
 $r = Invoke-Adb $Serial $cmd -KeepErr
 if ($r.Code -ne 0) { [Console]::Out.WriteLine("${QaName}: dumpsys $($Dump.ToLower()) failed: $(Get-Safe $r.Out)"); exit 1 }
 $lines = @("$($r.Out)" -split "`r?`n")
-if ($Dump -eq 'Notification') { $lines = @(Select-AppNotifications $lines) }
+if ($Dump -eq 'Notification') { $lines = @(Select-AppNotifications $lines); if ($script:hidden -gt 0) { $lines += "(${QaName}: $($script:hidden) content lines under the records hidden)" } }
 else { $lines = @($lines | Where-Object { $_.Trim() }) }
 if ($lines.Count -eq 0) { [Console]::Out.WriteLine("${QaName}: no $($Dump.ToLower()) lines for $QaPackage on $Serial"); exit 0 }
 $shown = @(Hide-Secrets $lines | Select-Object -First $maxLines)

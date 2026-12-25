@@ -29,13 +29,16 @@ $all = $args -join ' '
 Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
 $rest = @($args | Select-Object -Skip 2)
 $j = $rest -join ' '
+if ($args[0] -ne '-s') { [Console]::Error.WriteLine('no -s'); exit 1 }
 $rebooted = Test-Path $env:FAKE_REBOOTED
 if ($rest[0] -eq 'reboot') { Set-Content $env:FAKE_REBOOTED '0'; exit 0 }
 if ($rebooted -and $rest[0] -ne 'reboot') {
     $n = [int](Get-Content $env:FAKE_REBOOTED); Set-Content $env:FAKE_REBOOTED ($n + 1)
+    if ($j -eq 'shell cat /proc/sys/kernel/random/boot_id') { if ($n -lt [int]$env:FAKE_OLD_POLLS) { 'boot-1' } else { 'boot-2' }; exit 0 }
     if ($n -lt [int]$env:FAKE_DOWN_POLLS) { if ($rest[0] -eq 'get-state') { 'offline' }; exit 1 }
 }
 if ($rest[0] -eq 'get-state') { 'device' }
+elseif ($j -eq 'shell cat /proc/sys/kernel/random/boot_id') { 'boot-1' }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($j -eq 'shell getprop sys.boot_completed') { '1' }
@@ -43,9 +46,9 @@ elseif ($j -eq 'shell pidof app.mailcrane.debug') { if ($env:FAKE_NO_APP) { exit
 elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'dumpsys') {
     if ($env:FAKE_FAIL -and $rest[2] -eq $env:FAKE_FAIL) { [Console]::Error.WriteLine('Failure calling service: token=leakme'); exit 1 }
     if ($rest[2] -eq 'deviceidle') {
-        if ($rest[3] -eq 'force-idle') { 'Now forced in to deep idle mode' }
-        elseif ($rest[3] -eq 'unforce') { 'Light/Deep idle mode no longer forced' }
-        elseif ($rest[3] -eq 'get') { 'IDLE' }
+        if ($rest[3] -eq 'force-idle') { if (-not $env:FAKE_IDLE_STUCK) { Set-Content $env:FAKE_IDLE 'IDLE' }; 'Now forced in to deep idle mode' }
+        elseif ($rest[3] -eq 'unforce') { Set-Content $env:FAKE_IDLE 'ACTIVE'; 'Light/Deep idle mode no longer forced' }
+        elseif ($rest[3] -eq 'get') { if (Test-Path $env:FAKE_IDLE) { (Get-Content $env:FAKE_IDLE).Trim() } else { 'ACTIVE' } }
         elseif ($rest[3] -eq 'whitelist' -and $rest.Count -gt 4) {
             $arg = $rest[4]
             if (-not $env:FAKE_WL_STUCK) {
@@ -80,6 +83,9 @@ Set-Content -LiteralPath (Join-Path $dir 'notif.txt') -Encoding utf8 -Value @(
     '    extras={',
     '      android.title=Re: payroll for March',
     '      android.text=Please wire the money to account 12345',
+    '      android.textLines=[',
+    '        wire money here',
+    '      ]',
     '      android.subText=null',
     '    }',
     '    Authorization: Bearer abc123.def456.ghi789',
@@ -104,11 +110,13 @@ function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}) {
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     $env:FAKE_REBOOTED = Join-Path $work 'rebooted.txt'
     $env:FAKE_WL = Join-Path $work 'wl.txt'
+    $env:FAKE_IDLE = Join-Path $work 'idle.txt'
+    $env:FAKE_OLD_POLLS = '0'
     $env:FAKE_DUMP = Join-Path $dir 'notif.txt'
     $env:FAKE_SERVICES = Join-Path $dir 'services.txt'
     $env:FAKE_DOWN_POLLS = '0'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_NO_APP', 'FAKE_WL_STUCK', 'FAKE_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_NO_APP', 'FAKE_WL_STUCK', 'FAKE_FAIL', 'FAKE_IDLE_STUCK') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     $o = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @HelperArgs 2>&1
     $code = $LASTEXITCODE
@@ -140,9 +148,11 @@ try {
     }
 
     # ---- -Reboot
-    $r = Run @('-Reboot', '-Serial', $S) @{ FAKE_DOWN_POLLS = '3' }
+    $r = Run @('-Reboot', '-Serial', $S) @{ FAKE_DOWN_POLLS = '3'; FAKE_OLD_POLLS = '6' }
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'booted' -and $r.Out -match 'running again \(pid 4242\)' -and ($r.Log -contains "adb -s $S reboot")) '-Reboot waits for the device and the app, exit 0'
     CheckRun $r (@($r.Log | Where-Object { $_ -match ' reboot' }).Count -eq 1) 'exactly one reboot is sent'
+    CheckRun $r (@($r.Log | Where-Object { $_ -match 'cat /proc/sys/kernel/random/boot_id' }).Count -ge 2) '-Reboot reads the boot id again until it changes (the old session answering is not a boot)'
+    CheckRun $r (@($r.Log | Where-Object { $_ -notmatch '^adb -s ' -and $_ -notmatch '^adb connect' }).Count -eq 0) 'every adb call carries the serial (a host:port one is connected again)'
     $r = Run @('-Reboot', '-BootTimeoutSec', '10', '-Serial', $S) @{ FAKE_DOWN_POLLS = '100000' }
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'did not finish booting' -and -not ($r.Log -match 'pidof')) '-Reboot with a device that never returns is exit 1 and tries nothing else'
     $r = Run @('-Reboot', '-AppWaitSec', '1', '-Serial', $S) @{ FAKE_NO_APP = '1' }
@@ -153,6 +163,8 @@ try {
     CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell dumpsys deviceidle force-idle") -and $r.Out -match 'forced in to deep idle' -and $r.Out -match 'deep idle state: IDLE') '-Idle Force sends force-idle and reads the state back'
     $r = Run @('-Idle', 'Unforce', '-Serial', $S)
     CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell dumpsys deviceidle unforce") -and $r.Out -match 'no longer forced') '-Idle Unforce sends unforce'
+    $r = Run @('-Idle', 'Force', '-Serial', $S) @{ FAKE_IDLE_STUCK = '1' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'not IDLE') '-Idle Force that did not reach IDLE is exit 1'
     $r = Run @('-Idle', 'Force', '-Serial', $S) @{ FAKE_FAIL = 'deviceidle' }
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'failed' -and $r.Out -notmatch 'leakme') 'a failed force-idle is exit 1, its text redacted'
 
@@ -172,8 +184,8 @@ try {
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'NotificationRecord\(0xabc pkg=app\.mailcrane\.debug' -and $r.Out -match 'channel=mail_new') '-Dump Notification keeps the debug app record'
     Check ($r.Out -notmatch 'com\.other\.app' -and $r.Out -notmatch 'Other secret title' -and $r.Out -notmatch 'com\.third\.app' -and $r.Out -notmatch 'Zen mode') 'other apps and unrelated lines are cut'
     Check ($r.Out -match 'mEnabledAndUserSet app\.mailcrane\.debug') 'another line naming the debug app is kept'
-    Check ($r.Out -notmatch 'payroll' -and $r.Out -notmatch '12345' -and $r.Out -match 'android\.title=\[redacted\]' -and $r.Out -match 'android\.text=\[redacted\]') 'the notification title and text are redacted'
-    Check ($r.Out -notmatch 'abc123\.def456\.ghi789' -and $r.Out -match 'Authorization: \[redacted\]') 'an Authorization header is redacted'
+    Check ($r.Out -notmatch 'payroll' -and $r.Out -notmatch '12345' -and $r.Out -notmatch 'android\.' -and $r.Out -match '\d+ content lines under the records hidden') 'the notification extras are hidden, not just redacted'
+    Check ($r.Out -notmatch 'abc123\.def456\.ghi789' -and $r.Out -notmatch 'wire money here') 'a continuation line of a multi-line extra is not printed'
 
     # ---- -Dump Services
     $r = Run @('-Dump', 'Services', '-Serial', $S)
@@ -183,11 +195,10 @@ try {
     Set-Content -LiteralPath (Join-Path $dir 'empty.txt') -Value @('Notification List:', '  Zen mode off')
     $r = Run @('-Dump', 'Notification', '-Serial', $S) @{ FAKE_DUMP = (Join-Path $dir 'empty.txt') }
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'no notification lines') 'no notification of the app is said plainly'
-    $big = @('  NotificationRecord(0x9 pkg=app.mailcrane.debug user=UserHandle{0} id=1)') + (1..700 | ForEach-Object { "    line $_" })
+    $big = @('  NotificationRecord(0x9 pkg=app.mailcrane.debug user=UserHandle{0} id=1)') + (1..700 | ForEach-Object { "    channel=line $_" })
     Set-Content -LiteralPath (Join-Path $dir 'big.txt') -Value $big
     $r = Run @('-Dump', 'Notification', '-Serial', $S) @{ FAKE_DUMP = (Join-Path $dir 'big.txt') }
-    CheckRun $r ($r.Out -match 'output cut at 500 of 701 lines' -and $r.Out -notmatch 'line 600') 'the output is cut at 500 lines and says so'
-    $r = Run @('-Dump', 'Services', '-Serial', $S)
+    CheckRun $r ($r.Out -match 'output cut at 500 of 701 lines' -and $r.Out -notmatch "line 600") 'the output is cut at 500 lines and says so'
 
     # ---- the script names no other package, and sends no other kind of device command
     $text = Get-Content -LiteralPath $script -Raw
