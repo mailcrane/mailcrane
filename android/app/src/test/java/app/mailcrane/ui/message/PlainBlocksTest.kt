@@ -133,6 +133,23 @@ class PlainBlocksTest {
         val reversed = "$arabic1\n$english1"
         assertEquals(listOf(true, false), lineDirections(reversed))
         assertTrue(plainBlocks(reversed).none { it.needsDirection })
+        // A translation that names a brand is still mostly in its own script.
+        val brandedEnglish = "Your Mailcrane verification code is 123456, it expires soon."
+        val branded = "$brandedEnglish\nرمز Mailcrane الخاص بك هو 123456 وتنتهي صلاحيته قريبا."
+        assertEquals(listOf(false, true), lineDirections(branded))
+        assertTrue(plainBlocks(branded).none { it.needsDirection })
+    }
+
+    @Test
+    fun aLineWithOneWordOfTheOtherScriptStillJoins() {
+        // A product name with its number, a name in an isolate before a word: one word of the other direction each,
+        // as a wrapped line can hold, so the line takes the Arabic paragraph's direction.
+        assertEquals(listOf(true, true), lineDirections("$arabic1\niPhone 15"))
+        assertEquals(listOf(true, true), lineDirections("$arabic1\nMailcrane \u2014"))
+        assertEquals(listOf(true, true), lineDirections("$arabic1\n\u2068Ann\u2069 Mailcrane"))
+        // Two words all in the other script are read as a line of their own, which keeps its own direction as it did
+        // before #1867: better than forcing a sentence of a two-language notice into the wrong one.
+        assertEquals(listOf(true, false), lineDirections("$arabic1\nGoogle Chrome,"))
     }
 
     @Test
@@ -141,7 +158,7 @@ class PlainBlocksTest {
         val text = "${"مرحبا ".repeat(20)}\nEnglish after."
         assertEquals(listOf(true, false), lineDirections(text))
         // Nor does a long line join the wrapped line above it: an unwrapped English paragraph that names an Arabic
-        // word, and a long link, each under a line of an Arabic paragraph.
+        // word, and a long link (one word, which a wrapped line could be), each under a line of an Arabic paragraph.
         val paragraph = "This English paragraph was sent without wrapping and mentions عربي once, ".repeat(6)
         val after = "$arabic1\n$paragraph"
         assertEquals(listOf(true, false), lineDirections(after))

@@ -30,8 +30,8 @@ internal data class PlainBlock(
  * or ending with a space, format=flowed's soft line break. A short line, such as a sentence of a
  * notice in two languages, or a long one that was never wrapped, ends its block, so the next line keeps its own
  * direction as before (#1344). A line longer than [PLAIN_WRAP_MAX] never joins the block above it either, and a line
- * with strong characters only of the other direction than the block's, more than one word, starts a block of its own:
- * a notice whose sentences are long enough to look wrapped keeps its per-line directions too.
+ * mostly in the other script than the block's starts a block of its own ([otherScript]): a notice whose sentences are
+ * long enough to look wrapped keeps its per-line directions too.
  *
  * A block also ends at a blank line (only white space, a CR of a CRLF too, or only quote markers: a quote's paragraph
  * break), and a new one starts where the quote depth changes (the count of leading `>`, spaces between them allowed)
@@ -261,10 +261,12 @@ private fun quoteDepth(
 }
 
 /**
- * Whether the line from [start] to [end] is in the other script of a block whose direction is [rtl]: it holds a
- * strong character, but none of [rtl]'s, outside isolates (#1867). Such a line, a sentence of a notice in two languages
- * say, starts a block of its own and keeps its direction (#1344). A line of one word, a link or a name, still joins:
- * a wrapped line can hold just that. A line that only starts with a word of the other script has [rtl]'s too.
+ * Whether the line from [start] to [end] is in the other script of a block whose direction is [rtl] (#1867): more of
+ * its words are of the other direction than of [rtl]'s, a word's direction being that of its first strong character
+ * outside isolates. Such a line, a sentence of a notice in two languages say, even one that names a brand, starts a
+ * block of its own and keeps its direction (#1344). A line with one word of the other direction, a link, a name or
+ * `iPhone 15`, still joins, and so does a line that only starts with such a word: a wrapped line can be either. A
+ * continuation line of two or more words all in the other script keeps its own direction, as before #1867.
  */
 private fun otherScript(
     text: String,
@@ -273,18 +275,29 @@ private fun otherScript(
     rtl: Boolean?,
 ): Boolean {
     if (rtl == null) return false
-    var other = false
     var isolates = 0
     var inWord = false
-    var words = 0
+    var word: Boolean? = null
+    var own = 0
+    var other = 0
+
+    fun endWord() {
+        when (word) {
+            null -> {}
+            rtl -> own++
+            else -> other++
+        }
+        inWord = false
+        word = null
+    }
+
     var at = start
     while (at < end) {
         val codePoint = Character.codePointAt(text, at)
         if (Character.isWhitespace(codePoint)) {
-            inWord = false
-        } else if (!inWord) {
+            endWord()
+        } else {
             inWord = true
-            words++
         }
         val strong =
             when (Character.getDirectionality(codePoint)) {
@@ -310,14 +323,11 @@ private fun otherScript(
                 -> true
                 else -> null
             }
-        if (strong != null && isolates == 0) {
-            // One strong character of the block's direction is enough to keep the line in it.
-            if (strong == rtl) return false
-            other = true
-        }
+        if (inWord && word == null && isolates == 0) word = strong
         at += Character.charCount(codePoint)
     }
-    return other && words > 1
+    endWord()
+    return other > 1 && other > own
 }
 
 /** Whether the line is `-- ` (RFC 3676 §4.3), with the CR of a CRLF. */
