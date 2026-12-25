@@ -3,7 +3,7 @@
 //! left, and the outbox screen lists, retries, edits and deletes.
 
 use crate::actions::now;
-use crate::compose::{ComposeDraft, SendFailure, SendResult};
+use crate::compose::{ComposeDraft, QueuedReason, SendFailure, SendResult};
 use crate::messages::display_line;
 use crate::secrets;
 use crate::sync::{failed, SyncEngine, SyncFailure};
@@ -366,7 +366,8 @@ fn mark_copy_done(db_path: &str, id: OutboxId, position: u32, delivered: bool) {
 /// then tries it once.
 ///
 /// - Accepted: `SendResult { rejected, queued: false }`.
-/// - Failed for now (offline, busy server): `SendResult { queued: true }`;
+/// - Failed for now (offline, busy server): `SendResult { queued: true }`,
+///   `queued_reason` is set when secure storage was locked (#2928);
 ///   it stays in the outbox and the background sender retries it.
 /// - Invalid or refused for good: the error, and the message is taken out
 ///   of the outbox again, so the compose screen keeps it to fix and resend.
@@ -425,6 +426,7 @@ pub(crate) async fn send_via_outbox_with(
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
+                queued_reason: None,
             })
         }
         // Failed before anything was sent (no password, no server): an
@@ -447,6 +449,7 @@ pub(crate) async fn send_via_outbox_with(
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
+                queued_reason: None,
             })
         }
         // Claimed and left `sending`, which take_outbox can't take:
@@ -458,6 +461,7 @@ pub(crate) async fn send_via_outbox_with(
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
+                queued_reason: None,
             })
         }
     };
@@ -466,16 +470,30 @@ pub(crate) async fn send_via_outbox_with(
             rejected,
             queued: false,
             partly_failed: false,
+            queued_reason: None,
         }),
         // Kept queued, but the user is told to sign in again (#867 review).
         SendOutcome::Queued {
             error: core::SendError::SignInAgain,
             ..
         } => Err(core::SendError::SignInAgain.into()),
+        // Secret store unreadable for now (#2928): not a network problem, so
+        // compose doesn't say "when back online". Checked before connecting,
+        // so an offline device with an unreadable store hears this too.
+        SendOutcome::Queued {
+            error: core::SendError::SecretsUnavailable,
+            ..
+        } => Ok(SendResult {
+            rejected: Vec::new(),
+            queued: true,
+            partly_failed: false,
+            queued_reason: Some(QueuedReason::SecretsUnavailable),
+        }),
         SendOutcome::Queued { .. } => Ok(SendResult {
             rejected: Vec::new(),
             queued: true,
             partly_failed: false,
+            queued_reason: None,
         }),
         SendOutcome::Failed { error } => {
             if delete_quietly(db_path, id) {
@@ -492,6 +510,7 @@ pub(crate) async fn send_via_outbox_with(
                     rejected,
                     queued: false,
                     partly_failed: true,
+                    queued_reason: None,
                 })
             }
         }
