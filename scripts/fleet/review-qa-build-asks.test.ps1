@@ -274,7 +274,7 @@ $roleScripts = @{
         'review-comment-prefix.ps1 -Pr 1 -Since 2026-01-01T00:00:00Z', 'merge-check.ps1 -Pr 1 -ReviewedHead abc')
     qa = @('wake-gate.ps1 -Seat qa', 'merge-check.ps1 -Pr 1 -ReviewedHead abc', 'qa-pass.ps1 -Pr 1 -Sha abc -Level verified',
         'qa-shots.ps1 -Pr 1 -Sha abc', 'qa/device.ps1', 'qa/foreground.ps1 -Serial 127.0.0.1:5557', 'qa/phone-sync.ps1 -Pr 1',
-        'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/push-files.ps1 -Count 60', 'qa/dev-mail-thread.ps1 -Account test@example.org -Count 600 -Subject Long -Unseen 5', 'qa/slow-image.ps1 -Account test@example.org -Seconds 60', 'qa/teardown.ps1 -Gradle',
+        'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/push-files.ps1 -Count 60', 'qa/dev-mail-thread.ps1 -Account test@example.org -Count 600 -Subject Long -Unseen 5', 'qa/dev-mail-folder.ps1 -Name "   "', 'qa/slow-image.ps1 -Account test@example.org -Seconds 60', 'qa/teardown.ps1 -Gradle',
         'qa/lock.ps1 -Set', 'qa/lock.ps1 -Clear', 'dev-mail-folder.ps1 -Name Zeta', "dev-mail-folder.ps1 -Name '&AwEDAQ-' -User test2@example.org", 'dev-mail-folder.ps1 -CodePoints 0301,0301')
 }
 foreach ($seat in 'review', 'qa') {
