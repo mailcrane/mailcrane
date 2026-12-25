@@ -333,6 +333,11 @@ fun MessageScreen(
                     allowRemote = effect.allowRemote,
                     inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
                     onNotStarted = { viewModel.printNotStarted(effect) },
+                    onTimedOut = {
+                        snackbarScope.launch {
+                            snackbar.showSnackbar(resources.getString(R.string.message_print_timed_out))
+                        }
+                    },
                     onStarted = { viewModel.printDialogOpened(effect) },
                     stillWanted = { viewModel.printStillWanted(effect) },
                 )

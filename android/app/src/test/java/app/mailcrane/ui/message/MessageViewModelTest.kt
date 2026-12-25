@@ -2187,6 +2187,30 @@ class MessageViewModelTest {
             assertEquals(2, core.calls.count { it.startsWith("share(") })
         }
 
+    /**
+     * #2908 item 4: Home before the core answers, then the system refuses the sheet: the refusal frees the guard at
+     * once, so the next tap shares, and the resume that follows leaves it free.
+     */
+    @Test
+    fun aShareAnsweredWhileStoppedThenRefusedFreesTheGuard() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onScreenPaused()
+            vm.onScreenStopped()
+            vm.share()
+            vm.shareNotOpened()
+            vm.share()
+            assertEquals("free at once, not held for the resume", 2, core.calls.count { it.startsWith("share(") })
+            vm.onScreenStarted()
+            vm.onScreenResumed()
+            vm.share()
+            assertEquals("held again", 2, core.calls.count { it.startsWith("share(") })
+            vm.shareNotOpened()
+            vm.share()
+            assertEquals(3, core.calls.count { it.startsWith("share(") })
+        }
+
     /** #1833 item 2: a dialog asked for while the screen is paused goes straight to away: the next resume frees it. */
     @Test
     fun aPrintDialogOpenedWhilePausedIsFreedByTheNextResume() =

@@ -262,7 +262,7 @@ $argsFile = Join-Path $tmp 'claude-args.json'
 $envFile = Join-Path $tmp 'claude-env.txt'
 $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 [IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
-$prompt = $loop + $unattendedNote
+$prompt = $loop + (Get-UnattendedNote 'dev1')
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')) -match 'trusted copy of scripts/fleet is \$trustedUsable') 'the seat''s start prompt names the trusted folder in full'
 Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
@@ -290,6 +290,37 @@ $got = if (Test-Path $argsFile) { @(Get-Content -Raw $argsFile | ConvertFrom-Jso
 $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
 Check ($prompt -match 'dev_msg_history' -and $prompt -match '600 s') 'the unattended prompt says to poll dev_msg_history, at most 600 s apart'
+# #1343: an unattended seat reads history for its own channels and direct only, one call per channel.
+$noteSeats = @{ dev1 = @('code', 'build', 'tasks', 'alerts', 'dev1', 'dev2', 'dev3'); review = @('code', 'review', 'alerts'); qa = @('qa', 'build', 'alerts')
+    docs = @('code', 'build', 'tasks', 'alerts', 'qa', 'docs'); spec = @('tasks', 'alerts', 'spec'); dev2 = @('code', 'build', 'tasks', 'alerts', 'dev2') }
+$allChannels = @('code', 'build', 'qa', 'reports', 'tasks', 'alerts', 'lead', 'dev1', 'dev2', 'dev3', 'review', 'windows', 'coach', 'spec', 'docs', 'all', 'direct')
+foreach ($seat in $noteSeats.Keys) {
+    $note = Get-UnattendedNote $seat
+    $named = @([regex]::Matches($note, 'channel: (\w+)') | ForEach-Object { $_.Groups[1].Value })
+    Check ((($named | Sort-Object) -join ',') -eq ((@($noteSeats[$seat]) + 'direct' | Sort-Object) -join ',')) "${seat}'s note names exactly its channels and direct (got $($named -join ','))"
+    Check ($note -match 'since' -and $note -match 'compact: true' -and $note -match 'last 20 messages' -and $note -match 'Never call it without a channel' -and $note -match '600 s') "${seat}'s note says since, compact, the first-wake-up 20, never call it without a channel, and 600 s"
+    foreach ($c in $allChannels) {
+        if ($c -ne 'direct' -and $noteSeats[$seat] -notcontains $c) { Check ($note -notmatch "channel: $c\b") "${seat}'s note does not ask for $c" }
+    }
+    Check ($note -match 'channel: alerts' -and $note -match 'channel: direct') "${seat}'s note reads alerts and direct"
+    Check ($note -match 'limit: 200' -and $note -match 'full 200' -and $note -match 'UTC ISO 8601') "${seat}'s note sets limit 200, says to page on a full 200, and gives since as a UTC ISO time"
+}
+foreach ($seat in 'lead', 'coach') {
+    $note = Get-UnattendedNote $seat
+    Check ($note -match 'dev_msg_history' -and $note -match 'no channel argument' -and $note -match '600 s' -and $note -notmatch 'channel: ') "$seat reads everything, with no per-channel list"
+    Check ($note -match 'no channel argument' -and $note -match 'never the value all') "$seat is told to pass no channel, not the all channel"
+}
+$odd = Get-UnattendedNote 'dev3'
+Check ($odd -match 'channel: dev3' -and $odd -match 'channel: alerts' -and $odd -match 'channel: direct') 'a seat not in the table gets the default list with its own name'
+# A channel outside the enum is dropped with a warning, never put in the note.
+$savedSeatChannels = $seatChannels['qa']
+$seatChannels['qa'] = 'qa,nonsense,alerts'
+$warn = @()
+$note = Get-UnattendedNote 'qa' -WarningVariable warn -WarningAction SilentlyContinue
+$seatChannels['qa'] = $savedSeatChannels
+Check ($note -notmatch 'nonsense' -and $note -match 'channel: qa' -and @($warn).Count -eq 1 -and "$warn" -match 'nonsense') 'a channel outside the enum is dropped from the note with a warning'
+$srcSf = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($srcSf -notmatch '\$unattendedNote') 'the shared constant is gone: both call sites use Get-UnattendedNote'
 Check (@($got | Where-Object { $_ -match 'channels' }).Count -eq 0) 'no channels flag reaches claude'
 $connectors = if (Test-Path $connectorsFile) { "$(Get-Content -Raw $connectorsFile)".Trim() } else { '<none recorded>' }
 Check ($connectors -eq '[false]') "#1098 B: the seat's claude runs with ENABLE_CLAUDEAI_MCP_SERVERS=false, no claude.ai connectors (got $connectors)"
@@ -1235,7 +1266,7 @@ Check ((Get-MergedJson $upperFile 'qa') -ceq $noSeatJson) "a seat key in another
 Check ($fn -match "seat-permissions\.json'\).*\`$Seat") 'Get-WorktreeSettings passes the seat to Add-SeatPermissions'
 Check ($src -match '(?s)foreach \(\$s in \$roles\.Keys\) \{.*?\$worktreeSettings\[\$s\] = Get-WorktreeSettings \$path \$s \}') 'the settings are built per role, before any window opens'
 Check ($src -match 'Get-WorktreeSettings \$path \$s 3>\$null') 'a list warning is shown once, not once per role'
-Check ($src -match 'WriteAllText\(\$dest, \$worktreeSettings\[\$Seat\]') "Initialize-Worktree writes the seat's own settings"
+Check ($src -match 'WriteAllText\(\$tmpSrc, \$worktreeSettings\[\$Seat\]') "Initialize-Worktree writes the seat's own settings"
 
 # The deny list wins over the allow list for every destructive form (deny is checked first in Claude Code).
 # Rules as documented: '*' is any text, a trailing ' *' also matches the bare command, and a trailing ':*' is
@@ -1799,6 +1830,19 @@ Check (@(Get-ChildItem -LiteralPath (Split-Path $lsDest -Parent) -Filter 'settin
 [IO.File]::WriteAllText($lsDest, '{"a":1}', $utf8)
 $r = Invoke-BranchSettingsCheck $bw2 'no-such-ref' $lsSrc
 Check ($r.Unreadable -and $r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'an unreadable ref does not skip the settings.local.json restore (#2776)'
+# #2811: any difference is reverted, on purpose: an added rule that is valid and harmless gets start-fleet's bytes back, and the
+# seat is told where a rule to keep goes. Unchanged bytes are left alone.
+[IO.File]::WriteAllBytes($lsDest, $lsWant)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+Check (-not $r.Restored -and -not $r.Failed) 'a settings.local.json equal to start-fleet''s is left alone (#2811)'
+[IO.File]::WriteAllText($lsDest, $lsText.Replace('"Bash(git status)"', '"Bash(git status)", "Bash(git status *)"'), $utf8)
+Check ([IO.File]::ReadAllText($lsDest) -match 'git status \*') 'the #2811 fixture really adds a valid allow rule'
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+$lsNote = ($r.Notes -join ' ')
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'an added, valid allow rule is reverted to start-fleet''s bytes (#2811)'
+Check ($lsNote -match '\.claude/settings\.local\.json' -and $lsNote -match 'on purpose' -and $lsNote -match 'main checkout' -and $lsNote -match 'start-fleet -Restart') 'the note says the revert is on purpose and where a rule to keep goes (#2811)'
+$hookSrc = Get-Content -Raw (Join-Path $PSScriptRoot 'branch-settings-check.ps1')
+Check ($hookSrc -match 'reverted on purpose \(#2811\)[^\r\n]*main checkout') 'the hook''s refusal line says the same (#2811)'
 # A tracked file with no copy to restore from is reported, not refused: the hook runs on every call, so a failure would lock
 # the seat out of the git switch that leaves the branch (review on #2795). The note says how to recover.
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ls2776\none.json')
@@ -1981,6 +2025,81 @@ if ($symOk) {
     Check ($r.Restored -and (Test-LnPlain '.claude\settings.json') -and ((Compare-Object ([IO.File]::ReadAllBytes((Join-Path $ln '.claude\settings.json'))) $lnWant -SyncWindow 0) -eq $null)) 'a settings.json symlink is replaced by main''s file (#2778)'
 } else { Write-Host 'skipped: this machine refuses a symlink (the junction cases above ran)' }
 
+
+# #2812: the wiring step never writes through a link the last PR left in a seat's worktree. The oracle is a sentinel folder
+# outside the worktree: its file list and bytes must be the same after the start.
+$wk = Join-Path $bs 'wk'
+$wkMain = Join-Path $wk 'main'
+New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.synapse'), (Join-Path $wkMain '.claude') | Out-Null
+[IO.File]::WriteAllText((Join-Path $wkMain '.mcp.json'), '{"mcp":"é"}', $utf8)
+[IO.File]::WriteAllText((Join-Path $wkMain '.synapse\config.json'), '{"syn":1}', $utf8)
+New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.claude\agents') | Out-Null
+[IO.File]::WriteAllText((Join-Path $wkMain '.claude\settings.json'), '{"hooks":{}}', $utf8)
+[IO.File]::WriteAllText((Join-Path $wkMain '.claude\agents\mailcrane-dev.md'), 'agent', $utf8)
+$wkSettings = '{"permissions":{"allow":["Bash(git status)"]},"note":"caf' + [char]0xe9 + '"}'
+$wkOut = Join-Path $wk 'outside'
+function Get-WkState { (Get-ChildItem -LiteralPath $wkOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
+function Reset-WkOutside { if (Test-Path $wkOut) { Remove-Item -Recurse -Force $wkOut }; New-Item -ItemType Directory -Force -Path (Join-Path $wkOut 'dir') | Out-Null; [IO.File]::WriteAllText((Join-Path $wkOut 'dir\sentinel.txt'), 'keep', $utf8); [IO.File]::WriteAllText((Join-Path $wkOut 'file.txt'), 'keep2', $utf8) }
+$ckKept9 = $script:checkFile; $wiKept9 = $wiring; $wsKept9 = $worktreeSettings
+$rootKept9 = $script:root; $stopKept9 = ${function:Stop-Fleet}; $envTd9 = $env:MAILCRANE_TRUSTED_DIR
+try {
+    $script:root = $wkMain
+    function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
+    $wiring = @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')
+    $script:checkFile = 'x'
+    $env:MAILCRANE_TRUSTED_DIR = Join-Path $wk 'trusted'
+    $seatNo = 0
+    foreach ($case in 'normal', 'claude-junction', 'claude-broken-junction', 'synapse-junction', 'mcp-junction-to-dir', 'dangling', 'claude-file', 'readonly') {
+        foreach ($seatName in 'dev1', 'lead', 'docs') {
+            $seatNo++
+            $worktreeSettings = @{ $seatName = $wkSettings }
+            $wtd = Join-Path $wkMain ".worktrees\$seatName"
+            if (Test-Path $wtd) { Get-ChildItem -LiteralPath $wtd -Force | ForEach-Object { Remove-TreeNoFollow $_.FullName } } else { New-Item -ItemType Directory -Force -Path $wtd | Out-Null }
+            Reset-WkOutside; $before = Get-WkState
+            $made = $true
+            switch ($case) {
+                'claude-junction'    { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.claude') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'claude-broken-junction' { try { $bj = Join-Path $wk "gone-$seatNo"; New-Item -ItemType Directory -Force -Path $bj | Out-Null; New-Item -ItemType Junction -Path (Join-Path $wtd '.claude') -Target $bj | Out-Null; Remove-Item -LiteralPath $bj -Force } catch { $made = $false } }
+                'synapse-junction'   { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.synapse') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'mcp-junction-to-dir' { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.mcp.json') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'dangling'           { try { New-Item -ItemType SymbolicLink -Path (Join-Path $wtd '.mcp.json') -Target (Join-Path $wkOut 'missing.txt') | Out-Null } catch { $made = $false } }
+                'claude-file'        { [IO.File]::WriteAllText((Join-Path $wtd '.claude'), 'a file where the folder goes', $utf8) }
+                'readonly'           { New-Item -ItemType Directory -Force -Path (Join-Path $wtd '.claude') | Out-Null; [IO.File]::WriteAllText((Join-Path $wtd '.claude\settings.local.json'), 'old', $utf8); Set-ItemProperty -LiteralPath (Join-Path $wtd '.claude\settings.local.json') -Name IsReadOnly -Value $true }
+            }
+            if (-not $made -and $case -eq 'dangling') { Write-Host "skip: this machine refuses a symlink ($case/$seatName)"; continue }
+            if (-not $made) { Check $false "could not make the $case link for $seatName"; continue }
+            $threw = $null
+            try { $null = Initialize-Worktree $seatName 6>$null } catch { $threw = "$_" }
+            $tag = "#2812 $case/$seatName"
+            Check (-not $threw) "${tag}: the wiring step finishes ($threw)"
+            Check ((Get-WkState) -ceq $before) "${tag}: the sentinel folder outside the worktree is untouched"
+            foreach ($wf in @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')) {
+                $wi = Get-Item -LiteralPath (Join-Path $wtd $wf) -Force -ErrorAction SilentlyContinue
+                Check ($wi -and -not $wi.PSIsContainer -and -not ($wi.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not ((Get-Item -LiteralPath (Split-Path $wi.FullName -Parent) -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) "${tag}: $wf is a plain file in a plain folder"
+            }
+            if ($case -in 'claude-junction', 'claude-broken-junction', 'claude-file') { Check ((Test-Path -LiteralPath (Join-Path $wtd '.claude\agents\mailcrane-dev.md')) -and (Test-Path -LiteralPath (Join-Path $wtd '.claude\settings.json'))) "${tag}: main's agent files and settings.json are back in the new .claude folder" }
+            $got = [IO.File]::ReadAllBytes((Join-Path $wtd '.claude\settings.local.json'))
+            Check (($got.Length -gt 3 -and $got[0] -ne 0xEF) -and ([Text.Encoding]::UTF8.GetString($got) -ceq $wkSettings)) "${tag}: the settings copy is UTF-8 without a BOM, byte for byte"
+            Check (([IO.File]::ReadAllText((Join-Path $wtd '.mcp.json')) -ceq '{"mcp":"é"}') -and ([IO.File]::ReadAllText((Join-Path $wtd '.synapse\config.json')) -ceq '{"syn":1}')) "${tag}: the two copied files equal the main checkout's"
+            Check (@(Get-ChildItem -LiteralPath (Join-Path $wk 'trusted-local') -Filter '*.tmp' -Force -ErrorAction SilentlyContinue).Count -eq 0) "${tag}: no temp file is left in the staging folder"
+        }
+    }
+    # A second run over a finished worktree changes nothing, and a link that can't be removed stops the start before a window.
+    Reset-WkOutside; $before2 = Get-WkState
+    $worktreeSettings = @{ dev1 = $wkSettings }
+    $null = Initialize-Worktree 'dev1' 6>$null
+    Check ((Get-WkState) -ceq $before2) '#2812: a second run leaves the outside folder alone'
+    $worktreeSettings = @{ 'x y' = $wkSettings }
+    New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.worktrees\x y') | Out-Null
+    $null = Initialize-Worktree 'x y' 6>$null
+    Check (Test-Path -LiteralPath (Join-Path $wkMain '.worktrees\x y\.claude\settings.local.json')) '#2812: a seat path with a space works'
+    $src2 = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+    Check ($src2 -notmatch '\. \(Join-Path \$PSScriptRoot ''branch-settings-check\.ps1''\)') '#2889 review: the checkout''s branch-settings-check.ps1 is never dot-sourced over the trusted checker'
+    Check ($src2 -match 'could not put \$f in mailbot\.\$\{Seat\}.*no window was opened') '#2812: a link that can''t be replaced stops the start naming the file, before any window'
+} catch { Check $false "the #2812 wiring tests failed: $_" } finally {
+    $script:root = $rootKept9; Set-Item function:Stop-Fleet $stopKept9; $script:checkFile = $ckKept9; $wiring = $wiKept9; $worktreeSettings = $wsKept9
+    if ($null -eq $envTd9) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envTd9 }
+}
 # #2771 review: an unreadable ref touches nothing (it isn't "main has no file"), and the hook uses the project dir, not the cwd.
 $bw3 = Join-Path $bs 'repo3'
 New-Item -ItemType Directory -Force -Path (Join-Path $bw3 '.claude') | Out-Null
