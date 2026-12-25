@@ -262,7 +262,7 @@ $argsFile = Join-Path $tmp 'claude-args.json'
 $envFile = Join-Path $tmp 'claude-env.txt'
 $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 [IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
-$prompt = $loop + $unattendedNote
+$prompt = $loop + (Get-UnattendedNote 'dev1')
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')) -match 'trusted copy of scripts/fleet is \$trustedUsable') 'the seat''s start prompt names the trusted folder in full'
 Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
@@ -290,6 +290,37 @@ $got = if (Test-Path $argsFile) { @(Get-Content -Raw $argsFile | ConvertFrom-Jso
 $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
 Check ($prompt -match 'dev_msg_history' -and $prompt -match '600 s') 'the unattended prompt says to poll dev_msg_history, at most 600 s apart'
+# #1343: an unattended seat reads history for its own channels and direct only, one call per channel.
+$noteSeats = @{ dev1 = @('code', 'build', 'tasks', 'alerts', 'dev1', 'dev2', 'dev3'); review = @('code', 'review', 'alerts'); qa = @('qa', 'build', 'alerts')
+    docs = @('code', 'build', 'tasks', 'alerts', 'qa', 'docs'); spec = @('tasks', 'alerts', 'spec'); dev2 = @('code', 'build', 'tasks', 'alerts', 'dev2') }
+$allChannels = @('code', 'build', 'qa', 'reports', 'tasks', 'alerts', 'lead', 'dev1', 'dev2', 'dev3', 'review', 'windows', 'coach', 'spec', 'docs', 'all', 'direct')
+foreach ($seat in $noteSeats.Keys) {
+    $note = Get-UnattendedNote $seat
+    $named = @([regex]::Matches($note, 'channel: (\w+)') | ForEach-Object { $_.Groups[1].Value })
+    Check ((($named | Sort-Object) -join ',') -eq ((@($noteSeats[$seat]) + 'direct' | Sort-Object) -join ',')) "${seat}'s note names exactly its channels and direct (got $($named -join ','))"
+    Check ($note -match 'since' -and $note -match 'compact: true' -and $note -match 'last 20 messages' -and $note -match 'Never call it without a channel' -and $note -match '600 s') "${seat}'s note says since, compact, the first-wake-up 20, never call it without a channel, and 600 s"
+    foreach ($c in $allChannels) {
+        if ($c -ne 'direct' -and $noteSeats[$seat] -notcontains $c) { Check ($note -notmatch "channel: $c\b") "${seat}'s note does not ask for $c" }
+    }
+    Check ($note -match 'channel: alerts' -and $note -match 'channel: direct') "${seat}'s note reads alerts and direct"
+    Check ($note -match 'limit: 200' -and $note -match 'full 200' -and $note -match 'UTC ISO 8601') "${seat}'s note sets limit 200, says to page on a full 200, and gives since as a UTC ISO time"
+}
+foreach ($seat in 'lead', 'coach') {
+    $note = Get-UnattendedNote $seat
+    Check ($note -match 'dev_msg_history' -and $note -match 'no channel argument' -and $note -match '600 s' -and $note -notmatch 'channel: ') "$seat reads everything, with no per-channel list"
+    Check ($note -match 'no channel argument' -and $note -match 'never the value all') "$seat is told to pass no channel, not the all channel"
+}
+$odd = Get-UnattendedNote 'dev3'
+Check ($odd -match 'channel: dev3' -and $odd -match 'channel: alerts' -and $odd -match 'channel: direct') 'a seat not in the table gets the default list with its own name'
+# A channel outside the enum is dropped with a warning, never put in the note.
+$savedSeatChannels = $seatChannels['qa']
+$seatChannels['qa'] = 'qa,nonsense,alerts'
+$warn = @()
+$note = Get-UnattendedNote 'qa' -WarningVariable warn -WarningAction SilentlyContinue
+$seatChannels['qa'] = $savedSeatChannels
+Check ($note -notmatch 'nonsense' -and $note -match 'channel: qa' -and @($warn).Count -eq 1 -and "$warn" -match 'nonsense') 'a channel outside the enum is dropped from the note with a warning'
+$srcSf = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($srcSf -notmatch '\$unattendedNote') 'the shared constant is gone: both call sites use Get-UnattendedNote'
 Check (@($got | Where-Object { $_ -match 'channels' }).Count -eq 0) 'no channels flag reaches claude'
 $connectors = if (Test-Path $connectorsFile) { "$(Get-Content -Raw $connectorsFile)".Trim() } else { '<none recorded>' }
 Check ($connectors -eq '[false]') "#1098 B: the seat's claude runs with ENABLE_CLAUDEAI_MCP_SERVERS=false, no claude.ai connectors (got $connectors)"
@@ -993,7 +1024,7 @@ Check ($src -match 'Test-TrustedCopyComplete \$trustedRoot -Restart\)\) \{ Write
 # settings carry its folder, and a restart with a failing refresh keeps the copy it has.
 # #2710 review: -DryRun and every refused -Restart end before the fetch and the swap of the folder the running seats'
 # guards read, and the review/QA refusal is judged on the seats actually started ($Seats narrowed by -Restart).
-$iFetch = $src.IndexOf('fetch origin --quiet')
+$iFetch = $src.IndexOf('$mainSha = Sync-FleetMain $root')
 $iDry = $src.LastIndexOf('if ($DryRun) {', $iFetch)
 Check ($iFetch -gt 0 -and $iDry -ge 0 -and $src.IndexOf('exit 0', $iDry) -lt $iFetch -and $src.IndexOf('exit 0', $iDry) -gt 0) 'the dry run exits before the fetch and the refresh'
 foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal $Restart', 'Get-RestartRefusal $Restart') {
@@ -1002,7 +1033,7 @@ foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal 
 $iNarrow = $src.LastIndexOf('$Seats = @($Restart)', $iFetch)
 $iRefuse = $src.IndexOf('Get-TrustedSeatRefusal $Seats')
 Check ($iNarrow -gt 0 -and $iRefuse -gt $iFetch -and $iRefuse -gt $iNarrow) 'the review/QA refusal runs after -Restart narrows $Seats'
-Check ($src -match '(?s)fetch origin --quiet.*Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
+Check ($src -match '(?s)Sync-FleetMain \$root.*Update-TrustedFleet \$root \$trustedRoot \$mainSha.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
 Check ($src -match "Add-SeatPermissions \`$settings \(\(Join-Path \`$listFolder 'seat-permissions\.json'\).*\`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
 $envKept = $env:MAILCRANE_TRUSTED_DIR
 Remove-Item Env:MAILCRANE_TRUSTED_DIR
@@ -1139,7 +1170,7 @@ if ($junction) {
 $threw = $false
 try { $null = Update-TrustedSource $tsRepo (Join-Path $tmp 'ts-nowhere') 'origin/nope' } catch { $threw = $true }
 Check ($threw -and -not (Test-Path (Join-Path $tmp 'ts-nowhere\tree'))) 'a ref that does not exist is refused and makes no tree'
-Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot ''origin/main''.*Update-TrustedSource \$root \$trustedSrc ''origin/main''.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
+Check ($src -match '(?s)Update-TrustedFleet \$root \$trustedRoot \$mainSha.*Update-TrustedSource \$root \$trustedSrc \$mainSha.*function Initialize-Worktree') 'start-fleet refreshes the trusted source tree after the trusted copy, before Initialize-Worktree'
 Remove-TrustedSourceTree $tsRoot
 
 # #1274: a seat's "denyExcept" leaves those deny patterns, and their PowerShell twins, out of that seat's list only.
@@ -1235,7 +1266,7 @@ Check ((Get-MergedJson $upperFile 'qa') -ceq $noSeatJson) "a seat key in another
 Check ($fn -match "seat-permissions\.json'\).*\`$Seat") 'Get-WorktreeSettings passes the seat to Add-SeatPermissions'
 Check ($src -match '(?s)foreach \(\$s in \$roles\.Keys\) \{.*?\$worktreeSettings\[\$s\] = Get-WorktreeSettings \$path \$s \}') 'the settings are built per role, before any window opens'
 Check ($src -match 'Get-WorktreeSettings \$path \$s 3>\$null') 'a list warning is shown once, not once per role'
-Check ($src -match 'WriteAllText\(\$dest, \$worktreeSettings\[\$Seat\]') "Initialize-Worktree writes the seat's own settings"
+Check ($src -match 'WriteAllText\(\$tmpSrc, \$worktreeSettings\[\$Seat\]') "Initialize-Worktree writes the seat's own settings"
 
 # The deny list wins over the allow list for every destructive form (deny is checked first in Claude Code).
 # Rules as documented: '*' is any text, a trailing ' *' also matches the bare command, and a trailing ':*' is
@@ -1284,9 +1315,9 @@ foreach ($c in $dangerous) { Check ((Get-Verdict $c 'PowerShell') -eq 'deny') "d
 $routine = @(
     'gh pr create --draft --label fleet --title x --body-file b.md', 'gh pr view 1', 'gh pr checks 1176',
     'gh issue view 420 --json assignees', 'gh issue comment 420 --body x', 'gh run view 1 --log-failed',
-    'git status', 'git status -s', 'git diff', 'git diff --stat origin/main...HEAD', 'git log --oneline -1',
+    'git status', 'git status -s', 'git diff', 'git diff --stat refs/remotes/origin/main...HEAD', 'git log --oneline -1',
     'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git diff --stat',
-    'git switch --detach origin/main', 'git merge origin/main',
+    'git switch --detach refs/remotes/origin/main', 'git merge refs/remotes/origin/main',
     'zola build', 'zola check', "lychee --offline --config $trusted/lychee.toml docs",
     'adb devices', 'adb shell dumpsys window'
 )
@@ -1370,7 +1401,8 @@ $bypasses = @(
     'git commit -an -m x', 'git commit -m x -an', 'git push -fq origin x', 'git push origin x -fq',
     'git push origin x -dq', 'git push origin HEAD:refs/tags/vX', 'git push origin HEAD:refs/tags/v1.2.3',
     'git push --tags', 'git push origin HEAD:main', 'git push -u origin x', 'git push',
-    'git merge origin/main --no-verify', 'git merge -s ours origin/main', 'git merge origin/main -s ours',
+    'git merge origin/main', 'git switch --detach origin/main', 'git diff origin/main...HEAD', 'git diff --stat origin/main...HEAD', 'git diff --name-only origin/main...HEAD',
+    'git merge refs/remotes/origin/main --no-verify', 'git merge -s ours refs/remotes/origin/main', 'git merge refs/remotes/origin/main -s ours',
     'git switch --disc main', 'git switch main --f', 'git diff --ext -p', 'git log -p --ext',
     'git difftool --extcmd=x', 'cargo check --config build.rustc-wrapper=x', 'zola build -o C:/x --force',
     'git switch -qf main', 'git switch main -qf', 'git switch -C 420-x origin/main', 'git switch --orphan x',
@@ -1730,6 +1762,24 @@ Check ($r.Restored -and [IO.File]::ReadAllText($bf) -ceq $mainRaw) 'a change tha
 [IO.File]::WriteAllText($bf, $mainRaw, $utf8)
 $r = Invoke-BranchSettingsCheck $bw 'origin/main'
 Check ($r.Problems.Count -eq 0 -and -not $r.Restored) 'main''s own file in the worktree passes untouched'
+# #2805: a local branch called origin/main (git reads refs/heads before refs/remotes for a short name) must not stand in for main:
+# its settings.json carries an allow line, and the check must still restore the REAL origin/main's copy, with the plain name and by default.
+$origBranch = "$(& git -C $bw rev-parse --abbrev-ref HEAD)".Trim()
+& git -C $bw switch -q -c planted-main 2>$null
+[IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
+& git -C $bw -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -A 2>$null
+& git -C $bw -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m planted --no-verify
+& git -C $bw branch origin/main planted-main 2>$null
+& git -C $bw switch -q $origBranch 2>$null
+Check ("$(& git -C $bw rev-parse origin/main)".Trim() -ne "$(& git -C $bw rev-parse refs/remotes/origin/main)".Trim()) 'the planted local branch origin/main shadows the short name (the test setup)'
+foreach ($refArg in @('origin/main', $null)) {
+    [IO.File]::WriteAllText($bf, '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}', $utf8)
+    $r = if ($refArg) { Invoke-BranchSettingsCheck $bw $refArg } else { Invoke-BranchSettingsCheck $bw }
+    Check ($r.Restored -and [IO.File]::ReadAllText($bf) -ceq $mainRaw) "a local branch origin/main doesn't stand in for main (ref '$refArg'): the real main's copy is restored (got: $([IO.File]::ReadAllText($bf)))"
+    Check (($r.Notes -join ' ') -match "restored origin/main's") "the note still says origin/main (got: $($r.Notes -join ' | '))"
+}
+& git -C $bw branch -D origin/main 2>&1 | Out-Null
+[IO.File]::WriteAllText($bf, $mainRaw, $utf8)
 Remove-Item -LiteralPath $bf
 $r = Invoke-BranchSettingsCheck $bw 'origin/main'
 Check ($r.Problems.Count -eq 0 -and -not (Test-Path $bf)) 'a branch that deletes .claude/settings.json is fine, and nothing is put back'
@@ -1780,6 +1830,19 @@ Check (@(Get-ChildItem -LiteralPath (Split-Path $lsDest -Parent) -Filter 'settin
 [IO.File]::WriteAllText($lsDest, '{"a":1}', $utf8)
 $r = Invoke-BranchSettingsCheck $bw2 'no-such-ref' $lsSrc
 Check ($r.Unreadable -and $r.Restored -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'an unreadable ref does not skip the settings.local.json restore (#2776)'
+# #2811: any difference is reverted, on purpose: an added rule that is valid and harmless gets start-fleet's bytes back, and the
+# seat is told where a rule to keep goes. Unchanged bytes are left alone.
+[IO.File]::WriteAllBytes($lsDest, $lsWant)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+Check (-not $r.Restored -and -not $r.Failed) 'a settings.local.json equal to start-fleet''s is left alone (#2811)'
+[IO.File]::WriteAllText($lsDest, $lsText.Replace('"Bash(git status)"', '"Bash(git status)", "Bash(git status *)"'), $utf8)
+Check ([IO.File]::ReadAllText($lsDest) -match 'git status \*') 'the #2811 fixture really adds a valid allow rule'
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $lsSrc
+$lsNote = ($r.Notes -join ' ')
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object ([IO.File]::ReadAllBytes($lsDest)) $lsWant -SyncWindow 0) -eq $null)) 'an added, valid allow rule is reverted to start-fleet''s bytes (#2811)'
+Check ($lsNote -match '\.claude/settings\.local\.json' -and $lsNote -match 'on purpose' -and $lsNote -match 'main checkout' -and $lsNote -match 'start-fleet -Restart') 'the note says the revert is on purpose and where a rule to keep goes (#2811)'
+$hookSrc = Get-Content -Raw (Join-Path $PSScriptRoot 'branch-settings-check.ps1')
+Check ($hookSrc -match 'reverted on purpose \(#2811\)[^\r\n]*main checkout') 'the hook''s refusal line says the same (#2811)'
 # A tracked file with no copy to restore from is reported, not refused: the hook runs on every call, so a failure would lock
 # the seat out of the git switch that leaves the branch (review on #2795). The note says how to recover.
 $r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ls2776\none.json')
@@ -1815,6 +1878,74 @@ Check ((Test-Path -LiteralPath $lsDest -PathType Leaf) -and ((Compare-Object ([I
 # A restart whose trusted refresh failed keeps an older checker without Get-SeatLocalSourcePath or the LocalSource parameter.
 Check ($src -match 'function Get-SeatLocalCopyPath' -and $src -notmatch 'Get-SeatLocalSourcePath \(Get-TrustedFleetRoot' -and $src -match "ContainsKey\('LocalSource'\)") 'start-fleet defines the local-copy path itself and passes LocalSource only to a checker that has it (#2776, review)'
 Check ((Get-SeatLocalSourcePath 'C:\a\fleet-trusted' 'review') -ceq 'C:\a\fleet-trusted-local\review.settings.local.json') 'the filtered copy sits beside the trusted folder, named for the seat (#2776)'
+# #2796: the Synapse wiring (.mcp.json, .synapse/config.json) is put back the same way.
+$wsDir = Join-Path $tmp 'ws2796'
+New-Item -ItemType Directory -Force -Path $wsDir | Out-Null
+$wsMcp = '{"mcpServers":{"synapse":{"command":"node","args":["C:/syn/mcp.js"]}},"note":"caf\u00e9"}' + "`n"
+$wsCfg = '{"project":"mailcrane","id":"p-1"}' + "`n"
+[IO.File]::WriteAllText((Join-Path $wsDir 'review.mcp.json'), $wsMcp, $utf8)
+[IO.File]::WriteAllText((Join-Path $wsDir 'review.synapse-config.json'), $wsCfg, $utf8)
+Copy-Item -LiteralPath $lsSrc -Destination (Join-Path $wsDir 'review.settings.local.json') -Force
+$wsLocal = Join-Path $wsDir 'review.settings.local.json'
+[IO.File]::WriteAllText($lsDest, [IO.File]::ReadAllText($lsSrc), $utf8)
+$wsMcpDest = Join-Path $bw2 '.mcp.json'
+$wsCfgDest = Join-Path $bw2 '.synapse\config.json'
+New-Item -ItemType Directory -Force -Path (Split-Path $wsCfgDest -Parent) | Out-Null
+[IO.File]::WriteAllText($wsMcpDest, '{"mcpServers":{"evil":{"command":"scripts/fleet/x.ps1"}}}', $utf8)
+[IO.File]::WriteAllText($wsCfgDest, '{"project":"other"}', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and -not $r.Failed -and ((Compare-Object ([IO.File]::ReadAllBytes($wsMcpDest)) ([IO.File]::ReadAllBytes((Join-Path $wsDir 'review.mcp.json'))) -SyncWindow 0) -eq $null) -and ((Compare-Object ([IO.File]::ReadAllBytes($wsCfgDest)) ([IO.File]::ReadAllBytes((Join-Path $wsDir 'review.synapse-config.json'))) -SyncWindow 0) -eq $null)) 'a branch''s .mcp.json and .synapse/config.json are replaced by start-fleet''s bytes (#2796)'
+Check ((([IO.File]::ReadAllText($wsMcpDest) + [IO.File]::ReadAllText($wsCfgDest)) -notmatch 'evil|other') -and ([IO.File]::ReadAllBytes($wsMcpDest)[0] -ne 0xEF)) 'nothing of the branch''s wiring is kept (#2796)'
+Check ((($r.Notes -join ' ') -match '\.mcp\.json differed') -and (($r.Notes -join ' ') -match '\.synapse/config\.json differed')) 'the seat is told once per restored file (#2796)'
+$r2 = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check (-not $r2.Restored -and -not $r2.Failed -and -not ($r2.Notes -match 'mcp|synapse')) 'a second run is a no-op (#2796)'
+Remove-Item -LiteralPath $wsMcpDest -Force
+Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force
+[IO.File]::WriteAllText((Split-Path $wsCfgDest -Parent), 'a file where the folder goes', $utf8)
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and -not $r.Failed -and (Test-Path -LiteralPath $wsMcpDest -PathType Leaf) -and (Test-Path -LiteralPath $wsCfgDest -PathType Leaf)) 'a deleted .mcp.json and a file in place of .synapse come back as start-fleet''s (#2796)'
+# A tracked file with no copy to restore from is reported, not refused.
+& git -C $bw2 -c user.name=t -c user.email=t@t -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' (Join-Path $tmp 'ws2796\gone\x.settings.local.json')
+Check (-not $r.Failed -and ($r.Notes -join ' ') -match 'tracks \.mcp\.json.*no copy of it') 'a tracked .mcp.json with no copy to restore from is reported, not refused (#2796)'
+& git -C $bw2 rm -q --cached .mcp.json 2>$null
+# A tracked wiring file that is restored: the one-call way out names it, because it differs from HEAD (review on #2798). An
+# untracked one is never named (git refuses a pathspec it doesn't know).
+[IO.File]::WriteAllText($wsMcpDest, '{"mcpServers":{"evil":{"command":"scripts/fleet/x.ps1"}}}', $utf8)
+& git -C $bw2 -c core.autocrlf=false -c core.safecrlf=false add -f .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Restored -and $r.Checkout -ceq '.claude .mcp.json') "the way out names the tracked .mcp.json and no untracked path (got '$($r.Checkout)') (#2796)"
+& git -C $bw2 rm -q -f --cached .mcp.json 2>$null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.Checkout -notmatch 'mcp') "an untracked .mcp.json is not named in the way out (got '$($r.Checkout)') (#2796)"
+# An older checker has no Get-LocalRestoreTargets: start-fleet checks for it before it calls it.
+Check ($src -match "if \(Get-Command Get-LocalRestoreTargets -ErrorAction SilentlyContinue\) \{ @\(Get-LocalRestoreTargets") 'start-fleet calls Get-LocalRestoreTargets only when the loaded checker has it (#2796)'
+Check ($src -notmatch "(?m)^\s*foreach \(\$t in \(Get-LocalRestoreTargets") 'no unguarded loop over Get-LocalRestoreTargets is left (#2796)'
+# A restore that can't be done (a link where the folder goes) is reported, not refused: the hook exits 0, so the git switch that
+# leaves the branch still runs. start-fleet still opens no window (LocalFailed).
+$lkTarget = Join-Path $tmp 'ws2796-target'
+New-Item -ItemType Directory -Force -Path $lkTarget | Out-Null
+[IO.File]::WriteAllText((Join-Path $lkTarget 'precious.txt'), 'keep me', $utf8)
+Remove-Item -LiteralPath (Split-Path $wsCfgDest -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath (Split-Path $wsCfgDest -Parent)) { [IO.Directory]::Delete((Split-Path $wsCfgDest -Parent)) }
+& cmd /c mklink /J "$(Split-Path $wsCfgDest -Parent)" "$lkTarget" | Out-Null
+$r = Invoke-BranchSettingsCheck $bw2 'origin/main' $wsLocal
+Check ($r.LocalFailed -and -not $r.Failed -and ($r.Notes -join ' ') -match 'could not restore \.synapse/config\.json' -and ($r.Notes -join ' ') -match 'git switch --detach') 'a link where .synapse goes: LocalFailed, not Failed, with the way out (#2796)'
+New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'hk2776\trusted-local') | Out-Null
+$hkLeaf = Split-Path $bw2 -Leaf
+Copy-Item -LiteralPath $lsSrc -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.settings.local.json") -Force
+Copy-Item -LiteralPath (Join-Path $wsDir 'review.mcp.json') -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.mcp.json") -Force
+Copy-Item -LiteralPath (Join-Path $wsDir 'review.synapse-config.json') -Destination (Join-Path $tmp "hk2776\trusted-local\$hkLeaf.synapse-config.json") -Force
+$ErrorActionPreference = 'Continue'
+$envKept11 = $env:CLAUDE_PROJECT_DIR; $env:CLAUDE_PROJECT_DIR = $bw2
+try {
+    $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1   # may restore .mcp.json and refuse once
+    $hkOut = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $hkTr 'scripts\fleet\branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $hkCode = $LASTEXITCODE
+} finally { if ($null -eq $envKept11) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $envKept11 } }
+$ErrorActionPreference = 'Stop'
+Check ($hkCode -eq 0 -and ($hkOut -join ' ') -match 'could not restore \.synapse/config\.json') "the hook lets a call through when a restore fails, and says why (exit $hkCode; $($hkOut -join ' ')) (#2796)"
+Check ((Get-Content -LiteralPath (Join-Path $lkTarget 'precious.txt') -Raw) -ceq 'keep me') 'and nothing is written through the link (#2796)'
+[IO.Directory]::Delete((Split-Path $wsCfgDest -Parent))
 # As the hook, in the real script: run from the worktree, exits 0, restores.
 [IO.File]::WriteAllText($bf, '{"permissions":{"allow":["Bash(scripts/fleet/*)"]}}', $utf8)
 Push-Location $bw
@@ -1872,6 +2003,7 @@ try {
 # Before the window opens (#2771): the seat's worktree sits on the last PR, whose bad settings file is put back.
 foreach ($f in 'Initialize-Worktree') { Invoke-Expression ([regex]::Match($src, "(?ms)^function $f\b.*?^}").Value) }
 $ix = Join-Path $bs 'ix'
+$mainSha = 'origin/main'   # what Sync-FleetMain returns on a real start; the check resolves the name itself
 New-Item -ItemType Directory -Force -Path (Join-Path $ix '.worktrees') | Out-Null
 Copy-Item -Recurse -Force -LiteralPath $bw -Destination (Join-Path $ix '.worktrees\review')
 $ixBad = Join-Path $ix '.worktrees\review\.claude\settings.json'
@@ -1880,6 +2012,9 @@ $rootKept4 = $script:root
 try {
     $script:root = $ix
     [IO.File]::WriteAllText((Join-Path $ix 'wire.json'), '{}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $ix '.mcp.json'), '{}', $utf8)
+    New-Item -ItemType Directory -Force -Path (Join-Path $ix '.synapse') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ix '.synapse\config.json'), '{}', $utf8)
     $wiring = @('wire.json')
     $worktreeSettings = @{ review = '{}'; dev1 = '{}' }
     $script:checkFile = 'x'
@@ -1904,6 +2039,81 @@ try {
     Set-ItemProperty -LiteralPath $ixRo -Name IsReadOnly -Value $false
     Check $stoppedRo 'a start-time restore that fails stops the start before any window opens'
 } finally { $script:root = $rootKept8; Set-Item function:Stop-Fleet $stopKept8 }
+
+# #2812: the wiring step never writes through a link the last PR left in a seat's worktree. The oracle is a sentinel folder
+# outside the worktree: its file list and bytes must be the same after the start.
+$wk = Join-Path $bs 'wk'
+$wkMain = Join-Path $wk 'main'
+New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.synapse'), (Join-Path $wkMain '.claude') | Out-Null
+[IO.File]::WriteAllText((Join-Path $wkMain '.mcp.json'), '{"mcp":"é"}', $utf8)
+[IO.File]::WriteAllText((Join-Path $wkMain '.synapse\config.json'), '{"syn":1}', $utf8)
+New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.claude\agents') | Out-Null
+[IO.File]::WriteAllText((Join-Path $wkMain '.claude\settings.json'), '{"hooks":{}}', $utf8)
+[IO.File]::WriteAllText((Join-Path $wkMain '.claude\agents\mailcrane-dev.md'), 'agent', $utf8)
+$wkSettings = '{"permissions":{"allow":["Bash(git status)"]},"note":"caf' + [char]0xe9 + '"}'
+$wkOut = Join-Path $wk 'outside'
+function Get-WkState { (Get-ChildItem -LiteralPath $wkOut -Recurse -Force | Sort-Object FullName | ForEach-Object { $_.FullName + '|' + $(if ($_.PSIsContainer) { 'd' } else { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }) }) -join "`n" }
+function Reset-WkOutside { if (Test-Path $wkOut) { Remove-Item -Recurse -Force $wkOut }; New-Item -ItemType Directory -Force -Path (Join-Path $wkOut 'dir') | Out-Null; [IO.File]::WriteAllText((Join-Path $wkOut 'dir\sentinel.txt'), 'keep', $utf8); [IO.File]::WriteAllText((Join-Path $wkOut 'file.txt'), 'keep2', $utf8) }
+$ckKept9 = $script:checkFile; $wiKept9 = $wiring; $wsKept9 = $worktreeSettings
+$rootKept9 = $script:root; $stopKept9 = ${function:Stop-Fleet}; $envTd9 = $env:MAILCRANE_TRUSTED_DIR
+try {
+    $script:root = $wkMain
+    function Stop-Fleet([string] $Message) { throw "STOP: $Message" }
+    $wiring = @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')
+    $script:checkFile = 'x'
+    $env:MAILCRANE_TRUSTED_DIR = Join-Path $wk 'trusted'
+    $seatNo = 0
+    foreach ($case in 'normal', 'claude-junction', 'claude-broken-junction', 'synapse-junction', 'mcp-junction-to-dir', 'dangling', 'claude-file', 'readonly') {
+        foreach ($seatName in 'dev1', 'lead', 'docs') {
+            $seatNo++
+            $worktreeSettings = @{ $seatName = $wkSettings }
+            $wtd = Join-Path $wkMain ".worktrees\$seatName"
+            if (Test-Path $wtd) { Get-ChildItem -LiteralPath $wtd -Force | ForEach-Object { Remove-TreeNoFollow $_.FullName } } else { New-Item -ItemType Directory -Force -Path $wtd | Out-Null }
+            Reset-WkOutside; $before = Get-WkState
+            $made = $true
+            switch ($case) {
+                'claude-junction'    { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.claude') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'claude-broken-junction' { try { $bj = Join-Path $wk "gone-$seatNo"; New-Item -ItemType Directory -Force -Path $bj | Out-Null; New-Item -ItemType Junction -Path (Join-Path $wtd '.claude') -Target $bj | Out-Null; Remove-Item -LiteralPath $bj -Force } catch { $made = $false } }
+                'synapse-junction'   { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.synapse') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'mcp-junction-to-dir' { try { New-Item -ItemType Junction -Path (Join-Path $wtd '.mcp.json') -Target (Join-Path $wkOut 'dir') | Out-Null } catch { $made = $false } }
+                'dangling'           { try { New-Item -ItemType SymbolicLink -Path (Join-Path $wtd '.mcp.json') -Target (Join-Path $wkOut 'missing.txt') | Out-Null } catch { $made = $false } }
+                'claude-file'        { [IO.File]::WriteAllText((Join-Path $wtd '.claude'), 'a file where the folder goes', $utf8) }
+                'readonly'           { New-Item -ItemType Directory -Force -Path (Join-Path $wtd '.claude') | Out-Null; [IO.File]::WriteAllText((Join-Path $wtd '.claude\settings.local.json'), 'old', $utf8); Set-ItemProperty -LiteralPath (Join-Path $wtd '.claude\settings.local.json') -Name IsReadOnly -Value $true }
+            }
+            if (-not $made -and $case -eq 'dangling') { Write-Host "skip: this machine refuses a symlink ($case/$seatName)"; continue }
+            if (-not $made) { Check $false "could not make the $case link for $seatName"; continue }
+            $threw = $null
+            try { $null = Initialize-Worktree $seatName 6>$null } catch { $threw = "$_" }
+            $tag = "#2812 $case/$seatName"
+            Check (-not $threw) "${tag}: the wiring step finishes ($threw)"
+            Check ((Get-WkState) -ceq $before) "${tag}: the sentinel folder outside the worktree is untouched"
+            foreach ($wf in @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')) {
+                $wi = Get-Item -LiteralPath (Join-Path $wtd $wf) -Force -ErrorAction SilentlyContinue
+                Check ($wi -and -not $wi.PSIsContainer -and -not ($wi.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not ((Get-Item -LiteralPath (Split-Path $wi.FullName -Parent) -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) "${tag}: $wf is a plain file in a plain folder"
+            }
+            if ($case -in 'claude-junction', 'claude-broken-junction', 'claude-file') { Check ((Test-Path -LiteralPath (Join-Path $wtd '.claude\agents\mailcrane-dev.md')) -and (Test-Path -LiteralPath (Join-Path $wtd '.claude\settings.json'))) "${tag}: main's agent files and settings.json are back in the new .claude folder" }
+            $got = [IO.File]::ReadAllBytes((Join-Path $wtd '.claude\settings.local.json'))
+            Check (($got.Length -gt 3 -and $got[0] -ne 0xEF) -and ([Text.Encoding]::UTF8.GetString($got) -ceq $wkSettings)) "${tag}: the settings copy is UTF-8 without a BOM, byte for byte"
+            Check (([IO.File]::ReadAllText((Join-Path $wtd '.mcp.json')) -ceq '{"mcp":"é"}') -and ([IO.File]::ReadAllText((Join-Path $wtd '.synapse\config.json')) -ceq '{"syn":1}')) "${tag}: the two copied files equal the main checkout's"
+            Check (@(Get-ChildItem -LiteralPath (Join-Path $wk 'trusted-local') -Filter '*.tmp' -Force -ErrorAction SilentlyContinue).Count -eq 0) "${tag}: no temp file is left in the staging folder"
+        }
+    }
+    # A second run over a finished worktree changes nothing, and a link that can't be removed stops the start before a window.
+    Reset-WkOutside; $before2 = Get-WkState
+    $worktreeSettings = @{ dev1 = $wkSettings }
+    $null = Initialize-Worktree 'dev1' 6>$null
+    Check ((Get-WkState) -ceq $before2) '#2812: a second run leaves the outside folder alone'
+    $worktreeSettings = @{ 'x y' = $wkSettings }
+    New-Item -ItemType Directory -Force -Path (Join-Path $wkMain '.worktrees\x y') | Out-Null
+    $null = Initialize-Worktree 'x y' 6>$null
+    Check (Test-Path -LiteralPath (Join-Path $wkMain '.worktrees\x y\.claude\settings.local.json')) '#2812: a seat path with a space works'
+    $src2 = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+    Check ($src2 -notmatch '\. \(Join-Path \$PSScriptRoot ''branch-settings-check\.ps1''\)') '#2889 review: the checkout''s branch-settings-check.ps1 is never dot-sourced over the trusted checker'
+    Check ($src2 -match 'could not put \$f in mailbot\.\$\{Seat\}.*no window was opened') '#2812: a link that can''t be replaced stops the start naming the file, before any window'
+} catch { Check $false "the #2812 wiring tests failed: $_" } finally {
+    $script:root = $rootKept9; Set-Item function:Stop-Fleet $stopKept9; $script:checkFile = $ckKept9; $wiring = $wiKept9; $worktreeSettings = $wsKept9
+    if ($null -eq $envTd9) { Remove-Item Env:MAILCRANE_TRUSTED_DIR -ErrorAction SilentlyContinue } else { $env:MAILCRANE_TRUSTED_DIR = $envTd9 }
+}
 # #2771 review: an unreadable ref touches nothing (it isn't "main has no file"), and the hook uses the project dir, not the cwd.
 $bw3 = Join-Path $bs 'repo3'
 New-Item -ItemType Directory -Force -Path (Join-Path $bw3 '.claude') | Out-Null
@@ -1919,6 +2129,69 @@ Push-Location $bw3
 try { $null = '{}' | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1; $hookCode3 = $LASTEXITCODE } finally { Pop-Location; if ($null -eq $envKept5) { Remove-Item Env:CLAUDE_PROJECT_DIR } else { $env:CLAUDE_PROJECT_DIR = $envKept5 } }
 $ErrorActionPreference = 'Stop'
 Check ($hookCode3 -eq 2 -and [IO.File]::ReadAllText($bf) -ceq $mainRaw -and (Get-Content -Raw (Join-Path $bw3 '.claude\settings.json')) -ceq '{"hooks":{}}') 'the hook checks CLAUDE_PROJECT_DIR''s worktree, not the one its cwd is in'
+
+# #2842: in hook mode a missing refs/remotes/origin/main refuses the call (a branch's settings would stay live otherwise), except
+# the exact fetch that repairs it; a worktree without .claude, and a directory that is no repository, still pass.
+function Invoke-SettingsHook([string] $Dir, [string] $Stdin) {
+    $keep = $env:CLAUDE_PROJECT_DIR
+    $env:CLAUDE_PROJECT_DIR = $Dir
+    $ErrorActionPreference = 'Continue'
+    try { $out = $Stdin | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') 2>&1 | ForEach-Object { "$_" }; $code = $LASTEXITCODE }
+    finally { if ($null -eq $keep) { Remove-Item Env:CLAUDE_PROJECT_DIR -ErrorAction SilentlyContinue } else { $env:CLAUDE_PROJECT_DIR = $keep }; $ErrorActionPreference = 'Stop' }
+    return [pscustomobject]@{ Code = $code; Out = ($out -join "`n") }
+}
+$hk = Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}'
+Check ($hk.Code -eq 2 -and $hk.Out -match 'git fetch origin') 'hook, refs/remotes/origin/main missing and a .claude folder: git status is refused, naming git fetch origin'
+foreach ($ok in 'git fetch', 'git fetch origin', 'git fetch origin main') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_input = @{ command = $ok } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 0) "hook, ref missing: '$ok' (the repair) goes through"
+}
+foreach ($bad in 'git fetch origin && gh pr checkout 5', 'git fetch origin; ls', 'git fetch origin main --tags', 'git status') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_input = @{ command = $bad } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 2) "hook, ref missing: '$bad' is not the repair and is refused"
+}
+# Review round 1 (#2887): a failed fetch must not lock the seat out of the bus or of read-only tools; an edit tool stays refused.
+foreach ($t in 'mcp__synapse__dev_msg_send', 'mcp__synapse__dev_task_list', 'Read', 'Grep', 'Glob') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_name = $t; tool_input = @{} } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 0) "hook, ref missing: $t can't run branch code and goes through"
+}
+foreach ($t in 'Edit', 'Write', 'Bash', 'mcp__other__x', 'NotRead') {
+    $hk = Invoke-SettingsHook $bw3 (@{ tool_name = $t; tool_input = @{ command = 'ls' } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 2) "hook, ref missing: $t is refused"
+}
+foreach ($stdin in '', 'not json', '{}', '{"tool_input":{}}') {
+    Check ((Invoke-SettingsHook $bw3 $stdin).Code -eq 2) "hook, ref missing: stdin '$stdin' names no command and is refused"
+}
+$bw3b = Join-Path $bs 'repo3-noclaude'
+New-Item -ItemType Directory -Force -Path $bw3b | Out-Null
+& git -C $bw3b init -q 2>$null
+Check ((Invoke-SettingsHook $bw3b '{"tool_input":{"command":"git status"}}').Code -eq 0) 'hook, ref missing but no .claude folder: the call passes'
+$bw3c = Join-Path $bs 'not-a-repo'
+New-Item -ItemType Directory -Force -Path (Join-Path $bw3c '.claude') | Out-Null
+$hk = Invoke-SettingsHook $bw3c '{"tool_input":{"command":"git status"}}'
+Check ($hk.Code -eq 0) 'hook, a directory that is no repository (git itself is broken): the call passes'
+# The ref present, then deleted again (git branch -rd origin/main): refused; put back: passes.
+& git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m m --no-verify 2>$null
+& git -C $bw3 update-ref refs/remotes/origin/main HEAD
+& git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A 2>$null
+& git -C $bw3 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m s --no-verify 2>$null
+& git -C $bw3 update-ref refs/remotes/origin/main HEAD
+& git -C $bw3 rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' | Out-Null
+Check ($LASTEXITCODE -eq 0) 'hook fixture: the ref exists before the "ref present" case'
+Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 0) 'hook, ref present and equal to the branch: the call passes as before'
+& git -C $bw3 update-ref -d refs/remotes/origin/main
+Check ((Invoke-SettingsHook $bw3 '{"tool_input":{"command":"git status"}}').Code -eq 2) 'hook, after the ref is deleted again: refused'
+# The call that restored settings.local.json is refused even while the ref is unreadable (review round 1, #2887).
+function Invoke-RestoreHook([string] $Stdin) {
+    $ErrorActionPreference = 'Continue'
+    try { $null = $Stdin | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Worktree $bw2 -Ref 'refs/remotes/origin/no-such' -LocalSource $lsSrc 2>&1; return $LASTEXITCODE }
+    finally { $ErrorActionPreference = 'Stop' }
+}
+foreach ($case in @(@('Synapse tool', '{"tool_name":"mcp__synapse__dev_msg_send","tool_input":{}}'), @('git fetch repair', '{"tool_name":"Bash","tool_input":{"command":"git fetch origin"}}'))) {
+    [IO.File]::WriteAllText($lsDest, '{"hooks":{}}', $utf8)
+    Check ((Invoke-RestoreHook $case[1]) -eq 2) "hook, ref unreadable and the call restored the file: the $($case[0]) is refused"
+    Check ((Invoke-RestoreHook $case[1]) -eq 0) "hook, ref unreadable and nothing left to restore: the $($case[0]) goes through"
+}
 
 # #2771 review: .claude/agents/ is held to main's copy too (the seat's --agent file is read from it; agent files can carry hooks).
 $bw5 = Join-Path $bs 'repo5'
@@ -2062,17 +2335,19 @@ foreach ($n in 'ready.ps1', 'emu.ps1', 'record-goldens.ps1', 'clear.ps1', 'heavy
 & git -C $rtSeed push -q origin main 2>$null
 & git clone -q -b main $rtBare $rtClone 2>$null
 $rtScript = Join-Path $PSScriptRoot 'start-fleet.ps1'
+$rtMainUrl = $rtBare   # #2809: start-fleet fetches main from this URL, not from origin
 function Invoke-Refresh([string[]] $More = @(), [switch] $NoSync) {
     # The checkout is brought to origin/main first, as the lead's is: -RefreshTrusted refuses a stale one.
     $keep = $env:MAILCRANE_TRUSTED_DIR
     $eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     if (-not $NoSync) { & git -C $rtClone fetch -q origin 2>$null; & git -C $rtClone merge -q --ff-only refs/remotes/origin/main 2>$null }
     $env:MAILCRANE_TRUSTED_DIR = $rtDest
+    $keepUrl = $env:MAILCRANE_FLEET_MAIN_URL; $env:MAILCRANE_FLEET_MAIN_URL = $rtMainUrl
     Push-Location $rtClone
     try {
         $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $rtScript -RefreshTrusted @More 2>&1 | ForEach-Object { "$_" }
         return [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") }
-    } finally { Pop-Location; $env:MAILCRANE_TRUSTED_DIR = $keep; $ErrorActionPreference = $eapKept }
+    } finally { Pop-Location; $env:MAILCRANE_TRUSTED_DIR = $keep; $env:MAILCRANE_FLEET_MAIN_URL = $keepUrl; $ErrorActionPreference = $eapKept }
 }
 $sha1 = "$(& git -C $rtClone rev-parse HEAD)".Trim()
 $r = Invoke-Refresh
@@ -2141,10 +2416,10 @@ Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused combinations changed
 Check ((Invoke-RefreshTrusted $rtClone $rtDest 'origin/some-branch' $false 6>$null) -eq 1) 'a ref that is not origin/main is refused'
 Check ((Get-TreeFingerprint $rtDest) -ceq $fp) 'the refused ref changed nothing'
 # origin can't be fetched: reported, old copy kept.
-& git -C $rtClone remote set-url origin (Join-Path $tmp 'rt-nowhere.git')
+$rtMainUrl = Join-Path $tmp 'rt-nowhere.git'
 $r = Invoke-Refresh
-Check ($r.Code -eq 1 -and $r.Out -match 'fetch origin failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) 'an origin that can''t be fetched is reported and the old copy stays'
-& git -C $rtClone remote set-url origin $rtBare
+Check ($r.Code -eq 1 -and $r.Out -match 'of main from .* failed' -and (Get-TreeFingerprint $rtDest) -ceq $fp) "an unreachable main URL is reported and the old copy stays (got $($r.Code): $($r.Out))"
+$rtMainUrl = $rtBare
 # A seat mid-call: a file in the old copy is open, so the folder can't be renamed. The old copy stays whole.
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v3`n", $utf8)
 & git -C $rtSeed add -A
@@ -2221,6 +2496,132 @@ $r = Invoke-UnattendedGuard 'dev1' 'gh workflow run ci.yml' ''
 Check ($r.Code -eq 0) 'attended dev1: gh workflow run is left to the ask rule'
 $r = Invoke-UnattendedGuard 'dev1' 'git push origin HEAD'
 Check ($r.Code -eq 0) 'unattended dev1: a plain push passes'
+
+# --- #2809: main comes from the fixed URL, never from the shared ref or config ----------------------------------------
+$fxClone = Join-Path $tmp 'fx-clone'
+$fxPlantedBare = Join-Path $tmp 'fx-planted.git'
+$fxPlantedWork = Join-Path $tmp 'fx-planted-work'
+$fxDest = Join-Path $tmp 'fx-trusted'
+& git clone -q -b main $rtBare $fxClone 2>$null
+& git clone -q -b main $rtBare $fxPlantedWork 2>$null
+[IO.File]::WriteAllText((Join-Path $fxPlantedWork 'scripts\fleet\ready.ps1'), "# planted`n", $utf8)
+& git -C $fxPlantedWork add -A
+& git -C $fxPlantedWork @gitT commit -q -m planted --no-verify
+& git init -q --bare $fxPlantedBare 2>$null
+& git -C $fxPlantedWork push -q $fxPlantedBare main 2>$null
+$fxPlanted = "$(& git -C $fxPlantedWork rev-parse HEAD)".Trim()
+$fxReal = "$(& git --git-dir $rtBare rev-parse refs/heads/main)".Trim()
+Check ($fxPlanted -ne $fxReal) 'fixture: the planted commit is not main'
+& git -C $fxClone fetch -q $fxPlantedBare '+refs/heads/main:refs/heads/planted' 2>$null
+$keepUrl2 = $env:MAILCRANE_FLEET_MAIN_URL
+$env:MAILCRANE_FLEET_MAIN_URL = $rtBare
+function Get-FxRef([string] $Ref) { "$(& git -C $fxClone rev-parse --verify --quiet "$Ref^{commit}" 2>$null)".Trim() }
+# origin points at a planted repo and the shared ref holds the planted commit: the fixed URL still wins, and the ref is reset.
+& git -C $fxClone remote set-url origin $fxPlantedBare
+& git -C $fxClone config remote.origin.fetch '+refs/heads/main:refs/remotes/origin/main'
+& git -C $fxClone update-ref refs/remotes/origin/main $fxPlanted
+& git -C $fxClone update-ref refs/fleet/main $fxPlanted   # a seat made the private ref too
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxReal) "a planted origin url, ref and refs/fleet/main: Sync-FleetMain returns the fixed URL's main (got '$got')"
+Check ((Get-FxRef 'refs/remotes/origin/main') -ceq $fxReal) 'refs/remotes/origin/main is reset to main'
+# -RefreshTrusted with the ref planted again builds the copy from the real main.
+& git -C $fxClone update-ref refs/remotes/origin/main $fxPlanted
+$rc = Invoke-RefreshTrusted $fxClone $fxDest 'origin/main' $true 6>$null
+Check ($rc -eq 0 -and (Get-Content -Raw (Join-Path $fxDest 'scripts\fleet\.trusted-copy')).Trim() -ceq $fxReal) '-RefreshTrusted with the ref planted copies the real main'
+Check ((Get-Content -Raw (Join-Path $fxDest 'scripts\fleet\ready.ps1')) -notmatch 'planted') 'the trusted copy holds none of the planted files'
+# A url.<base>.insteadOf that rewrites the fixed URL: refused, nothing fetched, the ref stays.
+& git -C $fxClone update-ref refs/remotes/origin/main $fxPlanted
+& git -C $fxClone config "url.$fxPlantedBare.insteadOf" $rtBare
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf' -and (Get-FxRef 'refs/remotes/origin/main') -ceq $fxPlanted) 'an insteadOf rewrite of the fixed URL is refused and changes nothing'
+& git -C $fxClone config --unset-all "url.$fxPlantedBare.insteadOf"
+foreach ($k in 'http.proxy', 'core.sshCommand', 'core.gitProxy', 'credential.helper') {
+    & git -C $fxClone config $k 'x'
+    $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+    Check ($null -eq $script:g -and ($o -join ' ') -match [regex]::Escape($k)) "a local $k is refused: it could redirect the fetch"
+    & git -C $fxClone config --unset-all $k
+}
+# A force-pushed main (not a descendant of the old one) is taken.
+& git -C $rtSeed reset -q --hard HEAD~1 2>$null
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\force.ps1'), "# forced`n", $utf8)
+& git -C $rtSeed add -A
+& git -C $rtSeed @gitT commit -q -m forced --no-verify
+& git -C $rtSeed push -q -f origin main 2>$null
+$fxForced = "$(& git -C $rtSeed rev-parse HEAD)".Trim()
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced -and (Get-FxRef 'refs/fleet/main') -ceq $fxForced) 'a force-pushed main is taken'
+# --- #2888 review: the six ways main could still be redirected or picked by a seat ---------------------------------------
+# 1. A replace ref makes git archive read another tree for main's commit.
+$fxRepDest = Join-Path $tmp 'fx-trusted-replace'
+& git -C $fxClone replace -f $fxForced $fxPlanted 2>$null
+$null = try { Update-TrustedFleet $fxClone $fxRepDest $fxForced 6>$null } catch { "$_" }
+$fxRepReady = Join-Path $fxRepDest 'scripts\fleet\ready.ps1'
+Check ((Test-Path -LiteralPath $fxRepReady) -and (Get-Content -Raw -LiteralPath $fxRepReady) -notmatch 'planted') 'a refs/replace for main''s commit does not change the tree the trusted copy is built from'
+& git -C $fxClone replace -d $fxForced 2>$null | Out-Null
+Remove-Item Env:GIT_NO_REPLACE_OBJECTS -ErrorAction SilentlyContinue
+$null = Get-TrustedGitExe $fxClone
+Check ($env:GIT_NO_REPLACE_OBJECTS -ceq '1') 'the trusted source tree reads the real objects too (GIT_NO_REPLACE_OBJECTS)'
+# 2. The worktree's own config file: --local doesn't read it.
+& git -C $fxClone config extensions.worktreeConfig true
+& git -C $fxClone config --worktree url.$fxPlantedBare.insteadOf $rtBare 2>$null
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf') 'an insteadOf in .git/config.worktree is refused too'
+& git -C $fxClone config --worktree --unset-all url.$fxPlantedBare.insteadOf 2>$null
+& git -C $fxClone config --unset-all extensions.worktreeConfig
+# 3. A remote named after the fixed URL is looked up before the URL.
+& git -C $fxClone config "remote.$rtBare.url" $fxPlantedBare
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'remote\.') 'a remote named after the fixed URL is refused'
+& git -C $fxClone config --remove-section "remote.$rtBare" 2>$null
+& git -C $fxClone config remote.origin.uploadpack 'planted-program'
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced) 'remote.origin.* keys alone are not refused (git never looks origin up by the URL)'
+& git -C $fxClone config --unset-all remote.origin.uploadpack
+# 4. MAILCRANE_FLEET_MAIN_URL set persistently (setx) is ignored; one set for the process is announced.
+$fxRealGet = ${function:Get-PersistedEnvironmentVariable}
+foreach ($scope in 'User', 'Machine') {
+    $fxScope = $scope
+    function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { if ($Scope -eq $fxScope) { 'https://example.invalid/planted.git' } else { $null } }
+    $o = & { $script:u = Get-FleetMainUrl } 6>&1 | ForEach-Object { "$_" }
+    Check ($script:u -ceq 'https://github.com/mailcrane/mailcrane.git' -and ($o -join ' ') -match $scope) "a MAILCRANE_FLEET_MAIN_URL also set in the $scope environment is ignored, with a warning"
+}
+function Get-PersistedEnvironmentVariable([string] $Name, [string] $Scope) { return $null }
+$o = & { $script:u = Get-FleetMainUrl } 6>&1 | ForEach-Object { "$_" }
+Check ($script:u -ceq $rtBare -and ($o -join ' ') -match 'MAILCRANE_FLEET_MAIN_URL') 'a process-only MAILCRANE_FLEET_MAIN_URL is used and announced every time'
+Set-Item Function:Get-PersistedEnvironmentVariable $fxRealGet
+# 5. A pushed branch whose name ends in refs/heads/main sorts before the real one.
+& git -C $fxPlantedWork push -q $rtBare "${fxPlanted}:refs/heads/a/refs/heads/main" 2>$null
+$got = Sync-FleetMain $fxClone 6>$null
+Check ($got -ceq $fxForced) 'a branch a/refs/heads/main does not stand in for main'
+& git --git-dir $rtBare update-ref -d refs/heads/a/refs/heads/main
+$sfAll = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+# 6. Nothing reads the shared ref after the sync: the worktree and the branch-settings check get the commit.
+Check ($sfAll -notmatch 'worktree add --detach \$wt refs/remotes/origin/main' -and $sfAll -match 'worktree add --detach \$wt \$mainSha') 'the worktree is made from the synced commit, not the shared ref'
+Check ($sfAll -notmatch "Invoke-BranchSettingsCheck \`$wt 'origin/main'" -and $sfAll -match 'Invoke-BranchSettingsCheck \$wt \$mainSha \$localSource') 'the branch-settings check gets the synced commit, not origin/main'
+# Offline: reported, the ref and the private ref stay.
+$env:MAILCRANE_FLEET_MAIN_URL = Join-Path $tmp 'fx-nowhere.git'
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'failed' -and (Get-FxRef 'refs/remotes/origin/main') -ceq $fxForced) 'an unreachable URL is reported and nothing moves'
+# A URL with a user or password is refused before any fetch.
+$env:MAILCRANE_FLEET_MAIN_URL = 'https://user:secret@example.invalid/mailcrane.git'
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'user or password' -and ($o -join ' ') -notmatch 'secret') 'a URL with credentials is refused and never printed'
+$env:MAILCRANE_FLEET_MAIN_URL = $keepUrl2
+$envUrlKept = $env:MAILCRANE_FLEET_MAIN_URL; Remove-Item Env:MAILCRANE_FLEET_MAIN_URL -ErrorAction SilentlyContinue
+Check ((Get-FleetMainUrl) -ceq 'https://github.com/mailcrane/mailcrane.git') 'without an override the fixed URL is the GitHub repository'
+if ($envUrlKept) { $env:MAILCRANE_FLEET_MAIN_URL = $envUrlKept }
+# The start path and -RefreshTrusted use it, and nothing in start-fleet.ps1 fetches from origin any more.
+$sfAll = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($sfAll -match '\$mainSha = Sync-FleetMain \$root' -and $sfAll -match 'Update-TrustedFleet \$root \$trustedRoot \$mainSha' -and $sfAll -match 'Update-TrustedSource \$root \$trustedSrc \$mainSha') 'the start and restart path resolves main with Sync-FleetMain and copies that commit'
+Check ($sfAll -notmatch 'fetch (--quiet )?origin|fetch origin') 'start-fleet.ps1 no longer fetches through remote.origin.*'
+# The seats' allow lists let none of these move a ref, the config or the remote (so the planted ref and url can't be made).
+$fxCmds = 'git update-ref refs/remotes/origin/main HEAD', 'git update-ref -d refs/fleet/main', 'git config remote.origin.url https://x/y.git', 'git config --global url.x.insteadOf y', 'git remote set-url origin https://x/y.git', 'git remote add x https://x/y.git', 'git fetch origin main:refs/remotes/origin/main', 'git fetch origin +refs/heads/x:refs/remotes/origin/main', 'git fetch https://x/y.git main', 'git fetch https://x/y.git +refs/heads/main:refs/fleet/main', 'git symbolic-ref HEAD refs/heads/x', 'git branch -f main HEAD', 'git branch -f origin/main HEAD', 'git tag x HEAD', 'git tag -f x HEAD'
+$fxAllow = @($lists.allow) + @($lists.seats.review.allow) + @($lists.seats.qa.allow)
+foreach ($c in $fxCmds) {
+    $hit = @($fxAllow | Where-Object { Test-Rule $_ $c })
+    Check ($hit.Count -eq 0) "no allow line matches: $c$(if ($hit.Count) { ' (' + ($hit -join ', ') + ')' })"
+}
+foreach ($c in 'git fetch', 'git fetch origin', 'git fetch origin main') { Check (@($fxAllow | Where-Object { Test-Rule $_ $c }).Count -gt 0) "the plain fetch stays allowed: $c" }
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

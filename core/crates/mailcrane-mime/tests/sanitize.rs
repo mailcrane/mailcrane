@@ -3568,3 +3568,351 @@ fn a_negative_margin_on_an_image_is_dropped() {
     );
     assert!(!out.html.contains("-0.4em"), "{}", out.html);
 }
+
+const PIXEL: &str = "https://t.example.net/p.gif";
+const HERO: &str = "https://img.example.net/hero.png";
+
+/// Every input is a literal whose drawn size was worked out by hand; the
+/// image is a tracker (`want` 1) or kept (0), in both modes (#2932, #2933).
+fn assert_trackers(cases: &[(&str, u32)]) {
+    for (html, want) in cases {
+        for allow in [false, true] {
+            let out = run(html, allow);
+            assert_eq!(out.trackers_removed, *want, "allow={allow}: {html}");
+            if *want == 1 {
+                assert!(!out.html.contains("<img"), "allow={allow}: {html}");
+            }
+            if *want == 0 && allow {
+                assert!(out.html.contains("<img"), "{html}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_em_size_under_a_zero_font_is_a_tracker() {
+    // #2932: 50em of a 0 px font is 0 px, whoever sets the font.
+    let img = |style: &str| format!("<img src=\"{PIXEL}\" style=\"{style}\">");
+    let wrapped = |wrapper: &str, style: &str| format!("{wrapper}{}</div>", img(style));
+    let cases: Vec<(String, u32)> = vec![
+        (img("font-size:0;width:50em;height:50em"), 1),
+        (img("width:50em;height:50em;font-size:0"), 1),
+        (img("font-size:0 !important;width:50em"), 1),
+        (img("FONT-SIZE : 0;width:50em"), 1),
+        (img("font-size:0;font-size:12px;width:0.01em"), 1),
+        (img("font-size:0;width:100ex"), 1),
+        (img("font-size:0;width:100ch"), 1),
+        (img("font-size:0;width:100cap"), 1),
+        (img("font:0px serif;width:50em"), 1),
+        (
+            wrapped("<div style=\"font-size:0\">", "width:1em;height:1em"),
+            1,
+        ),
+        (
+            wrapped("<div style=\"font-size:0\"><p>", "width:1em;height:1em")
+                .replace("</div>", "</p></div>"),
+            1,
+        ),
+        // 0.1em of 16 px is 1.6 px; 1em of that is 1.6 px.
+        (wrapped("<div style=\"font-size:0.1em\">", "width:1em"), 1),
+        (wrapped("<div style=\"font-size:10%\">", "width:1em"), 1),
+        // The image's own em font is relative to its parent's: 2em of 0 is 0.
+        (
+            wrapped("<div style=\"font-size:0\">", "font-size:2em;width:1em"),
+            1,
+        ),
+        // 1px font, 3em is 3 px: kept. Normal em sizes stay.
+        (wrapped("<div style=\"font-size:1px\">", "width:3em"), 0),
+        (img("width:50em;height:50em"), 0),
+        (img("font-size:16px;width:10em"), 0),
+        // A zero font doesn't shrink a pixel size.
+        (
+            wrapped("<span style=\"font-size:0\">", "width:600px;height:300px")
+                .replace("</div>", "</span>"),
+            0,
+        ),
+        // A closed earlier element's font doesn't leak, nor does a sibling's.
+        (
+            format!(
+                "<span style=\"font-size:0\"></span>{}",
+                img("width:1em;height:1em")
+            ),
+            0,
+        ),
+        // Invalid sizes are ignored: the parent's stands.
+        (img("font-size:-1px;width:1em"), 0),
+        (img("font-size:abc;width:1em"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+    // The same pixel size by attribute under a zero font.
+    assert_trackers(&[(
+        &format!(
+            "<span style=\"font-size:0\"><img src=\"{HERO}\" width=\"600\" height=\"300\"></span>"
+        ),
+        0,
+    )]);
+}
+
+#[test]
+fn the_tracker_check_reads_fonts_as_the_visible_text_check_does() {
+    // #2945: `<font size>` sets the font, a shorthand with no family is
+    // dropped, and a global keyword is the parent's font.
+    let cases: Vec<(String, u32)> = vec![
+        // size=1 is 10 px: a 1em image is 10 px, kept.
+        (format!("<font size=\"1\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></font>"), 0),
+        // `font:0px` has no family, so a browser drops it: 16 px, kept.
+        (format!("<div style=\"font:0px\"><img src=\"{HERO}\" style=\"width:1em\"></div>"), 0),
+        // With a family it is 0 px: removed.
+        (format!("<div style=\"font:0px serif\"><img src=\"{PIXEL}\" style=\"width:1em\"></div>"), 1),
+        // `inherit` under a zero font is zero: removed.
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:inherit\"><img src=\"{PIXEL}\" style=\"width:1em\"></div></div>"), 1),
+        // A size no browser reads is dropped: the zero before it stands (#2945 review).
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:-1px\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:12\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        // A shorthand whose size can't be read is dropped from the output, so the
+        // zero before it is what the browser draws (#2945 review).
+        (format!("<div style=\"font-size:0;font:calc(1em) serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:2lh serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // A style on `<font>` beats its size.
+        (format!("<font size=\"7\" style=\"font-size:0\"><img src=\"{PIXEL}\" style=\"width:1em\"></font>"), 1),
+        // A shorthand the output keeps sets the font even when its size has
+        // only a lower bound here (#2952 review): about 0.1 px, removed.
+        (format!("<div style=\"font:0.01cap serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font:0.01rex serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // One with no price at all is unknown (16 px), not skipped: the zero
+        // before it doesn't stand.
+        (format!("<div style=\"font-size:0;font:0.5lh serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // Chromium's `-webkit-xxx-large` is 48 px (#2952 review): kept.
+        (format!("<div style=\"font-size:0;font-size:-webkit-xxx-large\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        (format!("<div style=\"font-size:0;font:-webkit-xxx-large serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // A unit that is no CSS length makes the declaration invalid, so the zero
+        // before it stands (#2952 review): removed.
+        (format!("<div style=\"font-size:0;font-size:1foo\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:1foo serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+    for value in ["calc(1em)", "2lh"] {
+        let out = run(
+            &format!("<div style=\"font-size:0;font:{value} serif\">x</div>"),
+            true,
+        );
+        assert!(!out.html.contains("serif"), "{}", out.html);
+    }
+}
+
+#[test]
+fn a_min_size_in_em_is_read_at_the_element_font() {
+    // #2944: `min-width:1em` under a zero font is 0 px and holds nothing open.
+    let img = |src: &str, style: &str| format!("<img src=\"{src}\" style=\"{style}\">");
+    let under_zero =
+        |src: &str, style: &str| format!("<div style=\"font-size:0\">{}</div>", img(src, style));
+    let cases: Vec<(String, u32)> = vec![
+        // Both axes held by an em minimum, so each row fails without #2944
+        // (at 16 px a 1em minimum held the image open).
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:fit-content(1em);min-height:1em"), 1),
+        (img(PIXEL, "font-size:0;width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        // A 20 px font: 1em is 20 px, the image is held open.
+        (img(HERO, "font-size:20px;width:1px;height:1px;min-width:1em;min-height:1em"), 0),
+        // `rem` is the root's 16 px, whatever the element's font.
+        (under_zero(HERO, "width:1px;height:1px;min-width:1rem;min-height:1rem"), 0),
+        // A wrapper's min-width in em under a zero font is 0 px: its 2 px width stands.
+        (format!("<div style=\"font-size:0\"><div style=\"width:2px;min-width:1em\"><img src=\"{PIXEL}\" style=\"width:100%\"></div></div>"), 1),
+        (format!("<div style=\"width:2px;min-width:1em\"><img src=\"{HERO}\" style=\"width:100%\"></div>"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
+fn a_percentage_size_resolves_against_the_nearest_sized_ancestor() {
+    // #2933: 100% of 2 px is 2 px, 50% of 3 px is 1.5 px, 80% of 3 px is 2.4 px.
+    let cases = [
+        (format!("<div style=\"width:2px;height:2px\"><img src=\"{PIXEL}\" style=\"width:100%;height:100%\"></div>"), 1),
+        (format!("<div style=\"width:2px;height:2px\"><img src=\"{PIXEL}\" width=\"100%\" height=\"100%\"></div>"), 1),
+        (format!("<div style=\"width:2px;height:2px\"><div style=\"width:100%;height:100%\"><img src=\"{PIXEL}\" style=\"width:100%;height:100%\"></div></div>"), 1),
+        (format!("<div style=\"width:3px\"><img src=\"{PIXEL}\" style=\"width:50%\"></div>"), 1),
+        (format!("<div style=\"width:3px\"><img src=\"{HERO}\" style=\"width:80%\"></div>"), 0),
+        // One tiny axis is enough.
+        (format!("<div style=\"width:2px\"><img src=\"{PIXEL}\" style=\"width:100%;height:300px\"></div>"), 1),
+        // max-width on the image itself, and on the wrapper.
+        (format!("<div style=\"width:2px\"><img src=\"{PIXEL}\" style=\"max-width:100%\"></div>"), 1),
+        (format!("<div style=\"max-width:2px\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>"), 1),
+        (format!("<div style=\"max-width:600px\"><img src=\"{HERO}\" style=\"width:100%\"></div>"), 0),
+        // An ancestor's size in other units, with !important, and in em.
+        (format!("<div style=\"width:0.01in !important\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>"), 1),
+        (format!("<div style=\"font-size:10px;width:0.1em\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>"), 1),
+        // An auto-width wrapper in between passes the width on.
+        (format!("<div style=\"width:2px\"><div><img src=\"{PIXEL}\" style=\"width:100%\"></div></div>"), 1),
+        // Not tiny.
+        (format!("<div style=\"width:600px;height:300px\"><img src=\"{HERO}\" style=\"width:100%;height:100%\"></div>"), 0),
+        (format!("<div><img src=\"{HERO}\" style=\"width:100%\"></div>"), 0),
+        (format!("<div style=\"width:2px;min-width:300px\"><img src=\"{HERO}\" style=\"width:100%\"></div>"), 0),
+        // The old readings: no sized parent.
+        (format!("<img src=\"{HERO}\" style=\"height:0%\" width=\"600\" height=\"300\">"), 0),
+        (format!("<img src=\"{HERO}\" width=\"1%\" height=\"1%\">"), 0),
+        (format!("<img src=\"{PIXEL}\" style=\"width:0%\" width=\"600\">"), 1),
+        // A closed sibling's size doesn't leak.
+        (format!("<div style=\"width:2px\"></div><img src=\"{HERO}\" style=\"width:100%\">"), 0),
+        // A % height needs a definite height: an auto-height box stops the walk.
+        (format!("<div style=\"height:2px\"><div><img src=\"{HERO}\" style=\"height:100%\"></div></div>"), 0),
+        (format!("<div style=\"height:2px\"><img src=\"{PIXEL}\" style=\"height:100%\"></div>"), 1),
+        // Percentages of percentages with nothing definite at the top.
+        (format!("<div style=\"width:100%\"><div style=\"width:50%\"><img src=\"{HERO}\" style=\"width:100%\"></div></div>"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
+fn a_zero_in_any_length_unit_is_a_tracker() {
+    // #2932: every zero length is 0 px, whatever the unit.
+    for unit in [
+        "lh", "rlh", "svw", "svh", "dvw", "dvh", "lvw", "lvh", "vi", "vb", "cqw", "cqh", "cqi",
+        "cap", "ic", "rex", "rch", "rcap", "ric", "svmin", "dvmax",
+    ] {
+        let html = format!("<img src=\"{PIXEL}\" style=\"width:0{unit};height:0{unit}\">");
+        assert_trackers(&[(html.as_str(), 1)]);
+    }
+    // A non-zero one of a unit the table can't price, and an unknown unit, stay kept.
+    for style in [
+        "width:1lh;height:1lh",
+        "width:0foo;height:0foo",
+        "width:5svw",
+    ] {
+        let html = format!("<img src=\"{HERO}\" style=\"{style}\" width=\"600\" height=\"300\">");
+        assert_trackers(&[(html.as_str(), 0)]);
+    }
+}
+
+/// #2941 review: where the box a `%` or `em` is measured against can't be
+/// told, the image is read as it was before (a `%` is at most 4 px per percent,
+/// an `em` is 16 px), so no visible image is removed and no tracker loaded that
+/// was removed.
+fn wrapped(wrap: &str, close: &str, src: &str, style: &str) -> String {
+    format!("{wrap}<img src=\"{src}\" style=\"{style}\">{close}")
+}
+
+fn check_old_reading(cases: Vec<(String, u32)>) {
+    let cases: Vec<(&str, u32)> = cases.iter().map(|(h, n)| (h.as_str(), *n)).collect();
+    assert_trackers(&cases);
+}
+
+/// #2941 review 1: an inline box has no width, a table grows past its cells.
+#[test]
+fn an_inline_box_or_table_cell_does_not_set_the_box_a_percentage_measures() {
+    let wrapped_hero = |w: &str, c: &str, st: &str| wrapped(w, c, HERO, st);
+    let wrapped_pixel = |w: &str, c: &str, st: &str| wrapped(w, c, PIXEL, st);
+    check_old_reading(vec![
+        // Blocking 1: an inline box has no width, a table grows past its cells.
+        (
+            wrapped_hero("<span style=\"width:1px\">", "</span>", "width:100%"),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<a href=\"https://e.example/\" style=\"width:1px\">",
+                "</a>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_pixel("<span style=\"width:100000px\">", "</span>", "width:0.5%"),
+            1,
+        ),
+        (
+            wrapped_hero(
+                "<table width=\"600\"><tr><td width=\"1\">",
+                "</td></tr></table>",
+                "width:100%",
+            ),
+            0,
+        ),
+        // A shrink-to-fit or floated box's auto width isn't its parent's.
+        (
+            wrapped_hero(
+                "<div style=\"width:2px\"><div style=\"float:left\">",
+                "</div></div>",
+                "width:100%",
+            ),
+            0,
+        ),
+    ]);
+}
+
+/// #2941 review 2: auto, inherit and the like make the size unknown.
+#[test]
+fn a_size_that_cannot_be_priced_is_unknown_not_skipped() {
+    let wrapped_hero = |w: &str, c: &str, st: &str| wrapped(w, c, HERO, st);
+    check_old_reading(vec![
+        // Blocking 2: a value that can't be priced makes the size unknown.
+        (
+            wrapped_hero(
+                "<div style=\"width:2px;width:auto\">",
+                "</div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"width:2px;width:inherit\">",
+                "</div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        // `font:inherit` under a zero font was here; it is the parent's 0 px
+        // now (#2945), so `the_tracker_check_reads_fonts_as_the_visible_text_check_does`
+        // has it. An unreadable font is still unknown: `ancestors`' unit tests.
+    ]);
+}
+
+/// #2941 review 5: a padded or bordered box has no definite content size.
+#[test]
+fn padding_and_border_are_not_part_of_the_content_box() {
+    let wrapped_hero = |w: &str, c: &str, st: &str| wrapped(w, c, HERO, st);
+    let wrapped_pixel = |w: &str, c: &str, st: &str| wrapped(w, c, PIXEL, st);
+    check_old_reading(vec![
+        // Blocking 5: padding and border are not part of the content box.
+        (
+            wrapped_pixel(
+                "<div style=\"box-sizing:border-box;width:1000px;padding:0 499px\">",
+                "</div>",
+                "width:0.5%;height:0.5%",
+            ),
+            1,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"width:2px;border:1px solid red\">",
+                "</div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<div style=\"width:2px\"><div style=\"padding:10px\">",
+                "</div></div>",
+                "width:100%",
+            ),
+            0,
+        ),
+        (
+            wrapped_hero(
+                "<blockquote style=\"width:2px\"><blockquote>",
+                "</blockquote></blockquote>",
+                "width:100%",
+            ),
+            0,
+        ),
+    ]);
+}

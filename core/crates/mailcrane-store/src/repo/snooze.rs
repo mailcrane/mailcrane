@@ -1714,7 +1714,8 @@ impl Store {
     ) -> Result<Vec<KeywordedMessage>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.message_id_header, j.value FROM messages m, \
-             json_each(m.keywords_json) j \
+             json_each(CASE WHEN json_valid(m.keywords_json) \
+               AND json_type(m.keywords_json) = 'array' THEN m.keywords_json ELSE '[]' END) j \
              WHERE m.folder_id = ?1 AND m.deleted = 0 \
              AND substr(j.value, 1, length(?2)) = ?2 ORDER BY m.id",
         )?;
