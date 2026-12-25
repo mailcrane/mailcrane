@@ -18,7 +18,8 @@ naming one root, `<qa-thread-<hash of the subject>@dev-mail.invalid>`; the root 
 Subject is `<subject>` on the root and `Re: <subject>` on the others, RFC 2047-encoded when it isn't plain ASCII.
 A second run with the same Subject finds the root in the Inbox (UID SEARCH HEADER Message-ID) and adds Count
 replies to it. With -New the root id also carries a random part, so the run starts a thread of its own. Dates run
-from (now - Count x 30 s) up to now, in the order of delivery, so the newest message is the last one appended.
+from (now - Count s) up to now, one second apart, in the order of delivery, so the newest message is the last one appended. A later run is newer than an earlier one unless it starts within
+Count seconds of it (the dates of messages already there are not read).
 
 Refused (exit 2, the reason named): dev-mail isn't running (`emu.ps1 dev-mail status` isn't 0), -MailHost isn't
 127.0.0.1, -Count isn't 1 to 2000, -Unseen isn't 0 to Count, a bad -Account or -Subject, or another run of the same
@@ -49,6 +50,7 @@ if (-not $Account -or $Account -cnotmatch '\A[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]
 if ($Count -lt 1 -or $Count -gt 2000) { Exit-Refused "-Count must be 1 to 2000 (got $Count)." }
 if ($Unseen -lt 0 -or $Unseen -gt $Count) { Exit-Refused "-Unseen must be 0 to -Count ($Count) (got $Unseen)." }
 if ([string]::IsNullOrWhiteSpace($Subject)) { Exit-Refused '-Subject must not be empty.' }
+$Subject = $Subject.Trim()
 if ($Subject.Length -gt 200 -or $Subject -match '[\x00-\x1f\x7f]') { Exit-Refused '-Subject must be at most 200 characters, with no control characters.' }
 
 $port = 1993
@@ -57,8 +59,11 @@ $plain = ($env:QA_DEVMAIL_PLAIN -eq '1')
 
 # ---- dev-mail must be running (emu.ps1's own check: keeper alive, server listed, port listening)
 $emu = if ($env:QA_EMU) { $env:QA_EMU } else { Join-Path $PSScriptRoot '..\emu.ps1' }
+$ErrorActionPreference = 'Continue'   # stderr text from emu.ps1 must not end the script (5.1 turns it into an error)
 $statusOut = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $emu dev-mail status 2>&1 | Out-String
-if ($LASTEXITCODE -ne 0) { Exit-Refused "dev-mail isn't running (emu.ps1 dev-mail status exited $LASTEXITCODE). Start it with emu.ps1 dev-mail start. $($statusOut.Trim())" }
+$statusCode = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($statusCode -ne 0) { Exit-Refused "dev-mail isn't running (emu.ps1 dev-mail status exited $statusCode). Start it with emu.ps1 dev-mail start. $($statusOut.Trim())" }
 
 # ---- one run at a time per account and subject: two at once would each think the root is missing
 $sha = [Security.Cryptography.SHA1]::Create()
@@ -76,9 +81,10 @@ function ConvertTo-HeaderText([string] $Text) {
     if ($Text -cmatch '\A[\x20-\x7e]*\z') { return $Text }
     $words = New-Object Collections.Generic.List[string]
     $cur = New-Object Collections.Generic.List[byte]
-    $e = [Globalization.StringInfo]::GetTextElementEnumerator($Text)
-    while ($e.MoveNext()) {
-        $b = [Text.Encoding]::UTF8.GetBytes([string]$e.Current)
+    # By code point (a surrogate pair stays whole), so no word passes 75 characters whatever the grapheme.
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $cp = if ([char]::IsHighSurrogate($Text[$i]) -and $i + 1 -lt $Text.Length) { $i++; $Text.Substring($i - 1, 2) } else { [string]$Text[$i] }
+        $b = [Text.Encoding]::UTF8.GetBytes($cp)
         if ($cur.Count + $b.Length -gt 45) { $words.Add('=?UTF-8?B?' + [Convert]::ToBase64String($cur.ToArray()) + '?='); $cur.Clear() }
         $cur.AddRange($b)
     }
@@ -183,11 +189,11 @@ try {
         $found = Invoke-Imap "UID SEARCH HEADER Message-ID $rootId"
         $rootThere = @($found | Where-Object { $_ -match '^\* SEARCH \d' }).Count -gt 0
     }
-    $start = [DateTime]::UtcNow.AddSeconds(-30 * $Count)
+    $start = [DateTime]::UtcNow.AddSeconds(-$Count)
     for ($i = 1; $i -le $Count; $i++) {
         $isRoot = ($i -eq 1 -and -not $rootThere)
         $id = if ($isRoot) { $rootId } else { "<qa-$hash-$([guid]::NewGuid().ToString('N'))@dev-mail.invalid>" }
-        $bytes = New-ThreadMessage $i $Count $id $(if ($isRoot) { $null } else { $rootId }) $Subject $start.AddSeconds(30 * $i)
+        $bytes = New-ThreadMessage $i $Count $id $(if ($isRoot) { $null } else { $rootId }) $Subject $start.AddSeconds($i)
         $seen = ($i -le ($Count - $Unseen))
         $flags = if ($seen) { ' (\Seen)' } else { '' }
         try { $null = Invoke-Imap "APPEND INBOX$flags {$($bytes.Length)}" $bytes }

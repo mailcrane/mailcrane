@@ -24,7 +24,7 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 
 # Fake emu.ps1: `dev-mail status` exits 0, or 1 when FAKE_EMU_DOWN is set.
 Set-Content -LiteralPath (Join-Path $dir 'emu.ps1') -Encoding utf8 -Value @'
-if ($env:FAKE_EMU_DOWN) { Write-Output 'emu: keeper: not running'; exit 1 }
+if ($env:FAKE_EMU_DOWN) { [Console]::Error.WriteLine('emu: dev-mail isn''t running (no live keeper recorded).'); exit 1 }
 Write-Output 'emu: keeper: running'
 exit 0
 '@
@@ -175,12 +175,15 @@ try {
     Check (@($m | Where-Object { $_.H['Message-ID'] -ceq $root }).Count -eq 1) 'the root is not delivered twice'
     Check ((@($new3 | ForEach-Object { $_.Flags }) -join '|') -ceq '\Seen|\Seen|\Seen') 'without -Unseen every message is \Seen'
 
+    $r = Invoke-Thread @('-Account', 'test@example.org', '-Subject', 'Long thread ', '-Count', '1')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match [regex]::Escape($root) -and @(Get-Stored).Count -eq 9) 'a subject with a trailing space joins the same thread'
+
     # ---- -New starts a thread of its own
     $r = Invoke-Thread ($base + @('-Count', '2', '-New'))
     $m = Get-Stored
     $root2 = if ($r.Out -match 'Thread root: (<[^>]+>)') { $Matches[1] } else { '' }
-    CheckRun $r ($r.Code -eq 0 -and $m.Count -eq 10 -and $root2 -ne '' -and $root2 -cne $root) '-New: two more messages and a different root'
-    $n2 = @($m | Select-Object -Skip 8)
+    CheckRun $r ($r.Code -eq 0 -and $m.Count -eq 11 -and $root2 -ne '' -and $root2 -cne $root) '-New: two more messages and a different root'
+    $n2 = @($m | Select-Object -Skip 9)
     Check ($n2[0].H['Message-ID'] -ceq $root2 -and $n2[1].H['References'] -ceq $root2) '-New: its first message is the new root and the next replies to it'
 
     # ---- Count 1 is just a root; another account's mailbox is separate
@@ -192,7 +195,7 @@ try {
 
     # ---- a non-ASCII subject is RFC 2047-encoded, folded, and decodes back
     Start-Server
-    $subj = ('Caf' + [char]0xE9 + ' ' + [char]0x65E5 + [char]0x672C + [char]0x8A9E + ' ') * 6 + 'end'
+    $subj = ('Caf' + [char]0xE9 + ' ' + [char]0x65E5 + [char]0x672C + [char]0x8A9E + ' ') * 6 + (([string][char]0xD83D + [char]0xDC69 + [char]0x200D) * 8) + 'end'
     $r = Invoke-Thread @('-Account', 'test@example.org', '-Subject', $subj, '-Count', '2')
     $m = Get-Stored
     CheckRun $r ($r.Code -eq 0 -and $m.Count -eq 2) 'a non-ASCII subject: delivered'
