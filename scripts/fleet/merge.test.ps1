@@ -230,6 +230,9 @@ try {
     # #647: every "Depends on" number must be a merged PR or a closed issue.
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
+    # #1620: the refusal gives the form with a level, the documented order (fix, then fill in, before the first push) and says the pattern copy may be stale.
+    Test-Merge 'self-review refusal text: the form with a level, the order, no stale hint without a line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "^(?!(?s).*older than main)(?s).*Self-review: done \(medium, <n> findings, <m> fixed\)' line of its own.*may be left out.*fix what it finds"
+    Test-Merge 'self-review refusal text: a refused line says the pattern copy may be stale' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "self-review\.pattern may be older than main's"
     Test-Merge 'the template placeholder' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "its body has no 'Self-review: done"
     Test-Merge 'self-review recorded' (New-Pr -Body "Closes #50`n  Self-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     # #2365: a body that starts with a byte order mark gets the verdict of the same body without it.
