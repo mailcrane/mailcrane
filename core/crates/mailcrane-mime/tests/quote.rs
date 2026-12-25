@@ -380,6 +380,71 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
             ),
             true,
         ),
+        // `<hgroup>`, `<search>` and `<summary>` close an open `<p>`, so the
+        // image is out of its zero font (#2978; HTML 13.2.6.4.7).
+        (
+            format!(
+                "<p style=\"font-size:0\"><hgroup>{}</hgroup>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<p style=\"font-size:0\"><search>{}</search>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<p style=\"font-size:0\"><SUMMARY>{}</SUMMARY>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<p style=\"font-size:0\"><b><hgroup>{}</hgroup>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        // A heading closes the `<p>` and then the heading the `<p>` was in.
+        (
+            format!("<h1 style=\"font-size:0\"><p><h2>{}", img("width:1em")),
+            false,
+        ),
+        (
+            format!("<h3 style=\"font-size:0\"><p><h4>{}", img("width:1em")),
+            false,
+        ),
+        (
+            format!("<h1 style=\"font-size:0\"><p><h1>{}", img("width:1em")),
+            false,
+        ),
+        // Not the heading when the `<p>` wasn't right in it.
+        (
+            format!(
+                "<h1 style=\"font-size:0\"><span><p><h2>{}",
+                img("width:1em")
+            ),
+            true,
+        ),
+        // The other `<p>` closers the split doesn't follow: it declines to
+        // size, and the sanitiser draws the image out of the zero font.
+        (
+            format!("<p style=\"font-size:0\"><li>{}", img("width:1em")),
+            false,
+        ),
+        (
+            format!("<p style=\"font-size:0\"><dd>{}", img("width:1em")),
+            false,
+        ),
+        (
+            format!("<p style=\"font-size:0\"><listing>{}", img("width:1em")),
+            false,
+        ),
     ];
     let opts = SanitizeOptions {
         allow_remote_content: true,
@@ -489,6 +554,151 @@ fn the_quote_never_sizes_the_image_after_it() -> R {
         }
     }
     assert!(wrong.is_empty(), "quote split: {wrong:#?}");
+    Ok(())
+}
+
+#[test]
+fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
+    // #2961: what follows the quote is content only when the sanitiser
+    // shows it. Each case is `(before, after, folds)`: the message is
+    // `{before}<p>Thanks</p><blockquote>q</blockquote>{after}`, and `folds`,
+    // worked out by hand, says the sanitiser shows nothing of `after` (no
+    // `MARK`, no image), so the quote folds.
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "",
+            "<div style=\"display:none\"><img src=\"cid:x\"></div>",
+            true,
+        ),
+        ("", "<div style=\"display:none\"><p>MARK</p></div>", true),
+        (
+            "",
+            "<div style=\"display: none !important\">MARK</div>",
+            true,
+        ),
+        ("", "<div style=\"DISPLAY:NONE\">MARK</div>", true),
+        (
+            "",
+            "<div style=\"display:none\">\u{645}\u{631}\u{62d}\u{628}\u{627}</div>",
+            true,
+        ),
+        ("", "<span style=\"opacity:0\">MARK</span>", true),
+        (
+            "",
+            "<div style=\"height:0;overflow:hidden\">MARK</div>",
+            true,
+        ),
+        // Only the first `style` counts, as html5ever keeps only that one.
+        (
+            "",
+            "<div style=\"color:red\" style=\"display:none\">MARK</div>",
+            false,
+        ),
+        // Hidden by `visibility`, which a descendant anywhere may undo.
+        ("", "<div style=\"visibility:hidden\">MARK</div>", true),
+        (
+            "",
+            "<div style=\"visibility:hidden\"><span style=\"visibility:visible\">MARK</span></div>",
+            false,
+        ),
+        (
+            "<p style=\"visibility:visible\">Hi</p>",
+            "<div style=\"visibility:hidden\">MARK</div>",
+            false,
+        ),
+        (
+            "",
+            "<style>p{visibility:visible}</style><div style=\"visibility:hidden\">MARK</div>",
+            true,
+        ),
+        // A table part or list item hidden but by `display:none` holds its
+        // place, and its content shows.
+        (
+            "",
+            "<table><tr><td style=\"display:none\">MARK</td></tr></table>",
+            true,
+        ),
+        (
+            "",
+            "<table><tr><td style=\"visibility:hidden\">MARK</td></tr></table>",
+            false,
+        ),
+        ("", "<ul><li style=\"display:none\">MARK</li></ul>", true),
+        ("", "<ul><li style=\"opacity:0\">MARK</li></ul>", false),
+        // html5ever moves text out of the table part that hides it.
+        (
+            "",
+            "<table><tr style=\"display:none\">MARK</tr></table>",
+            false,
+        ),
+        // The sanitiser drops the `hidden` attribute and the style of an
+        // element it strips, and shows what's in them.
+        ("", "<div hidden>MARK</div>", false),
+        ("", "<section style=\"display:none\">MARK</section>", false),
+        // Removed with everything in them.
+        ("", "<svg><text>MARK</text></svg>", true),
+        ("", "<math><mi>MARK</mi></math>", true),
+        ("", "<video>MARK</video>", true),
+        ("", "<audio>MARK</audio>", true),
+        ("", "<object>MARK</object>", true),
+        ("", "<applet>MARK</applet>", true),
+        ("", "<embed>", true),
+        ("", "<template>MARK</template>", true),
+        ("", "<noscript>MARK</noscript>", true),
+        ("", "<iframe>MARK</iframe>", true),
+        ("", "<title>MARK</title>", true),
+        ("", "<xmp>MARK</xmp>", true),
+        ("", "<plaintext>MARK", true),
+        ("", "<noframes>MARK</noframes>", true),
+        // Stripped, with their text kept.
+        ("", "<noembed>MARK</noembed>", false),
+        ("", "<textarea>MARK</textarea>", false),
+        ("", "<canvas>MARK</canvas>", false),
+        ("", "<canvas></canvas><input>", true),
+        ("", "<picture><img src=\"cid:x\"></picture>", false),
+        // html5ever ignores these start tags in the body: what's in them shows.
+        ("", "<head>MARK", false),
+        ("", "<head><title>x</title></head>", true),
+        ("", "<frameset>MARK", false),
+        // Where html5ever moves what the split would have hidden.
+        ("", "<ul><li style=\"display:none\">a<li>MARK", false),
+        ("", "<svg><p>MARK</p></svg>", false),
+        (
+            "",
+            "<ruby><p style=\"display:none\">a<rt>MARK</rt></ruby>",
+            false,
+        ),
+    ];
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    let mut wrong = Vec::new();
+    for (before, after, folds) in cases {
+        let message = format!("{before}<p>Thanks</p><blockquote>q</blockquote>{after}");
+        let html = sanitize_html(&unsanitised(&message)?, &opts).html;
+        let shown = html.contains("MARK") || html.contains("<img");
+        assert_eq!(!shown, *folds, "sanitiser: {message} gave {html}");
+        if split_html_quote(&unsanitised(&message)?).1.is_some() != *folds {
+            wrong.push(message);
+        }
+    }
+    assert!(wrong.is_empty(), "quote split: {wrong:#?}");
+    // Where the split can't follow html5ever, or read a style as the
+    // sanitiser does, it never folds over shown content; here the sanitiser
+    // hides it all the same.
+    for after in [
+        "<div style=\"&#100;isplay:none\">MARK</div>",
+        "<div style=\"display:none\"><table><tr>MARK</tr></table></div>",
+    ] {
+        let message = format!("<p>Thanks</p><blockquote>q</blockquote>{after}");
+        let html = sanitize_html(&unsanitised(&message)?, &opts).html;
+        assert!(!html.contains("MARK"), "sanitiser: {message} gave {html}");
+        assert!(
+            split_html_quote(&unsanitised(&message)?).1.is_none(),
+            "{message}"
+        );
+    }
     Ok(())
 }
 
