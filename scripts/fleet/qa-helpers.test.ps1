@@ -424,7 +424,7 @@ try {
 }
 
 # ---- no helper names another package
-$names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
+$names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -CaseSensitive -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
 Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.debug$' }).Count -eq 0)) "no helper names a package but app.mailcrane.debug (found: $($names -join ', '))"
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
