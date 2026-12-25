@@ -1653,7 +1653,6 @@ async fn select_response(
     out + &format!("{tag} OK {command} completed\r\n")
 }
 
-/// Decodes standard base64 (RFC 4648 §4); `None` if it is not valid.
 /// Whether a command line (upper-cased, without its tag) is a `FETCH` or
 /// `UID FETCH` that asks for message bytes beyond the header (#3002): a
 /// `BODY[`, `BODY.PEEK[`, `BINARY[` or `BINARY.PEEK[` item whose section
@@ -1686,6 +1685,7 @@ pub(crate) fn fetches_body(line: &str) -> bool {
             .any(|token| token == "RFC822" || token == "RFC822.TEXT")
 }
 
+/// Decodes standard base64 (RFC 4648 §4); `None` if it is not valid.
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut acc: u32 = 0;

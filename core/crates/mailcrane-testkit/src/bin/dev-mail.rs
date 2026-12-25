@@ -994,8 +994,6 @@ mod tests {
         assert_eq!(parsed.subject, want.subject);
     }
 
-    /// A restart must change UIDVALIDITY, because UIDs start again at 1
-    /// (RFC 9051 §2.3.1.1); the value is never 0.
     /// #3002: the body-fetch delay takes whole milliseconds, 1 to 8000.
     #[test]
     fn the_fetch_body_delay_takes_whole_milliseconds_within_the_cap() {
@@ -1010,6 +1008,8 @@ mod tests {
         }
     }
 
+    /// A restart must change UIDVALIDITY, because UIDs start again at 1
+    /// (RFC 9051 §2.3.1.1); the value is never 0.
     #[test]
     fn uidvalidity_follows_the_start_time_and_is_never_zero() {
         assert_eq!(uidvalidity(1_795_000_000), 1_795_000_000);
