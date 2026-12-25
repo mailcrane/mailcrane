@@ -262,7 +262,7 @@ $argsFile = Join-Path $tmp 'claude-args.json'
 $envFile = Join-Path $tmp 'claude-env.txt'
 $connectorsFile = Join-Path $tmp 'claude-connectors.txt'
 [IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
-$prompt = $loop + $unattendedNote
+$prompt = $loop + (Get-UnattendedNote 'dev1')
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')) -match 'trusted copy of scripts/fleet is \$trustedUsable') 'the seat''s start prompt names the trusted folder in full'
 Check ($command -match [regex]::Escape("`$env:MAILCRANE_FLEET_TRUSTED = '$(Get-TrustedFleetScripts)'")) 'a seat window exports the trusted copy''s scripts folder as MAILCRANE_FLEET_TRUSTED'
@@ -290,6 +290,37 @@ $got = if (Test-Path $argsFile) { @(Get-Content -Raw $argsFile | ConvertFrom-Jso
 $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
 Check ($prompt -match 'dev_msg_history' -and $prompt -match '600 s') 'the unattended prompt says to poll dev_msg_history, at most 600 s apart'
+# #1343: an unattended seat reads history for its own channels and direct only, one call per channel.
+$noteSeats = @{ dev1 = @('code', 'build', 'tasks', 'alerts', 'dev1', 'dev2', 'dev3'); review = @('code', 'review', 'alerts'); qa = @('qa', 'build', 'alerts')
+    docs = @('code', 'build', 'tasks', 'alerts', 'qa', 'docs'); spec = @('tasks', 'alerts', 'spec'); dev2 = @('code', 'build', 'tasks', 'alerts', 'dev2') }
+$allChannels = @('code', 'build', 'qa', 'reports', 'tasks', 'alerts', 'lead', 'dev1', 'dev2', 'dev3', 'review', 'windows', 'coach', 'spec', 'docs', 'all', 'direct')
+foreach ($seat in $noteSeats.Keys) {
+    $note = Get-UnattendedNote $seat
+    $named = @([regex]::Matches($note, 'channel: (\w+)') | ForEach-Object { $_.Groups[1].Value })
+    Check ((($named | Sort-Object) -join ',') -eq ((@($noteSeats[$seat]) + 'direct' | Sort-Object) -join ',')) "${seat}'s note names exactly its channels and direct (got $($named -join ','))"
+    Check ($note -match 'since' -and $note -match 'compact: true' -and $note -match 'last 20 messages' -and $note -match 'Never call it without a channel' -and $note -match '600 s') "${seat}'s note says since, compact, the first-wake-up 20, never call it without a channel, and 600 s"
+    foreach ($c in $allChannels) {
+        if ($c -ne 'direct' -and $noteSeats[$seat] -notcontains $c) { Check ($note -notmatch "channel: $c\b") "${seat}'s note does not ask for $c" }
+    }
+    Check ($note -match 'channel: alerts' -and $note -match 'channel: direct') "${seat}'s note reads alerts and direct"
+    Check ($note -match 'limit: 200' -and $note -match 'full 200' -and $note -match 'UTC ISO 8601') "${seat}'s note sets limit 200, says to page on a full 200, and gives since as a UTC ISO time"
+}
+foreach ($seat in 'lead', 'coach') {
+    $note = Get-UnattendedNote $seat
+    Check ($note -match 'dev_msg_history' -and $note -match 'no channel argument' -and $note -match '600 s' -and $note -notmatch 'channel: ') "$seat reads everything, with no per-channel list"
+    Check ($note -match 'no channel argument' -and $note -match 'never the value all') "$seat is told to pass no channel, not the all channel"
+}
+$odd = Get-UnattendedNote 'dev3'
+Check ($odd -match 'channel: dev3' -and $odd -match 'channel: alerts' -and $odd -match 'channel: direct') 'a seat not in the table gets the default list with its own name'
+# A channel outside the enum is dropped with a warning, never put in the note.
+$savedSeatChannels = $seatChannels['qa']
+$seatChannels['qa'] = 'qa,nonsense,alerts'
+$warn = @()
+$note = Get-UnattendedNote 'qa' -WarningVariable warn -WarningAction SilentlyContinue
+$seatChannels['qa'] = $savedSeatChannels
+Check ($note -notmatch 'nonsense' -and $note -match 'channel: qa' -and @($warn).Count -eq 1 -and "$warn" -match 'nonsense') 'a channel outside the enum is dropped from the note with a warning'
+$srcSf = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($srcSf -notmatch '\$unattendedNote') 'the shared constant is gone: both call sites use Get-UnattendedNote'
 Check (@($got | Where-Object { $_ -match 'channels' }).Count -eq 0) 'no channels flag reaches claude'
 $connectors = if (Test-Path $connectorsFile) { "$(Get-Content -Raw $connectorsFile)".Trim() } else { '<none recorded>' }
 Check ($connectors -eq '[false]') "#1098 B: the seat's claude runs with ENABLE_CLAUDEAI_MCP_SERVERS=false, no claude.ai connectors (got $connectors)"
