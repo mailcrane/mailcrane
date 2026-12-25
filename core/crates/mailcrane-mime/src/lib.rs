@@ -41,8 +41,8 @@ pub use address::{
     AddressProblem, InvalidAddress, SplitList, DOT_LOOKALIKES, IDNA_DOTS,
 };
 pub use bidi::{
-    is_bidi_control, is_bidi_override, is_right_to_left_letter, name_reorders, strip_bidi,
-    strip_name_reordering,
+    is_bidi_control, is_bidi_override, is_right_to_left_letter, name_is_blank, name_reorders,
+    shown_name, strip_bidi, strip_name_reordering,
 };
 pub use build::{
     build_message, build_parts, format_date, is_autocrypt_field, new_message_id,

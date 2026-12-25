@@ -47,8 +47,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalResources
@@ -925,6 +928,11 @@ internal fun SwipeableRow(
      */
     onSwipeToward: ((startToEnd: Boolean) -> Unit)? = null,
     directionLabel: ((startToEnd: Boolean) -> String)? = null,
+    /**
+     * Told when a swipe that takes the row out of its list is on its way (true, from the release past the
+     * threshold, while the dismiss animation plays, before [onSwipe] runs) and when it is not (false) (#1870).
+     */
+    onLeaving: (Boolean) -> Unit = {},
     content: @Composable (swipeActions: List<CustomAccessibilityAction>) -> Unit,
 ) {
     // Not saved: material3's dismiss effect runs onDismiss whenever the state isn't Settled, so a row
@@ -962,6 +970,31 @@ internal fun SwipeableRow(
     val currentKeepAway by rememberUpdatedState(keepAway)
     val currentBackNow by rememberUpdatedState(backNow)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
+    val currentOnLeaving by rememberUpdatedState(onLeaving)
+    // A finger on the row (watched, never consumed): the dismiss target flips as the drag passes the threshold, but
+    // the row only leaves once released (#1870).
+    var pressed by remember { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        snapshotFlow {
+            if (pressed) return@snapshotFlow false
+            val action =
+                when (state.targetValue) {
+                    SwipeToDismissBoxValue.StartToEnd -> currentRight
+                    SwipeToDismissBoxValue.EndToStart -> currentLeft
+                    SwipeToDismissBoxValue.Settled -> SwipeAction.NONE
+                }
+            currentOnSwipeToward == null && currentRemovesRow(action)
+        }.collectLatest { leaving ->
+            // Told two frames late: a fling back after the threshold clears `pressed` before the settle picks its
+            // target, which would say "leaving" for a frame and hide the body (#2870). A target that is back at rest
+            // by then cancels this one.
+            if (leaving) {
+                withFrameNanos {}
+                withFrameNanos {}
+            }
+            currentOnLeaving(leaving)
+        }
+    }
     // Kept while the labels are, so [content] gets the same list and an unchanged row skips
     // recomposing; each action calls the latest handler. Like a swipe (gesturesEnabled below), only a row
     // at rest runs one: a row swiped away to archive or delete, waiting for the list to drop it or for its
@@ -1004,6 +1037,15 @@ internal fun SwipeableRow(
         }
     SwipeToDismissBox(
         state = state,
+        modifier =
+            Modifier.pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        pressed = event.changes.any { it.pressed }
+                    }
+                }
+            },
         enableDismissFromStartToEnd = right != SwipeAction.NONE,
         enableDismissFromEndToStart = left != SwipeAction.NONE,
         // Only a row at rest takes a swipe. material3 1.5.0 already disables dragging until the state is

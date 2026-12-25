@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import org.junit.Assert.assertEquals
@@ -56,6 +57,23 @@ class MadeUpRuleNameTest {
         assertEquals(
             "Has attachment → Move to",
             name(listOf(ConditionDraft(ConditionKind.HAS_ATTACHMENT)), listOf(ActionDraft(ActionKind.MOVE, null))),
+        )
+    }
+
+    @Test
+    fun aMoveToAFolderWhoseNameShowsNothingNamesItAnUnnamedFolder() {
+        // #2871: it read "From a → " with nothing after the arrow.
+        val blank = FolderSummary(id = 7, displayName = "", role = null, depth = 0u, unreadCount = 0u)
+        assertEquals(
+            res.getString(R.string.rule_name_format, "From a", res.getString(R.string.folder_unnamed)),
+            madeUpRuleName(
+                RuleDraft(
+                    conditions = listOf(ConditionDraft(ConditionKind.FROM, "a")),
+                    actions = listOf(ActionDraft(ActionKind.MOVE, 7)),
+                ),
+                listOf(reading, blank),
+                res,
+            ),
         )
     }
 

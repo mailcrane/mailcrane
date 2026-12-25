@@ -232,6 +232,49 @@ internal fun withoutBidiControls(text: String): String =
 @ReadOnlyComposable
 internal fun ownDirection(): TextStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
 
+/**
+ * A reply or forward prefix, repeated or not ("Re: ", "Fwd: Re: ", "AW:", "Re[2]: "), with the spaces and any bidi
+ * marks or controls around it (a sender's client may lead with an LRM or RLM). The words are the core's threading
+ * list (threading/links.rs `PREFIXES`, other languages' "Re" and "Fwd" included): keep the two in step. The controls
+ * are escaped: lint's BidiSpoofing rejects them raw in source.
+ */
+private val SUBJECT_PREFIX =
+    Regex(
+        """^(?:[\s\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]*(?:re|fwd?|aw|wg|sv|vs|antw|tr|rif|r|res|enc|odp|pd|ynt|atb)\s*(?:\[\d+]|\(\d+\))?\s*:)+\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+/**
+ * The direction a subject is laid out in: its own text's, with a leading reply or forward prefix left out (#1868).
+ * Taken from the first strong character (UAX #9, P2), "Re: " would make an Arabic or Hebrew subject read left to
+ * right; after the prefix, its first strong character decides, by code point (so a letter outside the BMP counts)
+ * and, as in P2, not counting what is inside an isolate. Null without a prefix, or with nothing strong after it:
+ * the Text keeps the direction it had.
+ */
+internal fun subjectDirection(subject: String): TextDirection? {
+    val prefix = SUBJECT_PREFIX.find(subject) ?: return null
+    var isolates = 0
+    var i = prefix.range.last + 1
+    while (i < subject.length) {
+        val cp = subject.codePointAt(i)
+        i += Character.charCount(cp)
+        when (cp) {
+            // LRI, RLI, FSI open an isolate; PDI closes one (an unmatched PDI is ignored, as in UAX #9).
+            0x2066, 0x2067, 0x2068 -> isolates++
+            0x2069 -> if (isolates > 0) isolates--
+            else ->
+                if (isolates == 0) {
+                    when (Character.getDirectionality(cp)) {
+                        Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return TextDirection.Ltr
+                        Character.DIRECTIONALITY_RIGHT_TO_LEFT, Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC ->
+                            return TextDirection.Rtl
+                    }
+                }
+        }
+    }
+    return null
+}
+
 /** The text style in place, laid out left to right: for a Text that holds only an address, host or URL (#1449). */
 @Composable
 @ReadOnlyComposable

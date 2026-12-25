@@ -75,6 +75,51 @@ pub fn unbacked_claim(name: &str, email: &str) -> Option<String> {
     claimed_in(name, None)
 }
 
+/// Whether `name`, beside the real address `email`, claims another
+/// organisation (#2723): a look-alike of one ([`display_name_warning`]) or an
+/// address or domain with no usable address to back it ([`unbacked_claim`]).
+/// The one rule for a name shown where the From banner can't stand beside it,
+/// the reader's To and Cc rows and the sender rows of the lists among them
+/// (`sender::shown_sender_name`), and for the names a reply carries into a new
+/// message's To and Cc (`compose::reply`). `email` is read as it is shown, each
+/// hidden character a U+FFFD ([`mailcrane_mime::address_chars`]), so a forged
+/// domain is another organisation's.
+pub fn name_claims_other(name: &str, email: &str) -> bool {
+    let email = mailcrane_mime::address_chars(email);
+    let claims = |name: &str| {
+        display_name_warning(name, &email).is_some() || unbacked_claim(name, &email).is_some()
+    };
+    // Also the name as it reads once padding is gone (#2723 review): `normalise` counts spaces, NBSP and combining
+    // marks towards its cap, so 5,000 of them in front of `ceo@example.com` fill it before the claim, which the
+    // entry a reply writes (parsed back trimmed and collapsed) and the reader's cut line both show.
+    claims(name) || claims(&without_padding(name))
+}
+
+/// `name` with its non-spacing marks and default-ignorable characters (Hangul fillers, braille blank) dropped (not the joiners ZWNJ and ZWJ) and each run of whitespace (NBSP and the other spaces too) made one
+/// space, trimmed: what is left of a name padded to fill [`MAX_NAME_CHARS`].
+fn without_padding(name: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for c in name.chars().filter(|&c| {
+        // ZWNJ and ZWJ stay: a name that is the sender's own IDN address
+        // carries the joiners its script needs, and padding is not made of
+        // them (the claim check itself drops them from a Latin label, #2614).
+        !mailcrane_mime::is_non_spacing_mark(c)
+            && (c == '\u{200c}' || c == '\u{200d}' || !mailcrane_mime::is_default_ignorable(c))
+    }) {
+        if c.is_whitespace() {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The address a message is really from, as the claims are compared with.
 struct Real {
     /// Its organisation ([`real_org`]).

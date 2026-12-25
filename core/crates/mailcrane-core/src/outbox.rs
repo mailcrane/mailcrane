@@ -44,6 +44,7 @@
 
 mod save_sent;
 mod schedule;
+mod unrecorded;
 
 pub use save_sent::{
     save_sent_copies, save_sent_copies_remembering, CopiesAppended, Forgetful, SaveReport,
@@ -53,6 +54,11 @@ pub(crate) use schedule::retrying;
 pub use schedule::{
     decide_scheduled, decide_scheduled_marking, record_held, reschedule, schedule,
     schedule_protected, schedule_protected_with, RECORD_PAUSES,
+};
+pub(crate) use unrecorded::leaves_alone;
+pub use unrecorded::{
+    forget_unrecorded, has_unrecorded, is_unrecorded, keep_sent, record_unrecorded,
+    unrecorded_rejected,
 };
 
 use mailcrane_imap::{SearchAnswer, Session};
@@ -362,6 +368,8 @@ pub fn prepare(
     if !store.claim_due_outbox(id, now).map_err(storage)? {
         return Ok(None);
     }
+    // Before the credential is read, even if it is refreshed (#1873).
+    let epoch = store.sign_in_epoch(message.account_id);
     match send_settings(store, secrets, message.account_id, options) {
         Ok(transport) => Ok(Some(
             prepared(
@@ -371,6 +379,7 @@ pub fn prepare(
                     to: message.envelope_to,
                 },
                 message.raw,
+                epoch,
             )
             .with_bcc(bcc, before)
             .with_identity(message.fields.identity_id)
@@ -380,7 +389,7 @@ pub fn prepare(
         // queued with the reason, not as an attempt; a temporary error (no
         // OAuth token while offline) queues it with back-off rather than
         // failing it for good (#1493); the rest fail it.
-        Err(error) => Err(match record(store, id, Err(error), now) {
+        Err(error) => Err(match record(store, id, Err(error), now, epoch) {
             Ok(outcome) => NotPrepared::Recorded(outcome),
             Err(e) => NotPrepared::Unrecorded(e),
         }),
@@ -408,21 +417,24 @@ pub struct AcceptedSend {
 /// A send the server accepted is recorded with [`record_sent`], tried again
 /// after each of [`RECORD_PAUSES`] (#1996), and its Bcc marks never stop
 /// that: nothing is sent again once it is recorded sent. When every try
-/// fails, `unrecorded` is given the send to record later (the FFI keeps it
-/// from recovery meanwhile) and the error is returned.
+/// fails, the send is kept to record later ([`record_unrecorded`], which
+/// [`send_pass`] runs first; recovery leaves it alone meanwhile, #2001) and
+/// the error is returned with what the server refused ([`NotRecorded`]), so
+/// the caller never reads the shared kept set again: a pass running meanwhile
+/// may have recorded and forgotten it.
 pub async fn record_attempt(
     store: &Store,
     id: OutboxId,
     attempt: SendAttempt,
     now: i64,
-    unrecorded: &dyn Fn(&AcceptedSend),
-) -> Result<SendOutcome, StoreError> {
+) -> Result<SendOutcome, NotRecorded> {
     let marked = mark_bcc(store, id, &attempt);
+    let epoch = attempt.epoch;
     let report = match attempt.result {
         Ok(report) => report,
         Err(error) => {
             marked?;
-            return record(store, id, Err(error), now);
+            return record(store, id, Err(error), now, epoch).map_err(NotRecorded::from);
         }
     };
     if marked.is_err() {
@@ -438,13 +450,33 @@ pub async fn record_attempt(
         Ok(true) => {}
         Ok(false) => tracing::info!("a sent message moved on before it was recorded"),
         Err(error) => {
-            unrecorded(&sent);
-            return Err(error);
+            let accepted = Some(sent.rejected.clone());
+            unrecorded::keep_sent(store.cache_scope(), sent);
+            return Err(NotRecorded { error, accepted });
         }
     }
     Ok(SendOutcome::Sent {
         rejected: sent.rejected,
     })
+}
+
+/// A [`record_attempt`] that couldn't write its answer to the store.
+#[derive(Debug)]
+pub struct NotRecorded {
+    pub error: StoreError,
+    /// The recipients the server refused, when it had accepted the send: core
+    /// keeps it to record later ([`keep_sent`]). `None`: nothing went, or
+    /// nothing is kept.
+    pub accepted: Option<Vec<String>>,
+}
+
+impl From<StoreError> for NotRecorded {
+    fn from(error: StoreError) -> Self {
+        Self {
+            error,
+            accepted: None,
+        }
+    }
 }
 
 fn mark_bcc(store: &Store, id: OutboxId, attempt: &SendAttempt) -> Result<(), StoreError> {
@@ -529,11 +561,15 @@ pub fn partly_sent(store: &Store, id: OutboxId) -> Result<bool, StoreError> {
 }
 
 /// Records how sending message `id` went and decides what happens next.
+/// `epoch` is the account's sign-in the send read its credential under: a
+/// rejection of one the user has replaced since isn't recorded as a
+/// sign-out, and the message is retried like any temporary failure (#1873).
 pub fn record(
     store: &Store,
     id: OutboxId,
     result: Result<crate::compose::SendReport, SendError>,
     now: i64,
+    epoch: mailcrane_store::SignInEpoch,
 ) -> Result<SendOutcome, StoreError> {
     let Some(message) = store.get_outbox(id)? else {
         // Deleted meanwhile; nothing to record.
@@ -545,6 +581,9 @@ pub fn record(
         });
     };
     let attempts = message.attempts.saturating_add(1);
+    let was_sign_in = matches!(result, Err(SendError::SignInAgain));
+    let result =
+        result.map_err(|e| crate::compose::settle_sign_out(store, message.account_id, epoch, e));
     Ok(match result {
         Ok(report) => {
             let sent = AcceptedSend {
@@ -562,7 +601,6 @@ pub fn record(
         // (not failed, not counted as an attempt) until the user signs in
         // again; the outbox shows why. No login is tried meanwhile.
         Err(SendError::SignInAgain) => {
-            crate::account::stored::record_send_sign_out(store, message.account_id);
             let retry_at = now.saturating_add(SIGNED_OUT_RECHECK_SECS);
             store.outbox_retry_at(
                 id,
@@ -575,9 +613,11 @@ pub fn record(
                 retry_at,
             }
         }
+        // A rejection the user's newer sign-in has settled isn't a failure of
+        // the message, however old it is: no give-up check (#1873 review).
         Err(error)
             if is_temporary(&error)
-                && now.saturating_sub(message.created_at) < GIVE_UP_AFTER_SECS =>
+                && (was_sign_in || now.saturating_sub(message.created_at) < GIVE_UP_AFTER_SECS) =>
         {
             let retry_at = now.saturating_add(retry_delay(attempts));
             store.outbox_retry_at(id, attempts, retry_at, error_code(&error))?;
@@ -594,9 +634,6 @@ pub fn record(
 
 /// Sends queued message `id` now (if it's still queued). `Ok(None)` if
 /// there was nothing to send.
-///
-/// The future borrows `store`; the FFI calls [`prepare`], the SMTP send and
-/// [`record`] itself to keep its future `Send`.
 pub async fn send_one(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -604,7 +641,18 @@ pub async fn send_one(
     options: &SendOptions,
     now: i64,
 ) -> Result<Option<SendOutcome>, StoreError> {
-    let prepared = match prepare(store, secrets, id, options, now) {
+    send_one_with(store, secrets, id, options, &|| now).await
+}
+
+/// [`send_one`] with the pass's clock, read at each write.
+async fn send_one_with(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    id: OutboxId,
+    options: &SendOptions,
+    now: &dyn Fn() -> i64,
+) -> Result<Option<SendOutcome>, StoreError> {
+    let prepared = match prepare(store, secrets, id, options, now()) {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
         Err(NotPrepared::Recorded(outcome)) => return Ok(Some(outcome)),
@@ -615,9 +663,87 @@ pub async fn send_one(
         mark_copy_done(store, id, position, delivered)
     })
     .await;
-    record_attempt(store, id, attempt, now, &|_| ())
+    record_attempt(store, id, attempt, now())
         .await
         .map(Some)
+        .map_err(|e| e.error)
+}
+
+/// What the app's sender adds to a [`send_pass`] (#1943): it marks, for
+/// the life of its process, what recovery must leave alone. Core's own
+/// callers pass [`PassHooks::NONE`]. What the server accepted but couldn't
+/// be recorded is kept by core itself ([`record_unrecorded`], #2001).
+pub struct PassHooks<'a, G> {
+    /// Marks a message as being sent by this process until the guard it
+    /// returns is dropped (#1932): each scheduled message handed to the
+    /// server (#1940), and each due message from before its claim until
+    /// its send is recorded.
+    pub mark: &'a dyn Fn(OutboxId) -> G,
+}
+
+fn no_mark(_: OutboxId) {}
+
+impl PassHooks<'static, ()> {
+    /// No hooks: nothing is kept beyond the store.
+    pub const NONE: Self = Self { mark: &no_mark };
+}
+
+/// What one [`send_pass`] did.
+#[derive(Debug, Default)]
+pub struct PassOutcome {
+    pub sent: usize,
+    pub failed: usize,
+    /// Why deciding who sends the scheduled messages failed, if it did.
+    /// The due messages were sent all the same (#1938 review): the
+    /// undecided ones are asked about again on the next pass.
+    pub undecided: Option<StoreError>,
+}
+
+/// The account's send pass, in its one order (#1943): forgets deleted
+/// messages whose Undo hold has ended, decides who sends the scheduled
+/// messages ([`decide_scheduled_marking`]), then sends those due, oldest
+/// first. [`send_due`] and the app's sender both run it, so a step added
+/// here reaches both (#1938 was one missing from the app's copy).
+///
+/// `now` is read at each step and each write: a pass with many slow
+/// messages runs for minutes. A message kept queued for a reason the rest
+/// share (offline, signed out for sending, #766) ends the loop; one that
+/// failed, or wasn't there to send, doesn't.
+///
+/// No write transaction is open across an await: each store call commits
+/// before the next network step.
+pub async fn send_pass<G>(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    options: &SendOptions,
+    now: &dyn Fn() -> i64,
+    hooks: &PassHooks<'_, G>,
+) -> Result<PassOutcome, StoreError> {
+    let mut outcome = PassOutcome::default();
+    // What an earlier pass couldn't record (#2001), before anything is
+    // handed over or sent again.
+    record_unrecorded(store);
+    // A failed purge only keeps held messages a little longer; nothing
+    // sends them either way.
+    let _ = purge_deleted(store, now());
+    // Scheduled messages the server can hold go to it now (M4-07); one
+    // whose time has passed goes to the device and out in this pass.
+    let decided =
+        decide_scheduled_marking(store, secrets, account, options, now(), hooks.mark).await;
+    for message in store.due_outbox(account, now())? {
+        // Before the claim, until this message is done with (#1932).
+        let _in_flight = (hooks.mark)(message.id);
+        match send_one_with(store, secrets, message.id, options, now).await? {
+            Some(SendOutcome::Sent { .. }) => outcome.sent += 1,
+            Some(SendOutcome::Failed { .. }) => outcome.failed += 1,
+            // The server is unreachable: the rest would fail the same way.
+            Some(SendOutcome::Queued { .. }) => break,
+            None => {}
+        }
+    }
+    outcome.undecided = decided.err();
+    Ok(outcome)
 }
 
 /// What one [`send_due`] did.
@@ -756,7 +882,11 @@ fn recheck_at(stored: i64, failures: i64, now: i64) -> i64 {
     }
 }
 
-/// Sends the account's queued messages that are due by `now`, oldest first.
+/// Sends the account's queued messages that are due by `now`, oldest
+/// first: [`send_pass`] with a fixed clock and no hooks. A failure to
+/// decide who sends the scheduled messages is returned after the due
+/// messages went (#1943, as the app's sender: their send never waits on
+/// it).
 pub async fn send_due(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -764,30 +894,22 @@ pub async fn send_due(
     options: &SendOptions,
     now: i64,
 ) -> Result<OutboxReport, StoreError> {
-    let mut report = OutboxReport::default();
     let started = std::time::Instant::now();
-    // A failed purge only keeps held messages a little longer; nothing
-    // sends them either way.
-    let _ = purge_deleted(store, now);
-    // Scheduled messages the server can hold go to it now (M4-07).
-    decide_scheduled(store, secrets, account, options, now).await?;
-    for message in store.due_outbox(account, now)? {
-        match send_one(store, secrets, message.id, options, now).await? {
-            Some(SendOutcome::Sent { .. }) => report.sent += 1,
-            Some(SendOutcome::Failed { .. }) => report.failed += 1,
-            // The server is unreachable: the rest would fail the same way.
-            Some(SendOutcome::Queued { .. }) => break,
-            None => {}
-        }
+    let pass = send_pass(store, secrets, account, options, &|| now, &PassHooks::NONE).await?;
+    if let Some(error) = pass.undecided {
+        return Err(error);
     }
     // Every send of this pass has finished: whatever is still `sending`
     // waits for recovery. The recheck counts from the end of the pass, not
     // its start (#1947 review): `now` moved on by the time it took.
     let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
     let pending = status(store, account, now.saturating_add(elapsed), &|_| false)?;
-    report.remaining = pending.remaining;
-    report.next_attempt_at = pending.next_attempt_at;
-    Ok(report)
+    Ok(OutboxReport {
+        sent: pass.sent,
+        failed: pass.failed,
+        remaining: pending.remaining,
+        next_attempt_at: pending.next_attempt_at,
+    })
 }
 
 /// For messages left `sending` by a stopped app: marks them sent if their
@@ -841,19 +963,21 @@ pub(crate) fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
 /// gave to the device.
 ///
 /// A hold the server accepted but whose record failed on every try
-/// (#1978) looks the same. The FFI marks those `in_flight` for the life of
-/// the process and records them on a later pass, so they are left alone
-/// here; a process killed between the server's accept and the write leaves
-/// one this gives to the device: at most one extra copy, never a lost one.
+/// (#1978) looks the same. Core keeps those for the life of the process
+/// ([`is_unrecorded`], #2001) and records them on a later pass, so they are
+/// left alone here, as are those `in_flight` says are being sent; a process
+/// killed between the server's accept and the write leaves one this gives to
+/// the device: at most one extra copy, never a lost one.
 pub fn recover_interrupted_holds(
     store: &Store,
     account: AccountId,
     now: i64,
     in_flight: &dyn Fn(OutboxId) -> bool,
 ) -> Result<usize, StoreError> {
+    let scope = store.cache_scope();
     let mut moved = 0;
     for message in store.interrupted_outbox(account)? {
-        if !is_hand_over(&message, now) || in_flight(message.id) {
+        if !is_hand_over(&message, now) || unrecorded::leaves_alone(scope, message.id, in_flight) {
             continue;
         }
         if store.requeue_for_device(message.id, message.not_before)? {
@@ -876,9 +1000,12 @@ pub fn recover_local_interrupted(
     now: i64,
     in_flight: &dyn Fn(OutboxId) -> bool,
 ) -> Result<usize, StoreError> {
+    let scope = store.cache_scope();
     let mut queued = 0;
     for message in store.interrupted_outbox(account)? {
-        if !in_flight(message.id) && store.requeue_interrupted(message.id, now)? {
+        if !unrecorded::leaves_alone(scope, message.id, in_flight)
+            && store.requeue_interrupted(message.id, now)?
+        {
             queued += 1;
         }
     }
@@ -900,7 +1027,10 @@ pub async fn recover_interrupted_except(
 ) -> Result<usize, crate::sync::SyncError> {
     use mailcrane_imap::ChangeError;
 
-    recover_interrupted_holds(store, account, now, in_flight)?;
+    // What this process keeps unrecorded is left alone too (#2001).
+    let scope = store.cache_scope().to_owned();
+    let in_flight = |id| unrecorded::leaves_alone(&scope, id, in_flight);
+    recover_interrupted_holds(store, account, now, &in_flight)?;
     let interrupted: Vec<_> = store
         .interrupted_outbox(account)?
         .into_iter()
