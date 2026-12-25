@@ -260,6 +260,32 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
             format!("<x-wrap style=\"width:2px\">{}</x-wrap>", img("width:100%")),
             false,
         ),
+        // A repeated attribute: the parser keeps only the first copy, so a
+        // first copy the style filter drops leaves no style at all, and the
+        // second copy is never read (#2939 self-review).
+        (
+            format!(
+                "<div style=\"font-size:calc(1em)\" style=\"font-size:0\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<div style=\"font-size:0\" style=\"font-size:20px\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!("<img src=\"{PIXEL}\" style=\"width:calc(1px)\" style=\"width:1px\">"),
+            false,
+        ),
+        // A minimum in a viewport unit holds the image open at the largest
+        // viewport it may be drawn in: 0.6vw is 2.4 px or more on a phone
+        // (#2939 self-review).
+        (img("width:1px;min-width:0.6vw"), false),
+        (img("width:1px;min-width:0.1vw"), true),
         // `<font size>` is kept; a `size` on a `<div>` is not.
         (
             format!("<font size=\"1\">{}</font>", img("width:0.15em")),
@@ -285,5 +311,28 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
         let (_, quote) = split_html_quote(&message);
         assert_eq!(quote.is_some(), *want, "quote split: {snippet}");
     }
+    Ok(())
+}
+
+#[test]
+fn quote_split_known_limit_rebuilt_formatting_elements() -> R {
+    // Known limit, deferred to #2954: html5ever rebuilds a formatting element
+    // (`<font>`, `<b>`, ...) closed implicitly by `</div>`, so the sanitiser
+    // reads the image inside a `font-size:0` font and removes it, while the
+    // quote split reads it at the root's 16 px and counts it as content. The
+    // quote then stays unfolded, as before #2939; no tracker is kept. When
+    // #2954 is fixed this flips and the case joins the agreement test.
+    let snippet = "<div><font style=\"font-size:0\">x</div>\
+                   <img src=\"https://t.example.net/p.gif\" style=\"width:1em\">";
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    assert_eq!(
+        sanitize_html(&unsanitised(snippet)?, &opts).trackers_removed,
+        1
+    );
+    let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
+    assert!(split_html_quote(&message).1.is_none());
     Ok(())
 }

@@ -1318,10 +1318,23 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
 /// unknown doesn't hold a 1px image open either. `em` and its kin are shares
 /// of the element's own font `font_px` (#2944): `min-width:1em` under
-/// `font-size:0` is 0 px and holds nothing open.
+/// `font-size:0` is 0 px and holds nothing open. A viewport unit is priced at
+/// the largest viewport, [`policy::REACH_VIEWPORT_PX`], not the tracker
+/// check's 320 px lower bound: a minimum holds the image open when it can be
+/// larger than a tracker, so `min-width:0.6vw` (2.4 px on a 400 px phone)
+/// does (#2939 self-review).
 fn holds_open(value: &str, axis: &str, font_px: f32) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
+    let px = |d: &css_number::Dimension| {
+        if is_viewport_unit(&d.unit) {
+            Some(css_number::saturate(
+                d.value * policy::REACH_VIEWPORT_PX / 100.0,
+            ))
+        } else {
+            dimension_px_at(d, font_px)
+        }
+    };
     let v = value.trim().to_ascii_lowercase();
     // The container's size: it may be large (#1123, the lead's decision).
     if matches!(
@@ -1341,12 +1354,12 @@ fn holds_open(value: &str, axis: &str, font_px: f32) -> bool {
     {
         return css_number::single(inner)
             .filter(|d| d.unit != "%")
-            .and_then(|d| dimension_px_at(&d, font_px))
+            .and_then(|d| px(&d))
             .is_some_and(|px| px > max);
     }
     match css_number::single(&v) {
         Some(d) if d.unit == "%" => axis == "width" && d.value > 0.0,
-        Some(d) => dimension_px_at(&d, font_px).is_some_and(|px| px > max),
+        Some(d) => px(&d).is_some_and(|px| px > max),
         None => false,
     }
 }
@@ -1759,7 +1772,9 @@ pub(crate) use ancestors::Context as SizeContext;
 /// (`calc()`, `min()`, `var()`) prices nothing here either. A style's hidden
 /// mark is taken off, as `hidden::drop_hidden` takes it off before the
 /// tracker pass. Escaped again, as the cleaned output is, for the readers'
-/// `unescape`.
+/// `unescape`. Only the first copy of a repeated attribute counts, as the
+/// HTML parser keeps only that one (HTML §13.2.5.33); when the filter drops
+/// it, the attribute is absent, never read from a later copy.
 fn read_as_cleaned<R>(
     element: &str,
     attrs: &[(&str, &str)],
@@ -1770,8 +1785,18 @@ fn read_as_cleaned<R>(
         .iter()
         .find(|(tag, _)| *tag == element)
         .map_or(&[] as &[&str], |(_, attrs)| *attrs);
+    // Distinct names seen so far: few (the quote split passes four kinds), so
+    // a long run of copies costs one short scan each.
+    let mut seen: Vec<&str> = Vec::new();
     let cleaned: Vec<(&str, String)> = attrs
         .iter()
+        .filter(|(name, _)| {
+            let first = !seen.iter().any(|s| s.eq_ignore_ascii_case(name));
+            if first {
+                seen.push(name);
+            }
+            first
+        })
         .filter(|(name, _)| policy::GENERIC_ATTRIBUTES.contains(name) || own.contains(name))
         .filter_map(|&(name, raw)| {
             let decoded = unescape(raw);

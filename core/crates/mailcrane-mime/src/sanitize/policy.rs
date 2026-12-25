@@ -290,7 +290,8 @@ pub(super) const TRACKER_MAX_PX: u32 = 2;
 
 /// The viewport the tracker check prices viewport units at (#2939, the
 /// lead's decision): the narrowest plausible phone, 320 px, so `1vw` is
-/// 3.2 px. A lower bound, right for "is this tiny?"; the reach cap uses
+/// 3.2 px. A lower bound, right for "is this tiny?"; the reach cap and a
+/// `min-width`/`min-height` that may hold an image open use
 /// [`REACH_VIEWPORT_PX`], an upper one.
 pub(super) const TRACKER_VIEWPORT_PX: f32 = 320.0;
 
@@ -353,8 +354,8 @@ pub(super) const REACH_ATTRIBUTES: &[&str] = &[
 pub(super) const REACH_FONT_PX: f32 = 96.0;
 
 /// The largest plausible viewport or containing block, in px (a tablet), for
-/// the reach cap only (#1123): `vw`, `vh` and the other viewport units are
-/// converted at this size.
+/// the reach cap (#1123) and for an image's minimum size (#2939): `vw`, `vh`
+/// and the other viewport units are converted at this size.
 pub(super) const REACH_VIEWPORT_PX: f32 = 1280.0;
 
 #[cfg(test)]
