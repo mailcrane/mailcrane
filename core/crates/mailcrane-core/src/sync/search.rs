@@ -325,6 +325,21 @@ impl FolderSyncer<'_> {
     }
 }
 
+/// Whether `query`'s `in:` and `account:` filters keep `folder` (#1573
+/// review), as [`in_scope`] decides for the server search: a folder they
+/// leave out has no matches there, so a server search that didn't ask it
+/// left nothing out. False for a folder that doesn't exist.
+pub fn query_keeps_folder(
+    store: &Store,
+    folder: FolderId,
+    query: &SearchQuery,
+) -> Result<bool, SyncError> {
+    let Some(found) = store.get_folder(folder)? else {
+        return Ok(false);
+    };
+    in_scope(store, found.details.account_id, folder, query)
+}
+
 /// Whether `folder` of `account` is one `query`'s `in:` and `account:`
 /// filters keep, as the local search narrows by them (store
 /// `search_messages`: the value anywhere in the name, ignoring case, or a

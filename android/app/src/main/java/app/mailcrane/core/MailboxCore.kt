@@ -184,6 +184,15 @@ interface MailboxCore {
      */
     suspend fun searchInboxes(): List<SearchInbox> = emptyList()
 
+    /**
+     * Whether [query]'s `in:` and `account:` keep [folderId] (#1573 review): search from All inboxes counts an Inbox
+     * the server search didn't ask as searched only when they leave it out. True when it can't tell.
+     */
+    suspend fun searchQueryKeepsFolder(
+        query: String,
+        folderId: Long,
+    ): Boolean = true
+
     /** Searches the stored mail of every account (M4-21); each row names its account. Pages as [searchMessages]. */
     suspend fun searchAllAccounts(
         query: String,
@@ -754,6 +763,11 @@ class UniffiMailboxCore(
                     ?.let { SearchInbox(account.id, it.id, account.receivingSignedOut, account.color) }
             }
         }
+
+    override suspend fun searchQueryKeepsFolder(
+        query: String,
+        folderId: Long,
+    ): Boolean = withContext(io) { searchQueryKeepsFolder(dbPath, wellFormedUtf16(query), folderId) }
 
     override suspend fun searchAllAccounts(
         query: String,

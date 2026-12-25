@@ -179,6 +179,14 @@ private class FakeSearch : MailboxCore {
     /** Folders whose server answers it wasn't asked (#1573). */
     var notAskedFolders = setOf<Long>()
 
+    /** Folders the query's account: or in: leaves out (#1573 review); every other one it keeps. */
+    var leftOutByQuery = setOf<Long>()
+
+    override suspend fun searchQueryKeepsFolder(
+        query: String,
+        folderId: Long,
+    ) = folderId !in leftOutByQuery
+
     /** When set, that folder's server answers only once its gate completes (#1573). */
     var folderGates = mapOf<Long, CompletableDeferred<Unit>>()
 
@@ -300,6 +308,9 @@ private class FakeSearch : MailboxCore {
     /** When set, the count for one folder (the one the server is asked about); otherwise as for the account. */
     var unsearchedInFolder: Int? = null
 
+    /** When set, each folder's unsearched count, 0 for one not in it (#1573 review). */
+    var unsearchedPerFolder: Map<Long, Int>? = null
+
     /** The accounts the unsearched count was asked for: null for every account. */
     val unsearchedAsked = mutableListOf<Long?>()
 
@@ -319,6 +330,7 @@ private class FakeSearch : MailboxCore {
     ): Int {
         unsearchedAsked += accountId
         if (folderId != null) folderCountGate?.await()
+        if (folderId != null) unsearchedPerFolder?.let { return it[folderId] ?: 0 }
         if (folderId != null) unsearchedInFolder?.let { return it }
         return unsearched[query] ?: unsearchedOtherwise
     }
@@ -1266,12 +1278,32 @@ class SearchViewModelTest {
         val cases =
             listOf(
                 Case("one IMAP account and one local", listOf(10L), searched = true) { imapFolders = setOf(10L) },
-                Case("account 2 signed out", listOf(10L), searched = false) {
+                // #1573 review: a signed-out account the query is for makes Search the servers say so, rather than
+                // seem to do nothing.
+                Case(
+                    "account 2 signed out",
+                    listOf(10L),
+                    searched = false,
+                    notices = listOf(app.mailcrane.R.string.search_some_inboxes_not_searched),
+                ) {
                     inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20, signedOut = true))
+                },
+                Case("account 2 signed out and left out by the query", listOf(10L), searched = true) {
+                    inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20, signedOut = true))
+                    leftOutByQuery = setOf(20L)
                 },
                 Case("account 2 left out by the query", listOf(10L, 20L), searched = true) {
                     notAskedFolders = setOf(20L)
+                    leftOutByQuery = setOf(20L)
                 },
+                // #1573 review: an Inbox the query is for answers it wasn't asked (a JMAP account or folder not
+                // synced yet): it wasn't searched.
+                Case(
+                    "account 2 not synced yet",
+                    listOf(10L, 20L),
+                    searched = false,
+                    notices = listOf(app.mailcrane.R.string.search_some_inboxes_not_searched),
+                ) { notAskedFolders = setOf(20L) },
                 Case(
                     "neither server asked",
                     listOf(10L, 20L),
@@ -1339,6 +1371,43 @@ class SearchViewModelTest {
         scheduler.runCurrent()
         assertFalse(vm.state.value.canSearchServer)
         assertEquals(0, core.serverAsked)
+    }
+
+    @Test
+    fun allInboxesWithNoAccountLeftToAskSaysSoAndHidesTheButton() {
+        // #1573 review: every account signed out after the check offered the button. Not "couldn't be searched":
+        // no account's server can be searched now, and the button goes.
+        val core = twoAccounts()
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.canSearchServer)
+        core.inboxes = listOf(SearchInbox(1, 10, signedOut = true), SearchInbox(2, 20, signedOut = true))
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(0, core.serverAsked)
+        assertEquals(listOf(app.mailcrane.R.string.search_servers_none_to_ask), notices(vm))
+        assertFalse(vm.state.value.canSearchServer)
+        assertFalse(vm.state.value.serverSearched)
+        assertFalse(vm.state.value.searchingServer)
+    }
+
+    @Test
+    fun allInboxesSearchKeyCountsTheAccountsThereAreNow() {
+        // #1573 review: account 2, signed out when search opened, signs back in, and only its Inbox has unsearched
+        // text. The search key asks: the Inboxes are read again, not taken from the last check.
+        val core =
+            twoAccounts().apply {
+                inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20, signedOut = true))
+                unsearchedPerFolder = mapOf(20L to 3)
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        scheduler.runCurrent()
+        core.inboxes = listOf(SearchInbox(1, 10), SearchInbox(2, 20))
+        vm.onQueryChange("lunch")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(10L, 20L), core.foldersAsked.sorted())
     }
 
     @Test

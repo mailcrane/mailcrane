@@ -51,6 +51,10 @@
     <string name="search_some_servers_failed">Not every server could be searched. Matches from the others are listed.</string>
     <!-- From All inboxes, a notice when no server had anything to ask: the search only uses filters this phone checks (#1573). -->
     <string name="search_servers_not_asked">This search can\'t be sent to the servers. Only this phone was searched.</string>
+    <!-- From All inboxes, a notice when an account's Inbox wasn't searched on its server, as the account is signed out or hasn't synced yet, while others answered: their matches are listed (#1573). -->
+    <string name="search_some_inboxes_not_searched">Not every inbox could be searched: an account is signed out or hasn\'t synced yet. Matches from the others are listed.</string>
+    <!-- From All inboxes, a notice when Search the servers found no account left to ask: each is signed out or was removed (#1573). -->
+    <string name="search_servers_none_to_ask">No account\'s server can be searched now. Only this phone was searched.</string>
     <!-- Above the results, or in place of "No results", when an after: or before: date in the query couldn't be read (#1406); the search looked for it as a word instead. %1$s is the date as typed (at most 40 characters). Keep YYYY-MM-DD and 2026-12-03 as they are: that is the format to type. -->
     <string name="search_date_not_understood">Couldn\'t read the date “%1$s”. Write dates as YYYY-MM-DD, for example 2026-12-03.</string>
     <!-- What TalkBack says for the progress row at the end of the search results while the next ones are read (#2135). -->

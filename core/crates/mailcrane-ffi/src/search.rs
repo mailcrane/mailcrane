@@ -13,7 +13,7 @@ use mailcrane_core::search::{
     format_day, label_key, local_search_all_from, local_search_from, parse_query, unsearched_count,
     with_filter, Filter,
 };
-use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
+use mailcrane_core::sync::{drop_other_copies, query_keeps_folder, server_match_keeps};
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
 
 /// Most results returned at once: the cap on one page, not on a search
@@ -282,6 +282,20 @@ pub fn search_matches_now(
         .into_iter()
         .map(MessageSummary::from)
         .collect())
+}
+
+/// Whether `query`'s `in:` and `account:` filters keep `folder_id` (#1573
+/// review): search from All inboxes counts an Inbox `search_server` didn't
+/// ask (`asked` false) as searched only when they leave it out; one they
+/// keep (a JMAP account or folder not synced yet) wasn't searched. True when
+/// it can't tell, so a search is never said to be complete when it may not
+/// be. Reads only the database.
+#[uniffi::export]
+pub fn search_query_keeps_folder(db_path: String, query: String, folder_id: i64) -> bool {
+    let Ok(store) = Store::open(&db_path) else {
+        return true;
+    };
+    query_keeps_folder(&store, FolderId(folder_id), &parse_query(&query)).unwrap_or(true)
 }
 
 /// [`search_matches_now`] for the server matches of every account's Inbox,
@@ -1342,5 +1356,62 @@ mod tests {
             found.iter().map(|m| m.id).collect::<Vec<_>>(),
             vec![ann_copy]
         );
+    }
+
+    /// #1573 review: `account:` and `in:` leave an Inbox out or keep it, as
+    /// the server search decides; no filter keeps every one; a missing
+    /// folder isn't kept; a database that can't be opened says kept.
+    #[test]
+    fn a_query_keeps_the_folders_its_filters_name() {
+        use mailcrane_store::{FolderRole, NewAccount, NewFolder, Security};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("k.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let inbox = |email: &str| {
+            let account = store
+                .insert_account(&NewAccount {
+                    display_name: "Ana".into(),
+                    email: email.into(),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 465,
+                    smtp_security: Security::Tls,
+                    username: email.into(),
+                })
+                .expect("account");
+            store
+                .upsert_folder(&NewFolder {
+                    account_id: account,
+                    remote_name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    delimiter: Some("/".into()),
+                    role: Some(FolderRole::Inbox),
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+                .0
+        };
+        let ann = inbox("ann@example.org");
+        let ben = inbox("ben@example.com");
+        let keeps = |q: &str, f: i64| search_query_keeps_folder(path.clone(), q.into(), f);
+        assert!(keeps("lunch", ann) && keeps("lunch", ben));
+        assert!(keeps("lunch account:ann", ann));
+        assert!(!keeps("lunch account:ann", ben));
+        assert!(keeps("lunch in:inbox", ben));
+        assert!(!keeps("lunch in:archive", ben));
+        assert!(!keeps("lunch", i64::MAX), "no such folder");
+        let missing = dir
+            .path()
+            .join("no/such/dir/x.db")
+            .to_string_lossy()
+            .into_owned();
+        assert!(search_query_keeps_folder(missing, "lunch".into(), ann));
     }
 }

@@ -36,6 +36,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -257,6 +258,13 @@ private class ServerAnswer(
     val matches: List<MessageSummary>,
     val failed: Boolean,
     val notAsked: Boolean,
+    /**
+     * From All inboxes, an Inbox the query is for wasn't searched: its account is signed out, or the server search
+     * couldn't ask it yet (a JMAP account or folder not synced yet) (#1573 review).
+     */
+    val leftOut: Boolean = false,
+    /** From All inboxes, no account was left to ask: signed out or removed since the check (#1573 review). */
+    val noneToAsk: Boolean = false,
 )
 
 /** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
@@ -522,8 +530,14 @@ class SearchViewModel
                     // From All inboxes, one account's server failed while another's answered: its matches show, and
                     // Search the server says the search wasn't complete (#1573).
                     if (fromButton && _state.value.query.trim() == query && folder == folderId) {
-                        if (found.failed) {
+                        // A signed-out or not yet synced account's Inbox wasn't searched: said, rather than seem to
+                        // do nothing (#1573 review).
+                        if (found.noneToAsk) {
+                            notices.post(R.string.search_servers_none_to_ask)
+                        } else if (found.failed) {
                             notices.post(R.string.search_some_servers_failed)
+                        } else if (found.leftOut) {
+                            notices.post(R.string.search_some_inboxes_not_searched)
                         } else if (found.notAsked) {
                             notices.post(
                                 if (everyAccount) {
@@ -618,8 +632,10 @@ class SearchViewModel
             if (now.results?.isEmpty() != true || now.unsearched <= 0) return false
             val unasked =
                 if (everyAccount) {
-                    // From All inboxes, the Inboxes the servers are asked about (#1573).
-                    servers
+                    // From All inboxes, the Inboxes the servers are asked about (#1573), read again as Search the
+                    // servers does: an account added, signed back in or removed since the last check counts as it is
+                    // now (#1573 review).
+                    inboxesWithServers()
                         .filterNot { it.signedOut }
                         .sumOf { core.unsearchedTextCount(it.accountId, query, it.folderId) }
                 } else {
@@ -649,6 +665,18 @@ class SearchViewModel
             val servers = inboxesWithServers()
             this.servers = servers
             val asking = servers.filterNot { it.signedOut }
+            if (asking.isEmpty()) {
+                // No account left to ask: signed out or removed since the check (#1573 review). Not a failure: the
+                // button goes until the check finds one again, and Search the servers says why.
+                _state.update { it.copy(canSearchServer = false) }
+                return ServerAnswer(
+                    asked = false,
+                    matches = emptyList(),
+                    failed = false,
+                    notAsked = false,
+                    noneToAsk = true,
+                )
+            }
             // Every answer is merged once, when the last has come or failed (#1573).
             val answers =
                 coroutineScope {
@@ -675,14 +703,21 @@ class SearchViewModel
                     }.sortedWith(NEWEST_FIRST)
                     .take(LIMIT)
             val failed = answered.size < answers.size
+            val anyAsked = answered.any { it.second.asked }
+            // An Inbox not searched, a signed-out account's or one that answered it wasn't asked, counts as searched
+            // only when the query's account: or in: leaves it out (#1573 review): an answer that wasn't asked may also
+            // be a JMAP account or folder not synced yet. When none was asked, the query has nothing a server can
+            // search, or names no Inbox: said as not asked.
+            val unasked =
+                servers.filter { it.signedOut } + answered.filterNot { it.second.asked }.map { it.first }
+            val leftOut = anyAsked && unasked.any { core.searchQueryKeepsFolder(query, it.folderId) }
             return ServerAnswer(
-                // A signed-out account's server, or a failed one, wasn't asked: the search isn't complete. One that
-                // answered it wasn't asked is left out by the query (its account: or in:) while another was asked
-                // (#1573 self-review): the servers the query is for have all answered.
-                asked = !failed && answered.size == servers.size && answered.any { it.second.asked },
+                // A failed server, or an Inbox left out, wasn't searched: the search isn't complete.
+                asked = !failed && !leftOut && anyAsked,
                 matches = matches,
                 failed = failed,
-                notAsked = !failed && answered.none { it.second.asked },
+                notAsked = !failed && !anyAsked,
+                leftOut = leftOut,
             )
         }
 
@@ -1066,7 +1101,16 @@ fun SearchScreen(
     LaunchedEffect(viewModel, folderId) { if (!viewModel.showFolder(folderId)) viewModel.shownAgain() }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
+    CollectPending(viewModel.notices) {
+        // A notice saying the servers weren't all searched is the only sign of it: it stays for the long time, with a
+        // close button (#1573 QA). Not until closed, as it would hold back the reader's Undo queued behind it.
+        val server = it != R.string.swipe_undo_too_late
+        snackbar.showSnackbar(
+            resources.getString(it),
+            withDismissAction = server,
+            duration = if (server) SnackbarDuration.Long else SnackbarDuration.Short,
+        )
+    }
     // The reader's Undo for a result (#1369), as the list shows it: the newest only, for its time left.
     LaunchedEffect(viewModel) {
         followUndoOffers(
