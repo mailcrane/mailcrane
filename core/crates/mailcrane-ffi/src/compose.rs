@@ -676,6 +676,20 @@ pub struct SendResult {
     /// (#1537 review).
     #[uniffi(default = false)]
     pub partly_failed: bool,
+    /// Why it's queued, when that isn't the usual "try again later"
+    /// (#2928). Set only by `send_via_outbox`, and only with `queued`;
+    /// `None` everywhere else.
+    #[uniffi(default = None)]
+    pub queued_reason: Option<QueuedReason>,
+}
+
+/// Why a send was queued rather than sent (#2928), when the person should
+/// hear something other than "it goes when you're back online".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum QueuedReason {
+    /// The secret store couldn't be read just then (#1601): the account's
+    /// sign-in couldn't be read, so nothing connected. The outbox tries again.
+    SecretsUnavailable,
 }
 
 /// Why the message was not sent. Nothing was sent in any of these cases.
@@ -834,6 +848,7 @@ async fn send_with(
         rejected: report.rejected,
         queued: false,
         partly_failed: false,
+        queued_reason: None,
     })
 }
 

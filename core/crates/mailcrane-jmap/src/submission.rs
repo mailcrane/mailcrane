@@ -14,6 +14,7 @@ use crate::session::Session;
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
 use hyper::Method;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// The submission capability (RFC 8621 §1.3.2).
 pub const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
@@ -33,6 +34,25 @@ const MAX_NAME_CHARS: usize = 256;
 /// Longest identity signature kept, in characters (#1661): a 100 KB
 /// signature is cut here.
 pub const MAX_SIGNATURE_CHARS: usize = 16 * 1024;
+
+/// The properties every `Identity/get` of the list asks for (RFC 8621 §6):
+/// all but `htmlSignature`, which can make the list pass
+/// [`crate::MAX_CALL_RESPONSE_BYTES`] (a signature with inline `data:`
+/// images, #2455). It's read in calls of its own,
+/// [`identity_html_signatures`].
+const IDENTITY_PROPERTIES: [&str; 7] = [
+    "id",
+    "name",
+    "email",
+    "replyTo",
+    "bcc",
+    "textSignature",
+    "mayDelete",
+];
+
+/// Most identities whose `htmlSignature` one `Identity/get` asks for
+/// (#2455): ten signatures of up to 400 KiB fit the call cap together.
+const HTML_SIGNATURE_BATCH: usize = 10;
 
 /// Most Reply-To or Bcc addresses kept per identity.
 const MAX_IDENTITY_ADDRESSES: usize = 50;
@@ -283,29 +303,132 @@ pub fn parse_identity_list(args: &Value) -> Result<IdentityList, JmapError> {
     })
 }
 
-/// `Identity/get` for `ids` (all when `None`), with its state.
+/// `Identity/get` for `ids` (all when `None`), with its state: every
+/// property but `htmlSignature` ([`IDENTITY_PROPERTIES`]), then the HTML
+/// signature of those with no text signature, the only ones compose uses
+/// it for, from [`identity_html_signatures`] (#2455), unless `html` is
+/// false (a send, which needs none). One with a text signature has an
+/// empty HTML one, unless the server sent it anyway.
 async fn identity_get(
     session: &Session,
     auth: &Auth,
     config: &ClientConfig,
     ids: Option<&[String]>,
+    html: bool,
 ) -> Result<IdentityList, JmapError> {
     let calls = [MethodCall {
         name: "Identity/get".into(),
-        args: json!({"accountId": session.mail_account_id, "ids": ids}),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "ids": ids,
+            "properties": IDENTITY_PROPERTIES,
+        }),
         id: "i0".into(),
     }];
     let responses = call_using(session, auth, config, &using(), &calls).await?;
-    parse_identity_list(&find(responses, "Identity/get", "i0")?)
+    let mut got = parse_identity_list(&find(responses, "Identity/get", "i0")?)?;
+    if !html {
+        return Ok(got);
+    }
+    let wanted: Vec<String> = got
+        .list
+        .iter()
+        .filter(|i| i.text_signature.trim().is_empty() && i.html_signature.is_empty())
+        .map(|i| i.id.clone())
+        .collect();
+    let mut html = identity_html_signatures(session, auth, config, &wanted).await?;
+    for i in &mut got.list {
+        if let Some(h) = html.remove(&i.id) {
+            i.html_signature = h;
+        }
+    }
+    Ok(got)
 }
 
-/// The identities the user can send as.
+/// The `htmlSignature` of the identities `ids` (RFC 8621 §6), cleaned as
+/// [`clean_signature`] cleans it, by id (#2455). They are asked for
+/// [`HTML_SIGNATURE_BATCH`] at a time (no more than the server's
+/// `maxObjectsInGet`), so each answer stays under the call cap; a batch
+/// whose answer passes it anyway is asked for again one identity at a
+/// time, and an identity whose signature alone passes it is left out: it
+/// keeps an empty signature, with no error, and is asked for once per
+/// sync. One the server no longer has is left out too. Other errors,
+/// such as a method error (RFC 8620 §3.6.2), are the caller's: the read
+/// fails and its state isn't kept, so a one-off `serverFail` never stores
+/// an empty signature over a good one (#2455 self-review).
+async fn identity_html_signatures(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+) -> Result<HashMap<String, String>, JmapError> {
+    let per_call = session
+        .max_objects_in_get
+        .filter(|&n| n > 0)
+        .map_or(HTML_SIGNATURE_BATCH, |n| n.min(HTML_SIGNATURE_BATCH));
+    let mut found = HashMap::new();
+    for chunk in ids.chunks(per_call) {
+        match html_signature_get(session, auth, config, chunk).await {
+            Ok(got) => found.extend(got),
+            Err(JmapError::TooLarge) => {
+                for id in chunk.iter().filter(|_| chunk.len() > 1) {
+                    match html_signature_get(session, auth, config, std::slice::from_ref(id)).await
+                    {
+                        Ok(got) => found.extend(got),
+                        Err(JmapError::TooLarge) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+/// One `Identity/get` of the `htmlSignature` of `ids`: those it returns,
+/// among the ones asked for.
+async fn html_signature_get(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+) -> Result<HashMap<String, String>, JmapError> {
+    let calls = [MethodCall {
+        name: "Identity/get".into(),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "ids": ids,
+            "properties": ["id", "htmlSignature"],
+        }),
+        id: "h0".into(),
+    }];
+    let responses = call_using(session, auth, config, &using(), &calls).await?;
+    let args = find(responses, "Identity/get", "h0")?;
+    let list = args
+        .get("list")
+        .and_then(Value::as_array)
+        .ok_or(JmapError::Malformed)?;
+    Ok(list
+        .iter()
+        .filter_map(|i| {
+            let id = i.get("id")?.as_str()?;
+            ids.iter()
+                .any(|w| w == id)
+                .then(|| (id.to_owned(), clean_signature(i.get("htmlSignature"))))
+        })
+        .collect())
+}
+
+/// The identities the user can send as, without the HTML signatures of
+/// those with no text signature (#2455: a send uses none; the sync reads
+/// them, [`get_identity_list`]).
 pub async fn get_identities(
     session: &Session,
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<Vec<Identity>, JmapError> {
-    Ok(identity_get(session, auth, config, None).await?.list)
+    Ok(identity_get(session, auth, config, None, false).await?.list)
 }
 
 /// Every identity, with the state they are at (RFC 8620 §5.1).
@@ -314,7 +437,7 @@ pub async fn get_identity_list(
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<IdentityList, JmapError> {
-    identity_get(session, auth, config, None).await
+    identity_get(session, auth, config, None, true).await
 }
 
 /// What changed since `since_state` (`Identity/changes`, RFC 8620 §5.2),
@@ -337,7 +460,7 @@ pub async fn identity_changes(
         Ok(args) => args,
         Err(JmapError::Method(kind)) if kind == "cannotCalculateChanges" => {
             return Ok(IdentityUpdate::Full(
-                identity_get(session, auth, config, None).await?,
+                identity_get(session, auth, config, None, true).await?,
             ));
         }
         Err(e) => return Err(e),
@@ -362,7 +485,7 @@ pub async fn identity_changes(
         .unwrap_or(false);
     if state.is_empty() || more {
         return Ok(IdentityUpdate::Full(
-            identity_get(session, auth, config, None).await?,
+            identity_get(session, auth, config, None, true).await?,
         ));
     }
     let mut wanted = ids("created");
@@ -381,7 +504,11 @@ pub async fn identity_changes(
         .unwrap_or(MAX_IDENTITIES);
     let mut changed = Vec::new();
     for chunk in wanted.chunks(per_get) {
-        changed.extend(identity_get(session, auth, config, Some(chunk)).await?.list);
+        changed.extend(
+            identity_get(session, auth, config, Some(chunk), true)
+                .await?
+                .list,
+        );
     }
     // One the get didn't return (destroyed since /changes, in `notFound`)
     // or that this client refuses (a bad address) mustn't stay stored as
@@ -409,7 +536,7 @@ pub async fn refresh_identities(
     match since_state.filter(|s| !s.is_empty()) {
         Some(since) => identity_changes(session, auth, config, since).await,
         None => Ok(IdentityUpdate::Full(
-            identity_get(session, auth, config, None).await?,
+            identity_get(session, auth, config, None, true).await?,
         )),
     }
 }
