@@ -1,0 +1,194 @@
+<#
+.SYNOPSIS
+Tests scripts/fleet/qa/logcat.ps1 (#2982) against a fake adb: the argument checks, the emulator-only guard, the app
+not running, pid mode versus -Tag mode, the time window, the redaction, the line cap and -ThreadDump (the kill goes
+to the debug app's pid only, and the section is cut out of logcat).
+
+.EXAMPLE
+scripts/fleet/qa-logcat.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'qa\logcat.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "qa-logcat-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+function CheckRun($Run, [bool] $ok, [string] $what) {
+    Check $ok $what
+    if (-not $ok) { Write-Output "     exit $($Run.Code)"; Write-Output "     out: $($Run.Out)"; Write-Output "     log: $($Run.Log -join ' | ')" }
+}
+
+# Fake adb. FAKE_LOGCAT is a file with the text `logcat -d` prints; FAKE_NOW the device date; FAKE_PID what pidof
+# prints (empty: the app is not running); FAKE_PHONE=1 answers like a phone; FAKE_DUMP is a file whose text is
+# appended to the logcat output once a kill -3 has been seen; FAKE_KILL_FAIL_RUNAS=1 fails the run-as kill.
+Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
+$all = $args -join ' '
+Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
+$rest = @($args | Select-Object -Skip 2)
+$j = $rest -join ' '
+if ($rest[0] -eq 'get-state') { 'device' }
+elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
+elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
+elseif ($j -eq 'shell pidof app.mailcrane.debug') { if ($env:FAKE_PID) { $env:FAKE_PID } else { exit 1 } }
+elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'date') { if ($env:FAKE_NOW) { $env:FAKE_NOW } else { exit 1 } }
+elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'run-as' -and $rest[3] -eq 'kill') { if ($env:FAKE_KILL_FAIL_RUNAS) { 'run-as: package not debuggable'; exit 1 } else { Add-Content -LiteralPath $env:FAKE_KILLED -Value 'x' } }
+elseif ($rest[0] -eq 'shell' -and $rest[1] -eq 'kill') { Add-Content -LiteralPath $env:FAKE_KILLED -Value 'x' }
+elseif ($rest[0] -eq 'logcat') {
+    Get-Content -LiteralPath $env:FAKE_LOGCAT
+    if ($env:FAKE_DUMP -and (Test-Path $env:FAKE_KILLED)) { Get-Content -LiteralPath $env:FAKE_DUMP }
+}
+'@
+Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @"
+@echo off
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0adb.ps1" %*
+exit /b %ERRORLEVEL%
+"@
+$env:QA_ADB = Join-Path $dir 'adb.cmd'
+
+$logcatText = @(
+    '12-24 21:50:00.100  4242  4242 I OldTag  : too old, two hours and ten minutes before now',
+    '12-31 23:59:30.100  4242  4242 I NewYear : a line of last December',
+    '12-24 23:30:00.100  4242  4242 I MailSync: inbox synced',
+    '12-24 23:45:10.200  4242  4300 D ImapClient: A1 LOGIN alice@example.org hunter2secret',
+    '12-24 23:50:10.300  4242  4300 D Http    : Authorization: Bearer abc123.def456.ghi789',
+    '12-24 23:55:10.400  4242  4300 D Account : password=correct-horse and user=alice',
+    '12-24 23:56:10.500  4242  4300 D Auth    : {"access_token":"ya29.a0AfH6SMBx"}',
+    '12-24 23:57:10.600  4242  4300 D Jwt     : eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N',
+    '12-24 23:58:10.700  4242  4300 D Blob    : key 0123456789abcdef0123456789abcdef0123456789abcdef end',
+    '12-24 23:59:10.800  4242  4300 D Plain   : nothing secret here at all'
+)
+Set-Content -LiteralPath (Join-Path $dir 'logcat.txt') -Value $logcatText -Encoding utf8
+$dumpText = @(
+    '12-24 23:59:20.000  4242  4249 I zygote  : Thread[3,tid=4249,WaitingInMainSignalCatcherLoop,Thread*=0x1,peer=0x2,"Signal Catcher"]: reacting to signal 3',
+    '12-24 23:59:20.100  4242  4249 I zygote  : ----- pid 4242 at 2026-12-24 23:59:20.100 -----',
+    '12-24 23:59:20.200  4242  4249 I zygote  : "main" prio=5 tid=1 Sleeping',
+    '12-24 23:59:20.300  4242  4249 I zygote  :   at java.lang.Thread.sleep(Native Method)',
+    '12-24 23:59:20.400  4242  4249 I zygote  :   token=supersecretvalue',
+    '12-24 23:59:20.500  4242  4249 I zygote  : ----- end 4242 -----',
+    '12-24 23:59:21.000  4242  4249 I zygote  : after the dump'
+)
+Set-Content -LiteralPath (Join-Path $dir 'dump.txt') -Value $dumpText -Encoding utf8
+
+$n = 0
+function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}) {
+    $script:n++
+    $work = Join-Path $dir "run$($script:n)"
+    New-Item -ItemType Directory -Force $work | Out-Null
+    $env:FAKE_LOG = Join-Path $work 'log.txt'
+    $env:FAKE_KILLED = Join-Path $work 'killed.txt'
+    $env:FAKE_LOGCAT = Join-Path $dir 'logcat.txt'
+    $env:FAKE_PID = '4242'
+    $env:FAKE_NOW = '12-25 00:00:00'
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    foreach ($k in 'FAKE_PHONE', 'FAKE_DUMP', 'FAKE_KILL_FAIL_RUNAS') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in $EnvVars.Keys) { if ($null -eq $EnvVars[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $EnvVars[$k] } }
+    $out = Join-Path $work 'out'
+    $o = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @HelperArgs -OutDir $out 2>&1
+    $code = $LASTEXITCODE
+    $log = @(Get-Content -LiteralPath $env:FAKE_LOG | Where-Object { $_ })
+    $files = @(Get-ChildItem -LiteralPath $out -ErrorAction SilentlyContinue | Sort-Object Name)
+    return [pscustomobject]@{ Code = $code; Out = (@($o) -join "`n"); Log = $log; Files = $files; Killed = (Test-Path $env:FAKE_KILLED) }
+}
+function Text($f) { [IO.File]::ReadAllText($f.FullName) }
+$S = '127.0.0.1:5557'
+try {
+    # ---- argument checks: refused (exit 2) before any adb call
+    foreach ($case in @(
+            @{ A = @('-Minutes', '0'); W = '-Minutes 0' },
+            @{ A = @('-Minutes', '721'); W = '-Minutes over the cap' },
+            @{ A = @('-Tag', 'a b'); W = 'a -Tag with a space' },
+            @{ A = @('-Tag', 'x;rm'); W = 'a -Tag with a shell character' },
+            @{ A = @('-Tag', '-v'); W = 'a -Tag that starts with a dash' },
+            @{ A = @('-Tag', ('a' * 24)); W = 'a -Tag over 23 characters' },
+            @{ A = @('-Tag', 'Good,bad tag'); W = 'one bad tag in a list' })) {
+        $r = Run (@($case.A) + @('-Serial', $S))
+        CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'refused' -and $r.Log.Count -eq 0) "refused before any adb call: $($case.W)"
+    }
+
+    # ---- a phone is refused
+    $r = Run @('-Serial', $S) @{ FAKE_PHONE = '1' }
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'refused' -and $r.Files.Count -eq 0 -and -not ($r.Log -match 'logcat')) 'a phone is refused and nothing is read'
+
+    # ---- the app is not running
+    $r = Run @('-Serial', $S) @{ FAKE_PID = $null }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'not running' -and $r.Files.Count -eq 0) 'the app not running is exit 1, no file'
+    $r = Run @('-ThreadDump', '-Serial', $S) @{ FAKE_PID = $null }
+    CheckRun $r ($r.Code -eq 1 -and -not $r.Killed) '-ThreadDump with the app not running signals nothing'
+    $r = Run @('-Serial', $S) @{ FAKE_PID = '4242; reboot' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'not running') 'a pid that is not digits is not used'
+
+    # ---- pid mode, default window (120 minutes), redaction
+    $r = Run @('-Serial', $S)
+    $f = @($r.Files)[0]
+    CheckRun $r ($r.Code -eq 0 -and $r.Files.Count -eq 1 -and $f.Name -match '^logcat-\d{8}-\d{6}-pid4242\.txt$') 'pid mode writes logcat-<time>-pid<pid>.txt'
+    CheckRun $r (($r.Log -contains "adb -s $S logcat -d -v threadtime --pid=4242")) 'pid mode reads logcat -d --pid of the app'
+    $t = if ($f) { Text $f } else { '' }
+    Check ($t -match 'inbox synced' -and $t -match 'nothing secret here at all') 'ordinary lines are kept'
+    Check ($t -notmatch 'too old' -and $t -notmatch 'NewYear') 'a line older than 120 minutes, or later than now, is dropped'
+    foreach ($secret in 'hunter2secret', 'abc123.def456.ghi789', 'correct-horse', 'ya29.a0AfH6SMBx', 'dozjgNryP4J3jVmNHl0w5N', '0123456789abcdef0123456789abcdef') {
+        Check ($t -notmatch [regex]::Escape($secret)) "redacted: $secret"
+    }
+    Check ($t -match 'user=alice' -and $t -match 'ImapClient: A1 LOGIN \[redacted\]') 'the rest of a redacted line stays readable'
+    Check ($r.Out -match '6 changed by the redaction|\b[5-9] changed by the redaction') 'the output counts the lines changed'
+
+    # ---- -Minutes narrows the window; a stamp later than now is last year's
+    $r = Run @('-Minutes', '10', '-Serial', $S)
+    $t = if (@($r.Files)[0]) { Text @($r.Files)[0] } else { '' }
+    Check ($t -match 'nothing secret' -and $t -notmatch 'inbox synced' -and $t -notmatch 'LOGIN') '-Minutes 10 keeps only the last ten minutes'
+    $r = Run @('-Serial', $S) @{ FAKE_NOW = '01-01 00:10:00' }
+    $t = if (@($r.Files)[0]) { Text @($r.Files)[0] } else { '' }
+    Check ($t -match 'NewYear' -and $t -notmatch 'OldTag' -and $t -notmatch 'inbox synced') 'a December stamp is last year when now is in January: kept inside the window, the rest dropped'
+    $r = Run @('-Serial', $S) @{ FAKE_NOW = $null }
+    $t = if (@($r.Files)[0]) { Text @($r.Files)[0] } else { '' }
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'no time filter' -and $t -match 'OldTag') 'an unreadable device clock warns and keeps everything'
+
+    # ---- -Tag mode
+    $r = Run @('-Tag', 'MailSync,Http', '-Serial', $S) @{ FAKE_PID = $null }
+    $f = @($r.Files)[0]
+    CheckRun $r ($r.Code -eq 0 -and $f -and $f.Name -match '^logcat-\d{8}-\d{6}-MailSync\+Http\.txt$') '-Tag works with the app not running and names the file by tag'
+    CheckRun $r (($r.Log -contains "adb -s $S logcat -d -v threadtime MailSync:V Http:V *:S") -and -not ($r.Log -match 'pidof')) '-Tag reads those tags only, any process, without pidof'
+
+    # ---- the cap
+    $big = 1..50100 | ForEach-Object { '12-24 23:59:00.000  4242  4242 I Many    : line ' + $_ }
+    Set-Content -LiteralPath (Join-Path $dir 'big.txt') -Value $big -Encoding utf8
+    $script:n++
+    $work = Join-Path $dir "big-run"
+    New-Item -ItemType Directory -Force $work | Out-Null
+    $env:FAKE_LOG = Join-Path $work 'log.txt'; $env:FAKE_KILLED = Join-Path $work 'killed.txt'
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    $env:FAKE_LOGCAT = Join-Path $dir 'big.txt'; $env:FAKE_PID = '4242'; $env:FAKE_NOW = '12-25 00:00:00'
+    $o = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Serial $S -OutDir (Join-Path $work 'out') 2>&1
+    $bigFile = @(Get-ChildItem (Join-Path $work 'out') -ErrorAction SilentlyContinue)[0]
+    $bigLines = if ($bigFile) { @(Get-Content -LiteralPath $bigFile.FullName).Count } else { -1 }
+    Check ($bigLines -eq 50000) "a file keeps the newest 50000 lines (got $bigLines)"
+    Check ($bigFile -and (Get-Content -LiteralPath $bigFile.FullName -Tail 1) -match 'line 50100$') 'the newest line is the one kept'
+
+    # ---- -ThreadDump
+    $r = Run @('-ThreadDump', '-Serial', $S) @{ FAKE_DUMP = (Join-Path $dir 'dump.txt') }
+    $th = @($r.Files | Where-Object { $_.Name -like 'threads-*' })[0]
+    CheckRun $r ($r.Code -eq 0 -and $th -and $r.Killed) '-ThreadDump kills, finds the section and writes threads-<time>.txt'
+    CheckRun $r (($r.Log -contains "adb -s $S shell run-as app.mailcrane.debug kill -3 4242")) 'the kill goes through run-as to the debug app pid'
+    CheckRun $r (@($r.Log | Where-Object { $_ -match 'kill' }).Count -eq 1) 'exactly one kill is sent'
+    $t = if ($th) { Text $th } else { '' }
+    Check ($t -match '"main" prio=5' -and $t -match '----- end 4242 -----' -and $t -notmatch 'after the dump' -and $t -notmatch 'Signal Catcher') 'only the pid section is kept'
+    Check ($t -notmatch 'supersecretvalue' -and $t -match 'token=\[redacted\]') 'the thread dump is redacted too'
+    $r = Run @('-ThreadDump', '-Serial', $S) @{ FAKE_DUMP = (Join-Path $dir 'dump.txt'); FAKE_KILL_FAIL_RUNAS = '1' }
+    CheckRun $r ($r.Code -eq 0 -and $r.Killed -and ($r.Log -contains "adb -s $S shell kill -3 4242")) 'a failed run-as falls back to plain kill of the same pid'
+    $r = Run @('-ThreadDump', '-Serial', $S)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no thread dump') 'no section in logcat is exit 1' 
+
+    # ---- no kill outside -ThreadDump, and no other package is named
+    $r = Run @('-Serial', $S)
+    Check (-not $r.Killed -and -not ($r.Log -match 'kill')) 'without -ThreadDump nothing is signalled'
+    $text = Get-Content -LiteralPath $script -Raw
+    Check (@([regex]::Matches($text, '\b(?:com|org|net|io|app)\.[a-z0-9_]+\.[a-z0-9_.]+') | Where-Object { $_.Value -notmatch '^app\.mailcrane\.debug$' }).Count -eq 0) 'the script names no other package'
+}
+finally {
+    Remove-Item Env:FAKE_LOGCAT -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'all checks passed'
+exit 0
