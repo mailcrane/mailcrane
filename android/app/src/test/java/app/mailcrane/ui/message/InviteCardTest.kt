@@ -16,6 +16,7 @@ import app.mailcrane.core.InviteAnswer
 import app.mailcrane.core.InviteCard
 import app.mailcrane.core.InviteMethod
 import app.mailcrane.core.InvitePerson
+import app.mailcrane.core.OrganiserSender
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,7 +55,7 @@ class InviteCardTest {
         canReply: Boolean = true,
         myAnswer: InviteAnswer? = null,
         answerSent: Boolean = false,
-        organiserMismatch: String? = null,
+        organiserSender: OrganiserSender? = null,
     ) = InviteCard(
         method = method,
         title = "Team sync",
@@ -69,7 +70,7 @@ class InviteCardTest {
         canReply = canReply,
         myAnswer = myAnswer,
         answerSent = answerSent,
-        organiserMismatch = organiserMismatch,
+        organiserSender = organiserSender,
     )
 
     private fun show(
@@ -103,8 +104,10 @@ class InviteCardTest {
     @Test
     fun anOrganiserFromAnotherOrganisationNamesTheSenderAndKeepsTheButtons() {
         val sent = mutableListOf<Pair<InviteAnswer, String>>()
-        show(card(organiserMismatch = "mallory@example.com")) { a, text -> sent += a to text }
+        val invite = card(organiserSender = OrganiserSender.OtherOrganisation("mallory@example.com"))
+        show(invite) { a, text -> sent += a to text }
         compose.onNodeWithTag(INVITE_ORGANISER_MISMATCH).assertExists()
+        assertFalse(shown(INVITE_SENT_BY))
         compose.onNodeWithText("Sent by \u2066mallory@example.com\u2069, not by the organiser").assertExists()
         compose.onNodeWithText("Ana Lima", substring = true).assertExists()
         compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).performClick()
@@ -113,14 +116,33 @@ class InviteCardTest {
 
     @Test
     fun aMismatchWithNoFromAddressNamesAnUnknownSender() {
-        show(card(organiserMismatch = ""))
+        show(card(organiserSender = OrganiserSender.OtherOrganisation("")))
         compose.onNodeWithText("Sent by an unknown sender, not by the organiser").assertExists()
     }
 
     @Test
-    fun anOrganiserOfTheSendersOrganisationHasNoWarning() {
+    fun aNeutralLineWithNoAddressNamesAnUnknownSender() {
+        show(card(organiserSender = OrganiserSender.SameOrganisation("")))
+        compose.onNodeWithText("Sent by an unknown sender").assertExists()
+    }
+
+    @Test
+    fun theOrganisersOwnAddressHasNoLine() {
         show(card())
         assertFalse(shown(INVITE_ORGANISER_MISMATCH))
+        assertFalse(shown(INVITE_SENT_BY))
+    }
+
+    @Test
+    fun anotherAddressOfTheOrganisersOrganisationIsNamedWithoutAWarning() {
+        val sent = mutableListOf<Pair<InviteAnswer, String>>()
+        val invite = card(organiserSender = OrganiserSender.SameOrganisation("mallory@example.com"))
+        show(invite) { a, text -> sent += a to text }
+        compose.onNodeWithTag(INVITE_SENT_BY).assertExists()
+        compose.onNodeWithText("Sent by \u2066mallory@example.com\u2069").assertExists()
+        assertFalse(shown(INVITE_ORGANISER_MISMATCH))
+        compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).performClick()
+        assertEquals(listOf(InviteAnswer.ACCEPTED to "Accepted: Team sync"), sent)
     }
 
     @Test

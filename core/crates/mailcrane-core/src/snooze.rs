@@ -50,6 +50,10 @@ pub enum SnoozeError {
     /// (#431). Nothing was changed.
     #[error("the message is being woken")]
     Waking,
+    /// More than [`crate::actions::MAX_BULK`] messages in one
+    /// call (#1942). Nothing was changed.
+    #[error("too many messages")]
+    TooMany,
     /// The local database failed.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -75,13 +79,15 @@ pub fn snoozed_folder(store: &Store, account: AccountId) -> Result<Option<Folder
 /// Snoozes `messages` until `wake_at` (unix seconds UTC). They are hidden
 /// at once; a message already in the Snoozed folder just gets the new wake
 /// time. Sends `MessagesChanged`. Returns the accounts whose server work
-/// to run ([`sync_snoozes`]). On error nothing is changed.
+/// to run ([`sync_snoozes`]). More than [`crate::actions::MAX_BULK`]
+/// messages are refused first (#1942). On error nothing is changed.
 pub fn snooze(
     store: &Store,
     messages: &[MessageId],
     wake_at: i64,
     listener: &dyn EventListener,
 ) -> Result<Vec<AccountId>, SnoozeError> {
+    too_many(messages.len())?;
     let mut plans = Vec::with_capacity(messages.len());
     let mut listed: Vec<FolderId> = Vec::new();
     for id in messages {
@@ -151,6 +157,7 @@ pub fn unsnooze(
     now: i64,
     listener: &dyn EventListener,
 ) -> Result<Vec<AccountId>, SnoozeError> {
+    too_many(messages.len())?;
     let mut accounts: Vec<AccountId> = Vec::new();
     for id in messages {
         let header = store
@@ -386,9 +393,20 @@ fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> Str
 
 /// Acknowledges "back from snooze" notices the app has posted, or decided
 /// not to (#1350): [`wake_due`] doesn't return them again. Unknown ids are
-/// ignored.
+/// ignored. Not capped: [`wake_due`] can return more than
+/// [`crate::actions::MAX_BULK`] notices, and refusing their ids would leave
+/// them unacknowledged for good (#1942).
 pub fn ack_woken(store: &Store, notice_ids: &[i64]) -> Result<(), StoreError> {
     store.ack_snooze_notices(notice_ids).map(|_| ())
+}
+
+/// Refuses a list longer than [`crate::actions::MAX_BULK`], before any of it
+/// is looked up (#1942).
+fn too_many(len: usize) -> Result<(), SnoozeError> {
+    if len > crate::actions::MAX_BULK {
+        return Err(SnoozeError::TooMany);
+    }
+    Ok(())
 }
 
 /// The account's snoozes (`None`: every account's), soonest first.

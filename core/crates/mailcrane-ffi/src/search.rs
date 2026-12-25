@@ -112,6 +112,7 @@ impl SyncEngine {
                 asked: false,
                 stored: 0,
                 matches: Vec::new(),
+                refreshed_partly: false,
             });
         }
         // A JMAP account under its writer lock, as a sync: it stores up to
@@ -133,6 +134,7 @@ impl SyncEngine {
             asked: found.asked,
             stored: u32::try_from(found.stored).unwrap_or(u32::MAX),
             matches: matches.into_iter().map(MessageSummary::from).collect(),
+            refreshed_partly: found.refreshed_partly,
         })
     }
 }
@@ -196,6 +198,12 @@ pub struct ServerSearchResult {
     pub stored: u32,
     /// The folder's messages the server matched, newest first.
     pub matches: Vec<MessageSummary>,
+    /// Whether a query with a flag term (`is:unread`, `is:flagged`, `label:`) read the flags of
+    /// only the newest 1,000 stored messages again first (#1124): a folder without CONDSTORE
+    /// with more candidates than that. An older message changed elsewhere may still show its
+    /// old flags until the folder's next flag sync. An app may ignore it.
+    #[uniffi(default = false)]
+    pub refreshed_partly: bool,
 }
 
 /// Whether `account` has a server search to ask: an IMAP account, or a JMAP
