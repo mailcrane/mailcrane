@@ -224,10 +224,12 @@ function Wait-Text([string] $Text, [int] $Seconds) {
     throw "timeout after $Seconds s waiting for text '$Text'$why"
 }
 
-# The display's rotation from `dumpsys window`: 0 or 1 (and 2, 3), from mCurrentRotation=ROTATION_90 or =1; $null if absent.
+# The display's rotation from `dumpsys window`: 0 or 1 (and 2, 3), from mCurrentRotation=ROTATION_90 or =1 (older
+# images) or mRotation=ROTATION_90 (current DisplayRotation dump); mUserRotation= is the setting, not the display: not read.
+# $null if absent.
 function Get-Rotation {
     $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
-    if ($r.Out -match 'mCurrentRotation=(?:ROTATION_)?(\d+)') {
+    if ($r.Out -match '\bm(?:Current)?Rotation=(?:ROTATION_)?(\d+)') {
         $v = [int]$Matches[1]
         if ($v -ge 90) { $v = [int]($v / 90) }
         return $v
@@ -251,6 +253,7 @@ $script:shotCount = 0
 $touchedLook = $false
 $touchedRotation = $false
 $autoRotateWas = $null
+$autoRotateUnknown = $false
 $done = 0
 try {
     foreach ($s in $steps) {
@@ -282,7 +285,7 @@ try {
                     if (-not $touchedRotation) {
                         $touchedRotation = $true
                         $was = (Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'accelerometer_rotation')).Out.Trim()
-                        if ($was -match '^[01]$') { $autoRotateWas = $was }
+                        if ($was -match '^[01]$') { $autoRotateWas = $was } else { $autoRotateUnknown = $true }
                     }
                     Set-Rotation $(if ($s.Arg -eq 'landscape') { 1 } else { 0 }) $rotateSeconds
                     Wait-Settled
@@ -320,6 +323,7 @@ finally {
             $c = Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'accelerometer_rotation', $autoRotateWas)
             if ($c.Code -ne 0) { $ok = $false }
         }
+        if ($autoRotateUnknown) { Write-Output "qa-flow: WARNING: could not read accelerometer_rotation before the first rotate, so auto-rotate stays off on $Serial; turn it on by hand if you need it." }
         if (-not $ok) { Write-Output "qa-flow: WARNING: could not put portrait and auto-rotate back on $Serial; do it by hand." }
     }
     if ($touchedLook) {

@@ -45,12 +45,15 @@ elseif ($j -like 'exec-out uiautomator dump*') {
     if ($after -ne 'never' -and $n -ge [int]$after) { $x += '<node text="Reply &amp; forward" /><node content-desc="Reply" />' }
     $x
 }
-elseif ($j -eq 'shell settings get system accelerometer_rotation') { '1' }
+elseif ($j -eq 'shell settings get system accelerometer_rotation') { if ($env:FAKE_ACCEL_NULL) { 'null' } else { '1' } }
 elseif ($j -like 'shell settings put system user_rotation*') { Set-Content (Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt') $rest[-1] }
 elseif ($j -eq 'shell dumpsys window') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt'
     $v = if ($env:FAKE_ROT_STUCK) { 0 } elseif (Test-Path $c) { [int](Get-Content $c) } else { 0 }
-    "  mCurrentRotation=ROTATION_$($v * 90)"
+    "  mUserRotation=ROTATION_0"
+    if ($env:FAKE_ROT_FORMAT -eq 'mRotation') { "  mRotation=ROTATION_$($v * 90)" }
+    elseif ($env:FAKE_ROT_FORMAT -eq 'number') { "  mCurrentRotation=$v" }
+    else { "  mCurrentRotation=ROTATION_$($v * 90)" }
 }
 elseif ($rest[0] -eq 'pull') { Set-Content -LiteralPath $rest[2] -Value 'png' }
 '@
@@ -74,7 +77,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'QA_FLOW_ROTATE_S') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -292,6 +295,13 @@ CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not an emulator' -and $r.Log -not
 $r = Run "rotate landscape`nshot never" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 .*timeout after 1 s: dumpsys window never reported rotation 1') 'rotate times out when dumpsys never reports it'
 Check (-not (Test-Path (Join-Path $r.Work 'out/never.png')) -and $r.Log -match 'user_rotation 0[\s\S]*accelerometer_rotation 1\s*$') 'after a rotate failure the next step does not run and portrait is put back'
+
+foreach ($fmt in 'mRotation', 'number') {
+    $r = Run "rotate landscape`nrotate portrait" @{ FAKE_ROT_FORMAT = $fmt; QA_FLOW_ROTATE_S = '2' }
+    CheckRun $r ($r.Code -eq 0) "rotate reads the $fmt dumpsys format (mUserRotation= is ignored)"
+}
+$r = Run "rotate landscape" @{ FAKE_ACCEL_NULL = '1' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read accelerometer_rotation' -and $r.Log -notmatch 'accelerometer_rotation (null|1)\s*$') 'an unreadable auto-rotate setting is warned about, not guessed'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
