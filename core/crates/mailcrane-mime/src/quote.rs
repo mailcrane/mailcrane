@@ -700,6 +700,11 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
             j += 1;
         }
         if bytes.get(j) != Some(&b'=') {
+            // No value is an empty one, and it is still the first copy the
+            // parser keeps (#2939 self-review).
+            if matches!(attr, "width" | "height" | "style" | "size") && !end_tag {
+                sizing.push((attr.to_owned(), String::new()));
+            }
             continue;
         }
         i = j + 1;

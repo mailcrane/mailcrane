@@ -281,11 +281,22 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
             format!("<img src=\"{PIXEL}\" style=\"width:calc(1px)\" style=\"width:1px\">"),
             false,
         ),
-        // A minimum in a viewport unit holds the image open at the largest
-        // viewport it may be drawn in: 0.6vw is 2.4 px or more on a phone
-        // (#2939 self-review).
+        // A minimum in a viewport unit is priced at 400 px, as before #2939
+        // (#2939 self-review): 0.6vw (2.4 px) holds the image open, 0.5vw
+        // (2 px), 0.2vw and 0.1vw don't.
         (img("width:1px;min-width:0.6vw"), false),
         (img("width:1px;min-width:0.1vw"), true),
+        (img("width:0.5vw;min-width:0.5vw"), true),
+        (img("width:1px;min-width:0.2vw"), true),
+        // A first copy with no value is an empty one: the later copy is
+        // still never read.
+        (
+            format!(
+                "<div style style=\"font-size:0\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
         // `<font size>` is kept; a `size` on a `<div>` is not.
         (
             format!("<font size=\"1\">{}</font>", img("width:0.15em")),

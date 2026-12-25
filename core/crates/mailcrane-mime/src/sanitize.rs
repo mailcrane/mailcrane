@@ -1319,17 +1319,18 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// unknown doesn't hold a 1px image open either. `em` and its kin are shares
 /// of the element's own font `font_px` (#2944): `min-width:1em` under
 /// `font-size:0` is 0 px and holds nothing open. A viewport unit is priced at
-/// the largest viewport, [`policy::REACH_VIEWPORT_PX`], not the tracker
-/// check's 320 px lower bound: a minimum holds the image open when it can be
-/// larger than a tracker, so `min-width:0.6vw` (2.4 px on a 400 px phone)
-/// does (#2939 self-review).
+/// [`policy::MIN_SIZE_VIEWPORT_PX`] (400 px), as before #2939, not the size
+/// check's 320 px: `min-width:0.6vw` (2.4 px) still holds an image open,
+/// while a minimum no larger than a 400 px phone's 2 px, such as
+/// `min-width:0.5vw` under `width:0.5vw`, can't let a tracker through
+/// (#2939 self-review).
 fn holds_open(value: &str, axis: &str, font_px: f32) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
     let px = |d: &css_number::Dimension| {
         if is_viewport_unit(&d.unit) {
             Some(css_number::saturate(
-                d.value * policy::REACH_VIEWPORT_PX / 100.0,
+                d.value * policy::MIN_SIZE_VIEWPORT_PX / 100.0,
             ))
         } else {
             dimension_px_at(d, font_px)

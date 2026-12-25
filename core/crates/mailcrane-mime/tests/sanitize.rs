@@ -3945,13 +3945,21 @@ fn viewport_units_are_priced_at_a_320px_viewport() {
         format!("<div style=\"width:0.6svw\"><img src=\"{PIXEL}\" style=\"width:50%\"></div>"),
         1,
     ));
-    // A minimum holds the image open when it can be past 2 px, so it is
-    // priced at the largest viewport, 1280 px (#2939 self-review): 0.6vw is
-    // 2.4 px on a 400 px phone (kept before #2939), 0.1vw at most 1.28 px.
+    // A minimum in a viewport unit is priced at 400 px, as before #2939
+    // (#2939 self-review): 0.6vw is 2.4 px and holds the image open; 0.5vw
+    // is 2 px and 0.2vw 0.8 px, which hold nothing open.
     cases.push((img(HERO, "width:1px;min-width:0.6svw"), 0));
     cases.push((img(HERO, "height:1px;min-height:0.6vh"), 0));
     cases.push((img(HERO, "width:1px;min-width:1svw"), 0));
     cases.push((img(PIXEL, "width:1px;min-width:0.1svw"), 1));
+    cases.push((img(PIXEL, "width:1px;min-width:0.2vw"), 1));
+    cases.push((img(PIXEL, "width:0.5vw;min-width:0.5vw"), 1));
+    cases.push((
+        format!(
+            "<div style=\"width:1px;min-width:0.2vw\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>"
+        ),
+        1,
+    ));
     for (html, want) in &cases {
         assert_trackers(&[(html.as_str(), *want)]);
     }
