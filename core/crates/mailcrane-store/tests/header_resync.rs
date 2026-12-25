@@ -134,7 +134,12 @@ fn a_body_listing_nothing_stays_without_a_paperclip() -> R {
     let id = s.upsert_message_header(&header(f, true, "server snippet"))?;
     let parts = [photo()];
     download(&s, id, &parts, false)?;
-    assert!(!s.get_message_header(id)?.ok_or("missing")?.details.has_attachments);
+    assert!(
+        !s.get_message_header(id)?
+            .ok_or("missing")?
+            .details
+            .has_attachments
+    );
 
     s.upsert_message_headers(&[header(f, true, "server snippet")])?;
     let got = s.get_message_header(id)?.ok_or("missing")?;
@@ -156,19 +161,48 @@ fn a_header_without_a_body_takes_the_new_guess() -> R {
     Ok(())
 }
 
-/// Once a downloaded body is forgotten, the row is a header row again and
-/// takes the server's values.
+/// "Forget downloaded bodies" (#1054) keeps the snippet and the attachment
+/// list (#1438), so the body's paperclip and snippet still hold after it: an
+/// IMAP header re-sync (whose snippet is always empty) doesn't undo them, or
+/// the list would lose the paperclip the reader's attachment list still has.
 #[test]
-fn a_forgotten_body_takes_the_new_guess_again() -> R {
+fn a_forgotten_body_keeps_its_paperclip_and_snippet() -> R {
     let (s, f) = setup()?;
-    let id = s.upsert_message_header(&header(f, false, "server snippet"))?;
+    let id = s.upsert_message_header(&header(f, false, ""))?;
     let parts = [photo()];
     download(&s, id, &parts, true)?;
     s.forget_downloaded_bodies(Some(f))?;
-    s.upsert_message_header(&header(f, false, "newer server snippet"))?;
+    s.upsert_message_header(&header(f, false, ""))?;
     let got = s.get_message_header(id)?.ok_or("missing")?;
     assert_eq!(got.body_state, BodyState::None);
+    assert!(got.details.has_attachments, "the body's paperclip stays");
+    assert_eq!(got.details.snippet, "body text", "the body's snippet stays");
+    Ok(())
+}
+
+/// The same after a forgotten body that listed nothing: the header's
+/// "paperclip" guess doesn't come back while its attachment rows stay.
+#[test]
+fn a_forgotten_body_listing_nothing_stays_without_a_paperclip() -> R {
+    let (s, f) = setup()?;
+    let id = s.upsert_message_header(&header(f, true, ""))?;
+    let parts = [photo()];
+    download(&s, id, &parts, false)?;
+    s.forget_downloaded_bodies(Some(f))?;
+    s.upsert_message_header(&header(f, true, ""))?;
+    let got = s.get_message_header(id)?.ok_or("missing")?;
     assert!(!got.details.has_attachments);
-    assert_eq!(got.details.snippet, "newer server snippet");
+    Ok(())
+}
+
+/// An empty snippet from the server never blanks a stored one, with or
+/// without a body (IMAP headers carry none: only a body or JMAP sets it).
+#[test]
+fn an_empty_server_snippet_keeps_the_stored_one() -> R {
+    let (s, f) = setup()?;
+    let id = s.upsert_message_header(&header(f, false, "first"))?;
+    s.upsert_message_header(&header(f, false, ""))?;
+    let got = s.get_message_header(id)?.ok_or("missing")?;
+    assert_eq!(got.details.snippet, "first");
     Ok(())
 }

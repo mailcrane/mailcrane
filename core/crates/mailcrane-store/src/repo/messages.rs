@@ -247,7 +247,10 @@ impl Store {
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
     /// cached-body state is kept, and so are a downloaded body's paperclip
     /// and snippet (#1726): the server's guess from the header never undoes
-    /// what the body settled. The size stays the server's. A row still without a body takes the one
+    /// what the body settled, also after "forget downloaded bodies", which
+    /// keeps the body's attachment rows and snippet. An empty snippet from the
+    /// server never blanks a stored one. The size stays the server's. A row
+    /// still without a body takes the one
     /// kept for it when its message was moved into the folder (#1457). The
     /// header's attachment names go to the search index unless the body's
     /// own attachment list is there (#1441).
@@ -277,8 +280,9 @@ impl Store {
                draft = excluded.draft, deleted = excluded.deleted, \
                keywords_json = excluded.keywords_json, \
                has_attachments = CASE WHEN messages.body_state = 'fetched' \
+                 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id) \
                  THEN messages.has_attachments ELSE excluded.has_attachments END, \
-               snippet = CASE WHEN messages.body_state = 'fetched' \
+               snippet = CASE WHEN messages.body_state = 'fetched' OR excluded.snippet = '' \
                  THEN messages.snippet ELSE excluded.snippet END \
              RETURNING id, body_state = 'none'",
             params![
