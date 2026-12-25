@@ -53,9 +53,11 @@ const LEAF_KEY_FILE: &str = "server.key.der";
 /// The environment variable that sets `--fetch-body-delay-ms` (#3002), for a
 /// launcher that passes no flags through (QA's `emu.ps1 dev-mail start`).
 const FETCH_BODY_DELAY_ENV: &str = "MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS";
-/// The longest body-fetch delay: well under the client's 60 s command
-/// timeout, so a held FETCH slows the download without failing it.
-const MAX_FETCH_BODY_DELAY_MS: u64 = 30_000;
+/// The longest body-fetch delay. Opening a message or searching the server
+/// gives up after 20 s of silence (`OPEN_LIMIT` in mailcrane-ffi), which
+/// counts the wait for a connection a held prefetch may be using and then
+/// the open's own held FETCH: two delays must stay well under it.
+const MAX_FETCH_BODY_DELAY_MS: u64 = 8_000;
 /// Larger fixture files are skipped (they are a few KB each).
 const MAX_FIXTURE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -79,7 +81,7 @@ Usage: dev-mail --state <dir> --fixtures <dir> [--new-mail-every <seconds>] [--f
   --new-mail-every <secs>  also deliver a new message this often (for IDLE and notifications)
   --fetch-body-delay-ms <ms>
                            answer each IMAP FETCH that carries message bodies after this
-                           pause (1 to 30000), so a text download is slow enough to watch;
+                           pause (1 to 8000), so a text download is slow enough to watch;
                            MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS sets it too (the flag wins)
   --certs-only             make the certificates if needed, print the CA's path, and stop
 ";
@@ -994,16 +996,16 @@ mod tests {
 
     /// A restart must change UIDVALIDITY, because UIDs start again at 1
     /// (RFC 9051 §2.3.1.1); the value is never 0.
-    /// #3002: the body-fetch delay takes whole milliseconds, 1 to 30000.
+    /// #3002: the body-fetch delay takes whole milliseconds, 1 to 8000.
     #[test]
     fn the_fetch_body_delay_takes_whole_milliseconds_within_the_cap() {
         assert_eq!(fetch_body_delay_ms("2500"), Ok(Duration::from_millis(2500)));
         assert_eq!(fetch_body_delay_ms(" 1 "), Ok(Duration::from_millis(1)));
         assert_eq!(
-            fetch_body_delay_ms("30000"),
+            fetch_body_delay_ms("8000"),
             Ok(Duration::from_millis(MAX_FETCH_BODY_DELAY_MS))
         );
-        for bad in ["0", "30001", "-5", "1.5", "", "soon"] {
+        for bad in ["0", "8001", "-5", "1.5", "", "soon"] {
             assert!(fetch_body_delay_ms(bad).is_err(), "refused: {bad:?}");
         }
     }
