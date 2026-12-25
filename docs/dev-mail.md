@@ -10,6 +10,7 @@ The mail is synthetic: every `.eml` file in `tests/fixtures/`, some of them host
 cargo xtask dev-mail
 cargo xtask dev-mail --new-mail-every 60   # also deliver a new message every 60 s (IDLE, notifications)
 cargo xtask dev-mail --no-build            # run the already built binary; never starts cargo (#2035)
+cargo xtask dev-mail --fetch-body-delay-ms 3000   # hold each body FETCH 3 s (a slow text download, below)
 ```
 
 It prints the account settings and keeps running until you press Ctrl+C.
@@ -66,6 +67,20 @@ It offers three identities to send as, which compose's From picker lists:
 - `*@example.net`, a wildcard: you can send as any address at `example.net`.
 
 Mail sent through it is stored in its Sent folder and goes nowhere else.
+
+## A slow text download
+
+Against dev-mail's small mailbox the app's background download of message text finishes in moments, too fast to see what the app shows while it runs, such as "Still indexing." under a search. `--fetch-body-delay-ms <ms>` (1 to 8000, off by default) makes the IMAP server answer each `FETCH` or `UID FETCH` that carries message bytes beyond the header (`BODY[]`, `BODY.PEEK[1.2]`, `BINARY[...]`, `RFC822`, `RFC822.TEXT`) only after that pause, one pause per command (#3002). Header, flag and size fetches are answered at once, so folders still list at full speed. Opening a message whose body isn't downloaded yet waits too. The cap keeps two held fetches in a row (an open waiting for a connection a held download is using, then its own held fetch) well under the 20 s an open or a server search waits, so a held fetch is slow, never failed. JMAP is not delayed.
+
+The environment variable `MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS` sets the same value, for a launcher that passes no flags through: QA's `emu.ps1 dev-mail start` starts its server with the environment of the shell that ran it. The flag wins over the variable. The startup banner says when the delay is on. It lives only in the testkit's `dev-mail` server; the app has no such switch.
+
+```powershell
+# QA: stop a running dev-mail first (a running one keeps its settings), then start it with the delay
+powershell -NoProfile -File <trusted>/emu.ps1 dev-mail stop
+$env:MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS = '5000'; powershell -NoProfile -File <trusted>/emu.ps1 dev-mail start
+```
+
+Clear the variable and restart dev-mail to go back to full speed.
 
 ## A folder with a chosen name
 

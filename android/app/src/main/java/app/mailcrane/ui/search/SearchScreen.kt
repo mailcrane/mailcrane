@@ -167,6 +167,12 @@ data class SearchState(
      */
     val serverSearched: Boolean = false,
     /**
+     * The server's answer for this [query] covers only the folder's newer messages (#2699): its search stopped at a cap
+     * on round trips, or at a part the server didn't answer. Its matches are real, but "no matches on the server" would
+     * be untrue, so the screen says older messages weren't searched (P1, P8). A new query starts without it.
+     */
+    val serverIncomplete: Boolean = false,
+    /**
      * The search key already asked the server about this [query] by itself (#2052 self-review), whatever it answered:
      * it doesn't again; Search the server still does. A new query starts without it.
      */
@@ -265,6 +271,8 @@ private class ServerAnswer(
     val leftOut: Boolean = false,
     /** From All inboxes, no account was left to ask: signed out or removed since the check (#1573 review). */
     val noneToAsk: Boolean = false,
+    /** The server searched only the folder's newer messages (#2699). One folder's search only, not All inboxes. */
+    val incomplete: Boolean = false,
 )
 
 /** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
@@ -272,7 +280,13 @@ private fun SearchState.withQuery(query: String): SearchState =
     if (query.trim() == this.query.trim()) {
         copy(query = query)
     } else {
-        copy(query = query, serverSearched = false, serverAutoAsked = false, serverIds = emptyList())
+        copy(
+            query = query,
+            serverSearched = false,
+            serverIncomplete = false,
+            serverAutoAsked = false,
+            serverIds = emptyList(),
+        )
     }
 
 /** How long after the last change event shown results are searched again (#1026). */
@@ -444,6 +458,7 @@ class SearchViewModel
                     canSearchServer = false,
                     searchingServer = false,
                     serverSearched = false,
+                    serverIncomplete = false,
                     // The search key may ask the new folder's server about the same query (#2052 review).
                     serverAutoAsked = false,
                     serverIds = emptyList(),
@@ -580,6 +595,7 @@ class SearchViewModel
                                 it.copy(
                                     searchingServer = false,
                                     serverSearched = found.asked,
+                                    serverIncomplete = found.asked && found.incomplete,
                                     serverIds = ids,
                                     results = intoListed(),
                                     unsearched = unsearched,
@@ -591,6 +607,7 @@ class SearchViewModel
                                     it.copy(
                                         searchingServer = false,
                                         serverSearched = found.asked,
+                                        serverIncomplete = found.asked && found.incomplete,
                                         serverIds = ids,
                                         // A failed local read merges into the rows listed now, not those listed
                                         // when this began.
@@ -659,7 +676,13 @@ class SearchViewModel
                     } catch (_: SyncFailure) {
                         return null
                     }
-                return ServerAnswer(found.asked, found.matches, failed = false, notAsked = !found.asked)
+                return ServerAnswer(
+                    found.asked,
+                    found.matches,
+                    failed = false,
+                    notAsked = !found.asked,
+                    incomplete = found.incomplete,
+                )
             }
             val (inboxes, servers) = readInboxes() ?: return null
             this.servers = servers
@@ -1347,6 +1370,7 @@ fun SearchContent(
                     Box(Modifier.fillMaxSize()) {
                         SearchNoResultsState(
                             serverSearched = state.serverSearched,
+                            serverIncomplete = state.serverIncomplete,
                             canSearchServer = state.canSearchServer,
                             everyAccount = state.everyAccount,
                             unsearched = unsearchedText(state),
@@ -1363,6 +1387,8 @@ fun SearchContent(
                     DateNotUnderstood(badDates)
                     val unsearchedLine = unsearchedText(state)
                     val offersServer = state.canSearchServer && !state.serverSearched
+                    // The server searched only the newer messages (#2699): said under the messages found.
+                    val olderUnsearched = state.serverSearched && state.serverIncomplete
                     Results(
                         results = results,
                         drafts = state.drafts,
@@ -1403,7 +1429,7 @@ fun SearchContent(
                         // NoMessagesFound says it. Search the server stays offered even when every message's
                         // text was searched, as the search key no longer asks the server then (#2052 self-review).
                         unsearched =
-                            if (results.isNotEmpty() && (unsearchedLine != null || offersServer)) {
+                            if (results.isNotEmpty() && (unsearchedLine != null || offersServer || olderUnsearched)) {
                                 {
                                     UnsearchedLine(
                                         line = unsearchedLine,
@@ -1463,12 +1489,29 @@ private fun UnsearchedLine(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.padding(bottom = 12.dp),
             )
         }
+        if (state.serverSearched && state.serverIncomplete) {
+            OlderUnsearched(Modifier.padding(bottom = 12.dp))
+        }
         if (state.canSearchServer && !state.serverSearched) {
             Button(onClick = onSearchServer) {
                 Text(stringResource(serverButton(state.everyAccount)))
             }
         }
     }
+}
+
+/**
+ * The server searched only the folder's newer messages (#2699): said, so a match older than that isn't missing
+ * silently (P1, P8). Plain text in a polite live region, as it appears when the server's answer comes.
+ */
+@Composable
+private fun OlderUnsearched(modifier: Modifier = Modifier) {
+    Text(
+        stringResource(R.string.search_server_older_unsearched),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("search-older-unsearched"),
+    )
 }
 
 @Composable
@@ -1626,6 +1669,8 @@ private fun NoMessagesFound(
                 stringResource(
                     if (state.serverSearched && state.everyAccount) {
                         R.string.search_no_messages_every_inbox
+                    } else if (state.serverSearched && state.serverIncomplete) {
+                        R.string.search_no_messages_newer
                     } else if (state.serverSearched) {
                         R.string.search_no_messages_anywhere
                     } else {
@@ -1634,6 +1679,9 @@ private fun NoMessagesFound(
                 ),
                 style = MaterialTheme.typography.titleSmall,
             )
+            if (state.serverSearched && state.serverIncomplete) {
+                OlderUnsearched(Modifier.padding(top = 4.dp))
+            }
             if (!state.serverSearched) {
                 Text(
                     onlyDownloaded(
@@ -1933,7 +1981,8 @@ private fun serverButton(everyAccount: Boolean) =
  * Nothing found (#1339), said honestly: before the server is asked, only downloaded messages were searched by
  * their text, so it offers to search the server ([onSearchServer]) where there is one to ask ([canSearchServer]);
  * from the Unified Inbox ([everyAccount]), which asks no server, it says to open one account's folder. Only after
- * the server was asked and answered is it "no matches", with the spelling hint.
+ * the server was asked and answered is it "no matches", with the spelling hint; when its answer covers only the
+ * newer messages ([serverIncomplete], #2699), it says older ones weren't searched instead.
  */
 @Composable
 internal fun SearchNoResultsState(
@@ -1941,11 +1990,19 @@ internal fun SearchNoResultsState(
     canSearchServer: Boolean,
     onSearchServer: () -> Unit,
     everyAccount: Boolean = false,
+    serverIncomplete: Boolean = false,
     /** "Text of N messages hasn't been searched…" (#2052), said instead of "Only messages downloaded…"; or null. */
     unsearched: String? = null,
     modifier: Modifier = Modifier,
 ) {
     when {
+        serverSearched && serverIncomplete -> {
+            NoResultsState(
+                title = stringResource(R.string.search_no_matches_newer),
+                body = stringResource(R.string.search_server_older_unsearched),
+                modifier = modifier,
+            )
+        }
         serverSearched -> {
             NoResultsState(
                 title =

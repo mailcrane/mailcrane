@@ -43,6 +43,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Error> {
                 extra.push(arg);
                 extra.push(value);
             }
+            // #3002: passed to the server, which checks the value.
+            "--fetch-body-delay-ms" => {
+                let value = args
+                    .next()
+                    .ok_or("--fetch-body-delay-ms needs a number of milliseconds")?;
+                extra.push(arg);
+                extra.push(value);
+            }
             "--serial" => {
                 let value = args
                     .next()
@@ -1322,6 +1330,10 @@ mod tests {
         assert!(!parse_args(args(&[])).unwrap().no_build);
         assert!(parse_args(args(&["--no-build", "--no-build"])).is_err());
         assert!(parse_args(args(&["--no-build", "--bogus"])).is_err());
+        // #3002: the body-fetch delay goes to the server as given.
+        let a = parse_args(args(&["--fetch-body-delay-ms", "3000", "--no-build"])).unwrap();
+        assert_eq!(a.extra, ["--fetch-body-delay-ms", "3000"]);
+        assert!(parse_args(args(&["--fetch-body-delay-ms"])).is_err());
 
         let dir = std::env::temp_dir().join(format!("xtask-nobuild-{}", std::process::id()));
         let debug = dir.join("target").join("debug");

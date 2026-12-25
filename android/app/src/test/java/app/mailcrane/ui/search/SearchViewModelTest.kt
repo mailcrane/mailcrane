@@ -159,7 +159,7 @@ private class FakeSearch : MailboxCore {
             if (inbox != null) storedIn[it.id] = inbox.accountId
         }
         val folderAsked = notAskedFolders.isEmpty() || folderId !in notAskedFolders
-        return ServerSearchResult(asked && folderAsked, matches.size.toUInt(), matches)
+        return ServerSearchResult(asked && folderAsked, matches.size.toUInt(), matches, incomplete)
     }
 
     /** Each account's Inbox, from All inboxes (#1573). */
@@ -217,6 +217,9 @@ private class FakeSearch : MailboxCore {
             .mapNotNull { id -> stored[id]?.copy(accountId = storedIn[id] ?: 0L) }
             .sortedWith(compareByDescending<MessageSummary> { it.date }.thenByDescending { it.id })
     }
+
+    /** Whether the server searched only the folder's newer messages (#2699). */
+    var incomplete = false
 
     /** Whether the server was asked: false for a query it can't search or that leaves the folder out (#1339 review). */
     var asked = true
@@ -773,6 +776,44 @@ class SearchViewModelTest {
         vm.searchServer()
         scheduler.runCurrent()
         assertEquals(listOf(8L), core.foldersAsked)
+    }
+
+    @Test
+    fun aServerAnswerForOnlyTheNewerMessagesIsKeptUntilTheQueryChanges() {
+        // #2699: the server's search stopped at its cap; its matches are shown and the screen says it was partial.
+        val core =
+            FakeSearch().apply {
+                imapFolders = setOf(7)
+                server = mapOf("lunch" to listOf(summary(2)))
+                incomplete = true
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.serverSearched)
+        assertTrue(vm.state.value.serverIncomplete)
+        assertEquals(listOf(2L), ids(vm))
+        vm.onQueryChange("dinner")
+        assertFalse(vm.state.value.serverIncomplete)
+    }
+
+    @Test
+    fun aServerThatWasNotAskedIsNeverCalledIncomplete() {
+        // #2699: only an asked search can be partial.
+        val core =
+            FakeSearch().apply {
+                imapFolders = setOf(7)
+                asked = false
+                incomplete = true
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.serverIncomplete)
     }
 
     @Test

@@ -112,6 +112,7 @@ impl SyncEngine {
                 asked: false,
                 stored: 0,
                 matches: Vec::new(),
+                incomplete: false,
                 refreshed_partly: false,
             });
         }
@@ -134,6 +135,7 @@ impl SyncEngine {
             asked: found.asked,
             stored: u32::try_from(found.stored).unwrap_or(u32::MAX),
             matches: matches.into_iter().map(MessageSummary::from).collect(),
+            incomplete: found.incomplete,
             refreshed_partly: found.refreshed_partly,
         })
     }
@@ -198,6 +200,12 @@ pub struct ServerSearchResult {
     pub stored: u32,
     /// The folder's messages the server matched, newest first.
     pub matches: Vec<MessageSummary>,
+    /// Whether only the folder's newer messages were searched (#2699): the
+    /// search stopped at its cap on round trips, or at a part the server
+    /// didn't answer. `matches` are real, but the app mustn't say the
+    /// server has no (more) matches.
+    #[uniffi(default = false)]
+    pub incomplete: bool,
     /// Whether a query with a flag term (`is:unread`, `is:flagged`, `label:`) read the flags of
     /// only the newest 1,000 stored messages again first (#1124): a folder without CONDSTORE
     /// with more candidates than that. An older message changed elsewhere may still show its

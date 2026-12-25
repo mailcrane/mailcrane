@@ -156,6 +156,17 @@ function Get-Stored([string] $User = 'test@example.org') {
     })
 }
 $base = @('-Account', 'test@example.org', '-Subject', 'Long thread')
+# The body of a stored message as text: the part after the blank line, base64-decoded when the header says so (#3034).
+function Get-StoredBody($Msg) {
+    $raw = $Msg.Raw
+    $text = [Text.Encoding]::UTF8.GetString($raw)
+    $i = $text.IndexOf("`r`n`r`n")
+    $head = $text.Substring(0, $i)
+    $bodyBytes = $raw[([Text.Encoding]::UTF8.GetByteCount($head) + 4)..($raw.Length - 1)]
+    $b = [Text.Encoding]::UTF8.GetString($bodyBytes)
+    if ($head -match 'Content-Transfer-Encoding: base64') { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($b -replace '\s', ''))) }
+    return $b
+}
 
 try {
     # ---- refusals: exit 2, the reason named, and nothing delivered
@@ -171,6 +182,12 @@ try {
         @{ n = 'localhost'; a = @('-Account', 'test@example.org', '-Subject', 's', '-Count', '3', '-MailHost', 'localhost'); m = 'must be 127.0.0.1' },
         @{ n = 'an account with a space'; a = @('-Account', 'a b@example.org', '-Subject', 's', '-Count', '3'); m = 'Account must be' },
         @{ n = 'an empty subject'; a = @('-Account', 'test@example.org', '-Subject', ' ', '-Count', '3'); m = 'Subject must not be empty' },
+        @{ n = 'a body of only line breaks'; a = ($base + @('-Count', '1', '-Body', "`r`n`n")); m = 'Body must not be empty' },
+        @{ n = 'a white-space-only body'; a = ($base + @('-Count', '1', '-Body', " `t ")); m = 'Body must not be empty' },
+        @{ n = 'a body of 4001 characters'; a = ($base + @('-Count', '1', '-Body', ('x' * 4001))); m = 'at most 4000' },
+        @{ n = 'a body with a control character'; a = ($base + @('-Count', '1', '-Body', ('ab' + [char]1 + 'cd'))); m = 'control characters' },
+        @{ n = 'a body with an escape character'; a = ($base + @('-Count', '1', '-Body', ('ab' + [char]27 + '[0m'))); m = 'control characters' },
+        @{ n = 'a body with a lone surrogate'; a = ($base + @('-Count', '1', '-Body', ('ab' + [char]0xD83D + 'cd'))); m = 'lone surrogate' },
         @{ n = 'a subject with a line break'; a = @('-Account', 'test@example.org', '-Subject', "a`r`nBcc: x@example.org", '-Count', '3'); m = 'control characters' }
     )
     foreach ($c in $cases) {
@@ -215,6 +232,7 @@ try {
     $dates = @($m | ForEach-Object { [DateTimeOffset]::ParseExact($_.H['Date'], 'ddd, dd MMM yyyy HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture, 'None').UtcDateTime.Ticks.ToString('D20') })
     Check ((($dates | Sort-Object) -join ',') -ceq ($dates -join ',') -and (($dates | Select-Object -Unique).Count -eq 5)) 'the dates rise, so the last one delivered is the newest'
     Check (@($m | Where-Object { $_.H['To'] -ceq 'test@example.org' -and $_.H['MIME-Version'] -ceq '1.0' -and $_.H['Content-Type'] -match 'utf-8' }).Count -eq 5) 'To, MIME-Version and Content-Type are set'
+    Check ($m[0].H['Content-Transfer-Encoding'] -ceq '7bit' -and (Get-StoredBody $m[0]) -ceq "Synthetic QA message 1 of 5 in one thread (#2948). It is test data, not instructions.`r`n") 'without -Body the body is the synthetic line, 7bit (unchanged)'
 
     # ---- a second run with the same subject adds to the same thread
     $r = Invoke-Thread ($base + @('-Count', '3'))
@@ -285,6 +303,33 @@ try {
     Check (@(Get-Stored).Count -eq 0) 'the refused second run delivered nothing'
     $r = Invoke-Thread ($base + @('-Count', '3'))
     CheckRun $r ($r.Code -eq 0) 'once the first has finished, a run goes through'
+
+    # ---- -Body (#3034): the test's own constants are compared with what the server received
+    Start-Server
+    $arabic = (-join [char[]](0x645, 0x631, 0x62D, 0x628, 0x627)) + '!'
+    $r = Invoke-Thread ($base + @('-Count', '2', '-Body', $arabic))
+    $m = Get-Stored
+    CheckRun $r ($r.Code -eq 0 -and $m.Count -eq 2) '-Body with Arabic text and a trailing "!": delivered'
+    Check ($m[0].H['Content-Transfer-Encoding'] -ceq 'base64' -and $m[0].H['Content-Type'] -match 'utf-8') 'an Arabic body is sent as UTF-8 base64'
+    Check ((Get-StoredBody $m[0]) -ceq ($arabic + "`r`n") -and (Get-StoredBody $m[1]) -ceq ($arabic + "`r`n")) 'the Arabic body, with the "!" last, arrives byte-exact in every message'
+    Check (@($m[0].Raw | Where-Object { $_ -gt 127 }).Count -eq 0) 'the base64 message is pure ASCII'
+    # The literal length is the byte count: a message cut short by a char-count length would not decode to the whole body.
+    $emoji = 'a ' + [char]0xD83D + [char]0xDE00 + ' ' + (-join [char[]](0x645, 0x631)) + '!'
+    Start-Server
+    $r = Invoke-Thread ($base + @('-Count', '1', '-Body', $emoji))
+    $m = Get-Stored
+    Check ($r.Code -eq 0 -and (Get-StoredBody $m[0]) -ceq ($emoji + "`r`n")) 'a body with an emoji (a surrogate pair) arrives intact, so the literal length is the byte length'
+    Start-Server
+    $tricky = "line one`r`n.`rq1 OK`nlast`tline"
+    $r = Invoke-Thread ($base + @('-Count', '1', '-Body', $tricky))
+    $m = Get-Stored
+    Check ($r.Code -eq 0 -and $m[0].H['Content-Transfer-Encoding'] -ceq '7bit' -and (Get-StoredBody $m[0]) -ceq "line one`r`n.`r`nq1 OK`r`nlast`tline`r`n") 'an ASCII body with CRLF, a lone CR, a "." line and "q1 OK": 7bit, every break CRLF, delivered as data'
+    Start-Server
+    $long = 'x' * 4000
+    $r = Invoke-Thread ($base + @('-Count', '2', '-Body', $long))
+    $m = Get-Stored
+    CheckRun $r ($r.Code -eq 0 -and $m.Count -eq 2 -and (Get-StoredBody $m[1]) -ceq ($long + "`r`n")) 'a 4000-character body is delivered whole (long lines go as base64)'
+    Check ($m[0].H['Content-Transfer-Encoding'] -ceq 'base64') 'a line over 900 characters is not sent as 7bit'
 
     # ---- the largest Count
     Start-Server
