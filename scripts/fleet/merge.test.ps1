@@ -106,8 +106,9 @@ function Invoke-MergeScript([string[]] $MergeArgs) {
         $key = $MergeArgs[$i].TrimStart('-')
         if ($i + 1 -lt $MergeArgs.Count -and $MergeArgs[$i + 1] -notmatch '^-[A-Za-z]') { $named[$key] = $MergeArgs[++$i] } else { $named[$key] = [switch]::Present }
     }
-    $out = & { & $merge @named } *>&1 | ForEach-Object { "$_" }
-    $script:mergeExit = $global:LASTEXITCODE
+    # A throw from merge.ps1 is one failed case with exit 1, as a child's non-zero exit was; no exit reached is a failure too.
+    try { $out = & { & $merge @named } *>&1 | ForEach-Object { "$_" } } catch { $out = "$_"; $global:LASTEXITCODE = 1 }
+    $script:mergeExit = if ($null -eq $global:LASTEXITCODE) { -1 } else { $global:LASTEXITCODE }
     $out
 }
 
