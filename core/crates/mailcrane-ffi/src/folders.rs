@@ -207,6 +207,13 @@ pub struct FolderSummary {
     /// (`folder_admin::can_hold_subfolders`), so the apps don't (#502).
     #[uniffi(default = true)]
     pub can_hold_subfolders: bool,
+    /// The folder's own name, for the apps to start a Rename field with,
+    /// when [`FolderSummary::display_name`] is not a name the user typed:
+    /// a name that shows nothing shows its encoded form instead (#2653),
+    /// and renaming to that text would rename the folder on the server
+    /// (#2653 review). `None` when `display_name` is the one to start with.
+    #[uniffi(default = None)]
+    pub editable_name: Option<String>,
 }
 
 /// Lists the account's folders in display order: Inbox, Starred, Important,
@@ -274,6 +281,7 @@ fn list_folders_with(
             unread_count: u32::try_from(unread).unwrap_or(u32::MAX),
             can_change: manageable && folder_admin::can_change(&folders, folder),
             can_hold_subfolders: folder_admin::can_hold_subfolders(folder),
+            editable_name: editable_name(folder, &place.name),
         });
     }
     tell_apart(&mut rows, &looks, role_names);
@@ -290,19 +298,22 @@ struct Look {
     /// The row's name as compared, but with look-alike letters left as they
     /// are ([`spelling_key`]); `inbox` for every standard Inbox.
     spelled: String,
-    /// Whether cleaning changed the name shown ([`folder_name_line`]).
+    /// Whether cleaning changed the name shown ([`folder_name_line`]), or
+    /// left only marks that show nothing, so the row shows its encoded name
+    /// (#2653).
     cleaned: bool,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
     /// shown or it holds a letter that looks like a Latin one
-    /// ([`has_latin_lookalike`], #1446); `None` when neither, or when
-    /// nothing was left and the row already shows the server name.
+    /// ([`has_latin_lookalike`], #1446), or when it shows nothing and the
+    /// row shows this already ([`shown_name`], #2653 review); `None` when
+    /// none of these.
     encoded: Option<String>,
 }
 
 impl Look {
     fn of(folder: &Folder, place: &Place) -> Self {
         let shown = folder_name_line(&place.name);
-        let shows = !shown.trim().is_empty();
+        let shows = !shows_nothing(&shown);
         // Any character cleaning removes or turns into a space, CR, LF and
         // NUL included (#1399 review). An emoji variation selector cleaning
         // keeps isn't one (#1498), nor is a Mongolian or ideographic one it
@@ -313,8 +324,15 @@ impl Look {
             (matches!(chars[i], VS15 | VS16) && mailcrane_mime::is_kept_joiner(&chars, i))
                 || mailcrane_mime::is_kept_variation_selector(&chars, i)
         };
-        let cleaned =
-            shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i));
+        // A name of marks that shows nothing shows its encoded form instead
+        // ([`shown_name`]), a change like any other (#2653 review): a
+        // sibling whose own name reads `&AwEDAQ-` is then told apart from
+        // the row of marks `&AwEDAQ-` stands for. A name that cleans to
+        // blanks only is left to the app's "Unnamed folder" and never
+        // encoded (#2871).
+        let falls_back = shown_encoding(&place.name, &shown).is_some();
+        let cleaned = falls_back
+            || (shows && (0..chars.len()).any(|i| cleaned_away(chars[i]) && !kept_selector(i)));
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
         // a Cyrillic а, would read as a plain `QAaf9`. So does a kept emoji
         // variation selector (#1498): `❤︎ Work` reads as `❤ Work`, but
@@ -332,7 +350,7 @@ impl Look {
             key,
             spelled,
             cleaned,
-            encoded: changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name))),
+            encoded: changed.then(|| encoded_name(&place.name)),
         }
     }
 }
@@ -613,21 +631,88 @@ fn with_dashes(name: &str, rounds: usize) -> String {
 }
 
 /// The name `list_folders` shows for a folder at `place`: its name
-/// cleaned ([`folder_name_line`]), or, when nothing is left of it,
-/// [`Place::fallback`], so the row isn't blank. Empty when nothing is left
-/// of that either: the apps then show a translated "Unnamed folder"
-/// (#2871), as they show a standard folder's translated name.
+/// cleaned ([`folder_name_line`]). When that shows nothing
+/// ([`shows_nothing`]) but isn't blank, non-spacing marks with no letter to
+/// sit on, it's the name encoded in modified UTF-7 ([`encoded_name`]), so
+/// the row isn't blank (#2653). That is the folder's own segment, printable
+/// ASCII, on IMAP and JMAP alike: an IMAP fallback is the whole server path,
+/// and a JMAP one the raw segment, which can show nothing too (#2653 review).
+/// A name that cleans to blanks only (empty, spaces, invisible characters)
+/// shows [`Place::fallback`], and is empty when that shows nothing either:
+/// the apps then show a translated "Unnamed folder" (#2871), as they show a
+/// standard folder's translated name.
 fn shown_name(place: &Place) -> String {
     let shown = folder_name_line(&place.name);
-    if !shown.trim().is_empty() {
+    if !shows_nothing(&shown) {
         return shown;
     }
+    if let Some(encoded) = shown_encoding(&place.name, &shown) {
+        return encoded;
+    }
     let fallback = folder_name_line(&place.fallback);
-    if fallback.trim().is_empty() {
+    if shows_nothing(&fallback) {
         String::new()
     } else {
         fallback
     }
+}
+
+/// What a row named `name`, cleaned into `shown`, shows in its place: its
+/// encoding ([`readable_encoding`]) when `shown` shows nothing but isn't
+/// blank, non-spacing marks with no letter to sit on (#2653). `None` for a
+/// name that shows something, and for one that cleans to blanks only, which
+/// is left to its fallback or the app's "Unnamed folder" and never encoded
+/// (#2871). [`shown_name`], [`Look::of`] and [`path_key`] all ask this, so a
+/// row sorts and is told apart by the name it shows.
+fn shown_encoding(name: &str, shown: &str) -> Option<String> {
+    if shows_nothing(shown) && !shown.trim().is_empty() {
+        readable_encoding(name)
+    } else {
+        None
+    }
+}
+
+/// What a Rename field starts with for `folder`, named `name`, when the row
+/// shows something else ([`shown_encoding`], #2653): its own name, when
+/// that is a valid folder name as it is, so a Rename left as it was plans
+/// no change; otherwise nothing, so the user types a name rather than
+/// saving a long one or one with bidi controls that a rename refuses
+/// ([`folder_admin::clean_folder_name`], #2653 review). `None` for every
+/// other row: its field starts with the name it shows.
+fn editable_name(folder: &Folder, name: &str) -> Option<String> {
+    shown_encoding(name, &folder_name_line(name))?;
+    let delimiter = folder
+        .details
+        .delimiter
+        .as_deref()
+        .and_then(|d| d.chars().next());
+    let valid = folder_admin::clean_folder_name(name, delimiter).is_ok_and(|c| c == name);
+    Some(if valid {
+        name.to_owned()
+    } else {
+        String::new()
+    })
+}
+
+/// `name` encoded ([`encoded_name`]) and cleaned, when that shows
+/// something: not for an empty name or one of ASCII blanks, which modified
+/// UTF-7 leaves as they are (#2653 review).
+fn readable_encoding(name: &str) -> Option<String> {
+    Some(folder_name_line(&encoded_name(name))).filter(|e| !shows_nothing(e))
+}
+
+/// `name` in modified UTF-7 on one line: what a row shows when its name
+/// shows nothing ([`shown_name`]) or is told apart ([`Look::encoded`]).
+fn encoded_name(name: &str) -> String {
+    one_line(&mailcrane_imap::mutf7::encode(name))
+}
+
+/// Whether a cleaned name `shown` shows nothing readable: blanks only, or
+/// non-spacing marks with no letter to sit on (#2653). The same test a
+/// sender name gets ([`mailcrane_mime::line_shows_nothing`], #2648), so the
+/// two agree. A spacing or enclosing mark draws something, so it stays.
+fn shows_nothing(shown: &str) -> bool {
+    mailcrane_mime::line_shows_nothing(shown)
 }
 
 /// Whether folders can be created, renamed, moved and deleted in this
@@ -893,9 +978,21 @@ fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
                 .as_deref()
                 .and_then(|r| r.get(i).copied())
                 .unwrap_or(s.as_ref());
-            // A kept non-joiner draws nothing, so it doesn't sort
-            // (#2551 review); a kept ZWJ still does, as it did.
-            let folded: String = folder_name_line(s).chars().filter(|&c| c != ZWNJ).collect();
+            // Sorted as shown: a name that shows nothing by its encoded
+            // form ([`shown_name`], #2653 review), and one that cleans to
+            // blanks by its fallback, the server's own segment (IMAP shows
+            // the server name; for JMAP that is the raw name again, which
+            // sorts as "", the app's "Unnamed folder", #2871). A kept
+            // non-joiner draws nothing, so it doesn't sort (#2551 review); a
+            // kept ZWJ still does, as it did.
+            let line = folder_name_line(s);
+            let line = shown_encoding(s, &line).unwrap_or(line);
+            let line = if line.trim().is_empty() {
+                folder_name_line(exact)
+            } else {
+                line
+            };
+            let folded: String = line.chars().filter(|&c| c != ZWNJ).collect();
             (folded.to_lowercase(), exact.to_owned())
         })
         .collect()
@@ -1444,6 +1541,293 @@ mod tests {
         let rows = list_folders(path, account.0).expect("list");
         let names: Vec<&str> = rows.iter().map(|r| r.display_name.as_str()).collect();
         assert_eq!(names, ["&IC4-"]);
+    }
+
+    /// #2653: a name of non-spacing marks only, which have no letter to sit
+    /// on, shows nothing readable either, so the row shows the server name
+    /// ([`mailcrane_mime::line_shows_nothing`], as a sender name gives way
+    /// to the address, #2648). A spacing or enclosing mark draws something
+    /// (U+20DD is a circle), as the app's rule reads it, and a mark on a
+    /// letter shows with it, so those names stay.
+    #[test]
+    fn a_folder_name_of_marks_only_shows_the_server_name() {
+        for (name, falls_back) in [
+            ("\u{301}\u{301}\u{301}", true),
+            ("\u{20DD}", false),
+            ("\u{301} \u{200B}\u{323}", true),
+            ("\u{202E}\u{332}\u{332}", true),
+            ("\u{200B}\u{301}", true),
+            ("\u{654}\u{654}", true),
+            ("\u{0903}", false),
+            ("e\u{301}", false),
+            ("\u{301}Work", false),
+            ("Re\u{301}c\u{327}us", false),
+            ("\u{0915}\u{093F}\u{0924}\u{093E}\u{092C}", false),
+            ("\u{0E01}\u{0E34}\u{0E19}", false),
+            ("Th\u{1B0}\u{301} m\u{1EDB}i", false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("f.db").to_string_lossy().into_owned();
+            let store = Store::open(&path).expect("store");
+            let account = new_account(&store);
+            let mut f = folder(account, name, None);
+            let remote = mailcrane_imap::mutf7::encode(name);
+            f.remote_name = remote.clone();
+            store.upsert_folders(&[f]).expect("folders");
+            drop(store);
+            let want = if falls_back {
+                remote
+            } else {
+                folder_name_line(name)
+            };
+            assert_eq!(shown_names(&path, account), [want], "{name:?}");
+        }
+    }
+
+    /// #2653: two marks-only folders each show their own server name, so
+    /// they still tell apart, and neither is flagged as cleaned: a flagged
+    /// row reading like another would be renamed with dashes.
+    /// A zalgo name whose only letter sits past the cut shows nothing
+    /// either (#2625).
+    #[test]
+    fn marks_only_folders_tell_apart_by_their_server_names() {
+        let zalgo = format!(
+            "{}x",
+            "\u{301}".repeat(mailcrane_mime::limits::MAX_SHOWN_CHARS + 10)
+        );
+        let names = ["\u{301}\u{301}", "\u{300}\u{300}", zalgo.as_str()];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let folders: Vec<NewFolder> = names
+            .iter()
+            .map(|n| {
+                let mut f = folder(account, n, None);
+                f.remote_name = mailcrane_imap::mutf7::encode(n);
+                f
+            })
+            .collect();
+        store.upsert_folders(&folders).expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        let mut shown: Vec<&str> = rows.iter().map(|r| r.display_name.as_str()).collect();
+        shown.sort_unstable();
+        // The server name, cut to the shown length as any name is.
+        let mut want: Vec<String> = names
+            .iter()
+            .map(|n| folder_name_line(&mailcrane_imap::mutf7::encode(n)))
+            .collect();
+        want.sort_unstable();
+        assert_eq!(shown, want);
+    }
+
+    /// #2653 on JMAP: the row shows the folder's own name encoded, not its
+    /// whole path, nor the raw segment, which is marks too.
+    #[test]
+    fn a_jmap_folder_of_marks_only_shows_a_readable_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let mut child = folder(account, "Work/\u{301}\u{301}", None);
+        child.display_name = "\u{301}\u{301}".into();
+        store
+            .upsert_folders(&[folder(account, "Work", None), child])
+            .expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [("Work".to_string(), 0), ("&AwEDAQ-".to_string(), 1)]
+        );
+    }
+
+    /// #2653 review: a nested IMAP folder of marks shows its own name
+    /// encoded under its parent, not the whole server path, whether the
+    /// server sends the path encoded or, not following RFC 3501 5.1.3, raw.
+    #[test]
+    fn a_nested_folder_of_marks_only_shows_its_own_name_encoded() {
+        for remote in ["Work/&AwEDAQ-", "Work/\u{301}\u{301}"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("f.db").to_string_lossy().into_owned();
+            let store = Store::open(&path).expect("store");
+            let account = new_account(&store);
+            let mut child = folder(account, "Work/\u{301}\u{301}", None);
+            child.remote_name = remote.into();
+            store
+                .upsert_folders(&[folder(account, "Work", None), child])
+                .expect("folders");
+            drop(store);
+            let rows = list_folders(path, account.0).expect("list");
+            assert_eq!(
+                names_and_depths(&rows),
+                [("Work".to_string(), 0), ("&AwEDAQ-".to_string(), 1)],
+                "{remote:?}"
+            );
+        }
+    }
+
+    /// #2653 review: a row of marks showing `&AwEDAQ-` next to a sibling
+    /// whose own name is the text `&AwEDAQ-` is told apart, so the two
+    /// rows never read the same.
+    #[test]
+    fn a_folder_of_marks_is_told_apart_from_a_sibling_named_its_encoding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let mut marks = folder(account, "\u{301}\u{301}", None);
+        marks.remote_name = "&AwEDAQ-".into();
+        let mut text = folder(account, "&AwEDAQ-", None);
+        text.remote_name = "&-AwEDAQ-".into();
+        store.upsert_folders(&[marks, text]).expect("folders");
+        drop(store);
+        let names = shown_names(&path, account);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"&AwEDAQ-".to_owned()), "{names:?}");
+        assert_ne!(names[0], names[1], "{names:?}");
+    }
+
+    /// #2653 review: a name of ASCII blanks encodes to the same blanks, so
+    /// it shows its fallback as before: nested, the server path.
+    #[test]
+    fn a_folder_name_of_spaces_still_shows_the_server_name() {
+        // A blank server name is empty, for the app's "Unnamed folder" (#2871).
+        let (_dir, path, account, _) = setup_remote(&[
+            ("  ", "  ", None),
+            ("Work", "Work", None),
+            ("Work/  ", "Work/  ", None),
+        ]);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                (String::new(), 0),
+                ("Work".to_string(), 0),
+                ("Work/  ".to_string(), 1)
+            ]
+        );
+    }
+
+    /// #2653 review: a marks-only folder shows `&AwEDAQ-`, but its Rename
+    /// field starts with its own name, so a Rename left as it was plans no
+    /// change; with the shown name it would rename it on the server.
+    #[test]
+    fn a_folder_of_marks_renamed_as_it_was_stays_as_it_is() {
+        let (_dir, path, account, ids) =
+            setup_remote(&[("\u{301}\u{301}", "&AwEDAQ-", None), ("Work", "Work", None)]);
+        let rows = list_folders(path.clone(), account.0).expect("list");
+        let marks = rows.iter().find(|r| r.id == ids[0].0).expect("marks row");
+        assert_eq!(marks.display_name, "&AwEDAQ-");
+        assert_eq!(marks.editable_name.as_deref(), Some("\u{301}\u{301}"));
+        let work = rows.iter().find(|r| r.id == ids[1].0).expect("work row");
+        assert_eq!(work.editable_name, None);
+
+        let folders = Store::open(&path)
+            .expect("store")
+            .list_folders(account)
+            .expect("folders");
+        let start = marks
+            .editable_name
+            .as_deref()
+            .unwrap_or(&marks.display_name);
+        let plan = folder_admin::plan_rename(&folders, ids[0], start).expect("plan");
+        assert!(plan.is_noop(), "{plan:?}");
+    }
+
+    /// #2653 self-review of the #2871 merge: a name that cleans to nothing
+    /// is an "Unnamed folder" (#2871): it sorts by the empty name it lists
+    /// with, first, not by an encoding it never shows, and its Rename field
+    /// starts empty, not with the invisible characters.
+    #[test]
+    fn a_folder_that_cleans_to_nothing_sorts_and_renames_as_unnamed() {
+        let (_dir, path, store, account) = jmap_setup();
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "#Bar", "#Bar"),
+                jmap_folder(account, "!Foo", "!Foo"),
+                jmap_folder(account, "\u{200B}", "\u{200B}"),
+            ])
+            .expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                (String::new(), 0),
+                ("!Foo".to_string(), 0),
+                ("#Bar".to_string(), 0)
+            ]
+        );
+        assert_eq!(rows[0].editable_name, None);
+    }
+
+    /// #2758 review: an IMAP folder that cleans to blanks shows its server
+    /// name, `&IAs-`, so it sorts by that, after `!Foo` and `#Bar`, as
+    /// shown; a JMAP one shows "" and sorts first (the test above).
+    #[test]
+    fn an_imap_folder_that_cleans_to_nothing_sorts_by_the_server_name_it_shows() {
+        let zwsp = mailcrane_imap::mutf7::encode("\u{200B}");
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{200B}", zwsp.as_str(), None),
+            ("#Bar", "#Bar", None),
+            ("!Foo", "!Foo", None),
+        ]);
+        assert_eq!(shown_names(&path, account), ["!Foo", "#Bar", "&IAs-"]);
+    }
+
+    /// #2653 self-review: a marks-only name that a rename would refuse as
+    /// it is, with a bidi control or too long, starts its Rename field
+    /// empty, so the user types a name instead of saving one that fails.
+    #[test]
+    fn a_marks_folder_a_rename_would_refuse_starts_its_rename_empty() {
+        let long = "\u{301}".repeat(folder_admin::MAX_FOLDER_NAME_CHARS + 1);
+        for name in ["\u{202E}\u{332}\u{332}", long.as_str()] {
+            let remote = mailcrane_imap::mutf7::encode(name);
+            let (_dir, path, account, _) = setup_remote(&[(name, remote.as_str(), None)]);
+            let rows = list_folders(path, account.0).expect("list");
+            assert_eq!(rows[0].display_name, folder_name_line(&remote), "{name:?}");
+            assert_eq!(rows[0].editable_name.as_deref(), Some(""), "{name:?}");
+        }
+    }
+
+    /// #2653 review: a marks-only folder sorts by the name it shows,
+    /// `&AwEDAQ-`, so it lands before `Archive` (`&` sorts before letters),
+    /// not after `Zeta` as its marks would; a child of it sorts under it.
+    #[test]
+    fn a_folder_of_marks_sorts_by_the_name_it_shows() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Zeta", "Zeta", None),
+            ("\u{301}\u{301}", "&AwEDAQ-", None),
+            ("\u{301}\u{301}/Notes", "&AwEDAQ-/Notes", None),
+            ("Archive", "Archive", None),
+        ]);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                ("&AwEDAQ-".to_string(), 0),
+                ("Notes".to_string(), 1),
+                ("Archive".to_string(), 0),
+                ("Zeta".to_string(), 0)
+            ]
+        );
     }
 
     fn shown_names(path: &str, account: AccountId) -> Vec<String> {
@@ -2673,6 +3057,7 @@ mod tests {
             can_change: false,
             can_take_moves: true,
             can_hold_subfolders: true,
+            editable_name: None,
         }
     }
 
