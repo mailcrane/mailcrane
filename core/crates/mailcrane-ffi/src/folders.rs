@@ -2525,7 +2525,10 @@ mod tests {
         let rows = shown_and_numbered(&path, account);
         assert_eq!(rows.len(), 4);
         assert!(rows.contains(&named(&encoded_name(marks))), "{rows:?}");
-        assert!(rows.contains(&unnamed(1)) && rows.contains(&unnamed(2)), "{rows:?}");
+        assert!(
+            rows.contains(&unnamed(1)) && rows.contains(&unnamed(2)),
+            "{rows:?}"
+        );
         assert!(!rows.contains(&unnamed(3)), "{rows:?}");
     }
 
