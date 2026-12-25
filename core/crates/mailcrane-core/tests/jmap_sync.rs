@@ -4725,6 +4725,109 @@ async fn text_cut_at_the_value_cap_is_left_to_the_download() {
     assert_eq!(downloads(&s).await, 0);
 }
 
+/// Four emails with a word of their own each, one `Email/get` apiece.
+async fn four_text_calls() -> (Setup, FolderId) {
+    let words = ["aardvark", "bonobo", "caracal", "dingo"];
+    let emails = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            email_raw(
+                &format!("c{i}"),
+                &format!("From: ana@example.org\r\nSubject: S{i}\r\n\r\n{w}\r\n"),
+            )
+        })
+        .collect();
+    let (s, inbox) = text_setup(emails).await;
+    s.server.set_max_objects_in_get(1);
+    (s, inbox)
+}
+
+/// #2458: the calls of one text batch go over one connection, not one
+/// connection each (a TCP and TLS handshake per call before).
+#[tokio::test]
+async fn a_text_batch_reads_all_its_calls_over_one_connection() {
+    use mailcrane_core::sync::text_index::candidates;
+    let (s, inbox) = four_text_calls().await;
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    assert_eq!(todo.len(), 4);
+    let before = s.server.connections_accepted();
+    let outcome = j.text_batch(&todo).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+    let calls = s
+        .server
+        .api_bodies()
+        .iter()
+        .filter(|b| b.contains("fetchTextBodyValues"))
+        .count();
+    assert_eq!(calls, 4);
+    assert_eq!(s.server.connections_accepted() - before, 1);
+    for word in ["aardvark", "bonobo", "caracal", "dingo"] {
+        assert_eq!(text_found(&s.store, inbox, word).len(), 1, "{word}");
+    }
+}
+
+/// #2458: the hook runs before every call after the first, and a batch it
+/// lets through reads what a batch without it reads.
+#[tokio::test]
+async fn the_text_batch_hook_runs_before_each_call_after_the_first() {
+    use mailcrane_core::sync::text_index::candidates;
+    let (s, inbox) = four_text_calls().await;
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let asked_when_called = std::cell::RefCell::new(Vec::new());
+    let calls = || {
+        s.server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("fetchTextBodyValues"))
+            .count()
+    };
+    let outcome = j
+        .text_batch_between(&todo, &mut async || {
+            asked_when_called.borrow_mut().push(calls());
+            true
+        })
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+    assert_eq!(*asked_when_called.borrow(), [1, 2, 3]);
+}
+
+/// #2458: a hook that says stop ends the batch cleanly: the rows already
+/// read are written, the others keep no state and aren't counted as tried
+/// (so a later batch asks for them), and no error is reported.
+#[tokio::test]
+async fn a_stop_at_the_hook_ends_the_text_batch_cleanly() {
+    use mailcrane_core::sync::text_index::candidates;
+    let (s, inbox) = four_text_calls().await;
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let mut allowed = 1;
+    let outcome = j
+        .text_batch_between(&todo, &mut async || {
+            let go = allowed > 0;
+            allowed -= 1;
+            go
+        })
+        .await
+        .expect("a stop is no error");
+    // Two calls were made: the first, and the one the hook let through.
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert_eq!(unsearched(&s.store, inbox), 2);
+    let calls = s
+        .server
+        .api_bodies()
+        .iter()
+        .filter(|b| b.contains("fetchTextBodyValues"))
+        .count();
+    assert_eq!(calls, 2);
+    // A later pass finishes the rest, and never asks for the first two.
+    assert_eq!(index_text(&s, inbox).await, 2);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
 #[tokio::test]
 async fn text_of_an_html_only_email_is_its_visible_words() {
     let raw = include_str!("fixtures/text_parts/html_only.eml");

@@ -1362,14 +1362,27 @@ fn check_apk_core(path: &Path, debug: bool) -> Result<(), Error> {
         }
         _ => {}
     }
+    if debug {
+        // The positive control for the release scan below (#2886): the debug dex must hold the QA capture
+        // switch's marker, so a release scan can't read clean by looking in the wrong place.
+        let found = apk::dex_contains(&bytes, apk::QA_CAPTURE_MARKER)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !found {
+            return Err(format!(
+                "{} holds no `qa-capture` in its dex, so the release scan for it would prove nothing (#2886)",
+                path.display()
+            ));
+        }
+    }
     if !debug {
         check_release_apk(&bytes, core).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
 }
 
-/// A release APK's core exports none of the debug-only loaders, and the APK
-/// carries none of the test OpenPGP keys (#1666).
+/// A release APK's core exports none of the debug-only loaders, the APK
+/// carries none of the test OpenPGP keys (#1666), and no dex names the debug-only QA capture
+/// switch's flag file (#2886: it lifts FLAG_SECURE, so it must not ship).
 fn check_release_apk(apk_bytes: &[u8], core: &[u8]) -> Result<(), String> {
     for symbol in apk::DEBUG_ONLY_SYMBOLS {
         if apk::contains(core, symbol) {
@@ -1382,6 +1395,15 @@ fn check_release_apk(apk_bytes: &[u8], core: &[u8]) -> Result<(), String> {
     let keys = apk::names_under(apk_bytes, apk::TEST_KEYS_PREFIX)?;
     if !keys.is_empty() {
         return Err(format!("carries the test keys {keys:?} (#1666)"));
+    }
+    if apk::dex_contains(apk_bytes, apk::QA_CAPTURE_MARKER)? {
+        return Err("a dex holds `qa-capture`, the debug-only QA capture switch (#2886)".into());
+    }
+    let capture_entries = apk::names_under(apk_bytes, "assets/qa-capture")?;
+    if !capture_entries.is_empty() {
+        return Err(format!(
+            "carries {capture_entries:?}, the QA capture switch (#2886)"
+        ));
     }
     Ok(())
 }
@@ -1940,6 +1962,48 @@ mod tests {
         zip.extend_from_slice(&0u32.to_le_bytes());
         zip.extend_from_slice(&[0, 0]);
         assert!(check_release_apk(&zip, b"release core").is_err_and(|e| e.contains("test keys")));
+    }
+
+    #[test]
+    fn a_release_apk_has_no_qa_capture_switch_but_the_debug_one_must() {
+        use apk::tests::{unhex, zip, DYNAMIC};
+        let core = b"release core";
+        // DYNAMIC inflates to text holding `qa-capture`: the switch's flag file name in a deflated dex.
+        let planted = zip(&[("classes.dex", &unhex(DYNAMIC), 8)]);
+        assert!(check_release_apk(&planted, core).is_err_and(|e| e.contains("qa-capture")));
+        let clean = zip(&[
+            ("classes.dex", b"dex 035 nothing", 0),
+            ("classes2.dex", b"x", 0),
+        ]);
+        assert_eq!(check_release_apk(&clean, core), Ok(()));
+        // In a second dex, and as an asset entry name, it fails too.
+        let second = zip(&[
+            ("classes.dex", b"x", 0),
+            ("classes2.dex", &unhex(DYNAMIC), 8),
+        ]);
+        assert!(check_release_apk(&second, core).is_err());
+        let asset = zip(&[("classes.dex", b"x", 0), ("assets/qa-capture", b"x", 0)]);
+        assert!(check_release_apk(&asset, core).is_err_and(|e| e.contains("assets/qa-capture")));
+        // An APK with no dex can't be called clean.
+        let nodex = zip(&[("other", b"x", 0)]);
+        assert!(check_release_apk(&nodex, core).is_err());
+    }
+
+    #[test]
+    fn the_debug_apk_must_hold_the_qa_capture_marker() {
+        use apk::tests::{unhex, zip, DYNAMIC};
+        let dir = std::env::temp_dir().join(format!("xtask-qa-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = b"debug core uniffi_mailcrane_ffi_fn_func_load_test_mail";
+        let with_marker = |dex: &[u8], method: u16| {
+            let z = zip(&[("classes.dex", dex, method), (apk::CORE_ENTRY, core, 0)]);
+            let p = dir.join("app-debug.apk");
+            std::fs::write(&p, z).unwrap();
+            check_apk_core(&p, true)
+        };
+        assert_eq!(with_marker(&unhex(DYNAMIC), 8), Ok(()));
+        assert!(with_marker(b"dex 035 nothing", 0).is_err_and(|e| e.contains("qa-capture")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

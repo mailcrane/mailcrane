@@ -37,6 +37,12 @@ interface MailboxCore {
     /** Fetches the newest messages of the folder from the server. */
     suspend fun syncFolder(folderId: Long)
 
+    /**
+     * [syncFolder] for a refresh nobody waits for (the folder worker, the sign-in's catch-up): it never gives up
+     * on a busy account with a Timeout the user didn't ask for (#2386).
+     */
+    suspend fun syncFolderInBackground(folderId: Long) = syncFolder(folderId)
+
     /** Fetches up to [count] messages older than the oldest stored one; returns how many were stored. */
     suspend fun loadOlder(
         folderId: Long,
@@ -45,6 +51,9 @@ interface MailboxCore {
 
     /** Lists and saves the account's folders; returns the inbox's folder id, if it has one. */
     suspend fun refreshFolders(accountId: Long): Long?
+
+    /** [refreshFolders] for a refresh nobody waits for; see [syncFolderInBackground]. */
+    suspend fun refreshFoldersInBackground(accountId: Long): Long? = refreshFolders(accountId)
 
     /** The account's stored folders in display order, with unread counts. */
     suspend fun listFolders(accountId: Long): List<FolderSummary>
@@ -419,6 +428,13 @@ class UniffiMailboxCore(
         }
 
     override suspend fun refreshFolders(accountId: Long): Long? = withContext(io) { engine.refreshFolders(accountId) }
+
+    override suspend fun syncFolderInBackground(folderId: Long) {
+        withContext(io) { engine.syncFolderInBackground(folderId) }
+    }
+
+    override suspend fun refreshFoldersInBackground(accountId: Long): Long? =
+        withContext(io) { engine.refreshFoldersInBackground(accountId) }
 
     override suspend fun getMessage(
         messageId: Long,

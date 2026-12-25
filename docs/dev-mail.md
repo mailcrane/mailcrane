@@ -67,6 +67,20 @@ It offers three identities to send as, which compose's From picker lists:
 
 Mail sent through it is stored in its Sent folder and goes nowhere else.
 
+## A folder with a chosen name
+
+The fixtures have fixed folders. A check that needs another one, say a name made only of combining marks (`&AwEDAQ-`, #2758) or an accented name, creates it on the running server with `scripts/fleet/dev-mail-folder.ps1` (#2818). QA's unattended seat runs it from the trusted copy, since it may not run an inline interpreter (#2770):
+
+```
+powershell -NoProfile -File <trusted>/dev-mail-folder.ps1 -Name '&AwEDAQ-'
+powershell -NoProfile -File <trusted>/dev-mail-folder.ps1 -Name 'Zeta' -User test2@example.org
+powershell -NoProfile -File <trusted>/dev-mail-folder.ps1 -CodePoints '0301,0301'
+```
+
+It connects over TLS 1.2 or newer and checks the server certificate against dev-mail's own CA file (`mailcrane-dev-ca.crt` in the state folder, `-CaFile` to name another), for `127.0.0.1`: no other certificate is accepted, so the dev password only goes to the real dev-mail. It logs in with the account and password as plain tokens, which is the form dev-mail's test server matches.
+
+Give exactly one of `-Name` (the IMAP name in modified UTF-7, RFC 3501 section 5.1.3), `-Unicode` (the name as text) or `-CodePoints` (hexadecimal code points, comma separated, exact whatever the shell does to non-ASCII text). Quote the name: `&` starts a command in a shell. `-User` is a `<name>@example.org` account (default `test@example.org`, password `password`). The script connects to `127.0.0.1:1993` only (no host parameter), logs in, sends one `CREATE` and logs out. A folder that exists already is not an error. Dev-mail keeps folders in memory, so run it again after a restart. Exit 0: the folder exists; exit 1: refused, with the reason.
+
 ## What it can't do
 
 - Two IMAP accounts and one JMAP account, password sign-in only (no OAuth).

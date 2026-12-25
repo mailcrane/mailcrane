@@ -43,6 +43,8 @@ function Assert-TrustedFolder([string] $Full, [string] $Repo, [string] $What) {
 # folder before PATH, and the current folder is the seat's checkout, where a branch can plant a git.exe. A PATH entry
 # inside the checkout (or a relative one, such as ".") is refused the same way.
 function Get-TrustedGitExe([string] $Repo) {
+    # A refs/replace/<sha> in the shared .git makes git read another tree for <sha> (#2888 review): every read here is of the real objects.
+    $env:GIT_NO_REPLACE_OBJECTS = '1'
     $cmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $cmd) { throw "git isn't on PATH" }
     $exe = [IO.Path]::GetFullPath($cmd.Source)

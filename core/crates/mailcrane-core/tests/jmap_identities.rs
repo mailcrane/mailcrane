@@ -5,7 +5,8 @@
 #![allow(clippy::expect_used)] // test helpers may panic
 
 use mailcrane_core::compose::{
-    prepare_reply, send, ComposeDraft, ComposeIdentity, ReplyKind, SendError, SendOptions,
+    identity_signature, prepare_reply, send, ComposeDraft, ComposeIdentity, ReplyKind, SendError,
+    SendOptions,
 };
 use mailcrane_core::drafts::{compose_of_fields, fields_of_compose, open_draft, save_draft};
 use mailcrane_core::events::NoListener;
@@ -807,4 +808,88 @@ async fn the_outbox_keeps_the_identity_through_delete_and_undo() {
         compose_of_fields(s.account, saved.fields).identity,
         Some(chosen)
     );
+}
+
+/// Identity `n` with only an HTML signature of about `bytes`: the person's
+/// name, then a logo as an inline `data:` image (#2455).
+fn html_only(n: usize, bytes: usize) -> serde_json::Value {
+    let html = format!(
+        "<p>Person {n}</p><img src=\"data:image/png;base64,{}\">",
+        "iVBORw0KGgo".repeat(bytes / 11)
+    );
+    json!({"id": format!("id-{n:02}"), "name": format!("Person {n}"),
+        "email": format!("p{n}@example.org"), "textSignature": "", "htmlSignature": html})
+}
+
+/// #2455: identities whose HTML signatures together pass the 4 MiB call
+/// cap still sync, each keeping its HTML signature, on every path that
+/// reads identities: the first full read, `Identity/changes`, and the full
+/// read after `cannotCalculateChanges`. Compose gets the signature text
+/// from it, as it did when the identity came in one call.
+#[tokio::test]
+async fn html_only_signatures_over_the_call_cap_reach_compose() {
+    let s = setup().await;
+    let all: Vec<serde_json::Value> = (0..20).map(|n| html_only(n, 256 * 1024)).collect();
+    for i in &all {
+        s.server.put_identity(i.clone());
+    }
+    let full = serde_json::to_vec(&all).expect("json").len();
+    assert!(full > mailcrane_jmap::MAX_CALL_RESPONSE_BYTES, "{full}");
+    let check = |what: &str| {
+        let stored = s.store.jmap_identities(s.account).expect("identities");
+        assert_eq!(stored.len(), 21, "{what}");
+        for i in &all {
+            let got = stored
+                .iter()
+                .find(|g| g.identity_id == i["id"])
+                .expect("identity");
+            let html: String = i["htmlSignature"]
+                .as_str()
+                .expect("html")
+                .chars()
+                .take(mailcrane_jmap::MAX_SIGNATURE_CHARS)
+                .collect();
+            assert!(got.html_signature == html, "{what}: {}", got.identity_id);
+            assert_eq!(identity_signature(got), got.name, "{what}");
+        }
+    };
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("first sync");
+    check("full read");
+
+    // An update read through Identity/changes.
+    s.server.put_identity(small(3, "<p>New 3</p>"));
+    j.refresh_identities().await.expect("changes");
+    assert_eq!(
+        stored_html(&s, "id-03"),
+        ("<p>New 3</p>".into(), "New 3".into())
+    );
+
+    // Every identity again after cannotCalculateChanges.
+    s.server.forget_identity_changes();
+    s.server.put_identity(small(5, "<p>New 5</p>"));
+    j.refresh_identities().await.expect("full again");
+    assert_eq!(
+        stored_html(&s, "id-05"),
+        ("<p>New 5</p>".into(), "New 5".into())
+    );
+    let (html, text) = stored_html(&s, "id-07");
+    assert!(html.starts_with("<p>Person 7</p><img"), "{text}");
+    assert_eq!(text, "Person 7");
+}
+
+/// Identity `n` with only a short HTML signature.
+fn small(n: usize, html: &str) -> serde_json::Value {
+    json!({"id": format!("id-{n:02}"), "name": format!("Person {n}"),
+        "email": format!("p{n}@example.org"), "textSignature": "", "htmlSignature": html})
+}
+
+/// The stored HTML signature of identity `id`, and compose's text of it.
+fn stored_html(s: &Setup, id: &str) -> (String, String) {
+    let stored = s.store.jmap_identities(s.account).expect("identities");
+    let got = stored
+        .iter()
+        .find(|g| g.identity_id == id)
+        .expect("identity");
+    (got.html_signature.clone(), identity_signature(got))
 }

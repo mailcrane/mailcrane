@@ -7,8 +7,9 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    call, discover, download_blob, upload, Auth, ClientConfig, JmapError, MethodCall, Session,
-    MAX_CALL_RESPONSE_BYTES, MAX_SESSION_BYTES, MAX_UPLOAD_RESPONSE_BYTES,
+    call, discover, download_blob, get_mailboxes, tree_cost, upload, Auth, ClientConfig, JmapError,
+    MethodCall, Session, MAX_CALL_RESPONSE_BYTES, MAX_MAILBOX_RESPONSE_BYTES, MAX_SESSION_BYTES,
+    MAX_TREE_BYTES, MAX_UPLOAD_RESPONSE_BYTES,
 };
 use mailcrane_testkit::{DevCertificates, TestTls};
 use serde_json::json;
@@ -409,4 +410,53 @@ async fn a_twenty_mib_blob_still_downloads() {
         .await
         .expect("blob");
     assert!(got == blob, "{} bytes", got.len());
+}
+
+async fn folder_list(server: &RawJmap) -> Result<(), JmapError> {
+    let session = server.session().await;
+    get_mailboxes(&session, &alice(), &server.config(HANG_GUARD))
+        .await
+        .map(|_| ())
+}
+
+/// #2455: the folder list's answer has its own cap, 8 MiB: one over the
+/// 4 MiB call cap is read (not JSON, so `Malformed`), as is one of exactly
+/// 8 MiB; one byte more is `TooLarge` from the read. Other calls keep
+/// 4 MiB ([`a_call_answer_over_its_cap_is_too_large_and_never_parsed`]).
+#[tokio::test]
+async fn the_folder_list_answer_has_its_own_cap() {
+    for (len, want) in [
+        (MAX_CALL_RESPONSE_BYTES + 1, JmapError::Malformed),
+        (MAX_MAILBOX_RESPONSE_BYTES, JmapError::Malformed),
+        (MAX_MAILBOX_RESPONSE_BYTES + 1, JmapError::TooLarge),
+    ] {
+        let server = RawJmap::start(vec![
+            ("/.well-known/jmap", Reply::Body(SESSION.into())),
+            ("/api", Reply::Body(garbage(len))),
+        ])
+        .await;
+        assert_eq!(folder_list(&server).await, Err(want), "{len}");
+    }
+}
+
+/// #2455: a folder list under its 8 MiB cap whose tree could pass
+/// `MAX_TREE_BYTES` (dense short objects) is still refused before it is
+/// parsed. Parsed, it would be an empty list: the objects are under
+/// another key.
+#[tokio::test]
+async fn a_dense_folder_list_under_its_cap_is_refused_by_its_tree() {
+    let mut body = br#"{"methodResponses":[["Mailbox/get",{"state":"s","list":[],"x":["#.to_vec();
+    let end = br#"{"":0}]},"m0"]],"sessionState":"s"}"#;
+    while body.len() + 7 + end.len() <= MAX_MAILBOX_RESPONSE_BYTES {
+        body.extend_from_slice(br#"{"":0},"#);
+    }
+    body.extend_from_slice(end);
+    assert!(body.len() > MAX_CALL_RESPONSE_BYTES && body.len() <= MAX_MAILBOX_RESPONSE_BYTES);
+    assert!(tree_cost(&body) > MAX_TREE_BYTES);
+    let server = RawJmap::start(vec![
+        ("/.well-known/jmap", Reply::Body(SESSION.into())),
+        ("/api", Reply::Body(body)),
+    ])
+    .await;
+    assert_eq!(folder_list(&server).await, Err(JmapError::TooLarge));
 }
