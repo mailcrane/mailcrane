@@ -101,6 +101,14 @@ function Get-UnsafeHookReason([string] $Command, [bool] $Branch) {
         if ($wl -match $script:WrapperPattern) {
             $i++
             while ($i -lt $words.Count -and $words[$i] -match '^(-|\d+[smhd]?$)') { $i++ }
+            # An option's separate value (`sudo -u bob node hook`, `timeout -s KILL 30 node hook`): look a few words on for the command.
+            $j = $i
+            while ($j -lt [Math]::Min($words.Count, $i + 4)) {
+                $jl = (($words[$j] -replace '^.*/', '') -replace '(?i)\.exe$', '') -replace '[\d.]+$', ''
+                if ($jl -match $script:InterpreterPattern -or $jl -match $script:WrapperPattern) { break }
+                $j++
+            }
+            if ($j -lt $words.Count -and $j -lt $i + 4) { $i = $j }
             continue
         }
         break
@@ -125,7 +133,7 @@ function Get-UnsafeHookReason([string] $Command, [bool] $Branch) {
         }
     }
     foreach ($w in $words) {
-        if ($w -match $rooted -or $w -match '^/[A-Za-z]$') { continue }
+        if ($w -match $rooted -or $w -match '^/[A-Za-z]$' -or $w -match '^[A-Za-z][A-Za-z0-9+.-]*://') { continue }
         if ($w.Contains('/') -or $w -match '^[\$%]' -or $w -match '(?i)\.(ps1|sh|bat|cmd|py|rb|pl|js|mjs|cjs|ts|php)$') { return "runs a relative path or script file ($Command)" }
     }
     return $null
@@ -402,7 +410,7 @@ function Restore-AgentTrees([string] $Worktree, [string] $Ref, $Notes, [ref] $Fa
                 if ((& $blobSha $have) -ceq $want[$rel]) { $same = $true }
                 else {
                     $blob = Invoke-GitBytes $Worktree @('cat-file', 'blob', $want[$rel])
-                    if ($null -ne $blob -and (Compare-Object (Remove-CarriageReturns $have) (Remove-CarriageReturns $blob) -SyncWindow 0) -eq $null) { $same = $true }
+                    if ($null -ne $blob -and [Linq.Enumerable]::SequenceEqual([byte[]](Remove-CarriageReturns $have), [byte[]](Remove-CarriageReturns $blob))) { $same = $true }
                 }
             }
             if ($same) { continue }
@@ -507,7 +515,7 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
             if ($null -ne $mb) {
                 try { New-Item -ItemType Directory -Force -Path (Split-Path $file -Parent) | Out-Null; [IO.File]::WriteAllBytes($file, $mb) }
                 catch { $failed = $true; $notes.Add("could not put main's .claude/settings.json back after cutting a link: $($_.Exception.Message)") }
-            } else { & git -C $Worktree cat-file -e "${Ref}:.claude/settings.json" 2>$null; if ($LASTEXITCODE -eq 0) { $failed = $true; $notes.Add("could not put main's .claude/settings.json back after cutting a link") } }
+            } elseif ($null -ne (Invoke-GitBytes $Worktree @('cat-file', '-e', "${Ref}:.claude/settings.json")) -or -not (Get-TrustedGitPath)) { $failed = $true; $notes.Add("could not put main's .claude/settings.json back after cutting a link") }
         }
     }
     if (Test-Path -LiteralPath $file -PathType Leaf) {
@@ -524,6 +532,15 @@ function Invoke-BranchSettingsCheckCore([string] $Worktree, [string] $Ref = 'ref
         $mainOk = $false
         $mbytes = Invoke-GitBytes $Worktree @('cat-file', 'blob', "${Ref}:.claude/settings.json")
         if ($null -ne $mbytes) { $mainOk = $true; $mainText = (New-Object Text.UTF8Encoding $false).GetString($mbytes).TrimEnd("`r", "`n") }
+        else {
+            # No bytes is 'main has no such file' only when git ran and says so; a git that can't be started or a failed read must
+            # not delete the branch's file under the note that main has none (#2893 review).
+            $hasMain = if (Get-TrustedGitPath) { Invoke-GitBytes $Worktree @('cat-file', '-e', "${Ref}:.claude/settings.json") } else { $null }
+            if ($null -ne $hasMain -or -not (Get-TrustedGitPath)) {
+                $notes.Add("could not read $label's .claude/settings.json (git failed), so it isn't checked")
+                return [pscustomobject]@{ Problems = @(); Restored = $false; Failed = $false; Unreadable = $true; Notes = $notes.ToArray() }
+            }
+        }
         # Whatever differs from main's copy is replaced (main's has no allow line and no hook, and no pattern list can know
         # every command that runs branch code: find -exec, git -c, rg --pre, a marketplace). Line endings and a BOM don't count.
         $norm = { param($s) ("$s" -replace "^\uFEFF", '' -replace "`r`n", "`n").TrimEnd() }

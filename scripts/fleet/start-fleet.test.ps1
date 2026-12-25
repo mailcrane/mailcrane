@@ -2102,10 +2102,10 @@ foreach ($l in 'Bash(GIT_EXTERNAL_DIFF=./x.sh git diff)', 'Bash(GIT_PAGER=./p gi
     Check ([bool](Get-UnsafeAllowReason $l)) "an allow line is refused: $l (#2893)"
 }
 Check (-not (Get-UnsafeAllowReason 'Bash(GIT_PAGER=cat git log *)')) 'an allow line with a harmless variable stays fine (#2893)'
-foreach ($c in 'cmd /c lint', 'cmd /k build', 'timeout 30 node hook', 'nohup python hook', 'FOO=1 node hook', 'C:/Python312/python.exe hook', '"python" hook', 'python3.12 hook', '"C:\Program Files\nodejs\node.exe" hook', 'python -mhookmod', 'node C:hooks/h.js', 'node C:h.js') {
+foreach ($c in 'cmd /c lint', 'cmd /k build', 'timeout 30 node hook', 'nohup python hook', 'FOO=1 node hook', 'C:/Python312/python.exe hook', '"python" hook', 'python3.12 hook', '"C:\Program Files\nodejs\node.exe" hook', 'python -mhookmod', 'node C:hooks/h.js', 'node C:h.js', 'sudo -u bob node hook', 'timeout -s KILL 30 node hook') {
     Check ([bool](Get-UnsafeHookReason $c $false)) "a user hook is refused: $c (#2893)"
 }
-foreach ($c in 'node "C:/Program Files/x/h.js"', 'powershell -NoProfile -File "C:\Program Files\x\h.ps1"', 'node $env:USERPROFILE/h.js', 'powershell -NoProfile -File $env:USERPROFILE\h.ps1', 'timeout 30 node C:/x/h.js', 'FOO=1 node C:/x/h.js', '"C:\Program Files\nodejs\node.exe" "C:\x\h.js"', 'cmd /c C:\x\h.bat') {
+foreach ($c in 'node "C:/Program Files/x/h.js"', 'powershell -NoProfile -File "C:\Program Files\x\h.ps1"', 'node $env:USERPROFILE/h.js', 'powershell -NoProfile -File $env:USERPROFILE\h.ps1', 'timeout 30 node C:/x/h.js', 'FOO=1 node C:/x/h.js', '"C:\Program Files\nodejs\node.exe" "C:\x\h.js"', 'cmd /c C:\x\h.bat', 'curl -s https://example.com/ping') {
     Check (-not (Get-UnsafeHookReason $c $false)) "a user hook with only rooted paths stays fine: $c (#2893)"
 }
 # A git.exe the branch commits at its root never runs (CreateProcess looks in the cwd first); a link scan never enters a link.
@@ -2149,6 +2149,15 @@ Check ($r.Restored -and -not $r.Failed -and (Test-LnPlain '.claude' $ln2) -and (
 Check (([IO.File]::ReadAllText((Join-Path $o3 'settings.json'))) -ceq '{"hooks":{"x":1}}') 'a .claude symlink in the index: the target is never written (#2893)'
 $r = Invoke-BranchSettingsCheck $ln2 'origin/main'
 Check (-not $r.Restored -and -not $r.Failed -and $r.Problems.Count -eq 0) 'a .claude symlink in the index: the next call comes clean, so the seat is not locked out (#2893)'
+# An empty file on main's side and a CRLF copy: neither throws.
+[IO.File]::WriteAllBytes((Join-Path $ln2 '.claude\agents\empty.md'), [byte[]]@())
+& git -C $ln2 add -f .claude/agents/empty.md 2>$null
+& git -C $ln2 -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m empty --no-verify
+& git -C $ln2 update-ref refs/remotes/origin/main HEAD
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\agents\empty.md'), 'x', $utf8)
+[IO.File]::WriteAllText((Join-Path $ln2 '.claude\agents\a.md'), "---`r`nname: a`r`n---`r`nmain`r`n", $utf8)
+$r = Invoke-BranchSettingsCheck $ln2 'origin/main'
+Check ($r.Restored -and -not $r.Failed -and (Get-Item (Join-Path $ln2 '.claude\agents\empty.md')).Length -eq 0) 'an empty agent file on main is restored without a throw, and a CRLF copy of a file is not a change (#2893)'
 
 
 # #2812: the wiring step never writes through a link the last PR left in a seat's worktree. The oracle is a sentinel folder
