@@ -160,6 +160,14 @@ pub enum Fault {
     /// SMTP only: answer `RCPT TO` for exactly this address with `550`.
     RejectRecipient(String),
     Delay(Duration),
+    /// IMAP only: every `FETCH` or `UID FETCH` whose items ask for message
+    /// bytes beyond the header (`BODY[...]`, `BODY.PEEK[...]`, `BINARY[...]`,
+    /// `BINARY.PEEK[...]` with a section that isn't `HEADER...`, or `RFC822`,
+    /// `RFC822.TEXT`) is answered after this pause, one pause per command
+    /// (#3002). Header and flag fetches are not held, so a folder still lists
+    /// at full speed while a client's text download runs slow enough to be
+    /// seen. dev-mail's `--fetch-body-delay-ms` turns it on.
+    DelayBodyFetch(Duration),
     MalformedResponse,
     RejectLogin,
     /// IMAP only: refuse the login with this RFC 5530 response code, as

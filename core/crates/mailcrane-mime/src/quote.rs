@@ -8,9 +8,9 @@
 //! unsanitised: each goes through [`crate::sanitize_html`] on its own, and
 //! nothing is spliced after sanitising.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::sanitize::{self, SizeContext};
+use crate::sanitize::{self, Hiding, SizeContext};
 use crate::UnsanitisedHtml;
 
 /// Splits plain text into the new text and its trailing quote, if any.
@@ -114,14 +114,19 @@ fn ends_with_colon(line: &str) -> bool {
 /// (text a wrapper hides stays hidden, a wrapper's `dir` still applies).
 ///
 /// Returns the HTML unchanged and `None` when there's no trailing quote,
-/// nothing but a quote, a forwarded message ([`is_forward`]), or the HTML is
-/// too costly to sanitise (it's shown as plain text whole).
+/// nothing but a quote, a forwarded message ([`is_forward`]), an image after
+/// the quote that is a tracker only with the quote in place
+/// ([`Tree::trackers_hold`]), or the HTML is too costly to sanitise (it's
+/// shown as plain text whole).
 pub fn split_html_quote(html: &UnsanitisedHtml) -> (UnsanitisedHtml, Option<UnsanitisedHtml>) {
     let src = html.as_unsanitised_str();
     if crate::sanitize::too_costly(src) {
         return (html.clone(), None);
     }
-    let Some(found) = Tree::parse(src).and_then(|tree| tree.trailing_quote()) else {
+    let Some(tree) = Tree::parse(src) else {
+        return (html.clone(), None);
+    };
+    let Some(found) = tree.trailing_quote() else {
         return (html.clone(), None);
     };
     let (Some(before), Some(quote), Some(after)) = (
@@ -144,8 +149,12 @@ pub fn split_html_quote(html: &UnsanitisedHtml) -> (UnsanitisedHtml, Option<Unsa
         at = end;
     }
     quoted.push_str(src.get(at..).unwrap_or_default());
+    let rest = format!("{before}{after}");
+    if !tree.trackers_hold(&rest, found.start, found.end) {
+        return (html.clone(), None);
+    }
     (
-        UnsanitisedHtml::new(format!("{before}{after}")),
+        UnsanitisedHtml::new(rest),
         Some(UnsanitisedHtml::new(quoted)),
     )
 }
@@ -181,8 +190,14 @@ struct Node {
     start: usize,
     end: usize,
     children: Vec<usize>,
-    /// It has text or an image, so it isn't empty.
+    /// It has text or an image the sanitiser keeps, so it isn't empty.
     visible: bool,
+    /// It's visible, and neither it nor what it holds is hidden (#2961).
+    shown: bool,
+    /// The sanitiser removes it with everything in it (#2961).
+    cleaned: bool,
+    /// How its style hides it, as the sanitiser reads it (#2961).
+    hiding: Hiding,
     /// The last visible character in it, whitespace aside.
     last_char: Option<char>,
     /// An image the sanitiser takes for a tracker (tiny or hidden): not content.
@@ -193,6 +208,17 @@ struct Node {
     /// Inside `<svg>` or `<math>` (or one itself), where `<style>` and the
     /// like are ordinary elements, not raw text.
     foreign: bool,
+    /// Where what opens in it goes in the tree: itself, or for a formatting
+    /// element html5ever rebuilt, what held it then (`None`: the document).
+    /// A rebuilt copy only sizes what's in it; the tree keeps the shape it
+    /// had before #2954, so the quote folds where it did.
+    holder: Option<usize>,
+    /// On the stack of open elements.
+    on_stack: bool,
+    /// A formatting element was active where it opened, or the list of them
+    /// wasn't followed there: html5ever may put a copy of one in it, which
+    /// the quote's document, read alone, has no part of (#2979 self-review).
+    restyled: bool,
 }
 
 /// A trailing quote found in the tree.
@@ -233,18 +259,18 @@ const RAW_TEXT: &[&str] = &[
     "noscript",
     "plaintext",
 ];
-/// Raw-text elements whose text is shown.
-const SHOWN_RAW_TEXT: &[&str] = &["textarea", "xmp", "plaintext"];
-/// Elements shown even with no text.
-const MEDIA: &[&str] = &[
-    "img", "video", "audio", "svg", "canvas", "object", "embed", "picture", "input", "iframe",
-];
 /// Elements that style or set up the document: kept around the quote.
 const SETUP: &[&str] = &["head", "style", "meta", "link", "base"];
-/// Elements never shown.
+/// Elements never shown, even where the split's tree parts from html5ever's;
+/// under `<svg>` or `<math>`, ordinary ones. The raw text of the others is
+/// read as text: the sanitiser keeps that of `<textarea>` and `<noembed>`
+/// (#2961).
 const HIDDEN: &[&str] = &[
-    "head", "title", "style", "script", "template", "meta", "link", "base", "noscript",
+    "title", "style", "script", "template", "meta", "link", "base", "noscript",
 ];
+/// Start tags html5ever ignores in the body, where the sanitiser reads
+/// everything: what is in them is the body's, never cleaned away (#2961).
+const IGNORED_IN_BODY: &[&str] = &["head", "frameset"];
 /// Start tags that close an open `<p>`.
 const CLOSES_P: &[&str] = &[
     "address",
@@ -269,6 +295,7 @@ const CLOSES_P: &[&str] = &[
     "h5",
     "h6",
     "header",
+    "hgroup",
     "hr",
     "main",
     "menu",
@@ -276,7 +303,9 @@ const CLOSES_P: &[&str] = &[
     "ol",
     "p",
     "pre",
+    "search",
     "section",
+    "summary",
     "table",
     "ul",
 ];
@@ -290,6 +319,9 @@ struct Tag {
     /// `width`, `height`, `style` and `size` (a `<font>`'s), raw, for the
     /// tracker test.
     sizing: Vec<(String, String)>,
+    /// Every attribute but repeats, sorted, for a formatting element's start
+    /// tag only: what Noah's Ark compares (HTML §13.2.4.3).
+    attrs: Vec<(String, String)>,
     /// Past the `>`.
     next: usize,
 }
@@ -302,7 +334,11 @@ const MAX_OPEN: usize = 1024;
 
 /// html5ever's special elements but `address`, `div` and `p`: where its
 /// search for an `<li>` (or `<dd>`, `<dt>`) to close stops. A shorter list
-/// would only mark more HTML as diverged, which is safe.
+/// would only mark more HTML as diverged, which is safe; a longer one is
+/// not, as html5ever closes the item past it (`search` and `keygen` aren't
+/// special in html5ever 0.40, #2961 review). `head` and `frameset` are
+/// special, but html5ever ignores them in the body, so they are never open
+/// there to stop it (#2999 review).
 const STOPS_ITEM_CLOSE: &[&str] = &[
     "applet",
     "area",
@@ -329,14 +365,12 @@ const STOPS_ITEM_CLOSE: &[&str] = &[
     "footer",
     "form",
     "frame",
-    "frameset",
     "h1",
     "h2",
     "h3",
     "h4",
     "h5",
     "h6",
-    "head",
     "header",
     "hgroup",
     "hr",
@@ -344,7 +378,6 @@ const STOPS_ITEM_CLOSE: &[&str] = &[
     "iframe",
     "img",
     "input",
-    "keygen",
     "link",
     "listing",
     "main",
@@ -361,7 +394,6 @@ const STOPS_ITEM_CLOSE: &[&str] = &[
     "plaintext",
     "pre",
     "script",
-    "search",
     "section",
     "select",
     "source",
@@ -438,15 +470,132 @@ const IN_TABLE: &[&str] = &[
 ];
 const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
 
+/// html5ever's formatting elements (HTML §13.2.4.3): one that a block's end
+/// tag closes stays active, and html5ever opens a copy of it before the next
+/// text or inline tag, so it still sizes what follows (#2954).
+const FORMATTING: &[&str] = &[
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+/// Elements that put a marker on the list of active formatting elements:
+/// what is active outside one isn't rebuilt inside it.
+const MARKERS: &[&str] = &[
+    "applet", "caption", "marquee", "object", "td", "th", "template",
+];
+/// Start tags html5ever inserts without rebuilding the active formatting
+/// elements first (its "in body" rules), beside [`CLOSES_P`].
+const NO_REBUILD: &[&str] = &[
+    "base",
+    "basefont",
+    "bgsound",
+    "body",
+    "caption",
+    "col",
+    "colgroup",
+    "dd",
+    "dt",
+    "frame",
+    "frameset",
+    "head",
+    "html",
+    "iframe",
+    "li",
+    "link",
+    "listing",
+    "meta",
+    "noembed",
+    "noframes",
+    "noscript",
+    "param",
+    "plaintext",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "script",
+    "source",
+    "style",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+];
+/// Table parts whose text and tags html5ever reads by the table's rules
+/// (foster-parenting), not the body's. A `<colgroup>` hands what isn't a
+/// `<col>` to its table, closing first (#2999 review).
+const TABLE_PARTS: &[&str] = &["table", "tbody", "thead", "tfoot", "tr", "colgroup"];
+/// Most entries on the list of active formatting elements the split follows.
+/// Past it the split stops following html5ever: images are then priced with
+/// no ancestors, so a long list costs only a fold.
+const MAX_ACTIVE: usize = 64;
+/// Most formatting elements above a `<p>` the split looks through for it.
+const MAX_FORMATTING_ABOVE_P: usize = 64;
+/// What each rebuilt element costs from the rebuild budget, beside its
+/// sizing attributes, so rebuilding stays linear in the source.
+const REBUILD_COST: usize = 64;
+/// The rebuild budget beside the source's length.
+const REBUILD_ALLOWANCE: usize = 65_536;
+
+/// An entry of html5ever's list of active formatting elements.
+enum Active {
+    /// A table cell, a caption, an `<object>` and the like.
+    Marker,
+    Element {
+        /// The element, or its last copy.
+        node: usize,
+        /// Its sizing attributes, for a copy.
+        sizing: Vec<(String, String)>,
+        /// [`Tag::attrs`].
+        attrs: Vec<(String, String)>,
+        /// A value with a character reference, a CR or a NUL: the tokenizer
+        /// changes it, so attributes that differ here may match in html5ever.
+        fuzzy: bool,
+    },
+}
+
+/// A formatting element: html5ever keeps it active once closed.
+fn is_formatting(node: &Node) -> bool {
+    !node.foreign && FORMATTING.contains(&node.name.as_str())
+}
+
+/// html5ever's special elements, and foreign ones: a superset, so an
+/// element taken for special only marks more HTML as diverged.
+fn is_special(node: &Node) -> bool {
+    let name = node.name.as_str();
+    node.foreign
+        || STOPS_ITEM_CLOSE.contains(&name)
+        || matches!(
+            name,
+            "address"
+                | "div"
+                | "p"
+                | "li"
+                | "dd"
+                | "dt"
+                | "head"
+                | "frameset"
+                | "isindex"
+                | "search"
+                | "keygen"
+        )
+}
+
 /// Whether html5ever may answer start tag `name` by closing, moving or
 /// ignoring elements the split's plain stack keeps (#2953 review): an
 /// implied end (`<li>` in an open `<li>`), a table's foster-parenting, a
 /// breakout of foreign content, the adoption agency's `<a>`. From there on
 /// the split's ancestors may not be html5ever's. It may say yes when
 /// html5ever agrees after all: that only costs a fold.
-fn start_diverges(name: &str, tree: &Tree, stack: &[usize], open: &HashMap<String, usize>) -> bool {
-    let is_open = |n: &str| open.get(n).is_some_and(|&c| c > 0);
-    let top = stack.last().map(|&s| &tree.nodes[s]);
+fn start_diverges(name: &str, b: &Builder) -> bool {
+    let is_open = |n: &str| b.is_open(n);
+    // html5ever's current node: a `<head>` or `<frameset>` it ignored in the
+    // body is not on its stack (#2999 review).
+    let top = b.top_in_body();
     let top_name = top.map(|t| t.name.as_str());
     if top.is_some_and(|t| t.foreign) && BREAKS_FOREIGN.contains(&name) {
         return true;
@@ -454,9 +603,11 @@ fn start_diverges(name: &str, tree: &Tree, stack: &[usize], open: &HashMap<Strin
     if is_open("select") && !matches!(name, "option" | "optgroup") {
         return true;
     }
-    if matches!(top_name, Some("table" | "tbody" | "thead" | "tfoot" | "tr"))
-        && !IN_TABLE.contains(&name)
-    {
+    if top_name.is_some_and(|t| TABLE_PARTS.contains(&t)) && !IN_TABLE.contains(&name) {
+        return true;
+    }
+    // A `<colgroup>` closes before any other tag (HTML §13.2.6.4.12).
+    if top_name == Some("colgroup") && !matches!(name, "col" | "template") {
         return true;
     }
     // A table part where its table doesn't expect it is moved, implied or
@@ -478,8 +629,8 @@ fn start_diverges(name: &str, tree: &Tree, stack: &[usize], open: &HashMap<Strin
         _ => &[],
     };
     if !item_family.is_empty() {
-        for &s in stack.iter().rev() {
-            let n = tree.nodes[s].name.as_str();
+        for &s in b.stack.iter().rev() {
+            let n = b.tree.nodes[s].name.as_str();
             if item_family.contains(&n) {
                 return true;
             }
@@ -491,20 +642,28 @@ fn start_diverges(name: &str, tree: &Tree, stack: &[usize], open: &HashMap<Strin
     let p_closer = CLOSES_P.contains(&name)
         || matches!(name, "li" | "dd" | "dt" | "listing" | "plaintext" | "xmp");
     // A `<p>` further down is closed with what's above it; a `<table>` closes
-    // the top one only outside quirks mode.
+    // the top one only outside quirks mode. Formatting elements above it are
+    // closed with it and stay active, as the split follows (#2954).
     if p_closer
         && is_open("p")
-        && (top_name != Some("p") || !CLOSES_P.contains(&name) || name == "table")
+        && (!b.p_under_formatting() || !CLOSES_P.contains(&name) || name == "table")
     {
         return true;
     }
     match name {
         "option" | "optgroup" => matches!(top_name, Some("option" | "optgroup")),
         "a" | "nobr" | "button" | "form" => is_open(name),
+        // In a `<ruby>`, implied end tags close a `<p>` or `<li>` (#2961).
+        "rb" | "rp" | "rt" | "rtc" => is_open("ruby"),
         "image" => true,
-        n if HEADINGS.contains(&n) => top_name.is_some_and(|t| HEADINGS.contains(&t)),
+        n if HEADINGS.contains(&n) => top.is_some_and(is_heading),
         _ => false,
     }
+}
+
+/// An HTML heading, `<h1>` to `<h6>`.
+fn is_heading(node: &Node) -> bool {
+    !node.foreign && HEADINGS.contains(&node.name.as_str())
 }
 
 /// One fewer element named `name` is open.
@@ -514,28 +673,397 @@ fn closed_one(open: &mut HashMap<String, usize>, name: &str) {
     }
 }
 
+/// The split's model of html5ever's tree builder: its stack of open
+/// elements and its list of active formatting elements (#2954).
+struct Builder {
+    tree: Tree,
+    stack: Vec<usize>,
+    /// How many of each element are open, so an end tag with none open
+    /// costs nothing and one with some costs only what it closes: linear
+    /// overall (#1603 review).
+    open: HashMap<String, usize>,
+    active: Vec<Active>,
+    /// The stack may differ from html5ever's from here on: images are then
+    /// priced with no ancestors (#2953 review), and the list of active
+    /// formatting elements isn't followed any more.
+    diverged: bool,
+    /// What rebuilding formatting elements may still cost.
+    budget: usize,
+}
+
+impl Builder {
+    fn is_open(&self, name: &str) -> bool {
+        self.open.get(name).is_some_and(|&c| c > 0)
+    }
+
+    /// The current node.
+    fn top(&self) -> Option<&Node> {
+        self.stack.last().and_then(|&s| self.tree.nodes.get(s))
+    }
+
+    /// The top of html5ever's stack: the split's, past the `<head>` and
+    /// `<frameset>` it keeps open in the body where html5ever ignores them
+    /// (#2999 review).
+    fn top_in_body(&self) -> Option<&Node> {
+        self.stack
+            .iter()
+            .rev()
+            .filter_map(|&s| self.tree.nodes.get(s))
+            .find(|n| n.foreign || !IGNORED_IN_BODY.contains(&n.name.as_str()))
+    }
+
+    /// Where what opens now goes in the tree.
+    fn holder(&self) -> Option<usize> {
+        self.top().and_then(|t| t.holder)
+    }
+
+    /// What sizes resolve against in the current node, as in the
+    /// sanitiser's tracker pass (#2939): an `em` image in a `font-size:0`
+    /// wrapper, a `%` one in a 2 px box.
+    fn size(&self) -> SizeContext {
+        if self.diverged {
+            SizeContext::UNSURE
+        } else {
+            self.top().map_or(SizeContext::ROOT, |t| t.size)
+        }
+    }
+
+    /// Opens element `n`; `None` past [`MAX_OPEN`].
+    fn push(&mut self, n: usize) -> Option<()> {
+        self.stack.push(n);
+        let node = &mut self.tree.nodes[n];
+        node.on_stack = true;
+        *self.open.entry(node.name.clone()).or_default() += 1;
+        (self.stack.len() <= MAX_OPEN).then_some(())
+    }
+
+    /// Closes the current node at `end`. A marker's element clears the list
+    /// of active formatting elements back to its marker.
+    fn pop(&mut self, end: usize) {
+        let Some(n) = self.stack.pop() else {
+            return;
+        };
+        closed_one(&mut self.open, &self.tree.nodes[n].name);
+        self.tree.close(n, end, !self.diverged);
+        let node = &mut self.tree.nodes[n];
+        node.on_stack = false;
+        if !node.foreign && MARKERS.contains(&node.name.as_str()) {
+            while let Some(entry) = self.active.pop() {
+                if matches!(entry, Active::Marker) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The first entry after the list's last marker.
+    fn after_marker(&self) -> usize {
+        self.active
+            .iter()
+            .rposition(|e| matches!(e, Active::Marker))
+            .map_or(0, |m| m + 1)
+    }
+
+    /// Whether entry `k` is an element no longer open: html5ever rebuilds it.
+    fn closed_entry(&self, k: usize) -> bool {
+        match self.active.get(k) {
+            Some(Active::Element { node, .. }) => !self.tree.nodes[*node].on_stack,
+            _ => false,
+        }
+    }
+
+    /// The last entry after the last marker for an element named `name`.
+    fn entry_named(&self, name: &str) -> Option<usize> {
+        (self.after_marker()..self.active.len()).rev().find(|&k| {
+            matches!(self.active.get(k),
+                Some(Active::Element { node, .. }) if self.tree.nodes[*node].name == name)
+        })
+    }
+
+    /// Whether the first element down the stack that isn't a formatting
+    /// element is a `<p>`.
+    fn p_under_formatting(&self) -> bool {
+        for &s in self.stack.iter().rev().take(MAX_FORMATTING_ABOVE_P + 1) {
+            let node = &self.tree.nodes[s];
+            if !is_formatting(node) {
+                return node.name == "p" && !node.foreign;
+            }
+        }
+        false
+    }
+
+    /// Opens a copy of each active formatting element no longer open, as
+    /// html5ever does before text and most start tags (HTML §13.2.4.3,
+    /// "reconstruct the active formatting elements"). `None` past
+    /// [`MAX_OPEN`].
+    fn rebuild(&mut self, at: usize) -> Option<()> {
+        let Some(last) = self.active.len().checked_sub(1) else {
+            return Some(());
+        };
+        if self.diverged || !self.closed_entry(last) {
+            return Some(());
+        }
+        // Foreign content, a table and a `<select>` read text and tags by
+        // rules of their own.
+        let odd = self.is_open("select")
+            || self
+                .top()
+                .is_some_and(|t| t.foreign || TABLE_PARTS.contains(&t.name.as_str()));
+        if odd {
+            self.diverged = true;
+            return Some(());
+        }
+        let mut from = last;
+        while let Some(prev) = from.checked_sub(1) {
+            if !self.closed_entry(prev) {
+                break;
+            }
+            from = prev;
+        }
+        for k in from..=last {
+            let Some(Active::Element { node, sizing, .. }) = self.active.get(k) else {
+                continue;
+            };
+            let name = self.tree.nodes[*node].name.clone();
+            let sizing = sizing.clone();
+            let cost = sizing
+                .iter()
+                .map(|(a, v)| a.len().saturating_add(v.len()))
+                .fold(REBUILD_COST, usize::saturating_add);
+            let Some(left) = self.budget.checked_sub(cost) else {
+                self.diverged = true;
+                return Some(());
+            };
+            self.budget = left;
+            let attrs: Vec<(&str, &str)> = sizing
+                .iter()
+                .map(|(a, v)| (a.as_str(), v.as_str()))
+                .collect();
+            let size = sanitize::size_context(&name, &attrs, self.size());
+            let holder = self.holder();
+            let n = self.tree.rebuilt(name, at, holder);
+            self.tree.nodes[n].size = size;
+            if let Some(Active::Element { node, .. }) = self.active.get_mut(k) {
+                *node = n;
+            }
+            self.push(n)?;
+        }
+        Some(())
+    }
+
+    /// Puts formatting element `n` on the list, as html5ever does: with
+    /// three like it after the last marker already (Noah's Ark), the
+    /// earliest of them leaves the list.
+    fn add_formatting(
+        &mut self,
+        n: usize,
+        sizing: Vec<(String, String)>,
+        attrs: Vec<(String, String)>,
+    ) {
+        if self.diverged {
+            return;
+        }
+        let fuzzy = attrs
+            .iter()
+            .any(|(a, v)| a.contains('\0') || v.contains(['&', '\r', '\0']));
+        let mut first = None;
+        let mut matches = 0usize;
+        for k in self.after_marker()..self.active.len() {
+            let Some(Active::Element {
+                node,
+                attrs: other,
+                fuzzy: other_fuzzy,
+                ..
+            }) = self.active.get(k)
+            else {
+                continue;
+            };
+            if self.tree.nodes[*node].name != self.tree.nodes[n].name {
+                continue;
+            }
+            if *other == attrs {
+                first.get_or_insert(k);
+                matches += 1;
+            } else if fuzzy || *other_fuzzy {
+                self.diverged = true;
+                return;
+            }
+        }
+        if matches >= 3 {
+            if let Some(k) = first {
+                self.active.remove(k);
+            }
+        }
+        if self.active.len() >= MAX_ACTIVE {
+            self.diverged = true;
+            return;
+        }
+        self.active.push(Active::Element {
+            node: n,
+            sizing,
+            attrs,
+            fuzzy,
+        });
+    }
+
+    fn add_marker(&mut self) {
+        if self.diverged {
+            return;
+        }
+        if self.active.len() >= MAX_ACTIVE {
+            self.diverged = true;
+            return;
+        }
+        self.active.push(Active::Marker);
+    }
+
+    /// html5ever's answer to a formatting element's end tag, as far as the
+    /// split follows it (HTML §13.2.6.4.7, the adoption agency algorithm):
+    /// `true` when handled. A special element above it (the furthest block,
+    /// which html5ever moves a copy of the formatting element into) or a
+    /// foreign one isn't followed: the caller's plain pop then runs, and
+    /// marks the stack diverged.
+    fn end_formatting(&mut self, name: &str, end: usize, markup: usize) -> bool {
+        if self.diverged {
+            return false;
+        }
+        if let Some(&top) = self.stack.last() {
+            let node = &self.tree.nodes[top];
+            let listed = self
+                .active
+                .iter()
+                .any(|e| matches!(e, Active::Element { node, .. } if *node == top));
+            if node.name == name && !node.foreign && !listed {
+                self.pop(end);
+                return true;
+            }
+        }
+        let Some(k) = self.entry_named(name) else {
+            return false;
+        };
+        let Some(Active::Element { node, .. }) = self.active.get(k) else {
+            return false;
+        };
+        let node = *node;
+        if !self.tree.nodes[node].on_stack {
+            // Not open: html5ever drops it from the list, and the tag.
+            self.active.remove(k);
+            return true;
+        }
+        let Some(at) = self.stack.iter().rposition(|&s| s == node) else {
+            return false;
+        };
+        let above = self.stack.get(at + 1..).unwrap_or_default();
+        if above.iter().any(|&s| is_special(&self.tree.nodes[s])) {
+            return false;
+        }
+        // No furthest block: what's above closes with it, and a formatting
+        // element there stays active.
+        while self.stack.len() > at {
+            let closing = if self.stack.len() == at + 1 {
+                end
+            } else {
+                markup
+            };
+            self.pop(closing);
+        }
+        if let Some(k) = self
+            .active
+            .iter()
+            .rposition(|e| matches!(e, Active::Element { node: m, .. } if *m == node))
+        {
+            self.active.remove(k);
+        }
+        true
+    }
+
+    /// Adds the text in `start..end` as html5ever would: a copy of each
+    /// active formatting element no longer open opens first. `skip_lf`: it
+    /// follows `<pre>` or `<listing>`, which drop a first line feed.
+    fn text(&mut self, src: &str, start: usize, end: usize, skip_lf: bool) -> Option<()> {
+        let mut text = src.get(start..end).unwrap_or_default();
+        if skip_lf {
+            text = text
+                .strip_prefix("\r\n")
+                .or_else(|| text.strip_prefix(['\n', '\r']))
+                .unwrap_or(text);
+        }
+        // A NUL is dropped; whitespace in a table stays where it is.
+        let blank = |b: u8| matches!(b, 0 | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+        let in_table = self
+            .top()
+            .is_some_and(|t| !t.foreign && TABLE_PARTS.contains(&t.name.as_str()));
+        if text.bytes().any(|b| b != 0) && !(in_table && text.bytes().all(blank)) {
+            // html5ever moves it out of the table (foster-parenting): that
+            // only counts where a table part hides it (#2961), or where it
+            // closes a `<colgroup>` first (#2999 review).
+            self.diverged = self.diverged || (in_table && self.fostered_out_of_hiding());
+            self.rebuild(start)?;
+        }
+        let holder = self.holder();
+        let n = self.tree.nodes.len();
+        self.tree.text(src, start, end, holder);
+        let restyled = self.restyles();
+        if let Some(node) = self.tree.nodes.get_mut(n) {
+            node.restyled = restyled;
+        }
+        Some(())
+    }
+
+    /// Whether text html5ever moves out of the table now leaves a table
+    /// part that hides or removes it, or a `<colgroup>`, which html5ever
+    /// closes then: from the current node down to the table, itself too.
+    fn fostered_out_of_hiding(&self) -> bool {
+        for &s in self.stack.iter().rev() {
+            let node = &self.tree.nodes[s];
+            if node.hiding != Hiding::No || node.cleaned || node.name == "colgroup" {
+                return true;
+            }
+            if node.name == "table" && !node.foreign {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether what opens now may hold a copy of a formatting element
+    /// opened before it: one is on the list, or the list isn't followed.
+    fn restyles(&self) -> bool {
+        self.diverged
+            || self
+                .active
+                .iter()
+                .any(|e| matches!(e, Active::Element { .. }))
+    }
+}
+
 impl Tree {
     /// The element tree of `src`, or `None` when more than [`MAX_OPEN`]
     /// elements are open at once.
     fn parse(src: &str) -> Option<Self> {
         let bytes = src.as_bytes();
         let lower = src.to_ascii_lowercase();
-        let mut tree = Tree {
-            nodes: Vec::new(),
-            root: Vec::new(),
+        let mut b = Builder {
+            tree: Tree {
+                nodes: Vec::new(),
+                root: Vec::new(),
+            },
+            stack: Vec::new(),
+            open: HashMap::new(),
+            active: Vec::new(),
+            diverged: false,
+            budget: src.len().saturating_add(REBUILD_ALLOWANCE),
         };
-        let mut stack: Vec<usize> = Vec::new();
-        // How many of each element are open, so an end tag with none open
-        // costs nothing and one with some costs only what it closes: linear
-        // overall (#1603 review).
-        let mut open: HashMap<String, usize> = HashMap::new();
-        // The stack may differ from html5ever's from here on: images are
-        // then priced with no ancestors (#2953 review).
-        let mut diverged = false;
+        // `<pre>` or `<listing>` just opened.
+        let mut after_pre = false;
+        // A style may undo `visibility:hidden` below it (#2961), as the
+        // sanitiser's own flag; any style the split reads counts, which can
+        // only keep more shown.
+        let mut unhides = false;
         let mut i = 0;
         let mut text_from = 0;
-        while let Some(&b) = bytes.get(i) {
-            if b != b'<' {
+        while let Some(&c) = bytes.get(i) {
+            if c != b'<' {
                 i += 1;
                 continue;
             }
@@ -551,7 +1079,7 @@ impl Tree {
                 None
             };
             if let Some(next) = next {
-                tree.text(src, text_from, markup, &stack);
+                b.text(src, text_from, markup, std::mem::take(&mut after_pre))?;
                 i = next;
                 text_from = next;
                 continue;
@@ -561,51 +1089,68 @@ impl Tree {
                 i += 1;
                 continue;
             };
-            tree.text(src, text_from, markup, &stack);
+            b.text(src, text_from, markup, std::mem::take(&mut after_pre))?;
             i = tag.next;
             text_from = i;
             if tag.end_tag {
                 // `</body>` and `</html>` end the content.
                 if matches!(tag.name.as_str(), "body" | "html") {
                     // html5ever keeps them open: what follows stays inside.
-                    diverged |= !stack.is_empty();
-                    while let Some(n) = stack.pop() {
-                        tree.close(n, markup);
+                    b.diverged |= !b.stack.is_empty();
+                    while !b.stack.is_empty() {
+                        b.pop(markup);
                     }
-                    open.clear();
+                    b.open.clear();
                     continue;
                 }
-                if open.get(&tag.name).is_some_and(|&count| count > 0) {
-                    if let Some(at) = stack.iter().rposition(|&n| tree.nodes[n].name == tag.name) {
+                // `</br>` is read as `<br>`.
+                if tag.name == "br" {
+                    b.rebuild(markup)?;
+                }
+                let handled = FORMATTING.contains(&tag.name.as_str())
+                    && b.end_formatting(&tag.name, i, markup);
+                if !handled && b.is_open(&tag.name) {
+                    if let Some(at) = b
+                        .stack
+                        .iter()
+                        .rposition(|&n| b.tree.nodes[n].name == tag.name)
+                    {
                         // Closing more than the top is where html5ever's
-                        // rules (special elements, formatting elements
-                        // rebuilt) part from a plain stack.
-                        diverged |= at + 1 != stack.len();
-                        while stack.len() > at {
-                            if let Some(n) = stack.pop() {
-                                closed_one(&mut open, &tree.nodes[n].name);
-                                tree.close(n, if stack.len() == at { i } else { markup });
-                            }
+                        // rules (special elements, scope) part from a plain
+                        // stack, but for formatting elements: every end tag
+                        // but `</form>` closes those with it, and they stay
+                        // active (#2954).
+                        let above = b.stack.get(at + 1..).unwrap_or_default();
+                        b.diverged |= !above.is_empty()
+                            && (tag.name == "form"
+                                || !above.iter().all(|&s| is_formatting(&b.tree.nodes[s])));
+                        while b.stack.len() > at {
+                            let end = if b.stack.len() == at + 1 { i } else { markup };
+                            b.pop(end);
                         }
                     }
                 }
                 // `</h1>` closes an open `<h2>`; `</br>` and `</p>` end foreign content.
-                let top = stack.last().map(|&s| &tree.nodes[s]);
                 let other_heading_open = HEADINGS.contains(&tag.name.as_str())
-                    && HEADINGS
-                        .iter()
-                        .any(|&h| h != tag.name && open.get(h).is_some_and(|&c| c > 0));
-                diverged |= other_heading_open
-                    || top.is_some_and(|t| t.foreign && matches!(tag.name.as_str(), "br" | "p"));
+                    && HEADINGS.iter().any(|&h| h != tag.name && b.is_open(h));
+                b.diverged |= other_heading_open
+                    || b.top()
+                        .is_some_and(|t| t.foreign && matches!(tag.name.as_str(), "br" | "p"));
                 continue;
             }
-            diverged |= start_diverges(&tag.name, &tree, &stack, &open);
+            unhides |= tag
+                .sizing
+                .iter()
+                .any(|(attr, value)| attr == "style" && sanitize::may_unhide(value));
+            if !b.diverged {
+                b.diverged = start_diverges(&tag.name, &b);
+            }
             match tag.name.as_str() {
                 // Transparent: their content is the document's.
                 "html" | "body" => {
                     // Their own sizes aren't read here: html5ever applies them.
                     // A style that sets no size (`margin:0`) is no matter.
-                    diverged |= tag.sizing.iter().any(|(attr, value)| {
+                    b.diverged |= tag.sizing.iter().any(|(attr, value)| {
                         attr != "style" || {
                             let v = value.to_ascii_lowercase();
                             ["font", "width", "height", "zoom"]
@@ -615,123 +1160,210 @@ impl Tree {
                     });
                     // `<body>` ends an open `<head>`; another one inside the content is ignored.
                     if tag.name == "body" {
-                        if let [n] = stack[..] {
-                            if tree.nodes[n].name == "head" {
-                                stack.pop();
-                                closed_one(&mut open, "head");
-                                tree.close(n, markup);
+                        if let [n] = b.stack[..] {
+                            if b.tree.nodes[n].name == "head" {
+                                b.pop(markup);
                             }
                         }
                     }
                     continue;
                 }
-                name if CLOSES_P.contains(&name) => {
-                    if let Some(&top) = stack.last() {
-                        if tree.nodes[top].name == "p" {
-                            stack.pop();
-                            closed_one(&mut open, "p");
-                            tree.close(top, markup);
+                "table" => {
+                    if b.top().is_some_and(|t| t.name == "p") {
+                        b.pop(markup);
+                    }
+                }
+                // The `<p>` closes with the formatting elements above it.
+                name if CLOSES_P.contains(&name) && b.p_under_formatting() => {
+                    while let Some(&top) = b.stack.last() {
+                        let p = b.tree.nodes[top].name == "p";
+                        b.pop(markup);
+                        if p {
+                            break;
                         }
+                    }
+                    // A heading then closes the heading the `<p>` was in
+                    // (HTML §13.2.6.4.7, #2978).
+                    if HEADINGS.contains(&name) && b.top_in_body().is_some_and(is_heading) {
+                        while b.top().is_some_and(|t| !is_heading(t)) {
+                            b.pop(markup);
+                        }
+                        b.pop(markup);
                     }
                 }
                 _ => {}
             }
-            let foreign = stack.last().is_some_and(|&s| tree.nodes[s].foreign);
-            let n = tree.open(tag.name, tag.class, markup, &stack);
-            tree.nodes[n].foreign =
-                foreign || matches!(tree.nodes[n].name.as_str(), "svg" | "math");
-            // Sizes resolve against the open ancestors, as in the sanitiser's
-            // tracker pass (#2939): an `em` image in a `font-size:0` wrapper,
-            // a `%` one in a 2 px box.
-            let parent = if diverged {
-                SizeContext::UNSURE
-            } else {
-                stack
-                    .last()
-                    .map_or(SizeContext::ROOT, |&s| tree.nodes[s].size)
-            };
+            if tag.name == "a" && !b.diverged {
+                // An `<a>` still active and not open just leaves the list;
+                // an open one is closed first, and `start_diverges` said so.
+                if let Some(k) = b.entry_named("a") {
+                    if b.closed_entry(k) {
+                        b.active.remove(k);
+                    }
+                }
+            }
+            if !NO_REBUILD.contains(&tag.name.as_str()) && !CLOSES_P.contains(&tag.name.as_str()) {
+                b.rebuild(markup)?;
+            }
+            // A rebuilt `<nobr>` is closed first.
+            if tag.name == "nobr" && b.is_open("nobr") {
+                b.diverged = true;
+            }
+            let formatting = FORMATTING.contains(&tag.name.as_str());
+            let marker = MARKERS.contains(&tag.name.as_str());
+            let pre = matches!(tag.name.as_str(), "pre" | "listing");
+            let foreign = b.top().is_some_and(|t| t.foreign);
+            let holder = b.holder();
+            let n = b.tree.open(tag.name, tag.class, markup, holder);
+            b.tree.nodes[n].restyled = b.restyles();
+            b.tree.nodes[n].foreign =
+                foreign || matches!(b.tree.nodes[n].name.as_str(), "svg" | "math");
+            let parent = b.size();
             let attrs: Vec<(&str, &str)> = tag
                 .sizing
                 .iter()
                 .map(|(a, v)| (a.as_str(), v.as_str()))
                 .collect();
-            if tree.nodes[n].name == "img" {
-                tree.nodes[n].tracker = sanitize::is_tracker_sized(&attrs, parent);
+            if b.tree.nodes[n].name == "img" {
+                b.tree.nodes[n].tracker = sanitize::is_tracker_sized(&attrs, parent);
             } else {
-                tree.nodes[n].size = sanitize::size_context(&tree.nodes[n].name, &attrs, parent);
+                b.tree.nodes[n].size =
+                    sanitize::size_context(&b.tree.nodes[n].name, &attrs, parent);
             }
-            if VOID.contains(&tree.nodes[n].name.as_str()) || (tag.self_closing && foreign) {
-                tree.close(n, i);
-            } else if !foreign && RAW_TEXT.contains(&tree.nodes[n].name.as_str()) {
-                let name = tree.nodes[n].name.clone();
+            let node = &mut b.tree.nodes[n];
+            let name = node.name.as_str();
+            node.cleaned = sanitize::cleans_content(name) && !IGNORED_IN_BODY.contains(&name);
+            node.hiding = sanitize::hiding(name, &attrs);
+            // A self-closing `<svg/>` or `<math/>` closes too (#2961 review).
+            let closes = tag.self_closing && b.tree.nodes[n].foreign;
+            if VOID.contains(&b.tree.nodes[n].name.as_str()) || closes {
+                b.tree.close(n, i, !b.diverged);
+            } else if !foreign && RAW_TEXT.contains(&b.tree.nodes[n].name.as_str()) {
+                let name = b.tree.nodes[n].name.clone();
                 let content_end = raw_text_end(&lower, i, &name);
-                if SHOWN_RAW_TEXT.contains(&name.as_str()) {
-                    tree.text(src, i, content_end, &[n]);
+                if !HIDDEN.contains(&name.as_str()) {
+                    b.tree.text(src, i, content_end, Some(n));
                 }
                 let after = if content_end < lower.len() {
                     find_or_end(&lower, content_end, ">", 1)
                 } else {
                     content_end
                 };
-                tree.close(n, after);
+                b.tree.close(n, after, !b.diverged);
                 i = after;
                 text_from = after;
             } else {
-                stack.push(n);
-                *open.entry(tree.nodes[n].name.clone()).or_default() += 1;
-                if stack.len() > MAX_OPEN {
-                    return None;
+                b.push(n)?;
+                if !foreign {
+                    if formatting {
+                        b.add_formatting(n, tag.sizing, tag.attrs);
+                    } else if marker {
+                        b.add_marker();
+                    }
+                    after_pre = pre;
                 }
             }
         }
-        tree.text(src, text_from, bytes.len(), &stack);
-        while let Some(n) = stack.pop() {
-            tree.close(n, bytes.len());
+        b.text(src, text_from, bytes.len(), after_pre)?;
+        while !b.stack.is_empty() {
+            b.pop(bytes.len());
         }
-        Some(tree)
+        // Where the split parted from html5ever, it may have missed a style
+        // html5ever reads.
+        b.tree.settle(unhides || b.diverged);
+        Some(b.tree)
     }
 
-    fn open(&mut self, name: String, class: String, start: usize, stack: &[usize]) -> usize {
-        let n = self.nodes.len();
-        self.nodes.push(Node {
-            name,
-            class,
-            start,
-            end: start,
-            children: Vec::new(),
-            visible: false,
-            last_char: None,
-            tracker: false,
-            size: SizeContext::ROOT,
-            foreign: false,
-        });
-        match stack.last() {
-            Some(&parent) => self.nodes[parent].children.push(n),
+    /// A new element under `parent` (`None`: the document).
+    fn open(&mut self, name: String, class: String, start: usize, parent: Option<usize>) -> usize {
+        let n = self.element(name, start, None);
+        self.nodes[n].class = class;
+        self.nodes[n].holder = Some(n);
+        match parent {
+            Some(parent) => self.nodes[parent].children.push(n),
             None => self.root.push(n),
         }
         n
     }
 
-    /// Ends element `n` at `end`, and works out whether it shows anything.
-    fn close(&mut self, n: usize, end: usize) {
-        let name = self.nodes[n].name.as_str();
-        let (visible, last_char) = if HIDDEN.contains(&name) {
-            (false, None)
-        } else {
-            let media = MEDIA.contains(&name) && !self.nodes[n].tracker;
-            let children = &self.nodes[n].children;
-            let visible = media || children.iter().any(|&c| self.nodes[c].visible);
-            let last = children.iter().rev().find_map(|&c| self.nodes[c].last_char);
-            (visible, last)
-        };
-        let node = &mut self.nodes[n];
-        node.end = end;
-        node.visible = visible;
-        node.last_char = last_char;
+    /// A copy of a formatting element html5ever rebuilt: it sizes what opens
+    /// in it, which goes in `holder` in the tree.
+    fn rebuilt(&mut self, name: String, start: usize, holder: Option<usize>) -> usize {
+        self.element(name, start, holder)
     }
 
-    /// Adds the text in `start..end`, if any shows, under the innermost open element.
-    fn text(&mut self, src: &str, start: usize, end: usize, stack: &[usize]) {
+    fn element(&mut self, name: String, start: usize, holder: Option<usize>) -> usize {
+        let n = self.nodes.len();
+        self.nodes.push(Node {
+            name,
+            class: String::new(),
+            start,
+            end: start,
+            children: Vec::new(),
+            visible: false,
+            shown: false,
+            cleaned: false,
+            hiding: Hiding::No,
+            last_char: None,
+            tracker: false,
+            size: SizeContext::ROOT,
+            foreign: false,
+            holder,
+            on_stack: false,
+            restyled: false,
+        });
+        n
+    }
+
+    /// Ends element `n` at `end`. `settled`: the split's stack has been
+    /// html5ever's all along, so `n` holds what html5ever puts in it, and
+    /// the sanitiser removes or hides that with it (#2961); otherwise
+    /// what's in it counts wherever html5ever puts it.
+    fn close(&mut self, n: usize, end: usize, settled: bool) {
+        let node = &mut self.nodes[n];
+        node.end = end;
+        if !settled {
+            node.cleaned = false;
+            node.hiding = Hiding::No;
+        }
+    }
+
+    /// Works out what each element shows, children before their parents
+    /// (each opens after its parent). `unhides`: a style may undo
+    /// `visibility:hidden`, which then hides nothing, as in the sanitiser.
+    fn settle(&mut self, unhides: bool) {
+        for n in (0..self.nodes.len()).rev() {
+            let node = &self.nodes[n];
+            // Text is settled already.
+            if node.name.is_empty() {
+                continue;
+            }
+            let (visible, shown, last_char) =
+                if node.cleaned || (!node.foreign && HIDDEN.contains(&node.name.as_str())) {
+                    (false, false, None)
+                } else {
+                    let image = node.name == "img" && !node.tracker;
+                    let hidden = match node.hiding {
+                        Hiding::No => false,
+                        Hiding::Yes => true,
+                        Hiding::Visibility => !unhides,
+                    };
+                    let children = &node.children;
+                    let visible = image || children.iter().any(|&c| self.nodes[c].visible);
+                    let shown = !hidden && (image || children.iter().any(|&c| self.nodes[c].shown));
+                    let last = children.iter().rev().find_map(|&c| self.nodes[c].last_char);
+                    (visible, shown, last)
+                };
+            let node = &mut self.nodes[n];
+            node.visible = visible;
+            node.shown = shown;
+            node.last_char = last_char;
+        }
+    }
+
+    /// Adds the text in `start..end`, if any shows, under `parent` (`None`:
+    /// the document).
+    fn text(&mut self, src: &str, start: usize, end: usize, parent: Option<usize>) {
         if start >= end {
             return;
         }
@@ -746,15 +1378,52 @@ impl Tree {
             end,
             children: Vec::new(),
             visible: true,
+            shown: true,
+            cleaned: false,
+            hiding: Hiding::No,
             last_char: Some(last_char),
             tracker: false,
             size: SizeContext::ROOT,
             foreign: false,
+            holder: None,
+            on_stack: false,
+            restyled: false,
         });
-        match stack.last() {
-            Some(&parent) => self.nodes[parent].children.push(n),
+        match parent {
+            Some(parent) => self.nodes[parent].children.push(n),
             None => self.root.push(n),
         }
+    }
+
+    /// Whether every image after the quote at `start..end` that this tree
+    /// takes for a tracker is one in `rest` too, the source less the quote
+    /// (#2979 review). html5ever never reads the quote when it parses `rest`,
+    /// so a formatting element the quote leaves active, or one it closes or
+    /// drops from the list, sizes the images after it here but not there:
+    /// `rest` is read again, as the sanitiser reads it, rather than trusting
+    /// sizes the quote had a hand in. `false` also when `rest` can't be read,
+    /// or reads an image here differently (#2979 self-review).
+    fn trackers_hold(&self, rest: &str, start: usize, end: usize) -> bool {
+        let trackers: HashSet<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.tracker && n.start >= end)
+            .map(|n| n.start)
+            .collect();
+        if trackers.is_empty() {
+            return true;
+        }
+        let Some(shown) = Tree::parse(rest) else {
+            return false;
+        };
+        let shift = end.saturating_sub(start);
+        let still: HashSet<usize> = shown
+            .nodes
+            .iter()
+            .filter(|n| n.name == "img" && n.tracker && n.start >= start)
+            .map(|n| n.start.saturating_add(shift))
+            .collect();
+        trackers.is_subset(&still)
     }
 
     /// The trailing quote and its attribution, if any.
@@ -764,16 +1433,30 @@ impl Tree {
         // Every node beside the path down to the quote.
         let mut beside: Vec<usize> = Vec::new();
         for _ in 0..=MAX_WRAPPERS {
-            let shown: Vec<usize> = children
-                .iter()
-                .copied()
-                .filter(|&c| self.nodes[c].visible)
-                .collect();
+            // What the sanitiser shows (#2961). Where it shows nothing here,
+            // a wrapper hides the quote with the reply: what's in it is
+            // read as if shown, and the quote keeps that wrapper.
+            let pick = |keep: fn(&Node) -> bool| -> Vec<usize> {
+                children
+                    .iter()
+                    .copied()
+                    .filter(|&c| keep(&self.nodes[c]))
+                    .collect()
+            };
+            let mut shown = pick(|n| n.shown);
+            if shown.is_empty() {
+                shown = pick(|n| n.visible);
+            }
             let (&last, earlier) = shown.split_last()?;
             beside.extend(children.iter().copied().filter(|&c| c != last));
             let node = &self.nodes[last];
             let gmail = node.name == "div" && has_class(&node.class, "gmail_quote");
             if node.name == "blockquote" || gmail {
+                // Its document would leave out a formatting element that
+                // styles it in place.
+                if node.restyled {
+                    return None;
+                }
                 let mut start = node.start;
                 let mut earlier = earlier;
                 if node.name == "blockquote" {
@@ -783,6 +1466,9 @@ impl Tree {
                         let attribution = has_class(&p.class, "moz-cite-prefix")
                             || matches!(p.last_char, Some(':' | '\u{FF1A}'));
                         if attribution {
+                            if p.restyled {
+                                return None;
+                            }
                             start = p.start;
                             earlier = rest;
                         }
@@ -797,7 +1483,10 @@ impl Tree {
                     .iter()
                     .map(|&c| &self.nodes[c])
                     .filter(|c| {
-                        !SETUP.contains(&c.name.as_str()) && (c.end <= start || c.start >= end)
+                        // A `<head>` html5ever ignores holds body content:
+                        // that isn't setup (#2961 review).
+                        let setup = SETUP.contains(&c.name.as_str()) && !c.visible;
+                        !setup && (c.end <= start || c.start >= end)
                     })
                     .map(|c| (c.start, c.end))
                     .collect();
@@ -901,8 +1590,10 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
         i += 1;
     }
     let name = lower.get(name_start..i)?.to_owned();
+    let formatting = !end_tag && FORMATTING.contains(&name.as_str());
     let mut class = String::new();
     let mut sizing = Vec::new();
+    let mut attrs: Vec<(String, String)> = Vec::new();
     let mut self_closing = false;
     loop {
         while i < bytes.len() && matches!(bytes[i], b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
@@ -944,6 +1635,9 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
             if matches!(attr, "width" | "height" | "style" | "size") && !end_tag {
                 sizing.push((attr.to_owned(), String::new()));
             }
+            if formatting {
+                attrs.push((attr.to_owned(), String::new()));
+            }
             continue;
         }
         i = j + 1;
@@ -977,13 +1671,21 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
         if matches!(attr, "width" | "height" | "style" | "size") && !end_tag {
             sizing.push((attr.to_owned(), value.to_owned()));
         }
+        if formatting {
+            attrs.push((attr.to_owned(), value.to_owned()));
+        }
     }
+    // The tokenizer keeps an attribute's first copy: a stable sort by name
+    // keeps it first among its repeats.
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    attrs.dedup_by(|later, first| later.0 == first.0);
     Some(Tag {
         name,
         class,
         end_tag,
         self_closing,
         sizing,
+        attrs,
         next: i,
     })
 }
@@ -1140,6 +1842,15 @@ mod tests {
         );
     }
 
+    /// A `<head>` that holds body text is no setup: its text is new text,
+    /// and the quote leaves it out (#2961 review).
+    #[test]
+    fn html_head_with_body_text_stays_out_of_the_quote() {
+        let (rest, quote) = html("<head><div>Hi Ben,</div></head><blockquote>q</blockquote>");
+        assert_eq!(rest, "<head><div>Hi Ben,</div></head>");
+        assert_eq!(quote.as_deref(), Some("<blockquote>q</blockquote>"));
+    }
+
     #[test]
     fn html_thunderbird_cite_prefix() {
         let (rest, quote) = html(concat!(
@@ -1257,6 +1968,20 @@ mod tests {
             quote.as_deref(),
             Some(r#"<div dir="rtl"><blockquote>q</blockquote></div>"#)
         );
+    }
+
+    #[test]
+    fn html_a_formatting_element_active_at_the_quote_keeps_it_shown() {
+        // #2979 self-review: html5ever puts a copy of the font in the quote,
+        // which the quote's document alone would leave out: the hidden text
+        // would show once the quote is opened.
+        for src in [
+            "<p>New<font style=\"display:none\">x<blockquote>secret</blockquote>",
+            "<div>New<font style=\"display:none\"></div><blockquote>secret</blockquote>",
+            "<p>New</p><p>Ben<b> wrote:</p><blockquote>q</blockquote>",
+        ] {
+            assert_eq!(html(src), (src.to_owned(), None), "{src}");
+        }
     }
 
     #[test]
@@ -1391,12 +2116,56 @@ mod tests {
         assert!(quote.is_some_and(|q| q.ends_with("<blockquote>q</blockquote>")));
     }
 
-    /// Under `<svg>`, `<style>` is an ordinary element: its text shows, so
-    /// it's new text after the quote, not hidden raw text (#1603 review).
+    /// Every `<p> </p>` rebuilds the 63 formatting elements `</div>` closed:
+    /// the rebuild budget keeps that linear (#2954).
+    #[test]
+    fn many_rebuilt_formatting_elements_scan_quickly() {
+        let mut src = String::from("<p>New</p><blockquote>q</blockquote><div>");
+        for n in 0..MAX_ACTIVE - 1 {
+            src.push_str(&format!("<font id=\"{n}\">"));
+        }
+        src.push_str("</div>");
+        // More is too costly to sanitise, and isn't split.
+        let paragraphs = 1_000;
+        src.push_str(&"<p> </p>".repeat(paragraphs));
+        let started = std::time::Instant::now();
+        let (rest, quote) = html(&src);
+        quick(started);
+        assert!(rest.starts_with("<p>New</p><div>") && !rest.contains("<blockquote>"));
+        assert_eq!(
+            quote.as_deref().map(|q| q.ends_with("q</blockquote>")),
+            Some(true)
+        );
+        let tree = Tree::parse(&src).map(|t| t.nodes.len()).unwrap_or_default();
+        // 63,000 copies without the budget.
+        let most = 2 * paragraphs + MAX_ACTIVE + (src.len() + REBUILD_ALLOWANCE) / REBUILD_COST;
+        assert!(tree <= most, "{tree} nodes, {most} at most");
+    }
+
+    /// More formatting elements active than [`MAX_ACTIVE`]: the split stops
+    /// following them, so an image after them never folds the quote.
+    #[test]
+    fn a_long_list_of_active_formatting_elements_is_not_followed() {
+        let mut src = String::from("<p>New</p><blockquote>q</blockquote><div>");
+        src.push_str(r#"<font style="font-size:0">"#);
+        for n in 0..MAX_ACTIVE {
+            src.push_str(&format!("<font id=\"{n}\">"));
+        }
+        src.push_str(r#"</div><img src="https://t.example.com/o.gif" style="width:1em">"#);
+        assert_eq!(html(&src).1, None);
+    }
+
+    /// Under `<svg>`, `<style>` is an ordinary element, not raw text: a
+    /// `<p>` in it is a tag, which ends the `<svg>`, so its text shows after
+    /// the quote (#1603 review). The sanitiser removes the `<svg>` and
+    /// anything still in it (#2961).
     #[test]
     fn html_style_inside_svg_is_not_raw_text() {
-        let src = "<p>New</p><blockquote>q</blockquote><svg><style>reply</style></svg>";
+        let src = "<p>New</p><blockquote>q</blockquote><svg><style><p>reply</p></style></svg>";
         assert_eq!(html(src), (src.to_owned(), None));
+        let (_, quote) =
+            html("<p>New</p><blockquote>q</blockquote><svg><style>reply</style></svg>");
+        assert!(quote.is_some());
     }
 
     #[test]
