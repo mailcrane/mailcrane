@@ -751,7 +751,7 @@ class UniffiMailboxCore(
             listAccounts(dbPath).mapNotNull { account ->
                 listFolders(dbPath, account.id)
                     .firstOrNull { it.role == FolderRole.INBOX }
-                    ?.let { SearchInbox(account.id, it.id, account.receivingSignedOut) }
+                    ?.let { SearchInbox(account.id, it.id, account.receivingSignedOut, account.color) }
             }
         }
 
@@ -1009,9 +1009,13 @@ data class UnifiedSyncReport(
     val failures: List<AccountSyncFailure> = emptyList(),
 )
 
-/** An account's Inbox, which search from All inboxes asks (#1573); [signedOut] for receiving, so not asked. */
+/**
+ * An account's Inbox, which search from All inboxes asks (#1573); [signedOut] for receiving, so not asked. [color] is
+ * the account's marker colour, as its rows show it.
+ */
 data class SearchInbox(
     val accountId: Long,
     val folderId: Long,
     val signedOut: Boolean = false,
+    val color: UInt = 0u,
 )

@@ -331,7 +331,8 @@ class SearchViewModel
 
         /**
          * From All inboxes, the Inbox of each account with a server to ask (#1573), signed-out ones too: they
-         * aren't asked, but the search hasn't asked every server while there is one. Set by [checkServer].
+         * aren't asked, but the search hasn't asked every server while there is one. Set by [checkServer], and read
+         * again by each server search, as accounts are added, removed or signed in meanwhile (#1573 self-review).
          */
         private var servers: List<SearchInbox> = emptyList()
 
@@ -510,7 +511,9 @@ class SearchViewModel
                         val current = _state.value.query.trim() == query
                         _state.update { it.copy(searchingServer = false) }
                         if (fromButton && current) {
-                            notices.post(if (everyAccount) R.string.search_servers_failed else R.string.search_server_failed)
+                            notices.post(
+                                if (everyAccount) R.string.search_servers_failed else R.string.search_server_failed,
+                            )
                         }
                         return@launch
                     }
@@ -523,7 +526,11 @@ class SearchViewModel
                             notices.post(R.string.search_some_servers_failed)
                         } else if (found.notAsked) {
                             notices.post(
-                                if (everyAccount) R.string.search_servers_not_asked else R.string.search_server_not_asked,
+                                if (everyAccount) {
+                                    R.string.search_servers_not_asked
+                                } else {
+                                    R.string.search_server_not_asked
+                                },
                             )
                         }
                     }
@@ -612,7 +619,9 @@ class SearchViewModel
             val unasked =
                 if (everyAccount) {
                     // From All inboxes, the Inboxes the servers are asked about (#1573).
-                    servers.filterNot { it.signedOut }.sumOf { core.unsearchedTextCount(it.accountId, query, it.folderId) }
+                    servers
+                        .filterNot { it.signedOut }
+                        .sumOf { core.unsearchedTextCount(it.accountId, query, it.folderId) }
                 } else {
                     core.unsearchedTextCount(accountId, query, folder)
                 }
@@ -637,7 +646,8 @@ class SearchViewModel
                     }
                 return ServerAnswer(found.asked, found.matches, failed = false, notAsked = !found.asked)
             }
-            val servers = servers
+            val servers = inboxesWithServers()
+            this.servers = servers
             val asking = servers.filterNot { it.signedOut }
             // Every answer is merged once, when the last has come or failed (#1573).
             val answers =
@@ -655,17 +665,22 @@ class SearchViewModel
                 }
             val answered = answers.filterNotNull()
             if (answered.isEmpty()) return null
-            // Each account's matches name their account, should the rows not be read again ([matchesNow]); the same
-            // message in two accounts is two messages. At most a page of them, newest first.
+            // Each account's matches name their account and its colour, should the rows not be read again
+            // ([matchesNow], #1573 self-review); the same message in two accounts is two messages. At most a page of
+            // them, newest first.
             val matches =
                 answered
-                    .flatMap { (inbox, found) -> found.matches.map { it.copy(accountId = inbox.accountId) } }
+                    .flatMap { (inbox, found) ->
+                        found.matches.map { it.copy(accountId = inbox.accountId, accountColor = inbox.color) }
+                    }
                     .sortedWith(NEWEST_FIRST)
                     .take(LIMIT)
             val failed = answered.size < answers.size
             return ServerAnswer(
-                // A signed-out account's server, or a failed one, wasn't asked: the search isn't complete.
-                asked = !failed && answered.size == servers.size && answered.all { it.second.asked },
+                // A signed-out account's server, or a failed one, wasn't asked: the search isn't complete. One that
+                // answered it wasn't asked is left out by the query (its account: or in:) while another was asked
+                // (#1573 self-review): the servers the query is for have all answered.
+                asked = !failed && answered.size == servers.size && answered.any { it.second.asked },
                 matches = matches,
                 failed = failed,
                 notAsked = !failed && answered.none { it.second.asked },
@@ -1881,7 +1896,11 @@ internal fun SearchNoResultsState(
             NoResultsState(
                 title =
                     stringResource(
-                        if (everyAccount) R.string.search_no_matches_every_inbox else R.string.search_no_matches_anywhere,
+                        if (everyAccount) {
+                            R.string.search_no_matches_every_inbox
+                        } else {
+                            R.string.search_no_matches_anywhere
+                        },
                     ),
                 body = stringResource(R.string.no_results_body),
                 modifier = modifier,
