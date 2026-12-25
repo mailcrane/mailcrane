@@ -2225,7 +2225,11 @@ class ComposeViewModel
                 return
             }
             if (!attachmentChecked && mayForgetAttachment(committed)) {
-                checkAttachment(committed, accountId, sendAt = null) { send(allowUnencrypted, attachmentChecked = true) }
+                checkAttachment(
+                    committed,
+                    accountId,
+                    sendAt = null,
+                ) { send(allowUnencrypted, attachmentChecked = true) }
                 return
             }
             if (awaitsAdvice(committed)) {
@@ -2298,7 +2302,11 @@ class ComposeViewModel
                 return
             }
             if (!attachmentChecked && mayForgetAttachment(committed)) {
-                checkAttachment(committed, accountId, sendAt) { schedule(sendAt, allowUnencrypted, attachmentChecked = true) }
+                checkAttachment(
+                    committed,
+                    accountId,
+                    sendAt,
+                ) { schedule(sendAt, allowUnencrypted, attachmentChecked = true) }
                 return
             }
             if (awaitsAdvice(committed)) {

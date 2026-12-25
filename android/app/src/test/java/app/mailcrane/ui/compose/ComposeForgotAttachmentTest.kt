@@ -138,7 +138,10 @@ class ComposeForgotAttachmentTest {
     fun aWaiverIsForThatTextOnly() {
         val core = core()
         val vm = written(core)
-        core.outcome = { throw app.mailcrane.core.SendFailure.CannotConnect() }
+        core.outcome = {
+            throw app.mailcrane.core.SendFailure
+                .CannotConnect()
+        }
         vm.send()
         vm.sendWithoutAttachment()
         assertEquals(1, core.sentCount)
@@ -165,7 +168,11 @@ class ComposeForgotAttachmentTest {
     @Test
     fun sendAndScheduleAreOffWhileTheCheckRuns() {
         val gate = CompletableDeferred<Unit>()
-        val core = core().apply { forgot = { false }; forgotGate = gate }
+        val core =
+            core().apply {
+                forgot = { false }
+                forgotGate = gate
+            }
         val vm = written(core)
         vm.send()
         assertTrue(vm.state.value.checkingAttachment)
@@ -181,7 +188,11 @@ class ComposeForgotAttachmentTest {
     @Test
     fun discardWhileTheCheckRunsSendsNothing() {
         val gate = CompletableDeferred<Unit>()
-        val core = core().apply { forgot = { false }; forgotGate = gate }
+        val core =
+            core().apply {
+                forgot = { false }
+                forgotGate = gate
+            }
         val vm = written(core)
         vm.send()
         vm.requestDiscard()
