@@ -1886,26 +1886,15 @@ internal fun rememberAttachmentHandlers(
     snackbar: SnackbarHostState,
 ): AttachmentHandlers {
     val context = LocalContext.current
-    val resources = LocalResources.current
-    val scope = rememberCoroutineScope()
-    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
     val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
-    val createDocument =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val a = saving
-            saving = null
-            if (uri != null && a != null) {
-                scope.launch {
-                    val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
-                    val ok = file != null && copyToDocument(context, file, uri)
-                    snackbar.showSnackbar(
-                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
-                    )
-                }
-            }
-        }
+    val save =
+        rememberSaveAs(
+            file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(context)) },
+            copy = { file, uri -> copyToDocument(context, file, uri) },
+            snackbar = snackbar,
+        )
     // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
     val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
     pendingOpen?.let { pending ->
@@ -1938,11 +1927,48 @@ internal fun rememberAttachmentHandlers(
     }
     return AttachmentHandlers(
         open = openChecked,
-        save = { a ->
-            saving = a
-            createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
-        },
+        save = save,
     )
+}
+
+/**
+ * The save-as picker: [file] writes a part's file, [copy] copies it to the picked document, and the snackbar
+ * says which. The part being saved is kept in saved state, so a recreate while the picker is open (rotation,
+ * theme, process death) still writes it when the result comes back (#1871). Only the part id is kept: an
+ * `AttachmentInfo` isn't Parcelable, and the name is only needed at launch.
+ */
+@Composable
+internal fun rememberSaveAs(
+    file: suspend (partId: String) -> java.io.File?,
+    copy: suspend (java.io.File, android.net.Uri) -> Boolean,
+    snackbar: SnackbarHostState,
+    // The name the picker suggests, cleaned by the core as before (a parameter so a JVM test needs no core).
+    suggestedName: (AttachmentInfo) -> String = { sanitizeFilename(it.name.ifBlank { "attachment" }) },
+): (AttachmentInfo) -> Unit {
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
+    // Saveable: a plain remember is gone after a recreate, so the result wrote nothing (#1871).
+    var saving by rememberSaveable { mutableStateOf<String?>(null) }
+    val currentFile by rememberUpdatedState(file)
+    val currentCopy by rememberUpdatedState(copy)
+    val createDocument =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            val partId = saving
+            saving = null
+            if (uri != null && partId != null) {
+                scope.launch {
+                    val written = currentFile(partId)
+                    val ok = written != null && currentCopy(written, uri)
+                    snackbar.showSnackbar(
+                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
+                    )
+                }
+            }
+        }
+    return { a ->
+        saving = a.partId
+        createDocument.launch(suggestedName(a))
+    }
 }
 
 /** What a refused action says (#1383: the reader and a conversation's expanded messages). */
