@@ -2296,7 +2296,7 @@ fn nothing_else_draws_a_marker_from_a_number() {
 #[test]
 fn many_long_lists_take_linear_time() {
     // 100 items a list keeps the 1000 lists, open and close, under the
-    // 400,000 tags the sanitiser takes.
+    // 600,000 units of tags the sanitiser takes.
     let doc = |lists: usize| format!("<ol type=\"a\">{}</ol>", items(100)).repeat(lists);
     let out = run(&doc(1000), false);
     assert!(ol_types(&out.html).is_empty());

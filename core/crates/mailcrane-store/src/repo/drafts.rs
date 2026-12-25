@@ -157,6 +157,9 @@ pub struct DraftUploadFloor {
     pub version: i64,
     /// SHA-256 of each message the tries sent, the newest last.
     pub hashes: Vec<[u8; 32]>,
+    /// A digest of the decoded fields of each message the tries sent, the
+    /// newest last (#2515): a copy the server rewrote still matches it.
+    pub field_hashes: Vec<[u8; 32]>,
 }
 
 /// How many tries' hashes a floor keeps; an older try's copy becomes a
@@ -876,7 +879,8 @@ impl Store {
                  WHERE (?1 IS NULL OR d.account_id = ?1) \
                  AND (?2 IS NULL \
                      OR lower(a.email) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
-                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
+                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
+                     OR lower(shown_name(a.display_name)) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
                  AND NOT EXISTS (SELECT 1 FROM pending_ops o WHERE o.id = d.retired_by_op \
                      AND {owns}) \
                  AND (?4 IS NULL OR ?5 \
@@ -976,7 +980,8 @@ impl Store {
             "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
              dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
              upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
-             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL WHERE id = ?1",
+             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL, \
+             upload_field_hashes = NULL WHERE id = ?1",
             params![id.0, folder.0, uid, version],
         )?;
         Ok(())
@@ -1040,7 +1045,8 @@ impl Store {
             "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
              dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
              upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
-             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL WHERE id = ?1",
+             upload_uidnext = NULL, upload_version = NULL, upload_hashes = NULL, \
+             upload_field_hashes = NULL WHERE id = ?1",
             params![id.0, folder.0, uid, version],
         )?;
         tx.commit()?;
@@ -1055,7 +1061,7 @@ impl Store {
         tx.execute(
             "UPDATE drafts SET upload_folder_id = NULL, upload_uidvalidity = NULL, \
              upload_first_uidnext = NULL, upload_uidnext = NULL, upload_version = NULL, \
-             upload_hashes = NULL WHERE id = ?1",
+             upload_hashes = NULL, upload_field_hashes = NULL WHERE id = ?1",
             params![id.0],
         )?;
         tx.commit()?;
@@ -1087,7 +1093,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
-                 upload_uidnext, upload_version, upload_hashes FROM drafts WHERE id = ?1",
+                 upload_uidnext, upload_version, upload_hashes, upload_field_hashes FROM drafts WHERE id = ?1",
                 params![id.0],
                 |r| {
                     Ok((
@@ -1097,12 +1103,20 @@ impl Store {
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, Option<i64>>(4)?,
                         r.get::<_, Option<Vec<u8>>>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((Some(folder), Some(validity), Some(first), Some(next), Some(version), blob)) =
-            row
+        let Some((
+            Some(folder),
+            Some(validity),
+            Some(first),
+            Some(next),
+            Some(version),
+            blob,
+            field_blob,
+        )) = row
         else {
             return Ok(None);
         };
@@ -1113,6 +1127,7 @@ impl Store {
             uidnext: narrow(next, "upload_uidnext")?,
             version,
             hashes: hashes_from(&blob.unwrap_or_default()),
+            field_hashes: hashes_from(&field_blob.unwrap_or_default()),
         }))
     }
 
@@ -1194,7 +1209,7 @@ impl Store {
         self.conn.execute(
             "UPDATE drafts SET upload_folder_id = ?2, upload_uidvalidity = ?3, \
              upload_first_uidnext = ?4, upload_uidnext = ?5, upload_version = ?6, \
-             upload_hashes = ?7 WHERE id = ?1",
+             upload_hashes = ?7, upload_field_hashes = ?8 WHERE id = ?1",
             params![
                 id.0,
                 floor.map(|f| f.folder.0),
@@ -1202,7 +1217,8 @@ impl Store {
                 floor.map(|f| f.first_uidnext),
                 floor.map(|f| f.uidnext),
                 floor.map(|f| f.version),
-                floor.map(|f| hashes_blob(&f.hashes))
+                floor.map(|f| hashes_blob(&f.hashes)),
+                floor.map(|f| hashes_blob(&f.field_hashes))
             ],
         )?;
         Ok(())
