@@ -280,10 +280,10 @@ pub(super) enum FontSet {
 /// keyword), which CSS drops so the declaration before it stands (CSS Syntax
 /// 3 §8: an invalid declaration is ignored; #2945 review).
 pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
-    let value = trim_css(value).to_ascii_lowercase();
     if !matches!(name, "font-size" | "font") {
         return None;
     }
+    let value = trim_css(value).to_ascii_lowercase();
     match font_global(&value) {
         Some(Some(size)) => return Some(FontSet::Size(size)),
         Some(None) => return Some(FontSet::Parent),

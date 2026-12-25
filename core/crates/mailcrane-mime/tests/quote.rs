@@ -288,6 +288,11 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
         (img("width:1px;min-width:0.1vw"), true),
         (img("width:0.5vw;min-width:0.5vw"), true),
         (img("width:1px;min-width:0.2vw"), true),
+        // A minimum in `ex` and its kin is read at its largest, a whole `em`
+        // (#2953 review): 0.15cap may be 2.4 px at 16 px.
+        (img("width:1px;min-width:0.15cap"), false),
+        (img("width:1px;min-width:0.15rex"), false),
+        (img("width:1px;min-width:0.1cap"), true),
         // A first copy with no value is an empty one: the later copy is
         // still never read.
         (
@@ -345,5 +350,87 @@ fn quote_split_known_limit_rebuilt_formatting_elements() -> R {
     );
     let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
     assert!(split_html_quote(&message).1.is_none());
+    Ok(())
+}
+
+#[test]
+fn where_the_split_cant_follow_html5ever_it_never_folds_a_kept_image() -> R {
+    // #2953 review: html5ever closes, moves and ignores elements a plain
+    // stack keeps (an implied `</li>`, a `</span>` under a `<div>`, text
+    // after `</body>`, a table's foster-parenting). From there the split
+    // prices images with no ancestors, so it never folds the quote over an
+    // image the sanitiser keeps. `true`: the image is tiny whatever its
+    // ancestors, and both still agree it's a tracker.
+    const IMG: &str = "<img src=\"https://t.example.net/p.gif\" style=\"width:1em\">";
+    const PCT: &str = "<img src=\"https://t.example.net/p.gif\" style=\"width:0.5%\">";
+    const PIXEL: &str = "<img src=\"https://t.example.net/p.gif\" width=\"1\" height=\"1\">";
+    let cases: Vec<(String, bool)> = vec![
+        (format!("<ul><li style=\"font-size:0\"><li>{IMG}"), false),
+        (format!("<dl><dt style=\"font-size:0\"><dd>{IMG}"), false),
+        (
+            format!("<div style=\"font-size:0\"><span style=\"font-size:20px\"><div></span>{IMG}"),
+            false,
+        ),
+        (format!("<div style=\"width:1000px\"><p>x</body>{PCT}"), false),
+        (
+            format!("<div style=\"font-size:0\"><table><tr><td>x</td></tr>{IMG}</table></div>"),
+            false,
+        ),
+        (
+            format!("<table style=\"font-size:0\"><tr style=\"font-size:0\">{IMG}<td>x</td></tr></table>"),
+            false,
+        ),
+        (
+            format!("<p style=\"font-size:0\"><span><div>{IMG}</div></span></p>"),
+            false,
+        ),
+        (format!("<svg><g style=\"font-size:0\"><span>{IMG}</span></g></svg>"), false),
+        (
+            "<body style=\"font-size:100px\">\
+             <img src=\"https://t.example.net/p.gif\" style=\"width:0.1em\">"
+                .to_owned(),
+            false,
+        ),
+        (format!("<ul><li style=\"font-size:0\"><li>{PIXEL}"), true),
+        (format!("<div style=\"width:1000px\"><p></body>{PIXEL}"), true),
+    ];
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    for (snippet, tiny) in &cases {
+        let removed = sanitize_html(&unsanitised(snippet)?, &opts).trackers_removed == 1;
+        let message = unsanitised(&format!("<p>Thanks</p><blockquote>q</blockquote>{snippet}"))?;
+        let folds = split_html_quote(&message).1.is_some();
+        assert!(!folds || removed, "folds over a kept image: {snippet}");
+        if *tiny {
+            assert!(removed && folds, "a tiny image: {snippet}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn em_sized_trackers_and_misnested_images_on_fixtures() -> R {
+    // #2953 review: `quote-html-em-tracker.eml` ends with a `width:1em`
+    // pixel in a `font-size:0` wrapper, which both the split and the
+    // sanitiser take for a tracker, so the quote folds.
+    // `quote-html-misnested-image.eml` ends with a `width:1em` photo in an
+    // `<li>` html5ever closes before it: the sanitiser keeps it at 16 px, so
+    // the quote must not fold over it.
+    let opts = SanitizeOptions {
+        allow_remote_content: true,
+        cid_url: |id| format!("mailcrane-cid://msg-1/{id}"),
+    };
+    let tracker = load("quote-html-em-tracker.eml")?;
+    let source = tracker.text_html.as_ref().ok_or("no HTML")?;
+    assert_eq!(sanitize_html(source, &opts).trackers_removed, 1);
+    let (_, quote) = html("quote-html-em-tracker.eml")?;
+    assert!(quote.ok_or("folded")?.contains("line 1"));
+
+    let photo = load("quote-html-misnested-image.eml")?;
+    let source = photo.text_html.as_ref().ok_or("no HTML")?;
+    assert_eq!(sanitize_html(source, &opts).trackers_removed, 0);
+    assert_eq!(html("quote-html-misnested-image.eml")?.1, None);
     Ok(())
 }

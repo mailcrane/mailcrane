@@ -1332,6 +1332,12 @@ fn holds_open(value: &str, axis: &str, font_px: f32) -> bool {
             Some(css_number::saturate(
                 d.value * policy::MIN_SIZE_VIEWPORT_PX / 100.0,
             ))
+        } else if matches!(d.unit.as_str(), "ex" | "ch" | "cap" | "ic") {
+            // A minimum is read at its largest (#2953 review): these can be
+            // as wide as an `em`, where the size table takes half.
+            Some(css_number::saturate(d.value * font_px))
+        } else if matches!(d.unit.as_str(), "rex" | "rch" | "rcap" | "ric") {
+            Some(css_number::saturate(d.value * 16.0))
         } else {
             dimension_px_at(d, font_px)
         }

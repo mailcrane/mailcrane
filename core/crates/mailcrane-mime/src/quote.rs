@@ -300,6 +300,213 @@ struct Tag {
 /// more: such HTML is not split (#1603 review).
 const MAX_OPEN: usize = 1024;
 
+/// html5ever's special elements but `address`, `div` and `p`: where its
+/// search for an `<li>` (or `<dd>`, `<dt>`) to close stops. A shorter list
+/// would only mark more HTML as diverged, which is safe.
+const STOPS_ITEM_CLOSE: &[&str] = &[
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "bgsound",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "details",
+    "dir",
+    "dl",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "iframe",
+    "img",
+    "input",
+    "keygen",
+    "link",
+    "listing",
+    "main",
+    "marquee",
+    "menu",
+    "meta",
+    "nav",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "param",
+    "plaintext",
+    "pre",
+    "script",
+    "search",
+    "section",
+    "select",
+    "source",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+    "wbr",
+    "xmp",
+];
+/// Start tags that end `<svg>` or `<math>` content (HTML §13.2.6.5).
+const BREAKS_FOREIGN: &[&str] = &[
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "hr",
+    "i",
+    "img",
+    "li",
+    "listing",
+    "menu",
+    "meta",
+    "nobr",
+    "ol",
+    "p",
+    "pre",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strong",
+    "strike",
+    "sub",
+    "sup",
+    "table",
+    "tt",
+    "u",
+    "ul",
+    "var",
+];
+/// What may open with a table part as the current node; anything else is
+/// moved out of the table (foster-parented).
+const IN_TABLE: &[&str] = &[
+    "caption", "colgroup", "col", "tbody", "thead", "tfoot", "tr", "td", "th", "script", "style",
+    "template",
+];
+const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// Whether html5ever may answer start tag `name` by closing, moving or
+/// ignoring elements the split's plain stack keeps (#2953 review): an
+/// implied end (`<li>` in an open `<li>`), a table's foster-parenting, a
+/// breakout of foreign content, the adoption agency's `<a>`. From there on
+/// the split's ancestors may not be html5ever's. It may say yes when
+/// html5ever agrees after all: that only costs a fold.
+fn start_diverges(name: &str, tree: &Tree, stack: &[usize], open: &HashMap<String, usize>) -> bool {
+    let is_open = |n: &str| open.get(n).is_some_and(|&c| c > 0);
+    let top = stack.last().map(|&s| &tree.nodes[s]);
+    let top_name = top.map(|t| t.name.as_str());
+    if top.is_some_and(|t| t.foreign) && BREAKS_FOREIGN.contains(&name) {
+        return true;
+    }
+    if is_open("select") && !matches!(name, "option" | "optgroup") {
+        return true;
+    }
+    if matches!(top_name, Some("table" | "tbody" | "thead" | "tfoot" | "tr"))
+        && !IN_TABLE.contains(&name)
+    {
+        return true;
+    }
+    // A table part where its table doesn't expect it is moved, implied or
+    // ignored.
+    let fits = |parents: &[&str]| top_name.is_some_and(|t| parents.contains(&t));
+    let misplaced = match name {
+        "td" | "th" => !fits(&["tr", "tbody", "thead", "tfoot", "table"]),
+        "tr" => !fits(&["tbody", "thead", "tfoot", "table"]),
+        "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => !fits(&["table"]),
+        "col" => !fits(&["colgroup", "table"]),
+        _ => false,
+    };
+    if misplaced {
+        return true;
+    }
+    let item_family: &[&str] = match name {
+        "li" => &["li"],
+        "dd" | "dt" => &["dd", "dt"],
+        _ => &[],
+    };
+    if !item_family.is_empty() {
+        for &s in stack.iter().rev() {
+            let n = tree.nodes[s].name.as_str();
+            if item_family.contains(&n) {
+                return true;
+            }
+            if STOPS_ITEM_CLOSE.contains(&n) {
+                break;
+            }
+        }
+    }
+    let p_closer = CLOSES_P.contains(&name)
+        || matches!(name, "li" | "dd" | "dt" | "listing" | "plaintext" | "xmp");
+    // A `<p>` further down is closed with what's above it; a `<table>` closes
+    // the top one only outside quirks mode.
+    if p_closer
+        && is_open("p")
+        && (top_name != Some("p") || !CLOSES_P.contains(&name) || name == "table")
+    {
+        return true;
+    }
+    match name {
+        "option" | "optgroup" => matches!(top_name, Some("option" | "optgroup")),
+        "a" | "nobr" | "button" | "form" => is_open(name),
+        "image" => true,
+        n if HEADINGS.contains(&n) => top_name.is_some_and(|t| HEADINGS.contains(&t)),
+        _ => false,
+    }
+}
+
 /// One fewer element named `name` is open.
 fn closed_one(open: &mut HashMap<String, usize>, name: &str) {
     if let Some(count) = open.get_mut(name) {
@@ -322,6 +529,9 @@ impl Tree {
         // costs nothing and one with some costs only what it closes: linear
         // overall (#1603 review).
         let mut open: HashMap<String, usize> = HashMap::new();
+        // The stack may differ from html5ever's from here on: images are
+        // then priced with no ancestors (#2953 review).
+        let mut diverged = false;
         let mut i = 0;
         let mut text_from = 0;
         while let Some(&b) = bytes.get(i) {
@@ -357,6 +567,8 @@ impl Tree {
             if tag.end_tag {
                 // `</body>` and `</html>` end the content.
                 if matches!(tag.name.as_str(), "body" | "html") {
+                    // html5ever keeps them open: what follows stays inside.
+                    diverged |= !stack.is_empty();
                     while let Some(n) = stack.pop() {
                         tree.close(n, markup);
                     }
@@ -365,6 +577,10 @@ impl Tree {
                 }
                 if open.get(&tag.name).is_some_and(|&count| count > 0) {
                     if let Some(at) = stack.iter().rposition(|&n| tree.nodes[n].name == tag.name) {
+                        // Closing more than the top is where html5ever's
+                        // rules (special elements, formatting elements
+                        // rebuilt) part from a plain stack.
+                        diverged |= at + 1 != stack.len();
                         while stack.len() > at {
                             if let Some(n) = stack.pop() {
                                 closed_one(&mut open, &tree.nodes[n].name);
@@ -373,11 +589,22 @@ impl Tree {
                         }
                     }
                 }
+                // `</h1>` closes an open `<h2>`; `</br>` and `</p>` end foreign content.
+                let top = stack.last().map(|&s| &tree.nodes[s]);
+                diverged |= top.is_some_and(|t| {
+                    (HEADINGS.contains(&tag.name.as_str())
+                        && HEADINGS.contains(&t.name.as_str())
+                        && t.name != tag.name)
+                        || (t.foreign && matches!(tag.name.as_str(), "br" | "p"))
+                });
                 continue;
             }
+            diverged |= start_diverges(&tag.name, &tree, &stack, &open);
             match tag.name.as_str() {
                 // Transparent: their content is the document's.
                 "html" | "body" => {
+                    // Their own sizes aren't read here: html5ever applies them.
+                    diverged |= !tag.sizing.is_empty();
                     // `<body>` ends an open `<head>`; another one inside the content is ignored.
                     if tag.name == "body" {
                         if let [n] = stack[..] {
@@ -408,9 +635,13 @@ impl Tree {
             // Sizes resolve against the open ancestors, as in the sanitiser's
             // tracker pass (#2939): an `em` image in a `font-size:0` wrapper,
             // a `%` one in a 2 px box.
-            let parent = stack
-                .last()
-                .map_or(SizeContext::ROOT, |&s| tree.nodes[s].size);
+            let parent = if diverged {
+                SizeContext::UNSURE
+            } else {
+                stack
+                    .last()
+                    .map_or(SizeContext::ROOT, |&s| tree.nodes[s].size)
+            };
             let attrs: Vec<(&str, &str)> = tag
                 .sizing
                 .iter()
