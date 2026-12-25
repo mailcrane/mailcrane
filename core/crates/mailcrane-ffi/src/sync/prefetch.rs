@@ -98,6 +98,31 @@ impl SyncEngine {
     pub fn downloading_in_background(&self, account_id: Option<i64>) -> bool {
         self.prefetch.downloading(account_id.map(AccountId))
     }
+
+    /// Whether a background download runs now that will index the text of
+    /// messages a search for `query` has not looked into (#2144): true when
+    /// the folder of a running download, for `account_id` or with `None` for
+    /// any account, holds a message that search counts as unsearched
+    /// (`search_unsearched_count` for that folder, with the query's own
+    /// filters). A run covers only the folder it was started for, so
+    /// "Still indexing." is honest only then; a run for another folder
+    /// leaves the count as it is. False when the database can't be read.
+    /// A `BackgroundDownloadEnded` event says when a run ends.
+    pub fn indexing_text_for_query(&self, account_id: Option<i64>, query: String) -> bool {
+        let account = account_id.map(AccountId);
+        let folders = self.prefetch.downloading_folders(account);
+        if folders.is_empty() {
+            return false;
+        }
+        let Ok(store) = Store::open(&self.db_path) else {
+            return false;
+        };
+        let query = mailcrane_core::search::parse_query(&query);
+        folders.into_iter().any(|folder| {
+            mailcrane_core::search::unsearched_count(&store, account, Some(folder), &query)
+                .is_ok_and(|n| n > 0)
+        })
+    }
 }
 
 /// One account's writer lock (issue #282) and who is waiting for it. The
@@ -388,6 +413,8 @@ pub(crate) fn gate_for(
 /// A running download thread.
 struct Running {
     thread: JoinHandle<()>,
+    /// The folder this run downloads (#2144): a run covers that folder only.
+    folder: FolderId,
     /// Set to stop this thread alone after its current batch (#1452).
     cancel: Arc<AtomicBool>,
     /// Set by the thread once it is done downloading, just before it says
@@ -510,6 +537,17 @@ impl Prefetcher {
         }
     }
 
+    /// The folders the running downloads cover (#2144), for `account`, or
+    /// with `None` for every account: the runs [`Self::downloading`] counts.
+    pub(crate) fn downloading_folders(&self, account: Option<AccountId>) -> Vec<FolderId> {
+        let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        running
+            .iter()
+            .filter(|(id, run)| account.is_none_or(|a| a.0 == **id) && run.downloading())
+            .map(|(_, run)| run.folder)
+            .collect()
+    }
+
     fn limits(&self) -> PrefetchLimits {
         *self.limits.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -561,6 +599,7 @@ impl Prefetcher {
             return;
         }
         let account = job.account.0;
+        let folder = job.folder;
         let prefetcher = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
@@ -593,6 +632,7 @@ impl Prefetcher {
                 account,
                 Running {
                     thread,
+                    folder,
                     cancel,
                     ended,
                     ending,
@@ -627,6 +667,35 @@ impl Prefetcher {
             }
             std::thread::sleep(GIVE_WAY_POLL);
         }
+    }
+
+    /// Records a run for `folder` that downloads until the returned sender
+    /// is used or dropped (tests, #2144): a run held with no server and no
+    /// clock.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        self.running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                account.0,
+                Running {
+                    thread,
+                    folder,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    ended: Arc::new(AtomicBool::new(false)),
+                    ending: Vec::new(),
+                },
+            );
+        release
     }
 
     /// Whether a download thread is held for `account` (tests).

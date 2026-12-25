@@ -150,10 +150,12 @@ interface MailboxCore {
     suspend fun searchMayAskServer(): Boolean = false
 
     /**
-     * Whether the background download, which also indexes the text of messages never downloaded (#2052), runs now
-     * for [accountId], or for any account with null. [CoreEvent.BackgroundDownloadEnded] says when one ends.
+     * Whether a background download, which also indexes the text of messages never downloaded (#2052), runs now
+     * for a folder that holds a message a search for [query] has not looked into (#2144), for [accountId], or for
+     * any account with null: a run covers its own folder only, so one for another folder doesn't count.
+     * [CoreEvent.BackgroundDownloadEnded] says when one ends.
      */
-    suspend fun indexingText(accountId: Long?): Boolean = false
+    suspend fun indexingText(accountId: Long?, query: String): Boolean = false
 
     /**
      * The rows of [messageIds] (server matches for [query] from [searchServer]) as stored now in account [accountId],
@@ -707,8 +709,8 @@ class UniffiMailboxCore(
 
     override suspend fun searchMayAskServer(): Boolean = withContext(io) { engine.searchMayAskServer() }
 
-    override suspend fun indexingText(accountId: Long?): Boolean =
-        withContext(io) { engine.downloadingInBackground(accountId) }
+    override suspend fun indexingText(accountId: Long?, query: String): Boolean =
+        withContext(io) { engine.indexingTextForQuery(accountId, wellFormedUtf16(query)) }
 
     override suspend fun searchMatchesNow(
         accountId: Long,

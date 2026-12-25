@@ -248,6 +248,12 @@ private class FakeSearch : MailboxCore {
     /** The background download is indexing text now (#2052). */
     var indexing = false
 
+    /** When set, [indexing] holds for these queries only: the run covers a folder with unsearched text for them (#2144). */
+    var indexingQueries: Set<String>? = null
+
+    /** The (account, query) pairs the indexing flag was asked for (#2144). */
+    val indexingAsked = mutableListOf<Pair<Long?, String>>()
+
     /** When set, the count for one folder (asked before the search key asks the server) waits for it (#2052 review). */
     var folderCountGate: CompletableDeferred<Unit>? = null
 
@@ -264,7 +270,10 @@ private class FakeSearch : MailboxCore {
 
     override suspend fun searchMayAskServer() = mayAskServer
 
-    override suspend fun indexingText(accountId: Long?) = indexing
+    override suspend fun indexingText(accountId: Long?, query: String): Boolean {
+        indexingAsked += accountId to query
+        return indexing && (indexingQueries?.contains(query) ?: true)
+    }
 
     var everywhere = mapOf<String, List<MessageSummary>>()
     var everywhereAsked = 0
@@ -1341,6 +1350,32 @@ class SearchViewModelTest {
         scheduler.advanceTimeBy(300)
         scheduler.runCurrent()
         assertEquals(0, vm.state.value.unsearched)
+    }
+
+    @Test
+    fun stillIndexingComesFromTheRunsFolderForTheQuery() {
+        // #2144: the flag is asked with the account and the query, and only a run that covers a folder with
+        // unsearched text for that query makes the line say so: the count shows without it otherwise.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to listOf(summary(1)), "lunch" to listOf(summary(2)))
+                unsearched = mapOf("okapi" to 4, "lunch" to 2)
+                indexing = true
+                indexingQueries = setOf("okapi")
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(4, vm.state.value.unsearched)
+        assertTrue("the run covers a folder with it", vm.state.value.indexing)
+        assertEquals(1L to "okapi", core.indexingAsked.last())
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(2, vm.state.value.unsearched)
+        assertFalse("the run is for another folder", vm.state.value.indexing)
+        assertEquals(1L to "lunch", core.indexingAsked.last())
     }
 
     @Test

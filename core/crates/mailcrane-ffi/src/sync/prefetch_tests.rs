@@ -1116,3 +1116,127 @@ fn the_lock_is_refused_inside_a_runtime_as_tokio_refuses_it() {
     drop(held);
     assert!(gate.is_free());
 }
+
+/// #2144: "Still indexing." is true only while a run covers a folder that
+/// holds a message the search has not looked into: a run for the inbox
+/// leaves the Archive's unsearched message as it is. The expected flag is
+/// stated per scenario; the messages are the ones this test inserts (the
+/// inbox's has its body stored, the Archive's has not).
+#[test]
+fn indexing_text_for_query_follows_the_folder_the_run_covers() {
+    use mailcrane_store::{Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, Security};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("i.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let account = |email: &str| {
+        store
+            .insert_account(&NewAccount {
+                display_name: email.into(),
+                email: email.into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: email.into(),
+            })
+            .expect("account")
+    };
+    let folder = |account_id, name: &str, role| {
+        store
+            .upsert_folder(&NewFolder {
+                account_id,
+                remote_name: name.into(),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role,
+                uidvalidity: Some(1),
+                uidnext: Some(10),
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder")
+    };
+    let message = |folder_id: FolderId, uid: u32| {
+        store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id,
+                uid,
+                message_id_header: Some(format!("<{}-{uid}@example.org>", folder_id.0)),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Hello".into(),
+                from_name: None,
+                from_addr: Some("bob@example.net".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1_700_000_000,
+                internal_date: 1_700_000_000,
+                size: 10,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("message")
+    };
+    let ann = account("ann@example.org");
+    let ben = account("ben@example.com");
+    let ann_inbox = folder(ann, "INBOX", Some(FolderRole::Inbox));
+    let ann_archive = folder(ann, "Archive", Some(FolderRole::Archive));
+    let ben_inbox = folder(ben, "INBOX", Some(FolderRole::Inbox));
+    let read = message(ann_inbox, 1);
+    assert!(store
+        .store_body(read, b"Subject: x\r\n\r\nlunch\r\n", 1)
+        .expect("body"));
+    message(ann_archive, 1);
+    message(ben_inbox, 1);
+    drop(store);
+    let _lease = share_for_test();
+    let engine = SyncEngine::new(path, Arc::new(Collect::default()));
+    let any = |account_id: Option<i64>, query: &str| {
+        engine.indexing_text_for_query(account_id, query.into())
+    };
+
+    // Nothing runs: never "Still indexing.".
+    assert!(!any(Some(ann.0), "lunch"));
+    assert!(!any(None, "lunch"));
+
+    // The inbox's run, whose messages are all searched: the Archive's
+    // message stays unsearched, so the line says nothing about waiting.
+    let inbox_run = engine.prefetch.hold_for_test(ann, ann_inbox);
+    assert!(engine.downloading_in_background(Some(ann.0)));
+    assert!(!any(Some(ann.0), "lunch"));
+    // From the Unified Inbox the other account's unsearched inbox is not
+    // covered by that run either.
+    assert!(!any(None, "lunch"));
+    drop(inbox_run);
+
+    // The Archive's run covers the unsearched message.
+    let archive_run = engine.prefetch.hold_for_test(ann, ann_archive);
+    assert!(any(Some(ann.0), "lunch"));
+    assert!(any(None, "lunch"));
+    // The query's own filters narrow the folder's count: nothing of the
+    // Archive matches `in:INBOX`, and a query with no word counts nothing.
+    assert!(!any(Some(ann.0), "in:INBOX lunch"));
+    assert!(!any(Some(ann.0), "is:unread"));
+    // Another account's run for its own unsearched inbox counts from the
+    // Unified Inbox only.
+    let ben_run = engine.prefetch.hold_for_test(ben, ben_inbox);
+    assert!(any(Some(ben.0), "lunch"));
+    drop(archive_run);
+    wait_while_progressing(
+        "the archive run ending",
+        Duration::from_millis(10),
+        || 0,
+        || !engine.downloading_in_background(Some(ann.0)),
+    );
+    assert!(!any(Some(ann.0), "lunch"), "a run that ended says nothing");
+    assert!(any(None, "lunch"), "the other account's run still counts");
+    drop(ben_run);
+}
