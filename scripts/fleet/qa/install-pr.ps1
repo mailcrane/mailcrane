@@ -103,7 +103,7 @@ if ($PSBoundParameters.ContainsKey('Run')) {
 }
 
 New-Item -ItemType Directory -Force $ApkDir | Out-Null
-$tmp = Join-Path $ApkDir "dl-$Pr-$($sha.Substring(0, 7))"
+$tmp = Join-Path $ApkDir "dl-$Pr-$($sha.Substring(0, 7))-$Artifact"
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
