@@ -81,7 +81,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0073_snooze_kept_dots.sql"),
     include_str!("../migrations/0074_leftover_unread_spacing.sql"),
     include_str!("../migrations/0075_draft_upload_field_hashes.sql"),
-    include_str!("../migrations/0076_text_budget.sql"),
+    include_str!("../migrations/0079_text_budget.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -409,7 +409,7 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973), 0060's (#264), 0061's (#2052), 0076's (#2124), 0062's (#2030), 0068's (#668).
+        // (#1973), 0060's (#264), 0061's (#2052), 0079's (#2124), 0062's (#2030), 0068's (#668).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
@@ -1540,7 +1540,7 @@ mod tests {
         // of what messages_fts holds: a downloaded body with multi-byte text,
         // a text part, and a row with no text. Nothing starts as dropped.
         let mut conn = Connection::open_in_memory()?;
-        run(&mut conn, before("-- Schema v76")?)?;
+        run(&mut conn, before("-- Schema v79")?)?;
         conn.execute_batch(
             "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
              smtp_host, smtp_port, smtp_security, username) VALUES \

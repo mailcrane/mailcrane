@@ -1,4 +1,4 @@
--- Schema v76: a byte budget for the search text of an account (#2124).
+-- Schema v79: a byte budget for the search text of an account (#2124).
 --
 -- Since #2071 the text of every message is indexed without a total limit.
 -- text_bytes is the UTF-8 length of the row's messages_fts.body_text, so the
