@@ -764,6 +764,100 @@ fn a_full_text_budget_skips_older_mail_without_a_fetch_and_a_newer_one_evicts() 
     assert_eq!(part_fetches(&runtime, &imap), 2);
 }
 
+/// Stops the engine's downloads at the first `MessagesChanged` (#2891
+/// review test).
+#[derive(Default)]
+struct StopAtFirstChange(std::sync::OnceLock<Arc<Prefetcher>>);
+
+impl CoreEventListener for StopAtFirstChange {
+    fn on_event(&self, event: CoreEvent) {
+        if matches!(event, CoreEvent::MessagesChanged { .. }) {
+            if let Some(prefetch) = self.0.get() {
+                prefetch.stop();
+            }
+        }
+    }
+}
+
+/// #2891 review: an account far over its text budget is brought back one
+/// 500-row chunk a pass, under the account's lock, so a stop between two
+/// chunks ends the run (the rest waits for the next run) instead of every
+/// chunk running back to back after the run.
+#[test]
+fn a_stop_between_two_budget_chunks_ends_the_drop() {
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", Vec::new())
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(StopAtFirstChange::default());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, listener.clone());
+    assert_eq!(engine.sync_folder(folder.0), Ok(0));
+    let store = Store::open(&path).expect("store");
+    for uid in 1..=1_200u32 {
+        let id = store
+            .upsert_message_header(&mailcrane_store::NewMessageHeader {
+                folder_id: folder,
+                uid,
+                message_id_header: Some(format!("<m{uid}@example.org>")),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: format!("Subject {uid}"),
+                from_name: Some("Bob".into()),
+                from_addr: Some("bob@example.org".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: i64::from(uid),
+                internal_date: i64::from(uid),
+                size: 10,
+                flags: mailcrane_store::Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("header");
+        assert!(store
+            .index_text_part(id, "0123456789", mailcrane_store::TextState::TextPart)
+            .expect("text"));
+    }
+    let account = store
+        .get_folder(folder)
+        .expect("f")
+        .expect("f")
+        .details
+        .account_id;
+    assert_eq!(store.indexed_text_bytes(account).expect("sum"), 12_000);
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        batch: 1,
+        text_budget: 0,
+        ..PrefetchLimits::default()
+    });
+    assert!(listener.0.set(engine.prefetch.clone()).is_ok());
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    assert!(engine.prefetch.wait(Duration::from_secs(60)), "run ended");
+    // One chunk of 500 went before the stop; the other 700 rows keep their
+    // text for the next run.
+    assert_eq!(store.indexed_text_bytes(account).expect("sum"), 7_000);
+    let dropped: i64 = rusqlite::Connection::open(&path)
+        .expect("db")
+        .query_row(
+            "SELECT count(*) FROM messages WHERE text_dropped = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(dropped, 500);
+}
+
 #[test]
 fn search_may_ask_the_server_unasked_only_on_a_network_the_setting_allows() {
     // #2052 part D: the conditions last reported decide; none reported

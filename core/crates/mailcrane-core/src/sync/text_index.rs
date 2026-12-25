@@ -20,12 +20,13 @@
 //! The text kept for search has a byte budget per account (#2124):
 //! [`BODY_TEXT_BUDGET_BYTES`]. Newest first: [`budget_gate`] leaves a
 //! candidate out, with no fetch, when the account's text is full and the
-//! candidate is older than all of it, and the job calls
-//! [`mailcrane_store::Store::enforce_text_budget`] after each batch and when
-//! a run ends, which blanks the text of the oldest messages past the budget.
+//! candidate is older than all of it, and while the account is over the
+//! budget the job runs [`mailcrane_store::Store::enforce_text_budget_chunk`]
+//! before its next batch, one chunk a pass under the account's lock, which
+//! blanks the text of the oldest messages past the budget.
 //! A dropped message keeps its sender, recipients, subject and attachment
 //! names in the index and its downloaded body; `messages.text_dropped` says
-//! its text is missing. A body fetched for a message (on opening it, when it is not stored yet)
+//! its text is missing, and it counts as searched without its text. A body fetched for a message (on opening it, when it is not stored yet)
 //! indexes its whole text again at once, and the next run's enforcement may drop it again if it is old: a
 //! full-body save never waits on a drop. Nothing is indexed again behind the
 //! user's back to fill room freed by a deletion: a dropped row stays dropped

@@ -890,6 +890,9 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
     let mut texts_tried: HashSet<MessageId> = HashSet::new();
     let index_text = indexes_text(&store, job.account);
     let mut link: Option<Link<'_>> = None;
+    // Text saved but not announced yet: the account is over its budget, and
+    // the drop that follows announces it (#2124).
+    let mut untold = false;
     loop {
         if cancel.load(Ordering::SeqCst) || !prefetcher.allows() {
             break;
@@ -905,6 +908,27 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         if job.gate.foreground_waiting() {
             drop(guard);
             continue;
+        }
+        // Past the budget the oldest text goes first, one chunk a pass under
+        // the lock, so a stop or a call the user waits for gets in between
+        // two (#2124, #2891 review). It runs before the next batch, so
+        // nothing is told of text the budget would drop.
+        if over_budget(&store, job.account, limits.text_budget) {
+            match store.enforce_text_budget_chunk(job.account, limits.text_budget) {
+                Ok(dropped) if dropped > 0 => {
+                    drop(guard);
+                    untold = false;
+                    listener.on_event(events::CoreEvent::MessagesChanged {
+                        folder_id: job.folder,
+                    });
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log_failure("prefetch", &CoreSyncError::from(e), None);
+                    break;
+                }
+            }
         }
         // Bodies first, asked again each batch: new mail's bodies come
         // before the text pass's next batch.
@@ -996,10 +1020,12 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         };
         drop(guard);
         // Some bodies may be saved even when a later one failed.
-        let mut changed = !matches!(&result, Ok(o) if o.saved == 0);
-        // Past the budget the oldest text goes before anyone is told (#2124).
-        changed |= enforce(&store, job.account, limits.text_budget);
-        if changed {
+        let changed = !matches!(&result, Ok(o) if o.saved == 0);
+        // Past the budget the oldest text goes before anyone is told
+        // (#2124): the next pass drops it and tells.
+        if changed && over_budget(&store, job.account, limits.text_budget) {
+            untold = true;
+        } else if changed {
             listener.on_event(events::CoreEvent::MessagesChanged {
                 folder_id: job.folder,
             });
@@ -1018,25 +1044,21 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             }
         }
     }
-    // However the run ended, the account ends within its budget (#2124).
-    if enforce(&store, job.account, limits.text_budget) {
+    // A run stopped while over its budget leaves the rest to the next run,
+    // whose start sees the account over it (#2124); what it saved is told.
+    if untold {
         listener.on_event(events::CoreEvent::MessagesChanged {
             folder_id: job.folder,
         });
     }
 }
 
-/// Drops the oldest search text of `account` while it is over `budget`
-/// bytes (#2124). Whether it dropped any; a failure is logged and counts as
-/// none, since the next batch or run repairs it.
-fn enforce(store: &Store, account: AccountId, budget: u64) -> bool {
-    match store.enforce_text_budget(account, budget) {
-        Ok(dropped) => dropped > 0,
-        Err(e) => {
-            log_failure("prefetch", &CoreSyncError::from(e), None);
-            false
-        }
-    }
+/// Whether the search text of `account` is over `budget` bytes (#2124). A
+/// failed read counts as not over: the next pass or run checks again.
+fn over_budget(store: &Store, account: AccountId, budget: u64) -> bool {
+    store
+        .indexed_text_bytes(account)
+        .is_ok_and(|bytes| bytes > budget)
 }
 
 /// Starts background downloads when live updates report changes in the

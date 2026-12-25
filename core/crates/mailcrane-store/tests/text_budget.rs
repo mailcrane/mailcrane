@@ -429,3 +429,37 @@ fn text_budget_marks_only_unsearched_rows_without_a_body_as_over_budget() -> R {
     assert_eq!(f.row(fresh)?.2, 0);
     Ok(())
 }
+
+#[test]
+fn text_budget_dropped_rows_count_as_searched_without_their_text() -> R {
+    // #2891 review: the notice's count must include text dropped for the
+    // budget, with or without a downloaded body.
+    let f = fixture()?;
+    let old = f.indexed(f.inbox, 1, 1, &"o".repeat(100))?;
+    let body = f.store.upsert_message_header(&header(f.inbox, 2, 2))?;
+    assert!(f.parsed(body, 2, &"b".repeat(100))?);
+    let new = f.indexed(f.inbox, 3, 3, &"n".repeat(100))?;
+    let all = SearchFilter {
+        account: None,
+        account_name: None,
+        folder: None,
+        folder_name: None,
+        folder_role: None,
+        fts: None,
+        unread: false,
+        flagged: false,
+        has_attachment: false,
+        labels: Vec::new(),
+        after: None,
+        before: None,
+        limit: 5000,
+    };
+    assert_eq!(f.store.count_unsearched_text(&all)?, 0);
+    assert_eq!(f.store.enforce_text_budget(f.account, 100)?, 2);
+    assert_eq!((f.row(old)?.1, f.row(body)?.1, f.row(new)?.1), (1, 1, 0));
+    assert_eq!(f.store.count_unsearched_text(&all)?, 2);
+    // A body opened again is searched again, and leaves the count.
+    assert!(f.parsed(body, 2, "back again")?);
+    assert_eq!(f.store.count_unsearched_text(&all)?, 1);
+    Ok(())
+}

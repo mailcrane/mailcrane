@@ -64,55 +64,72 @@ impl Store {
     /// row keeps its subject, sender, recipients and attachment names in the
     /// index and its downloaded body; its `text_bytes` is 0 and `text_dropped`
     /// 1, and `text_state` 3 if no body is downloaded (so no job indexes it
-    /// again). Works in chunks of 500 rows, one transaction each. Returns how
-    /// many rows it dropped; a second call drops none. A local-only account is
-    /// never touched.
+    /// again). Works in chunks of 500 rows, one transaction each
+    /// ([`Store::enforce_text_budget_chunk`]). Returns how many rows it
+    /// dropped; a second call drops none. A local-only account is never
+    /// touched.
     pub fn enforce_text_budget(&self, account: AccountId, budget: u64) -> Result<u64, StoreError> {
         let mut dropped = 0u64;
         loop {
-            let tx = self.write_tx()?;
-            // The sum is read inside the transaction: a run that overlaps
-            // this one has finished or not started, never half done.
-            let over = text_sum(&tx, account)?.saturating_sub(budget);
-            if over == 0 {
-                return Ok(dropped);
+            match self.enforce_text_budget_chunk(account, budget)? {
+                0 => return Ok(dropped),
+                n => dropped = dropped.saturating_add(n),
             }
-            let mut oldest = tx.prepare(&format!(
-                "SELECT id, text_bytes FROM messages \
-                 WHERE text_bytes > 0 AND folder_id IN ({ACCOUNT_FOLDERS}) \
-                 ORDER BY internal_date, id LIMIT {DROP_CHUNK}"
-            ))?;
-            let mut rows = oldest.query(params![account.0])?;
-            let mut ids: Vec<i64> = Vec::new();
-            let mut freed = 0u64;
-            while let Some(r) = rows.next()? {
-                ids.push(r.get(0)?);
-                freed = freed.saturating_add(narrow(r.get::<_, i64>(1)?, "text_bytes")?);
-                if freed >= over {
-                    break;
-                }
-            }
-            drop(rows);
-            drop(oldest);
-            if ids.is_empty() {
-                return Ok(dropped);
-            }
-            let list = id_list(&ids);
-            tx.execute(
-                &format!("UPDATE messages_fts SET body_text = '' WHERE rowid IN ({list})"),
-                [],
-            )?;
-            tx.execute(
-                &format!(
-                    "UPDATE messages SET text_bytes = 0, text_dropped = 1, \
-                     text_state = CASE WHEN body_state = 'none' THEN 3 ELSE text_state END \
-                     WHERE id IN ({list})"
-                ),
-                [],
-            )?;
-            tx.commit()?;
-            dropped = dropped.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
         }
+    }
+
+    /// One step of [`Store::enforce_text_budget`]: drops the text of at most
+    /// 500 of the oldest rows, in one transaction, and returns how many it
+    /// dropped (0 once `account` is within `budget`). A background job calls
+    /// it once per pass, so it can stop or give way between two (#2891
+    /// review).
+    pub fn enforce_text_budget_chunk(
+        &self,
+        account: AccountId,
+        budget: u64,
+    ) -> Result<u64, StoreError> {
+        let tx = self.write_tx()?;
+        // The sum is read inside the transaction: a run that overlaps this
+        // one has finished or not started, never half done.
+        let over = text_sum(&tx, account)?.saturating_sub(budget);
+        if over == 0 {
+            return Ok(0);
+        }
+        let mut oldest = tx.prepare(&format!(
+            "SELECT id, text_bytes FROM messages \
+             WHERE text_bytes > 0 AND folder_id IN ({ACCOUNT_FOLDERS}) \
+             ORDER BY internal_date, id LIMIT {DROP_CHUNK}"
+        ))?;
+        let mut rows = oldest.query(params![account.0])?;
+        let mut ids: Vec<i64> = Vec::new();
+        let mut freed = 0u64;
+        while let Some(r) = rows.next()? {
+            ids.push(r.get(0)?);
+            freed = freed.saturating_add(narrow(r.get::<_, i64>(1)?, "text_bytes")?);
+            if freed >= over {
+                break;
+            }
+        }
+        drop(rows);
+        drop(oldest);
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let list = id_list(&ids);
+        tx.execute(
+            &format!("UPDATE messages_fts SET body_text = '' WHERE rowid IN ({list})"),
+            [],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE messages SET text_bytes = 0, text_dropped = 1, \
+                 text_state = CASE WHEN body_state = 'none' THEN 3 ELSE text_state END \
+                 WHERE id IN ({list})"
+            ),
+            [],
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(ids.len()).unwrap_or(u64::MAX))
     }
 
     /// The `internal_date` of each of `ids` that still exists, as
