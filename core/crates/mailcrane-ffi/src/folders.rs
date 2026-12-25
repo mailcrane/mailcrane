@@ -207,6 +207,15 @@ pub struct FolderSummary {
     /// (`folder_admin::can_hold_subfolders`), so the apps don't (#502).
     #[uniffi(default = true)]
     pub can_hold_subfolders: bool,
+    /// Which of several siblings the app shows as "Unnamed folder" this one
+    /// is, counting from 1 in list order; 0 for any other row (#2757). Set
+    /// only when the name shows nothing (`display_name` is then empty) and
+    /// another sibling shows nothing too, so the apps can show "Unnamed
+    /// folder 2" and "Unnamed folder 3" instead of two identical rows. The
+    /// number is the row's place among them, so it can change when a
+    /// sibling is added or removed.
+    #[uniffi(default = 0)]
+    pub unnamed_number: u32,
 }
 
 /// Lists the account's folders in display order: Inbox, Starred, Important,
@@ -274,6 +283,7 @@ fn list_folders_with(
             unread_count: u32::try_from(unread).unwrap_or(u32::MAX),
             can_change: manageable && folder_admin::can_change(&folders, folder),
             can_hold_subfolders: folder_admin::can_hold_subfolders(folder),
+            unnamed_number: 0,
         });
     }
     tell_apart(&mut rows, &looks, role_names);
@@ -338,13 +348,7 @@ impl Look {
         };
         let unnamed = key.is_empty() && FolderRole::of(&folder.details).is_none();
         let blank = !shows && !place.name.is_empty() && FolderRole::of(&folder.details).is_none();
-        // A blank name has no letter to encode, and spaces are literal in
-        // modified UTF-7, so every character is shifted (#2757).
-        let encoded = if blank {
-            Some(one_line(&shifted(&place.name)))
-        } else {
-            changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name)))
-        };
+        let encoded = changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name)));
         Self {
             parent: place.parent.clone(),
             key,
@@ -357,35 +361,30 @@ impl Look {
     }
 }
 
-/// `name` as one shifted run of modified UTF-7 (RFC 3501 §5.1.3), even its
-/// printable ASCII: `&ACAAIA-` for two spaces. A run of 1000 blanks is cut
-/// by [`one_line`] after the whole run is built, which is linear.
-fn shifted(name: &str) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
-    let mut out = String::from("&");
-    let mut bits: u32 = 0;
-    let mut count = 0;
-    let mut push = |byte: u8, out: &mut String| {
-        bits = (bits << 8) | u32::from(byte);
-        count += 8;
-        while count >= 6 {
-            count -= 6;
-            out.push(char::from(ALPHABET[((bits >> count) & 0x3f) as usize]));
-        }
-        bits &= (1 << count) - 1;
-    };
-    for unit in name.encode_utf16() {
-        for byte in unit.to_be_bytes() {
-            push(byte, &mut out);
-        }
+/// Numbers the rows the app shows as "Unnamed folder" when two or more of a
+/// sibling group read alike (#2757): blanks, or a blank name whose server
+/// name shows nothing more (`Work/  ` and `Work/   ` both read `Work/`).
+/// Their names are left empty for the app to translate; each gets its place
+/// in list order, from 1. A lone one keeps 0, and so does a row with a role.
+fn number_unnamed(rows: &mut [FolderSummary], looks: &[Look]) {
+    let mut sizes: HashMap<(&[String], &str), usize> = HashMap::new();
+    for look in looks.iter().filter(|l| l.unnamed || l.blank) {
+        let n = sizes
+            .entry((look.parent.as_slice(), look.key.as_str()))
+            .or_default();
+        *n = n.saturating_add(1);
     }
-    if count > 0 {
-        out.push(char::from(
-            ALPHABET[((bits << (6 - count)) & 0x3f) as usize],
-        ));
+    let mut next: HashMap<(&[String], &str), u32> = HashMap::new();
+    for (row, look) in rows.iter_mut().zip(looks) {
+        let group = (look.parent.as_slice(), look.key.as_str());
+        if !(look.unnamed || look.blank) || sizes.get(&group).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        let n = next.entry(group).or_insert(0);
+        *n = n.saturating_add(1);
+        row.display_name = String::new();
+        row.unnamed_number = *n;
     }
-    out.push('-');
-    out
 }
 
 /// What two shown names are compared by (#1399, #1408): blanks at the ends
@@ -524,27 +523,17 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
     // Whether `look` reads like a sibling or, at the top level, a role
     // name: by key alone for a cleaned row, and only when spelled
     // differently for a row with nothing but look-alike letters.
-    // Rows shown as "Unnamed folder" in each sibling group (#2757): a blank
-    // one reads like each other, but a lone one is left as it is.
-    let mut blank_groups: HashMap<(&[String], &str), usize> = HashMap::new();
-    for look in looks.iter().filter(|l| l.unnamed || l.blank) {
-        let n = blank_groups
-            .entry((look.parent.as_slice(), look.key.as_str()))
-            .or_default();
-        *n = n.saturating_add(1);
-    }
     let matches = |look: &Look| {
         let parent = look.parent.as_slice();
         let key = look.key.as_str();
-        if look.blank {
-            blank_groups.get(&(parent, key)).copied().unwrap_or(0) > 1
-        } else if look.cleaned {
+        if look.cleaned {
             seen.get(&(parent, key)).copied().unwrap_or(0) > 1 || is_role(parent, key)
         } else {
             spellings.get(&(parent, key)).is_some_and(|s| s.1)
                 || (is_role(parent, key) && !role_spellings.contains(&look.spelled))
         }
     };
+    number_unnamed(rows, looks);
     let plain: HashSet<(&[String], &str)> = looks
         .iter()
         .filter(|l| l.encoded.is_none())
@@ -2047,11 +2036,28 @@ mod tests {
         );
     }
 
+    /// Each row's (name shown, number) in list order.
+    fn shown_and_numbered(path: &str, account: AccountId) -> Vec<(String, u32)> {
+        list_folders(path.to_owned(), account.0)
+            .expect("list")
+            .into_iter()
+            .map(|r| (r.display_name, r.unnamed_number))
+            .collect()
+    }
+
+    fn unnamed(n: u32) -> (String, u32) {
+        (String::new(), n)
+    }
+
+    fn named(name: &str) -> (String, u32) {
+        (name.to_owned(), 0)
+    }
+
     #[test]
-    fn jmap_blank_names_that_collide_are_told_apart_and_the_empty_one_stays_empty() {
-        // Blanks and invisible characters show nothing. The empty name is
-        // left to the app; the other two read alike, so each shows its own
-        // name shifted in modified UTF-7 (#2757, #2871). Ids stay their own.
+    fn jmap_blank_names_that_collide_are_numbered_in_list_order() {
+        // Blanks, invisible characters and the empty name all show nothing:
+        // the names stay empty for the app to translate, and the three read
+        // alike, so each gets its place (#2757, #2871). Ids stay their own.
         let (_dir, path, store, account) = jmap_setup();
         store
             .upsert_folders(&[
@@ -2062,12 +2068,8 @@ mod tests {
             .expect("folders");
         drop(store);
         assert_eq!(
-            shown_by_path(&path, account, &["", "   ", "\u{200B}"]),
-            [
-                (String::new(), 0),
-                ("&ACAAIAAg-".to_owned(), 0),
-                ("&IAs-".to_owned(), 0)
-            ]
+            shown_and_numbered(&path, account),
+            [unnamed(1), unnamed(2), unnamed(3)]
         );
         let rows = list_folders(path, account.0).expect("list");
         let ids: HashSet<i64> = rows.iter().map(|r| r.id).collect();
@@ -2075,97 +2077,107 @@ mod tests {
     }
 
     #[test]
-    fn shifted_names_decode_to_the_blank_name() {
-        for name in ["\u{200B}", "\u{200B}\u{200B}", "\u{1F600}"] {
-            assert_eq!(
-                mailcrane_imap::mutf7::decode(&shifted(name)).as_deref(),
-                Ok(name)
-            );
-        }
-        assert_eq!(shifted("  "), "&ACAAIA-");
-    }
-
-    #[test]
-    fn two_blank_siblings_at_the_top_level_are_told_apart() {
+    fn two_blank_siblings_at_the_top_level_are_numbered() {
         let (_dir, path, account, _) = setup_remote(&[
             ("Work", "Work", None),
             ("  ", "  ", None),
             ("   ", "   ", None),
         ]);
         assert_eq!(
-            shown_names(&path, account),
-            ["&ACAAIA-", "&ACAAIAAg-", "Work"]
+            shown_and_numbered(&path, account),
+            [unnamed(1), unnamed(2), named("Work")]
         );
     }
 
     #[test]
-    fn two_blank_siblings_under_a_parent_are_told_apart() {
-        // On IMAP each shows its server path, `Work/` for both, so the
-        // names alone don't tell them apart (#2757).
+    fn two_blank_siblings_under_a_parent_are_numbered() {
+        // On IMAP each would show its server path, `Work/` for both.
         let (_dir, path, account, _) = setup_remote(&[
             ("Work", "Work", None),
             ("Work/  ", "Work/  ", None),
             ("Work/   ", "Work/   ", None),
         ]);
         let rows = list_folders(path, account.0).expect("list");
-        let shown: Vec<(&str, u32)> = rows
+        let shown: Vec<(&str, u32, u32)> = rows
             .iter()
-            .map(|r| (r.display_name.as_str(), r.depth))
+            .map(|r| (r.display_name.as_str(), r.unnamed_number, r.depth))
             .collect();
-        assert_eq!(shown, [("Work", 0), ("&ACAAIA-", 1), ("&ACAAIAAg-", 1)]);
+        assert_eq!(shown, [("Work", 0, 0), ("", 1, 1), ("", 2, 1)]);
     }
 
     #[test]
-    fn a_blank_sibling_in_another_group_is_left_unnamed() {
-        // One blank folder per parent: nothing to tell apart (#2757).
+    fn the_numbers_follow_the_list_order_not_the_blank_length() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("     ", "     ", None),
+            ("  ", "  ", None),
+            ("   ", "   ", None),
+        ]);
+        let again = shown_and_numbered(&path, account);
+        assert_eq!(again, [unnamed(1), unnamed(2), unnamed(3)]);
+        assert_eq!(shown_and_numbered(&path, account), again);
+    }
+
+    #[test]
+    fn a_single_blank_folder_is_left_unnumbered() {
+        let (_dir, path, account, _) =
+            setup_remote(&[("Work", "Work", None), ("  ", "  ", None)]);
+        assert_eq!(
+            shown_and_numbered(&path, account),
+            [unnamed(0), named("Work")]
+        );
+    }
+
+    #[test]
+    fn a_blank_in_each_of_two_groups_is_left_unnumbered() {
+        // One per parent: nothing to tell apart. The nested one still shows
+        // its server name.
         let (_dir, path, account, _) = setup_remote(&[
             ("Work", "Work", None),
             ("  ", "  ", None),
             ("Work/  ", "Work/  ", None),
         ]);
-        // The nested one still shows its server name.
-        assert_eq!(shown_names(&path, account), ["", "Work", "Work/  "]);
+        assert_eq!(
+            shown_and_numbered(&path, account),
+            [unnamed(0), named("Work"), named("Work/  ")]
+        );
     }
 
     #[test]
-    fn a_single_blank_folder_stays_unnamed() {
-        let (_dir, path, account, _) = setup_remote(&[("Work", "Work", None), ("  ", "  ", None)]);
-        assert_eq!(shown_names(&path, account), ["", "Work"]);
-    }
-
-    #[test]
-    fn a_blank_folder_with_a_role_is_not_told_apart_from_a_blank_one() {
+    fn a_blank_folder_with_a_role_is_not_counted() {
         // The app shows the role's name for it, so it doesn't read alike.
-        let (_dir, path, account, _) =
-            setup_remote(&[("  ", "  ", Some(StoreRole::Trash)), ("   ", "   ", None)]);
-        assert_eq!(shown_names(&path, account), ["", ""]);
+        let (_dir, path, account, _) = setup_remote(&[
+            ("  ", "  ", Some(StoreRole::Trash)),
+            ("   ", "   ", None),
+        ]);
+        assert_eq!(
+            shown_and_numbered(&path, account),
+            [unnamed(0), unnamed(0)]
+        );
     }
 
     #[test]
-    fn a_folder_really_named_with_the_shifted_form_keeps_its_name() {
+    fn a_folder_named_like_a_number_keeps_its_name() {
         let (_dir, path, account, _) = setup_remote(&[
-            ("&ACAAIA-", "&ACAAIA-", None),
+            ("Unnamed folder 1", "Unnamed folder 1", None),
             ("  ", "  ", None),
             ("   ", "   ", None),
         ]);
-        let shown = shown_names(&path, account);
-        assert!(shown.contains(&"&ACAAIA-".to_owned()), "{shown:?}");
-        let distinct: HashSet<String> = shown.iter().map(|n| look_key(n)).collect();
-        assert_eq!(distinct.len(), 3, "{shown:?}");
-        assert!(shown.iter().all(|n| !n.is_empty()));
+        assert_eq!(
+            shown_and_numbered(&path, account),
+            [unnamed(1), unnamed(2), named("Unnamed folder 1")]
+        );
     }
 
     #[test]
-    fn very_long_blank_siblings_are_cut_and_still_told_apart() {
+    fn very_long_blank_siblings_are_numbered_without_growing_work() {
         let long = " ".repeat(1000);
         let longer = " ".repeat(1001);
         let (_dir, path, account, _) =
             setup_remote(&[(&long, &long, None), (&longer, &longer, None)]);
-        let shown = shown_names(&path, account);
-        // Cut at the length limit like any name, so these two may read
-        // alike; the point is that no work grows with the length.
-        assert!(shown.iter().all(|n| n.starts_with("&ACAAIA")
-            && n.chars().count() <= mailcrane_mime::limits::MAX_SHOWN_CHARS));
+        assert_eq!(
+            shown_and_numbered(&path, account),
+            [unnamed(1), unnamed(2)]
+        );
     }
 
     #[test]
@@ -2833,6 +2845,7 @@ mod tests {
             can_change: false,
             can_take_moves: true,
             can_hold_subfolders: true,
+            unnamed_number: 0,
         }
     }
 
