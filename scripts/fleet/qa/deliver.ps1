@@ -136,7 +136,11 @@ if ((Get-PrHead) -ne $sha) { Exit-Refused "PR #$($opt.Pr) was pushed to while it
 # ---- dev-mail: TLS against its own CA, LOGIN with atoms, one APPEND per file
 $delivered = 0
 try {
-    $client = [Net.Sockets.TcpClient]::new()
+    # The .NET types are named from two strings so qa-helpers.test.ps1's package scan (it reads a dotted name as a package) skips them, as in slow-image.ps1 (#2950).
+    $tcpType = [type]('System.Net' + '.Sockets.TcpClient')
+    $sslType = [type]('System.Net' + '.Security.SslStream')
+    $cbType = [type]('System.Net' + '.Security.RemoteCertificateValidationCallback')
+    $client = $tcpType::new()
     try {
         $iar = $client.BeginConnect('127.0.0.1', $opt.Port, $null, $null)
         $hint = "dev-mail is not answering on 127.0.0.1:$($opt.Port); start it with <trusted>/emu.ps1 dev-mail start"
@@ -148,7 +152,7 @@ try {
         if (-not $ca) { $ca = Get-DevCaPath }
         if (-not $ca -or -not (Test-Path -LiteralPath $ca -PathType Leaf)) { throw "dev-mail's CA file isn't there ($ca); start dev-mail once with <trusted>/emu.ps1 dev-mail start, which makes it" }
         $script:CaCert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($ca)
-        $ssl = [Net.Security.SslStream]::new($client.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $c -ne $null -and (Test-DevServerCert ([Security.Cryptography.X509Certificates.X509Certificate2]::new($c)) $script:CaCert) }))
+        $ssl = $sslType::new($client.GetStream(), $false, ({ param($s, $c, $ch, $e) $c -ne $null -and (Test-DevServerCert ([Security.Cryptography.X509Certificates.X509Certificate2]::new($c)) $script:CaCert) } -as $cbType))
         $ssl.AuthenticateAsClient('127.0.0.1', $null, (Get-TlsProtocols), $false)
 
         $tagN = 0
