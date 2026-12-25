@@ -1321,7 +1321,8 @@ class SearchViewModelTest {
         scheduler.runCurrent()
         assertEquals(
             listOf(Triple(6L, 2L, 4u), Triple(5L, 1L, 3u)),
-            vm.state.value.results?.map { Triple(it.id, it.accountId, it.accountColor) },
+            vm.state.value.results
+                ?.map { Triple(it.id, it.accountId, it.accountColor) },
         )
     }
 
@@ -1353,7 +1354,11 @@ class SearchViewModelTest {
         gate.complete(Unit)
         scheduler.runCurrent()
         assertEquals("dinner", vm.state.value.query)
-        assertTrue(vm.state.value.results.orEmpty().none { it.id == 5L || it.id == 6L })
+        assertTrue(
+            vm.state.value.results
+                .orEmpty()
+                .none { it.id == 5L || it.id == 6L },
+        )
         assertFalse(vm.state.value.serverSearched)
         assertFalse(vm.state.value.searchingServer)
     }

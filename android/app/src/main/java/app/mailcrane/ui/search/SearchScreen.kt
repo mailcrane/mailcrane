@@ -672,8 +672,7 @@ class SearchViewModel
                 answered
                     .flatMap { (inbox, found) ->
                         found.matches.map { it.copy(accountId = inbox.accountId, accountColor = inbox.color) }
-                    }
-                    .sortedWith(NEWEST_FIRST)
+                    }.sortedWith(NEWEST_FIRST)
                     .take(LIMIT)
             val failed = answered.size < answers.size
             return ServerAnswer(
@@ -1871,16 +1870,16 @@ internal fun DateNotUnderstood(dates: List<String>) {
     }
 }
 
+/** Search the server, or from All inboxes, which asks each account's (#1573), Search the servers. */
+private fun serverButton(everyAccount: Boolean) =
+    if (everyAccount) R.string.search_the_servers else R.string.search_the_server
+
 /**
  * Nothing found (#1339), said honestly: before the server is asked, only downloaded messages were searched by
  * their text, so it offers to search the server ([onSearchServer]) where there is one to ask ([canSearchServer]);
  * from the Unified Inbox ([everyAccount]), which asks no server, it says to open one account's folder. Only after
  * the server was asked and answered is it "no matches", with the spelling hint.
  */
-/** Search the server, or from All inboxes, which asks each account's (#1573), Search the servers. */
-private fun serverButton(everyAccount: Boolean) =
-    if (everyAccount) R.string.search_the_servers else R.string.search_the_server
-
 @Composable
 internal fun SearchNoResultsState(
     serverSearched: Boolean,
