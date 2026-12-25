@@ -232,6 +232,30 @@ internal fun withoutBidiControls(text: String): String =
 @ReadOnlyComposable
 internal fun ownDirection(): TextStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
 
+/**
+ * A reply or forward prefix, repeated or not ("Re: ", "Fwd: Re: ", "FW:"), as the core adds and recognises them
+ * (compose/reply.rs), with the spaces around it.
+ */
+private val SUBJECT_PREFIX = Regex("""^(?:\s*(?:re|fwd?)\s*:)+\s*""", RegexOption.IGNORE_CASE)
+
+/**
+ * The direction a subject is laid out in: its own text's, with a leading reply or forward prefix left out (#1868).
+ * Taken from the first strong character (UAX #9, P2), "Re: " would make an Arabic or Hebrew subject read left to
+ * right; after the prefix, its first strong character decides. Null without a prefix, or with nothing strong after
+ * it: the Text keeps the direction it had.
+ */
+internal fun subjectDirection(subject: String): TextDirection? {
+    val prefix = SUBJECT_PREFIX.find(subject) ?: return null
+    for (c in subject.substring(prefix.range.last + 1)) {
+        when (Character.getDirectionality(c)) {
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT -> return TextDirection.Ltr
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT, Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC ->
+                return TextDirection.Rtl
+        }
+    }
+    return null
+}
+
 /** The text style in place, laid out left to right: for a Text that holds only an address, host or URL (#1449). */
 @Composable
 @ReadOnlyComposable
