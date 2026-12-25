@@ -631,6 +631,29 @@ fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
             "<table><tr style=\"display:none\">MARK</tr></table>",
             false,
         ),
+        (
+            "",
+            "<table style=\"display:none\"><tr>MARK</tr></table>",
+            false,
+        ),
+        // A wrapper of the table still hides it.
+        (
+            "",
+            "<div style=\"display:none\"><table><tr>MARK</tr></table></div>",
+            true,
+        ),
+        // And out of a `<colgroup>`, which it closes first, with any tag
+        // but `<col>` (#2999 review).
+        (
+            "",
+            "<table><colgroup style=\"display:none\">MARK</colgroup></table>",
+            false,
+        ),
+        (
+            "",
+            "<table><colgroup style=\"display:none\"><div>MARK</div></colgroup></table>",
+            false,
+        ),
         // The sanitiser drops the `hidden` attribute and the style of an
         // element it strips, and shows what's in them.
         ("", "<div hidden>MARK</div>", false),
@@ -693,21 +716,37 @@ fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
         }
     }
     assert!(wrong.is_empty(), "quote split: {wrong:#?}");
-    // Where the split can't follow html5ever, or read a style as the
-    // sanitiser does, it never folds over shown content; here the sanitiser
-    // hides it all the same.
-    for after in [
-        "<div style=\"&#100;isplay:none\">MARK</div>",
-        "<div style=\"display:none\"><table><tr>MARK</tr></table></div>",
-    ] {
-        let message = format!("<p>Thanks</p><blockquote>q</blockquote>{after}");
-        let html = sanitize_html(&unsanitised(&message)?, &opts).html;
-        assert!(!html.contains("MARK"), "sanitiser: {message} gave {html}");
-        assert!(
-            split_html_quote(&unsanitised(&message)?).1.is_none(),
-            "{message}"
-        );
-    }
+    // Where the split can't read a style as the sanitiser does, it never
+    // folds over shown content; here the sanitiser hides it all the same.
+    let message = "<p>Thanks</p><blockquote>q</blockquote>\
+                   <div style=\"&#100;isplay:none\">MARK</div>";
+    let html = sanitize_html(&unsanitised(message)?, &opts).html;
+    assert!(!html.contains("MARK"), "sanitiser: {message} gave {html}");
+    assert!(
+        split_html_quote(&unsanitised(message)?).1.is_none(),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stray_text_in_a_table_that_hides_nothing_keeps_the_split() -> R {
+    // #2999 review: html5ever moves text between cells out of the table,
+    // which only matters where a table part hides it; elsewhere the quote
+    // after the table still folds, as before #2961.
+    let message = unsanitised(
+        "<table><tr><td>Web</td> | <td>Phone</td></tr></table><blockquote>q</blockquote>",
+    )?;
+    let (rest, quote) = split_html_quote(&message);
+    let quote = quote.ok_or("the quote doesn't fold")?;
+    assert_eq!(
+        rest.into_unsanitised_string().trim_end(),
+        "<table><tr><td>Web</td> | <td>Phone</td></tr></table>"
+    );
+    assert_eq!(
+        quote.into_unsanitised_string().trim_end(),
+        "<blockquote>q</blockquote>"
+    );
     Ok(())
 }
 

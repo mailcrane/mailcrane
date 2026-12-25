@@ -526,8 +526,9 @@ const NO_REBUILD: &[&str] = &[
     "track",
 ];
 /// Table parts whose text and tags html5ever reads by the table's rules
-/// (foster-parenting), not the body's.
-const TABLE_PARTS: &[&str] = &["table", "tbody", "thead", "tfoot", "tr"];
+/// (foster-parenting), not the body's. A `<colgroup>` hands what isn't a
+/// `<col>` to its table, closing first (#2999 review).
+const TABLE_PARTS: &[&str] = &["table", "tbody", "thead", "tfoot", "tr", "colgroup"];
 /// Most entries on the list of active formatting elements the split follows.
 /// Past it the split stops following html5ever: images are then priced with
 /// no ancestors, so a long list costs only a fold.
@@ -591,6 +592,10 @@ fn start_diverges(name: &str, b: &Builder) -> bool {
         return true;
     }
     if top_name.is_some_and(|t| TABLE_PARTS.contains(&t)) && !IN_TABLE.contains(&name) {
+        return true;
+    }
+    // A `<colgroup>` closes before any other tag (HTML §13.2.6.4.12).
+    if top_name == Some("colgroup") && !matches!(name, "col" | "template") {
         return true;
     }
     // A table part where its table doesn't expect it is moved, implied or
@@ -961,9 +966,10 @@ impl Builder {
             .top()
             .is_some_and(|t| !t.foreign && TABLE_PARTS.contains(&t.name.as_str()));
         if text.bytes().any(|b| b != 0) && !(in_table && text.bytes().all(blank)) {
-            // html5ever moves it out of the table (foster-parenting), out of
-            // a table part that may hide it (#2961).
-            self.diverged |= in_table;
+            // html5ever moves it out of the table (foster-parenting): that
+            // only counts where a table part hides it (#2961), or where it
+            // closes a `<colgroup>` first (#2999 review).
+            self.diverged = self.diverged || (in_table && self.fostered_out_of_hiding());
             self.rebuild(start)?;
         }
         let holder = self.holder();
@@ -974,6 +980,22 @@ impl Builder {
             node.restyled = restyled;
         }
         Some(())
+    }
+
+    /// Whether text html5ever moves out of the table now leaves a table
+    /// part that hides or removes it, or a `<colgroup>`, which html5ever
+    /// closes then: from the current node down to the table, itself too.
+    fn fostered_out_of_hiding(&self) -> bool {
+        for &s in self.stack.iter().rev() {
+            let node = &self.tree.nodes[s];
+            if node.hiding != Hiding::No || node.cleaned || node.name == "colgroup" {
+                return true;
+            }
+            if node.name == "table" && !node.foreign {
+                return false;
+            }
+        }
+        false
     }
 
     /// Whether what opens now may hold a copy of a formatting element
