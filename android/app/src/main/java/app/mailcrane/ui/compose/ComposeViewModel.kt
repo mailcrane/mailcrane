@@ -601,6 +601,7 @@ class ComposeViewModel
         private val deviceContacts: DeviceContacts = NoDeviceContacts,
         private val clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
         private val debugTools: DebugTools = NoDebugTools,
+        private val leftResults: ComposeLeftResults = ComposeLeftResults(),
     ) : ViewModel() {
         private var suggesting: Job? = null
 
@@ -693,6 +694,27 @@ class ComposeViewModel
             val left = startedSession
             if (session != null && left != null && left != closedSession && session != left) finishLeft()
             startedSession = session
+            // A reply, a share or a draft started over a message still in the state, with no session to tell them
+            // apart (#2000): that message is kept as a draft and the new one starts from a fresh state, so it
+            // inherits none of its files, priority or styles. The same arguments again (a rotation) keep it.
+            if (session == null) {
+                val now = _state.value
+                val restarts =
+                    when {
+                        prefill != null -> now.prefilledWith != prefill
+                        draft != null -> now.openedDraft != draft
+                        reply != null -> now.prefilledFor != reply
+                        else -> false
+                    }
+                // Only a message that is there: a first start has nothing to end.
+                val holds =
+                    now.hasContent ||
+                        now.draftId != null ||
+                        now.openedDraft != null ||
+                        now.prefilledFor != null ||
+                        now.prefilledWith != null
+                if (restarts && holds) finishLeft()
+            }
             // A prefill may name its own account (#1785): an unsubscribe email starts From the message's account.
             val startFrom = prefill?.accountId?.takeIf { draft == null } ?: accountId
             _state.update { if (it.fromAccountId == null) it.copy(fromAccountId = startFrom) else it }
@@ -1185,6 +1207,8 @@ class ComposeViewModel
             // Pushed once the draft's move or delete is queued (#1554 review), not at reset().
             val moved = movedOff.toList().also { movedOff.clear() }
             if (draft != null || emptied) leftDraftIds[generation] = s.draftId
+            // A send that ended just as the screen left, before it handled the result (#1997): said by the host.
+            s.result?.takeIf { it.isSendOutcome() }?.let(leftResults::post)
             reset()
             // Read under the lock: a save of that message still running stored its draft here.
             when {
@@ -1241,7 +1265,8 @@ class ComposeViewModel
 
         /**
          * True when the screen left while [draft] was being sent (#1989): its outcome is not the next message's, so it
-         * is not shown, and a failed send is kept as that message's draft rather than lost.
+         * is not shown on it but handed to [leftResults] (#1997), and a failed send is kept as that message's draft
+         * rather than lost.
          */
         private fun leftDuringSend(
             opening: Long,
@@ -1249,10 +1274,13 @@ class ComposeViewModel
             draft: ComposeDraft,
             draftId: Long?,
             moved: List<Long>,
+            outcome: ComposeResult? = null,
         ): Boolean {
             if (opening == messageGeneration) return false
             // Not into a draft the next message has open (#1998 self-review): that one is kept as a new draft.
             if (failed) keepLeft(draft, moved) { draftId?.takeIf { it != _state.value.draftId } }
+            // Said by the host, which outlives the screen that left (#1997).
+            if (!failed) outcome?.let(leftResults::post)
             return true
         }
 
@@ -2171,7 +2199,11 @@ class ComposeViewModel
                     committed.draftId?.let { deleteAfterSaves(it) }
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
                 }
-                if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved)) return@launch
+                val sentResult =
+                    outcome.getOrNull()?.toComposeResult()
+                if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved, sentResult)) {
+                    return@launch
+                }
                 if (outcome.isFailure) {
                     // Still this message's: the next close pushes them.
                     movedOff += moved
@@ -2181,7 +2213,7 @@ class ComposeViewModel
                         onSuccess = {
                             s.copy(
                                 sending = false,
-                                result = it.toComposeResult(),
+                                result = sentResult,
                             )
                         },
                         onFailure = { e -> s.withFailure(e) },
@@ -2244,8 +2276,9 @@ class ComposeViewModel
                     core.scheduleMessage(draft, sendAt)
                     committed.draftId?.let { deleteAfterSaves(it) }
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
-                    if (leftDuringSend(opening, false, draft, committed.draftId, moved)) return@launch
-                    _state.update { it.copy(sending = false, result = ComposeResult.Scheduled(sendAt)) }
+                    val scheduled = ComposeResult.Scheduled(sendAt)
+                    if (leftDuringSend(opening, false, draft, committed.draftId, moved, scheduled)) return@launch
+                    _state.update { it.copy(sending = false, result = scheduled) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -2272,8 +2305,9 @@ class ComposeViewModel
                 val id = core.enqueueWithDelay(draft, delay, draftId)
                 draftId?.let { deleteAfterSaves(it) }
                 pushAll(moved, draft.accountId.takeIf { draftId != null })
-                if (leftDuringSend(opening, false, draft, draftId, moved)) return
-                _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
+                val undoable = ComposeResult.Undoable(id, delay, sentAt)
+                if (leftDuringSend(opening, false, draft, draftId, moved, undoable)) return
+                _state.update { it.copy(sending = false, result = undoable) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
