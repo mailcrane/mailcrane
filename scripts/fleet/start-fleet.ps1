@@ -1947,18 +1947,27 @@ function Initialize-Worktree([string] $Seat) {
         # the one just written, and the hook (and this check) write this copy back over it. Same text, same bytes.
         $localSource = Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat
         New-Item -ItemType Directory -Force -Path (Split-Path $localSource -Parent) | Out-Null
-        $localTmp = "$localSource.tmp-$PID"
-        try {
-            [IO.File]::WriteAllText($localTmp, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
-            Move-Item -LiteralPath $localTmp -Destination $localSource -Force -ErrorAction Stop
-        } catch { Stop-Fleet "could not write mailbot.${Seat}'s filtered settings copy $localSource ($($_.Exception.Message)); no window was opened." }
-        finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
+        # And the Synapse wiring (#2796): the same bytes Copy-Item put in the worktree, from the main checkout.
+        $keep = @(@{ Dest = $localSource; Bytes = (New-Object Text.UTF8Encoding $false).GetBytes($worktreeSettings[$Seat]) })
+        # An older checker (a -Restart whose trusted refresh failed) has no Get-LocalRestoreTargets: only the filtered copy then.
+        $wiringTargets = if (Get-Command Get-LocalRestoreTargets -ErrorAction SilentlyContinue) { @(Get-LocalRestoreTargets $localSource | Where-Object { $_.Rel -ne '.claude\settings.local.json' }) } else { @() }
+        foreach ($t in $wiringTargets) {
+            $keep += @{ Dest = $t.Source; Bytes = [IO.File]::ReadAllBytes((Join-Path $root $t.Rel)) }
+        }
+        foreach ($k in $keep) {
+            $localTmp = "$($k.Dest).tmp-$PID"
+            try {
+                [IO.File]::WriteAllBytes($localTmp, $k.Bytes)
+                Move-Item -LiteralPath $localTmp -Destination $k.Dest -Force -ErrorAction Stop
+            } catch { Stop-Fleet "could not write mailbot.${Seat}'s copy $($k.Dest) ($($_.Exception.Message)); no window was opened." }
+            finally { if (Test-Path -LiteralPath $localTmp) { Remove-Item -LiteralPath $localTmp -Force -ErrorAction SilentlyContinue } }
+        }
         # A -Restart whose trusted refresh failed keeps the older checker, which has no LocalSource parameter (#2776).
         $r = if ((Get-Command Invoke-BranchSettingsCheck).Parameters.ContainsKey('LocalSource')) { Invoke-BranchSettingsCheck $wt $mainSha $localSource }
              else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt $mainSha }
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
-        if ($r.Failed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
+        if ($r.Failed -or $r.LocalFailed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
     }
     return $wt
 }
