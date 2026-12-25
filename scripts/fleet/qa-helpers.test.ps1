@@ -57,11 +57,6 @@ elseif ($rest[0] -eq 'install') {
 }
 exit 0
 '@
-Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @"
-@echo off
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0adb.ps1" %*
-exit /b %ERRORLEVEL%
-"@
 # Fake gh. FAKE_HEAD is the PR's head (a second `pr view` answers FAKE_HEAD2 when set), FAKE_FORK=1 makes it a
 # fork, FAKE_RUN_SHA is the head SHA the run list reports, FAKE_NOAPK=1 gives the run no artifact.
 Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
@@ -105,18 +100,13 @@ elseif ($args[0] -eq 'run' -and $args[1] -eq 'download') {
 }
 exit 0
 '@
-Set-Content -LiteralPath (Join-Path $dir 'gh.cmd') -Encoding ascii -Value @"
-@echo off
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0gh.ps1" %*
-exit /b %ERRORLEVEL%
-"@
 # Fake gradlew: logs the call, never runs Gradle.
 Set-Content -LiteralPath (Join-Path $dir 'gradlew.cmd') -Encoding ascii -Value @"
 @echo off
 echo gradlew %*>>"%FAKE_LOG%"
 exit /b 0
 "@
-# The fakes are the .ps1 files (#2969): the .cmd shims started a second powershell for every adb and gh call.
+# The fakes are the .ps1 files (#2970): the .cmd shims started a second powershell for every adb and gh call.
 $env:QA_ADB = Join-Path $dir 'adb.ps1'
 $env:QA_GH = Join-Path $dir 'gh.ps1'
 $env:QA_SETTLE_MS = '0'
