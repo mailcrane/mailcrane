@@ -1,4 +1,4 @@
--- Schema v76: Compose's "Keep photo details" (#3013).
+-- Schema v81: Compose's "Keep photo details" (#3013).
 --
 -- Sending removes location, camera and owner details from attached photos
 -- unless the draft says to keep them. Kept with the draft and the outbox

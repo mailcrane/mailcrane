@@ -1,4 +1,4 @@
-//! #3013: Compose's "Keep photo details" (`keep_photo_details`, 0076) survives
+//! #3013: Compose's "Keep photo details" (`keep_photo_details`, 0081) survives
 //! every save, the outbox, a Delete and its Undo; rows from before remove the
 //! details, as a new draft does.
 
@@ -106,7 +106,7 @@ fn keep_photo_details_rows_from_before_remove_the_details() -> R {
     let path = dir.path().join("m.db");
     drop(Store::open(&path)?);
     let db = rusqlite::Connection::open(&path)?;
-    // Rows from before 0076, and an INSERT that names no value, get the
+    // Rows from before 0081, and an INSERT that names no value, get the
     // default: 0, remove them.
     for table in ["drafts", "outbox", "outbox_deleted"] {
         let default: String = db.query_row(
