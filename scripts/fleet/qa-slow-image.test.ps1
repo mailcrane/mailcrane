@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-Tests scripts/fleet/qa/slow-image.ps1 (#2950) against a fake dev-mail IMAP server (plain TCP on a free loopback port,
-QA_DEVMAIL_PLAIN=1), a fake emu.ps1 and a fake adb that logs its calls: the argument checks, the refusals, the stored
+Tests scripts/fleet/qa/slow-image.ps1 (#2950) against a fake dev-mail IMAP server (TLS on a free loopback port,
+with a test CA and a certificate for 127.0.0.1 made here, named by QA_DEVMAIL_CA; LOGIN is read as the testkit reads it,
+quotes kept in the token), a fake emu.ps1 and a fake adb that logs its calls: the argument checks, the refusals, the stored
 message, the adb reverse and its removal, the hold time of each connection (its own clock), a client that sends bytes,
-a client that leaves early, a second copy, a taken port, a failed delivery, and that the port is free afterwards.
+a client that leaves early, a second copy, a taken port, a failed delivery, a server certificate another CA signed (refused), the port hook without a CA (refused), and that the port is free afterwards.
 
 .EXAMPLE
 scripts/fleet/qa-slow-image.test.ps1
@@ -43,7 +44,8 @@ exit /b %ERRORLEVEL%
 "@
 # Fake IMAP: LOGIN (test@example.org only), SELECT, APPEND (message to msgs\NNNN.eml, flags to NNNN.flags), LOGOUT.
 Set-Content -LiteralPath (Join-Path $dir 'server.ps1') -Encoding utf8 -Value @'
-param([int] $Port, [string] $Dir)
+param([int] $Port, [string] $Dir, [string] $Pfx)
+$cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($Pfx, 'x')
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
 $l.Start()
 Set-Content -LiteralPath (Join-Path $Dir 'ready') -Value 'x'
@@ -55,8 +57,9 @@ function Read-Line($s) {
 function Send($s, [string] $t) { $by = [Text.Encoding]::UTF8.GetBytes($t); $s.Write($by, 0, $by.Length); $s.Flush() }
 while ($true) {
     $c = $l.AcceptTcpClient()
-    $s = $c.GetStream()
     try {
+        $s = New-Object Net.Security.SslStream($c.GetStream(), $false)
+        $s.AuthenticateAsServer($cert, $false, [Security.Authentication.SslProtocols]::Tls12, $false)
         Send $s "* OK fake dev-mail`r`n"
         while ($true) {
             $line = Read-Line $s
@@ -64,7 +67,9 @@ while ($true) {
             $tag, $cmd, $rest = $line -split ' ', 3
             $cmd = $cmd.ToUpperInvariant()
             if ($cmd -eq 'LOGIN') {
-                if ($rest -match '^"test@example\.org" "password"$') { Send $s "$tag OK LOGIN completed`r`n" } else { Send $s "$tag NO authentication failed`r`n" }
+                # Like the testkit's split_command: tokens split on spaces, quotes kept, so a quoted account never matches.
+                $tok = @($rest -split ' ')
+                if ($tok.Count -eq 2 -and $tok[0] -ceq 'test@example.org' -and $tok[1] -ceq 'password') { Send $s "$tag OK LOGIN completed`r`n" } else { Send $s "$tag NO authentication failed`r`n" }
             }
             elseif ($cmd -eq 'SELECT') { Send $s "* 0 EXISTS`r`n$tag OK [READ-WRITE] SELECT completed`r`n" }
             elseif ($cmd -eq 'APPEND') {
@@ -92,13 +97,39 @@ while ($true) {
 }
 '@
 
+# A test CA and a server certificate for 127.0.0.1 signed by it; another CA for the refusal case.
+function New-TestCert([string] $Subject, $Issuer, [string[]] $Ip, [bool] $IsCa = $false) {
+    $rsa = [Security.Cryptography.RSA]::Create(2048)
+    $req = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$Subject", $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $req.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($IsCa, $false, 0, $true))
+    if ($Ip) {
+        $b = [Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+        foreach ($i in $Ip) { $b.AddIpAddress([Net.IPAddress]::Parse($i)) }
+        $req.CertificateExtensions.Add($b.Build())
+    }
+    $from = [datetimeoffset]::Now.AddDays(-1); $to = [datetimeoffset]::Now.AddDays(30)
+    if ($null -eq $Issuer) { return $req.CreateSelfSigned($from, $to) }
+    $serial = [byte[]](1..8 | ForEach-Object { Get-Random -Maximum 255 }); $serial[0] = 1
+    $signed = $req.Create($Issuer, $from, $to, $serial)
+    return [Security.Cryptography.X509Certificates.RSACertificateExtensions]::CopyWithPrivateKey($signed, $rsa)
+}
+$ca = New-TestCert 'qa test ca' $null $null $true
+$otherCa = New-TestCert 'qa other ca' $null $null $true
+$srv = New-TestCert 'qa test server' $ca @('127.0.0.1')
+$caFile = Join-Path $dir 'ca.crt'
+$otherCaFile = Join-Path $dir 'other-ca.crt'
+[IO.File]::WriteAllBytes($caFile, $ca.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+[IO.File]::WriteAllBytes($otherCaFile, $otherCa.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+$pfxFile = Join-Path $dir 'server.pfx'
+[IO.File]::WriteAllBytes($pfxFile, $srv.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'x'))
+
 function Get-FreePort { $t = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0); $t.Start(); $p = $t.LocalEndpoint.Port; $t.Stop(); return $p }
 $devPort = Get-FreePort
 $serverProc = $null
 function Start-Server {
     if ($script:serverProc) { Stop-Process -Id $script:serverProc.Id -Force -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force (Join-Path $dir 'msgs'), (Join-Path $dir 'ready') -ErrorAction SilentlyContinue
-    $script:serverProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $dir 'server.ps1'), '-Port', $devPort, '-Dir', $dir)
+    $script:serverProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $dir 'server.ps1'), '-Port', $devPort, '-Dir', $dir, '-Pfx', $pfxFile)
     for ($i = 0; $i -lt 100 -and -not (Test-Path (Join-Path $dir 'ready')); $i++) { Start-Sleep -Milliseconds 100 }
 }
 function Test-PortFree([int] $P) {
@@ -108,7 +139,8 @@ function Test-PortFree([int] $P) {
 $env:QA_EMU = Join-Path $dir 'emu.ps1'
 $env:QA_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_DEVMAIL_PORT = "$devPort"
-$env:QA_DEVMAIL_PLAIN = '1'
+$env:QA_DEVMAIL_CA = $caFile
+$env:QA_SLOW_IMAGE_MUTEX = "mailcrane-qa-slow-image-test-$PID"
 $logFile = Join-Path $dir 'adb-log.txt'
 $env:FAKE_LOG = $logFile
 Set-Content -LiteralPath $logFile -Value ''
@@ -186,6 +218,18 @@ try {
     $r = Invoke-Slow @('-Account', 'nobody@example.org', '-Port', $p)
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'delivery to nobody@example.org failed' -and (Test-PortFree $p)) 'a refused login: exit 1, says so, nothing listens'
 
+    # ---- the certificate is checked: a server another CA signed, a CA file that is missing, the port hook without a CA
+    $env:QA_DEVMAIL_CA = $otherCaFile
+    $r = Invoke-Slow @('-Account', $acct, '-Port', $p)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'delivery to .* failed' -and (Test-PortFree $p) -and -not (Test-Path (Join-Path $dir 'msgs'))) 'a certificate not signed by the pinned CA: exit 1, nothing delivered, nothing listens'
+    $env:QA_DEVMAIL_CA = Join-Path $dir 'missing.crt'
+    $r = Invoke-Slow @('-Account', $acct, '-Port', $p)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'CA file' -and -not (Test-Path (Join-Path $dir 'msgs'))) 'a CA file that is not there: exit 1, nothing delivered'
+    Remove-Item Env:\QA_DEVMAIL_CA
+    $r = Invoke-Slow @('-Account', $acct, '-Port', $p)
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'needs QA_DEVMAIL_CA') 'QA_DEVMAIL_PORT without QA_DEVMAIL_CA is refused (exit 2)'
+    $env:QA_DEVMAIL_CA = $caFile
+
     # ---- adb reverse fails: exit 1, nothing delivered (no stray message), nothing listens
     $env:FAKE_REVERSE_FAIL = '1'
     $r = Invoke-Slow @('-Account', $acct, '-Port', $p)
@@ -244,7 +288,7 @@ try {
 }
 finally {
     if ($serverProc) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
-    Remove-Item Env:\FAKE_EMU_DOWN, Env:\FAKE_PHONE, Env:\FAKE_REVERSE_FAIL -ErrorAction SilentlyContinue
+    Remove-Item Env:\FAKE_EMU_DOWN, Env:\FAKE_PHONE, Env:\FAKE_REVERSE_FAIL, Env:\QA_DEVMAIL_CA, Env:\QA_DEVMAIL_PORT, Env:\QA_SLOW_IMAGE_MUTEX -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

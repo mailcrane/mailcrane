@@ -25,10 +25,18 @@ under -Seconds + 10, -Port outside 1024..65535 or taken, a bad -Account, another
 (`emu.ps1 dev-mail status` isn't 0), or a device that isn't an emulator. Exit 1: delivery or the reverse failed (nothing
 listens). Exit 0: the window ended.
 
-No parameter names a host or a command: the bind address and the dev-mail address are constants. -Serial and -Config pick the device exactly as in push-files.ps1 (-Config is read as an emulator list, nothing else). The server's
-certificate is not checked: loopback only, a fake account with a published password, synthetic mail.
+No parameter names a host or a command: the bind address and the dev-mail address are constants. -Serial and -Config pick the device exactly as in push-files.ps1 (-Config is read as an emulator list, nothing else).
 
-Test hooks: QA_EMU swaps emu.ps1 for a fake, QA_ADB adb, QA_DEVMAIL_PORT dev-mail's port 1993, QA_DEVMAIL_PLAIN=1 skips TLS.
+The run takes -Window seconds (600 by default), longer than a foreground tool call may wait: start it in the background
+(a run killed before its `finally` can leave the `adb reverse` set; `adb reverse --remove tcp:<port>` clears it).
+
+dev-mail's certificate is checked (AGENTS.md rule 5), with Get-DevCaPath and Test-DevServerCert from ..\dev-mail-folder.ps1:
+the chain must end at dev-mail's own CA file, for 127.0.0.1, in date. LOGIN sends the account and the password as atoms,
+because the testkit server keeps quotes in the token it compares.
+
+Test hooks: QA_EMU swaps emu.ps1 for a fake, QA_ADB adb, QA_SLOW_IMAGE_MUTEX the machine-wide mutex name (a test uses
+its own, so it doesn't refuse a real run), QA_DEVMAIL_CA another CA file to pin, QA_DEVMAIL_PORT dev-mail's port 1993
+(refused unless QA_DEVMAIL_CA is set too).
 #>
 param(
     [string] $Account,
@@ -41,6 +49,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $QaName = 'qa/slow-image'
 . (Join-Path $PSScriptRoot 'common.ps1')
+# Get-DevCaPath, Test-DevServerCert and Get-TlsProtocols. That script has a -Port parameter of its own, which a dot-source
+# sets to its default, so ours is put back.
+$slowPort = $Port
+. (Join-Path $PSScriptRoot '..\dev-mail-folder.ps1')
+$Port = $slowPort
 function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 
 # ---- the arguments, before anything else
@@ -55,11 +68,13 @@ $portNo = ConvertTo-Bounded $Port 'Port' 1024 65535
 if ($win -lt $secs + 10) { Exit-Refused "-Window must be at least -Seconds + 10 ($($secs + 10)); got $win." }
 
 $devPort = 1993
-if ($env:QA_DEVMAIL_PORT) { $devPort = [int]$env:QA_DEVMAIL_PORT }
-$plain = ($env:QA_DEVMAIL_PLAIN -eq '1')
+if ($env:QA_DEVMAIL_PORT) {
+    if (-not $env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_PORT is a test hook that needs QA_DEVMAIL_CA too.' }
+    $devPort = [int]$env:QA_DEVMAIL_PORT
+}
 
 # ---- one copy at a time
-$mutex = New-Object Threading.Mutex($false, 'Global\mailcrane-qa-slow-image')
+$mutex = New-Object Threading.Mutex($false, $(if ($env:QA_SLOW_IMAGE_MUTEX) { "Global\$($env:QA_SLOW_IMAGE_MUTEX)" } else { 'Global\mailcrane-qa-slow-image' }))
 $got = $false
 try { $got = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }
 if (-not $got) { $mutex.Dispose(); Exit-Refused 'another copy of slow-image is running. Wait for it to end (its -Window), then run again.' }
@@ -70,7 +85,7 @@ $device = $null
 $conns = New-Object Collections.ArrayList
 try {
     # ---- the port must be free: bind now, refuse (and kill nothing) when it is taken
-    $listener = New-Object ('System.Net' + '.Sockets.TcpListener') -ArgumentList ([Net.IPAddress]::Loopback, $portNo)
+    $listener = New-Object Net.Sockets.TcpListener -ArgumentList ([Net.IPAddress]::Loopback, $portNo)
     $listener.ExclusiveAddressUse = $true   # a listener on 0.0.0.0 must not let this bind succeed beside it
     try { $listener.Start() } catch { $listener = $null; Exit-Refused "port $portNo is already in use. Nothing was done; pick another -Port." }
 
@@ -121,27 +136,16 @@ try {
         }
     }
     function Connect-DevMail {
-        $script:tcp = New-Object ('System.Net' + '.Sockets.TcpClient')
+        $caFile = if ($env:QA_DEVMAIL_CA) { $env:QA_DEVMAIL_CA } else { Get-DevCaPath }
+        if (-not $caFile -or -not (Test-Path -LiteralPath $caFile -PathType Leaf)) { throw "dev-mail's CA file isn't there ($caFile); start dev-mail once with emu.ps1 dev-mail start, which makes it" }
+        $script:CaCert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($caFile)
+        $script:tcp = New-Object Net.Sockets.TcpClient
         $script:tcp.Connect('127.0.0.1', $devPort)
         $script:tcp.ReceiveTimeout = 30000
         $script:tcp.SendTimeout = 30000
-        $ns = $script:tcp.GetStream()
-        if ($plain) { $script:stream = $ns }
-        else {
-            if (-not ('QaTlsAny' -as [type])) {
-                Add-Type -TypeDefinition @'
-using System.Net.Security;
-public static class QaTlsAny {
-    public static readonly RemoteCertificateValidationCallback Callback =
-        delegate (object s, System.Security.Cryptography.X509Certificates.X509Certificate c,
-                  System.Security.Cryptography.X509Certificates.X509Chain ch, SslPolicyErrors e) { return true; };
-}
-'@
-            }
-            $ssl = New-Object ('System.Net' + '.Security.SslStream') -ArgumentList ($ns, $false, [QaTlsAny]::Callback)
-            $ssl.AuthenticateAsClient('127.0.0.1', $null, [Security.Authentication.SslProtocols]::Tls12, $false)
-            $script:stream = $ssl
-        }
+        $ssl = New-Object Net.Security.SslStream($script:tcp.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $c -ne $null -and (Test-DevServerCert ([Security.Cryptography.X509Certificates.X509Certificate2]::new($c)) $script:CaCert) }))
+        $ssl.AuthenticateAsClient('127.0.0.1', $null, (Get-TlsProtocols), $false)
+        $script:stream = $ssl
         $greeting = Read-ImapLine
         if ($greeting -notmatch '^\* OK') { throw "unexpected greeting: $greeting" }
     }
@@ -167,7 +171,7 @@ public static class QaTlsAny {
 
     try {
         Connect-DevMail
-        $null = Invoke-Imap ('LOGIN "' + $Account + '" "password"')
+        $null = Invoke-Imap "LOGIN $Account password"
         $null = Invoke-Imap 'SELECT INBOX'
         $null = Invoke-Imap "APPEND INBOX {$($bytes.Length)}" $bytes
         try { $null = Invoke-Imap 'LOGOUT' } catch { }
@@ -199,7 +203,7 @@ public static class QaTlsAny {
         foreach ($k in @($conns)) {
             $age = $k.Clock.Elapsed.TotalSeconds
             $peerGone = $false
-            try { $sock = $k.C.Client; $peerGone = ($sock.Poll(0, 0 <# SelectMode.SelectRead #>) -and $sock.Available -eq 0) } catch { $peerGone = $true }
+            try { $sock = $k.C.Client; $peerGone = ($sock.Poll(0, [Net.Sockets.SelectMode]::SelectRead) -and $sock.Available -eq 0) } catch { $peerGone = $true }
             if ($age -ge $secs -or $peerGone) {
                 try { $k.C.Close() } catch { }
                 $conns.Remove($k)
