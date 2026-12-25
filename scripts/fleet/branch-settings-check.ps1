@@ -723,9 +723,8 @@ try {
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) {
             # A failed restore must not lock the seat out of the very command that repairs it (#2778): a plain git checkout,
-            # restore, switch or fetch goes through (stdin is read only now, so a call that needs no repair never waits on it).
+            # restore, switch or fetch goes through.
             # With the ref unreadable too (item 5), the Synapse and read-only tools pass as well, so a failed fetch leaves the bus working (#2887).
-            $stdin = ''
             $stdin = $hookRaw
             $tool0 = ''; try { $tool0 = "$((ConvertFrom-Json $stdin.TrimStart([char]0xFEFF)).tool_name)" } catch { $tool0 = '' }
             # With the ref unreadable only the fetch that brings it back is the repair: a checkout, restore or switch can't, and would
