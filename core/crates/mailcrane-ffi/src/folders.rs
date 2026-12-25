@@ -377,14 +377,12 @@ fn number_unnamed(rows: &mut [FolderSummary], looks: &[Look]) {
         .collect();
     let mut sizes: HashMap<(&[String], &str), usize> = HashMap::new();
     for look in looks.iter().filter(|l| l.unnamed || l.blank) {
-        let n = sizes
-            .entry((look.parent.as_slice(), look.key.as_str()))
-            .or_default();
+        let n = sizes.entry(unnamed_group(look)).or_default();
         *n = n.saturating_add(1);
     }
     let mut next = 0_u32;
     for (row, look) in rows.iter_mut().zip(looks) {
-        let group = (look.parent.as_slice(), look.key.as_str());
+        let group = unnamed_group(look);
         if !(look.unnamed || look.blank) || sizes.get(&group).copied().unwrap_or(0) < 2 {
             continue;
         }
@@ -395,6 +393,15 @@ fn number_unnamed(rows: &mut [FolderSummary], looks: &[Look]) {
         row.display_name = String::new();
         row.unnamed_number = next;
     }
+}
+
+/// The rows that read alike for numbering. Rows the app shows as plain
+/// "Unnamed folder" read alike under any parent, since the flat lists (the
+/// move picker, the rules' folder menu) show no parent; a blank name that
+/// still shows its server name reads alike only within its parent.
+fn unnamed_group(look: &Look) -> (&[String], &str) {
+    let parent: &[String] = if look.unnamed { &[] } else { &look.parent };
+    (parent, look.key.as_str())
 }
 
 /// The `N` of a shown name that reads as "Unnamed folder N" in any language
@@ -2134,7 +2141,7 @@ mod tests {
     }
 
     #[test]
-    fn the_numbers_follow_the_list_order_not_the_blank_length() {
+    fn the_numbers_follow_the_list_order() {
         let (_dir, path, account, _) = setup_remote(&[
             ("     ", "     ", None),
             ("  ", "  ", None),
@@ -2143,6 +2150,32 @@ mod tests {
         let again = shown_and_numbered(&path, account);
         assert_eq!(again, [unnamed(1), unnamed(2), unnamed(3)]);
         assert_eq!(shown_and_numbered(&path, account), again);
+    }
+
+    #[test]
+    fn unnamed_folders_under_different_parents_are_numbered_apart() {
+        // The move picker shows no parent: `a/` and `b/` (nothing to show
+        // from the name or the server name) must not read alike (#2757).
+        let (_dir, path, store, account) = jmap_setup();
+        store
+            .upsert_folders(&[
+                jmap_folder(account, "a", "a"),
+                jmap_folder(account, "a/", ""),
+                jmap_folder(account, "b", "b"),
+                jmap_folder(account, "b/", ""),
+            ])
+            .expect("folders");
+        drop(store);
+        let shown = shown_by_path(&path, account, &["a/", "b/"]);
+        assert!(shown.iter().all(|(name, _)| name.is_empty()), "{shown:?}");
+        let rows = list_folders(path, account.0).expect("list");
+        let mut numbers: Vec<u32> = rows
+            .iter()
+            .filter(|r| r.display_name.is_empty())
+            .map(|r| r.unnamed_number)
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [1, 2]);
     }
 
     #[test]
