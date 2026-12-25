@@ -35,9 +35,12 @@ $Pin = '1234'
 function Test-PinVerified($r) {
     $t = "$($r.Out)"
     if ($r.Code -ne 0) { return $false }
-    if ($t -match "(?i)didn'?t match|did not match|not match|incorrect|wrong|fail|invalid|error") { return $false }
+    # Only a mismatch phrase vetoes the success line; an adb warning with "error" or "fail" in it does not.
+    if ($t -match "(?i)didn'?t match|did not match|doesn'?t match|not verified|incorrect") { return $false }
     return ($t -match '(?i)verified|success')
 }
+# Did verify not run at all (adb or the device failed), rather than run and reject the PIN?
+function Test-VerifyBroken($r) { return ($r.Code -ne 0 -and "$($r.Out)" -match '(?i)error: |offline|no devices|unauthorized|device .*not found|closed') }
 function Get-Verify { Invoke-Adb $Serial @('shell', 'locksettings', 'verify', '--old', $Pin) }
 if ($Set) {
     # Decide by the verify read-back, never by an exit code: `set-pin --old 1234 1234` on a device with no PIN can print an error
@@ -46,6 +49,7 @@ if ($Set) {
     $first = Invoke-Adb $Serial @('shell', 'locksettings', 'set-pin', '--old', $Pin, $Pin)
     $v = Get-Verify
     if (Test-PinVerified $v) { Write-Output "qa/lock: screen-lock PIN set to $Pin on $Serial (verified)"; exit 0 }
+    if (Test-VerifyBroken $v) { Write-Output "qa/lock: verify could not run on $Serial (adb exit $($v.Code)): $("$($v.Out)".Trim()); the PIN state is unknown. set-pin said: $("$($first.Out)".Trim())"; exit 1 }
     $r = Invoke-Adb $Serial @('shell', 'locksettings', 'set-pin', $Pin)
     if ($r.Code -ne 0) {
         Write-Output "qa/lock: set-pin failed on $Serial (adb exit $($r.Code)): $("$($r.Out)".Trim()); the first try said: $("$($first.Out)".Trim())"
@@ -66,6 +70,7 @@ if ($r.Code -ne 0) {
     }
 }
 $v = Get-Verify
+if (Test-VerifyBroken $v) { Write-Output "qa/lock: verify could not run on $Serial (adb exit $($v.Code)): $("$($v.Out)".Trim()); clear said: $("$($r.Out)".Trim()); the PIN state is unknown."; exit 1 }
 if (Test-PinVerified $v) {
     Write-Output "qa/lock: clear exited $($r.Code) on $Serial but the PIN still verifies. clear said: $("$($r.Out)".Trim()); verify said: $("$($v.Out)".Trim())"
     exit 1

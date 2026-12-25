@@ -52,6 +52,8 @@ elseif ($j -eq 'shell locksettings verify --old 1234') {
         'nomatch' { "Old password '1234' didn't match"; exit 1 }
         'nomatch0' { "Old password '1234' didn't match" }
         'silent' { }
+        'noisyerr' { 'error: stray warning, fail to flush'; 'Lock credential verified successfully' }
+        'offline' { 'error: device offline'; exit 1 }
         'noisy' { "WARNING: linker: stray`r"; "Lock credential verified successfully`r"; "note: trailing`r" }
         default { 'Lock credential verified successfully' }
     }
@@ -371,6 +373,12 @@ foreach ($v in 'nomatch', 'nomatch0', 'silent') {
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'noisy' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN set to') 'lock.ps1 -Set finds the verify success line among warnings and CR/LF'
 # The emulator case (#3041): --old on a device with no PIN prints an error and exits 0; verify fails; the plain call follows; verify passes.
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'noisyerr' }
+CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set: a verify success line with a stray "error"/"fail" warning still counts (no plain set-pin follows)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'offline' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'verify could not run' -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set: a verify that cannot run exits 1 and does not try the plain set-pin'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'offline' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'verify could not run') 'lock.ps1 -Clear: a verify that cannot run is not taken as cleared (exit 1)'
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_OLD_ERR0 = '1'; FAKE_VERIFY = 'afterplain' }
 $i = @($r.Log | ForEach-Object { $_ -replace '^adb -s \S+ shell locksettings ', '' } | Where-Object { $_ })
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN set to' -and ($i -join '|') -match 'set-pin --old 1234 1234\|verify --old 1234\|set-pin 1234\|verify --old 1234$') 'lock.ps1 -Set: --old exits 0 with an error, verify fails, the plain set-pin follows, verify passes, exit 0'
