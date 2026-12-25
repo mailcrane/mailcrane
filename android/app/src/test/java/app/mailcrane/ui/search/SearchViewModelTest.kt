@@ -270,7 +270,10 @@ private class FakeSearch : MailboxCore {
 
     override suspend fun searchMayAskServer() = mayAskServer
 
-    override suspend fun indexingText(accountId: Long?, query: String): Boolean {
+    override suspend fun indexingText(
+        accountId: Long?,
+        query: String,
+    ): Boolean {
         indexingAsked += accountId to query
         return indexing && (indexingQueries?.contains(query) ?: true)
     }
