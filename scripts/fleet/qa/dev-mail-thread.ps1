@@ -26,10 +26,15 @@ Refused (exit 2, the reason named): dev-mail isn't running (`emu.ps1 dev-mail st
 account and subject is going. Exit 1: the delivery failed (login refused, the server went away): it says how many
 messages went in first. Exit 0: it prints how many it delivered and the root Message-ID.
 
-The server's certificate is not checked: the connection is loopback only (-MailHost is refused otherwise), the
-account is a fake one with a published password, and the mail is synthetic.
+The server's certificate is checked (AGENTS.md rule 5): the chain must end at dev-mail's own CA file and the
+certificate must be for 127.0.0.1 and in date, by the same Test-DevServerCert that
+dev-mail-folder.ps1 uses (they are loaded from that script). There is no way to skip TLS or the check.
 
-Test hooks: QA_EMU swaps emu.ps1 for a fake; QA_DEVMAIL_PORT swaps port 1993; QA_DEVMAIL_PLAIN=1 skips TLS.
+LOGIN sends the account and the password as atoms, not quoted strings: the testkit server keeps the quotes in the
+token it compares, and the account pattern keeps out the spaces and quotes an atom can't hold.
+
+Test hooks: QA_EMU swaps emu.ps1 for a fake. QA_DEVMAIL_CA names another CA file to pin; QA_DEVMAIL_PORT swaps
+port 1993 and is refused unless QA_DEVMAIL_CA is set too, so the real CA is never paired with another port.
 #>
 param(
     [string] $Account,
@@ -40,6 +45,8 @@ param(
     [string] $MailHost = '127.0.0.1'
 )
 $ErrorActionPreference = 'Stop'
+# Open-DevMailTls (TLS and the certificate check) comes from the folder tool, which returns at once when dot-sourced.
+. (Join-Path $PSScriptRoot '..\dev-mail-folder.ps1')
 $QaName = 'qa/dev-mail-thread'
 function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("${QaName}: refused: $Why"); exit 2 }
 function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
@@ -54,8 +61,10 @@ $Subject = $Subject.Trim()
 if ($Subject.Length -gt 200 -or $Subject -match '[\x00-\x1f\x7f]') { Exit-Refused '-Subject must be at most 200 characters, with no control characters.' }
 
 $port = 1993
-if ($env:QA_DEVMAIL_PORT) { $port = [int]$env:QA_DEVMAIL_PORT }
-$plain = ($env:QA_DEVMAIL_PLAIN -eq '1')
+if ($env:QA_DEVMAIL_PORT) {
+    if (-not $env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_PORT is a test hook that needs QA_DEVMAIL_CA too.' }
+    $port = [int]$env:QA_DEVMAIL_PORT
+}
 
 # ---- dev-mail must be running (emu.ps1's own check: keeper alive, server listed, port listening)
 $emu = if ($env:QA_EMU) { $env:QA_EMU } else { Join-Path $PSScriptRoot '..\emu.ps1' }
@@ -147,27 +156,9 @@ function Invoke-Imap([string] $Command, [byte[]] $Literal) {
     }
 }
 function Connect-DevMail {
-    $script:tcp = New-Object ('System.Net' + '.Sockets.TcpClient')
-    $script:tcp.Connect('127.0.0.1', $port)
-    $script:tcp.ReceiveTimeout = 30000
-    $script:tcp.SendTimeout = 30000
-    $ns = $script:tcp.GetStream()
-    if ($plain) { $script:stream = $ns }
-    else {
-        if (-not ('QaTlsAny' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System.Net.Security;
-public static class QaTlsAny {
-    public static readonly RemoteCertificateValidationCallback Callback =
-        delegate (object s, System.Security.Cryptography.X509Certificates.X509Certificate c,
-                  System.Security.Cryptography.X509Certificates.X509Chain ch, SslPolicyErrors e) { return true; };
-}
-'@
-        }
-        $ssl = New-Object ('System.Net' + '.Security.SslStream') -ArgumentList ($ns, $false, [QaTlsAny]::Callback)
-        $ssl.AuthenticateAsClient('127.0.0.1', $null, [Security.Authentication.SslProtocols]::Tls12, $false)
-        $script:stream = $ssl
-    }
+    $conn = Open-DevMailTls $port $env:QA_DEVMAIL_CA
+    $script:tcp = $conn.Client
+    $script:stream = $conn.Stream
     $greeting = Read-ImapLine
     if ($greeting -notmatch '^\* OK') { throw "unexpected greeting: $greeting" }
 }
@@ -179,7 +170,7 @@ try {
     $rootId = if ($New) { "<qa-thread-$hash-$([guid]::NewGuid().ToString('N').Substring(0, 8))@dev-mail.invalid>" } else { "<qa-thread-$hash@dev-mail.invalid>" }
     try {
         Connect-DevMail
-        $null = Invoke-Imap ('LOGIN "' + $Account + '" "password"')
+        $null = Invoke-Imap "LOGIN $Account password"
         $null = Invoke-Imap 'SELECT INBOX'
     } catch {
         Say "could not log in to dev-mail as ${Account}: $($_.Exception.Message). Is the account one dev-mail serves (test@example.org, test2@example.org)? Nothing was delivered."

@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-Tests scripts/fleet/qa/dev-mail-thread.ps1 (#2948) against a fake dev-mail IMAP server (a plain-TCP one on a free
-loopback port, QA_DEVMAIL_PLAIN=1) and a fake emu.ps1: the argument checks, the refusals, the headers of the
-messages it builds, which of them are seen, a second run adding to the same thread, -New, a non-ASCII subject, an
+Tests scripts/fleet/qa/dev-mail-thread.ps1 (#2948) against a fake dev-mail IMAP server (a TLS one on a free
+loopback port, with a CA and a certificate for 127.0.0.1 made here and named by QA_DEVMAIL_CA) and a fake emu.ps1: the argument checks, the refusals, the headers of the
+certificate check (a server whose certificate another CA signed is refused), LOGIN sent as atoms (as the
+testkit server reads it: quotes stay in the token), the messages it builds, which of them are seen, a second run adding to the same thread, -New, a non-ASCII subject, an
 unknown account, a server that goes away halfway, and two runs at once.
 
 .EXAMPLE
@@ -33,7 +34,8 @@ exit 0
 # APPEND with a synchronising literal (the message goes to msgs/<user>/NNNN.eml and its flags to NNNN.flags), LOGOUT.
 # FAKE_DROP_AFTER=n: the connection is cut, unanswered, when the (n+1)th APPEND's message arrives.
 Set-Content -LiteralPath (Join-Path $dir 'server.ps1') -Encoding utf8 -Value @'
-param([int] $Port, [string] $Dir)
+param([int] $Port, [string] $Dir, [string] $Pfx)
+$cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($Pfx, 'x')
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
 $l.Start()
 Set-Content -LiteralPath (Join-Path $Dir 'ready') -Value 'x'
@@ -46,9 +48,10 @@ function Send($s, [string] $t) { $by = [Text.Encoding]::UTF8.GetBytes($t); $s.Wr
 $drop = if ($env:FAKE_DROP_AFTER) { [int]$env:FAKE_DROP_AFTER } else { -1 }
 while ($true) {
     $c = $l.AcceptTcpClient()
-    $s = $c.GetStream()
     $user = $null
     try {
+        $s = New-Object Net.Security.SslStream($c.GetStream(), $false)
+        $s.AuthenticateAsServer($cert, $false, [Security.Authentication.SslProtocols]::Tls12, $false)
         Send $s "* OK fake dev-mail`r`n"
         while ($true) {
             $line = Read-Line $s
@@ -56,7 +59,9 @@ while ($true) {
             $tag, $cmd, $rest = $line -split ' ', 3
             $cmd = $cmd.ToUpperInvariant()
             if ($cmd -eq 'LOGIN') {
-                if ($rest -match '^"(test2?@example\.org)" "password"$') { $user = $Matches[1]; Send $s "$tag OK LOGIN completed`r`n" }
+                # Like the testkit's split_command: whitespace-separated tokens, quotes kept in the token, so a quoted account never matches.
+                $tok = @($rest -split ' ')
+                if ($tok.Count -eq 2 -and $tok[0] -cmatch '^test2?@example\.org$' -and $tok[1] -ceq 'password') { $user = $tok[0]; Send $s "$tag OK LOGIN completed`r`n" }
                 else { Send $s "$tag NO authentication failed`r`n" }
             }
             elseif ($cmd -eq 'SELECT') { Send $s "* 0 EXISTS`r`n$tag OK [READ-WRITE] SELECT completed`r`n" }
@@ -92,6 +97,32 @@ while ($true) {
 }
 '@
 
+# A test CA and a server certificate for 127.0.0.1 signed by it; another CA for the refusal case.
+function New-TestCert([string] $Subject, $Issuer, [string[]] $Ip, [bool] $IsCa = $false) {
+    $rsa = [Security.Cryptography.RSA]::Create(2048)
+    $req = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$Subject", $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $req.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($IsCa, $false, 0, $true))
+    if ($Ip) {
+        $b = [Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+        foreach ($i in $Ip) { $b.AddIpAddress([Net.IPAddress]::Parse($i)) }
+        $req.CertificateExtensions.Add($b.Build())
+    }
+    $from = [datetimeoffset]::Now.AddDays(-1); $to = [datetimeoffset]::Now.AddDays(30)
+    if ($null -eq $Issuer) { return $req.CreateSelfSigned($from, $to) }
+    $serial = [byte[]](1..8 | ForEach-Object { Get-Random -Maximum 255 }); $serial[0] = 1
+    $signed = $req.Create($Issuer, $from, $to, $serial)
+    return [Security.Cryptography.X509Certificates.RSACertificateExtensions]::CopyWithPrivateKey($signed, $rsa)
+}
+$ca = New-TestCert 'qa test ca' $null $null $true
+$otherCa = New-TestCert 'qa other ca' $null $null $true
+$srv = New-TestCert 'qa test server' $ca @('127.0.0.1')
+$caFile = Join-Path $dir 'ca.crt'
+$otherCaFile = Join-Path $dir 'other-ca.crt'
+[IO.File]::WriteAllBytes($caFile, $ca.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+[IO.File]::WriteAllBytes($otherCaFile, $otherCa.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+$pfxFile = Join-Path $dir 'server.pfx'
+[IO.File]::WriteAllBytes($pfxFile, $srv.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'x'))
+
 $ports = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
 $ports.Start(); $port = $ports.LocalEndpoint.Port; $ports.Stop()
 $serverProc = $null
@@ -99,14 +130,14 @@ function Start-Server([string] $DropAfter) {
     if ($script:serverProc) { Stop-Process -Id $script:serverProc.Id -Force -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force (Join-Path $dir 'msgs'), (Join-Path $dir 'ready') -ErrorAction SilentlyContinue
     if ($DropAfter) { $env:FAKE_DROP_AFTER = $DropAfter } else { Remove-Item Env:\FAKE_DROP_AFTER -ErrorAction SilentlyContinue }
-    $script:serverProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $dir 'server.ps1'), '-Port', $port, '-Dir', $dir)
+    $script:serverProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $dir 'server.ps1'), '-Port', $port, '-Dir', $dir, '-Pfx', $pfxFile)
     Remove-Item Env:\FAKE_DROP_AFTER -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 100 -and -not (Test-Path (Join-Path $dir 'ready')); $i++) { Start-Sleep -Milliseconds 100 }
 }
 
 $env:QA_EMU = Join-Path $dir 'emu.ps1'
 $env:QA_DEVMAIL_PORT = "$port"
-$env:QA_DEVMAIL_PLAIN = '1'
+$env:QA_DEVMAIL_CA = $caFile
 function Invoke-Thread([string[]] $Args2) {
     $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @Args2 2>&1 | Out-String
     return [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
@@ -150,6 +181,24 @@ try {
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match "dev-mail isn't running") 'refused: dev-mail is not running (exit 2, says why)'
     Remove-Item Env:\FAKE_EMU_DOWN
     Check (@(Get-Stored).Count -eq 0) 'refused runs delivered nothing'
+
+    # ---- the certificate is checked: another CA, no CA for a swapped port, no plain-text way round it
+    $env:QA_DEVMAIL_CA = $otherCaFile
+    $r = Invoke-Thread ($base + @('-Count', '3'))
+    CheckRun $r ($r.Code -ne 0 -and @(Get-Stored).Count -eq 0 -and $r.Out -notmatch 'delivered 3') 'a server certificate that is not signed by the pinned CA: refused, nothing delivered'
+    $env:QA_DEVMAIL_CA = Join-Path $dir 'missing.crt'
+    $r = Invoke-Thread ($base + @('-Count', '3'))
+    CheckRun $r ($r.Code -ne 0 -and @(Get-Stored).Count -eq 0) 'a CA file that is not there: it stops, nothing delivered'
+    $env:QA_DEVMAIL_CA = $caFile
+    Remove-Item Env:\QA_DEVMAIL_CA
+    $r = Invoke-Thread ($base + @('-Count', '3'))
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'needs QA_DEVMAIL_CA') 'QA_DEVMAIL_PORT without QA_DEVMAIL_CA is refused (exit 2)'
+    $env:QA_DEVMAIL_CA = $caFile
+    $env:QA_DEVMAIL_PLAIN = '1'
+    $r = Invoke-Thread ($base + @('-Count', '1'))
+    Remove-Item Env:\QA_DEVMAIL_PLAIN
+    CheckRun $r ($r.Code -eq 0 -and @(Get-Stored).Count -eq 1) 'QA_DEVMAIL_PLAIN is gone: TLS is still used (the TLS server answered)'
+    Start-Server
 
     # ---- Count 5, 2 unseen: one root, four replies, the newest two unseen
     $r = Invoke-Thread ($base + @('-Count', '5', '-Unseen', '2'))
@@ -245,7 +294,7 @@ try {
 }
 finally {
     if ($serverProc) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
-    Remove-Item Env:\QA_EMU, Env:\QA_DEVMAIL_PORT, Env:\QA_DEVMAIL_PLAIN, Env:\FAKE_EMU_DOWN, Env:\FAKE_DROP_AFTER -ErrorAction SilentlyContinue
+    Remove-Item Env:\QA_EMU, Env:\QA_DEVMAIL_PORT, Env:\QA_DEVMAIL_CA, Env:\QA_DEVMAIL_PLAIN, Env:\FAKE_EMU_DOWN, Env:\FAKE_DROP_AFTER -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 200
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
