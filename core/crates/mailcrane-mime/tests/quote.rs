@@ -228,14 +228,14 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
             ),
             true,
         ),
-        // The `font` shorthand's size, like `font-size`'s; the style filter
-        // drops one whose size it can't read (`svw`), in both.
+        // The `font` shorthand's size, like `font-size`'s, prefixed viewport
+        // units too (#2952 review): 0.5svw is 1.6 px.
         (
             format!(
                 "<div style=\"font:0.5svw serif\">{}</div>",
                 img("width:1em")
             ),
-            false,
+            true,
         ),
         (
             format!(

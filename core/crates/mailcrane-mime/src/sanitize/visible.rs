@@ -332,18 +332,12 @@ pub(super) fn tracker_font_set(name: &str, value: &str) -> Option<FontSet> {
     let value = trim_css(value).to_ascii_lowercase();
     let px = match (name, set) {
         ("font-size", _) => viewport(&value),
-        // The shorthand's size is its first word that reads as one, as
-        // `font_shorthand_size` finds it.
-        ("font", FontSet::Size(_) | FontSet::Unknown) => value
-            .split(is_css_space)
-            .filter(|word| !word.is_empty())
-            .filter_map(|word| word.split('/').next())
-            .find_map(|word| {
-                viewport(word)
-                    .map(Some)
-                    .or_else(|| parse_font_size(word).map(|_| None))
-            })
-            .flatten(),
+        // The shorthand's size word, as `font_set` reads it.
+        ("font", FontSet::Size(_) | FontSet::Unknown) => {
+            font_parts(&value, |size| size_set(size).is_some())
+                .1
+                .and_then(|word| viewport(&word))
+        }
         _ => None,
     };
     Some(px.map_or(set, |px| FontSet::AtLeast(FontSize::Px(px))))

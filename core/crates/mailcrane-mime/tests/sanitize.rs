@@ -3985,10 +3985,9 @@ fn a_viewport_font_size_sets_the_tracker_checks_font() {
     let cases: Vec<(String, u32)> = vec![
         (format!("<div style=\"font-size:0.5svw\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
         (format!("<div style=\"font-size:0.6dvh\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
-        // The `font` shorthand's size too (#2939 self-review). The style
-        // filter keeps a shorthand only with a size it reads, which a
-        // prefixed viewport unit is not: that one is dropped, never drawn.
-        (format!("<div style=\"font:0.5svw serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // The `font` shorthand's size too (#2939 self-review), prefixed
+        // viewport units included (#2952 review): 0.5svw is 1.6 px.
+        (format!("<div style=\"font:0.5svw serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
         (format!("<div style=\"font:italic 0.6vw/1.2 serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
         (format!("<div style=\"font:5svw serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
         // 5svw is 16 px: kept.
