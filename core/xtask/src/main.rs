@@ -134,8 +134,10 @@ Commands:
   android-lint, android-test, android-apk, android-release
             the android step in four parts, for CI's parallel jobs (#604): ktlintCheck
             then lintDebug; verifyRoborazziDebug; assembleDebug, assembleDebugAndroidTest,
-            checkFreeDependencies, resolveUnitTestClasspath (#2720) and the debug APK's core check; and the release build with
-            both APKs' core checks (CI runs it only in the merge queue, on main and by hand, #1542). Only with
+            checkFreeDependencies and the debug APK's core check; and the release build with
+            both APKs' core checks (CI runs it only in the merge queue, on main and by hand, #1542). The first three
+            also run resolve-only tasks (resolveUnitTestClasspath, loadKtlintReporters and the two lint models,
+            #2720, #2784) so each job's Gradle home serves the others. Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
@@ -1230,7 +1232,12 @@ fn android_lint(ctx: &Ctx) -> Result<Outcome, Error> {
         Ok(found) => found,
         Err(skipped) => return Ok(skipped),
     };
-    for tasks in [&["ktlintCheck"][..], &["lintDebug"][..]] {
+    // resolveUnitTestClasspath last: the home entry this job saves must serve android-test too (GRADLE_WARM_TASKS, #2784).
+    for tasks in [
+        &["ktlintCheck"][..],
+        &["lintDebug"][..],
+        &["resolveUnitTestClasspath"][..],
+    ] {
         if let Some(failed) = gradle_run(&dir, &wrapper, tasks)? {
             return Ok(failed);
         }
@@ -1246,8 +1253,28 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
         Ok(found) => found,
         Err(skipped) => return Ok(skipped),
     };
-    Ok(gradle_run(&dir, &wrapper, &["verifyRoborazziDebug"])?.unwrap_or(Outcome::Passed))
+    // The Gradle home this job saves holds what the other jobs need too, so whichever job's entry is the newest on
+    // main (the one a job without its own entry restores) has it (#2784, `GRADLE_WARM_TASKS`).
+    let mut args = vec!["verifyRoborazziDebug"];
+    args.extend(GRADLE_WARM_TASKS);
+    Ok(gradle_run(&dir, &wrapper, &args)?.unwrap_or(Outcome::Passed))
 }
+
+/// Gradle tasks that fetch jars and write models but run no check: the unit-test classpath (#2720), ktlint's
+/// reporters and the two lint models' dependencies (#2784). android-apk and android-test run all of them; android-lint
+/// runs lintDebug and ktlintCheck, which cover the lint and ktlint ones, plus resolveUnitTestClasspath. Each job that
+/// saves a Gradle home on main (in ci.yml and cache-warm.yml) therefore holds what android-test and android-lint need,
+/// because a job without a home entry of its own restores the NEWEST one any job saved, and which job that is depends
+/// on which finished last (android-test, at about 10 minutes, usually after android-apk, at about 7). android-apk's
+/// own androidTest packaging is the one thing the others' entries lack; its build compiles the same app. android-lint's
+/// own runtime
+/// (`lint-gradle` and its jars) is resolved only by `lintDebug`, which only that job runs (#2790).
+const GRADLE_WARM_TASKS: [&str; 4] = [
+    "resolveUnitTestClasspath",
+    "loadKtlintReporters",
+    "generateDebugLintModel",
+    "generateDebugUnitTestLintModel",
+];
 
 /// `android`'s debug build (#604): the debug APK, the device-test APK (#1494), the free-dependencies
 /// check, and that the debug APK packages the debug core. The release build
@@ -1260,16 +1287,14 @@ fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     // assembleDebugAndroidTest compiles the device tests and packages their APK (#1494): a test
     // that does not compile fails the job, and QA runs the APK without a local Gradle. It shares
     // this call's daemon and the debug build's outputs.
-    // resolveUnitTestClasspath downloads the unit-test classpath (roborazzi and the rest) once, running no
-    // test, so the Gradle dependency cache this job saves also warms android-test: when that job's own home
-    // entry is evicted it falls back to this job's, and a roborazzi missing there made a pull request fetch
-    // it from Maven Central and fail on a 429 (#2720).
-    let args = [
+    // GRADLE_WARM_TASKS (#2720, #2784): the dependencies the other Android jobs need, so the home entry this job
+    // saves serves them when it is the newest on main and theirs is gone. They run no test and no lint.
+    let mut args = vec![
         "assembleDebug",
         "assembleDebugAndroidTest",
         "checkFreeDependencies",
-        "resolveUnitTestClasspath",
     ];
+    args.extend(GRADLE_WARM_TASKS);
     if let Some(failed) = gradle_run(&dir, &wrapper, &args)? {
         return Ok(failed);
     }

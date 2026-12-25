@@ -74,8 +74,12 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     if ($n -gt 1 -and $env:FAKE_HEAD2) { $head = $env:FAKE_HEAD2 }
     '{"headRefOid":"' + $head + '","isCrossRepository":' + $(if ($env:FAKE_FORK) { 'true' } else { 'false' }) + ',"state":"OPEN"}'
 }
-elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') { '[{"databaseId":777,"headSha":"' + $env:FAKE_RUN_SHA + '"}]' }
-elseif ($args[0] -eq 'api') { if (-not $env:FAKE_NOAPK) { 'android-debug-apk' } }
+elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') {
+    $skip = if ($env:FAKE_SKIP) { (1..[int]$env:FAKE_SKIP | ForEach-Object { '{"databaseId":' + (800 + $_) + ',"headSha":"' + ('c' * 40) + '","event":"push","headBranch":"main"},' }) -join '' } else { '' }
+    '[' + $skip + '{"databaseId":777,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"' + $(if ($env:FAKE_EVENT) { $env:FAKE_EVENT } else { 'push' }) + '","headBranch":"' + $(if ($env:FAKE_BRANCH) { $env:FAKE_BRANCH } else { 'main' }) + '"}]'
+}
+elseif ($args[0] -eq 'api' -and "$args" -match 'commits/main') { if (-not $env:FAKE_MAIN_FAIL) { $env:FAKE_MAIN } }
+elseif ($args[0] -eq 'api') { if (-not $env:FAKE_NOAPK -and ("$args" -match 'runs/777/' -or -not $env:FAKE_SKIP)) { 'android-debug-apk' } }
 elseif ($args[0] -eq 'run' -and $args[1] -eq 'download') {
     $d = $args[$args.IndexOf('-D') + 1]
     Set-Content -LiteralPath (Join-Path $d 'app-debug.apk') -Value 'apk'
@@ -104,7 +108,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -126,6 +130,7 @@ $helpers = @(
     @{ File = 'foreground.ps1'; Args = @('-Serial', $S) },
     @{ File = 'modes.ps1'; Args = @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'phone-out')) },
     @{ File = 'install-pr.ps1'; Args = @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'phone-apk')) },
+    @{ File = 'install-main.ps1'; Args = @('-Serial', $S, '-ApkDir', (Join-Path $dir 'phone-apk2')) },
     @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
     @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') }
 )
@@ -192,6 +197,37 @@ $r = Run 'install-pr.ps1' @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $di
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'new head' -and -not ($r.Log -match 'install -r')) 'install-pr.ps1 refuses when the PR got a new head during the download'
 $r = Run 'install-pr.ps1' @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'apk6')) @{ FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha; FAKE_INSTALL_FAIL = '1' }
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'install failed') 'install-pr.ps1 reports a failed install'
+
+# ---- install-main.ps1 (#2884)
+$apkM = Join-Path $dir 'apkm1'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', $apkM) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha" -and $r.Out -notmatch 'note:' -and ($r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $apkM "main-$($sha.Substring(0, 7))") "main-$sha.apk")")) 'install-main.ps1 installs the APK of the newest run on main, saved in a main-<sha7> folder disk-sweep covers'
+Check (@($r.Log | Where-Object { $_ -match '^gh run list .*--branch main .*--limit 100 ' }).Count -eq 1 -and -not ($r.Log -match 'uninstall|pm clear')) 'install-main.ps1 asks for push runs on main, and never uninstalls or clears'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm2')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $other }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha" -and $r.Out -match "main's head is now $other" -and $r.Out -notmatch 'run this again') 'install-main.ps1 names the build and says main has moved on, without promising a build'
+# #2884 review: ten runs with no APK (fleet and docs merges) don't hide an older run that has one; a schedule run counts.
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm8')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_SKIP = '12' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha \(run 777\)") 'install-main.ps1 looks past 12 runs without an APK'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm9')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_EVENT = 'schedule' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha") 'install-main.ps1 accepts the daily schedule run on main'
+# An older main-<sha7> folder is removed after an install, the newest stays.
+$old = Join-Path (Join-Path $dir 'apkm10') 'main-0000000'
+New-Item -ItemType Directory -Force $old | Out-Null; Set-Content (Join-Path $old 'main-x.apk') 'x'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm10')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha }
+CheckRun $r ($r.Code -eq 0 -and -not (Test-Path $old) -and (Test-Path (Join-Path (Join-Path $dir 'apkm10') "main-$($sha.Substring(0, 7))"))) 'install-main.ps1 removes older main-* APK folders after an install'
+foreach ($bad in @(@{ FAKE_EVENT = 'pull_request' }, @{ FAKE_EVENT = 'merge_group'; FAKE_BRANCH = 'gh-readonly-queue/main/pr-1' }, @{ FAKE_BRANCH = 'feature' })) {
+    $bad['FAKE_RUN_SHA'] = $sha; $bad['FAKE_MAIN'] = $sha
+    $r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm3')) $bad
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'none of the last 100' -and -not ($r.Log -match 'install -r|run download')) "install-main.ps1 refuses a run that isn't a push to main ($(($bad.Keys | Where-Object { $_ -in 'FAKE_EVENT', 'FAKE_BRANCH' } | ForEach-Object { "$_=$($bad[$_])" }) -join ' '))"
+}
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm4')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_NOAPK = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'install -r|run download')) 'install-main.ps1 refuses a run with no android-debug-apk'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm5')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN_FAIL = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match "can't read main's head" -and -not ($r.Log -match 'run list|install -r')) 'install-main.ps1 refuses when main''s head is unreadable'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm6')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_INSTALL_FAIL = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'install failed') 'install-main.ps1 reports a failed install'
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm7')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_OFFLINE = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match '^gh ')) 'install-main.ps1 refuses an offline device before any gh call'
 
 # ---- lock.ps1 (#2819)
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set')

@@ -228,6 +228,9 @@ jobs:
           usage() { gh api "repos/$REPO/actions/cache/usage" --jq '"\(.active_caches_count) entries, \(.active_caches_size_in_bytes / 1048576 | floor) MB"'; }
           echo "before: $(usage)"
           gh api --paginate --slurp "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" > "$t/caches.json"
+          # CodeQL's and maestro's jobs no longer save a Gradle home (#2784), so the entries they saved
+          # earlier are never replaced: each restore refreshes their last-access time and they would never
+          # age out, with ever more dependencies fetched from Maven Central. Those jobs' entries all go.
           # Keep the newest per group, by when it was created; return the rest. Gradle User Home
           # entries group by job (the key minus its "[instance]" and commit SHA, so entries saved
           # before android-setup fixed the instance go too); Rust entries by job, runner and
@@ -239,8 +242,11 @@ jobs:
           jq -r '
             def superseded(group): group_by(group) | map(sort_by(.created_at) | .[:-1][]);
             [.[].actions_caches[]] as $all
-            | ($all | map(select(.key | startswith("gradle-home-v2|")))
-                    | superseded(.key | sub("\\[[^]]*\\]-[0-9a-f]{40}$"; ""))) as $home
+            | ($all | map(select(.key | startswith("gradle-home-v2|")))) as $homes
+            | ($homes | map(select(.key | test("[|](codeql|flows|flows-mail)\\[")))) as $frozen
+            | ($homes | map(select(.key | test("[|](codeql|flows|flows-mail)\\[") | not))
+                    | superseded(.key | sub("\\[[^]]*\\]-[0-9a-f]{40}$"; ""))) as $kept
+            | ($kept + $frozen) as $home
             | ($all | map(select(.key | startswith("v0-rust-")))
                     | superseded(.key | sub("-[0-9a-f]{8}$"; ""))) as $rust
             | ($home + $rust) | sort_by(.created_at) | .[]

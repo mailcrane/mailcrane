@@ -46,8 +46,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -57,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -150,6 +155,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -660,7 +666,13 @@ class ConversationViewModel
                     } catch (_: ActionFailure) {
                         false
                     }
-                if (!undone) notices.post(R.string.swipe_undo_too_late)
+                if (undone) {
+                    // The message is back: its card must not wait out the hold's timer (#1870 review). Not while
+                    // a newer action on it runs: that one holds the card and lets go itself.
+                    if (messageId !in acting) release(messageId)
+                } else {
+                    notices.post(R.string.swipe_undo_too_late)
+                }
             }
         }
 
@@ -1002,6 +1014,44 @@ fun ConversationContent(
             rememberSaveable(saver = LazyListState.Saver) {
                 LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
             }
+        // A held card has no height: the list goes back to where it was when the card does (#2870). By the held ids, a
+        // message's key, not by the rows: a read may drop a held row for a while, and its anchor stays until the hold
+        // ends (review of #2909).
+        val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
+        val currentHeldKeys by rememberUpdatedState(heldKeys)
+        val currentRows by rememberUpdatedState(rows)
+        val heldAnchor = remember(listState) { HeldAnchor() }
+        LaunchedEffect(listState) {
+            launch {
+                snapshotFlow {
+                    listState.layoutInfo.visibleItemsInfo
+                        .firstOrNull()
+                        ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                }.collect { first ->
+                    if (first != null) {
+                        heldAnchor.seen(first.first, first.second, currentHeldKeys, listState.isScrollInProgress)
+                    }
+                }
+            }
+            launch {
+                snapshotFlow { listState.isScrollInProgress }.collect {
+                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                }
+            }
+            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
+                if (none) {
+                    // After the card has its height again, so the first visible item is the one that settled. A new
+                    // hold in that frame cancels this (review of #2909).
+                    withFrameNanos {}
+                    val first =
+                        listState.layoutInfo.visibleItemsInfo
+                            .firstOrNull()
+                            ?.let { it.key to listState.firstVisibleItemScrollOffset }
+                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
+                    if (at != null) listState.scrollToItem(at.first, at.second)
+                }
+            }
+        }
         // How far each expanded card on screen has its body's own height (#2225 QA, #2272), by key: pending while it
         // loads or its page isn't drawn, timed out once that took too long. A card that never says counts as laid out.
         val laidOut = remember { mutableStateMapOf<Any, LaidOut>() }
@@ -1047,7 +1097,11 @@ fun ConversationContent(
             followAtStart = false,
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
-        val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
+        val swipeRow = @Composable {
+            message: MessageSummary,
+            onLeaving: (Boolean) -> Unit,
+            content: @Composable (Modifier) -> Unit,
+            ->
             SwipeableRow(
                 right = swipe.right,
                 left = swipe.left,
@@ -1055,6 +1109,7 @@ fun ConversationContent(
                 onSwipe = { swipe.onSwipe(message, it) },
                 removesRow = ::conversationSwipeRemovesRow,
                 keepAway = { message.id in holding },
+                onLeaving = onLeaving,
             ) { actions -> content(Modifier.swipeActions(actions)) }
         }
         LazyColumn(
@@ -1065,10 +1120,15 @@ fun ConversationContent(
             items(rows, key = { it.key }, contentType = { it::class }) { item ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).
-                Column(Modifier.animateItem()) {
+                // An expanded message being acted on (a swipe, a button or a delete question in flight) shows nothing
+                // of itself, header and body, and its buttons leave the TalkBack tree (#1870). It stays composed, only
+                // out of layout, so what the user opened in it (loaded images, details, the quote) is there when
+                // Undo, a refusal or No brings it back.
+                val away = item is ConversationItem.Expanded && item.message.id in holding
+                Column(Modifier.animateItem().heldAway(away)) {
                     when (item) {
                         is ConversationItem.Collapsed ->
-                            swipeRow(item.message) { actions ->
+                            swipeRow(item.message, {}) { actions ->
                                 CollapsedRow(
                                     item.message,
                                     now,
@@ -1078,8 +1138,11 @@ fun ConversationContent(
                                 ) { onToggle(item.message.id) }
                             }
                         is ConversationItem.Expanded -> {
+                            // The swipe's release hides the body at once, as a button's hold does, instead of
+                            // leaving it below the sliding header until the swipe settles (#1870 QA).
+                            var leaving by remember(item.key) { mutableStateOf(false) }
                             // Only the header swipes: the body's wide HTML scrolls sideways (#1383).
-                            swipeRow(item.message) { actions ->
+                            swipeRow(item.message, { leaving = it }) { actions ->
                                 ExpandedHeader(
                                     item.message,
                                     now,
@@ -1088,13 +1151,24 @@ fun ConversationContent(
                                     current = item.message.id in openMessageIds,
                                 ) { onToggle(item.message.id) }
                             }
-                            // Collapsed or scrolled away, it no longer holds the cards below (#2225 QA).
+                            // Collapsed, scrolled away or held, it no longer holds the cards below (#2225 QA).
                             DisposableEffect(item.key) { onDispose { laidOut.remove(item.key) } }
-                            ExpandedCardScope(
-                                shown = item.key in onScreen,
-                                visible = item.key in partlyVisible,
-                                onLaidOut = { if (laidOut[item.key] != it) laidOut[item.key] = it },
-                            ).expandedBody(item.message)
+                            // A swipe's release leaves the laid-out state alone: removing it would let the header
+                            // alone count as seen, so [shown] is held back instead (#1870 review).
+                            LaunchedEffect(away) { if (away) laidOut.remove(item.key) }
+                            Column(Modifier.heldAway(leaving)) {
+                                ExpandedCardScope(
+                                    shown = item.key in onScreen && !leaving,
+                                    visible = item.key in partlyVisible,
+                                    onLaidOut = {
+                                        if (away) {
+                                            laidOut.remove(item.key)
+                                        } else if (laidOut[item.key] != it) {
+                                            laidOut[item.key] = it
+                                        }
+                                    },
+                                ).expandedBody(item.message)
+                            }
                         }
                         is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }
@@ -1107,6 +1181,20 @@ fun ConversationContent(
         }
     }
 }
+
+/** Out of layout, drawing and the semantics tree while [away], still composed so its state is kept (#1870). */
+private fun Modifier.heldAway(away: Boolean): Modifier =
+    if (away) {
+        layout { measurable, constraints ->
+            measurable.measure(constraints)
+            layout(0, 0) {}
+        }
+            // An HTML body is a real View, which an unplaced node doesn't hide: no alpha, no draw.
+            .graphicsLayer { alpha = 0f }
+            .clearAndSetSemantics {}
+    } else {
+        this
+    }
 
 /** A collapsed message (#1383): its list row, read as "Collapsed", whose tap expands it. */
 @Composable
@@ -1379,7 +1467,8 @@ private fun LoadedMessageBody(
             onDismiss = viewModel::dismissLinkPreview,
         )
     }
-    // Per message, kept while it scrolls away and across a rotation: the lazy list saves each item's state.
+    // Per message, kept while it scrolls away, while it is held and across a rotation: the lazy list saves each item's
+    // state, and a held card stays composed (#1870).
     var headerExpanded by rememberSaveable { mutableStateOf(false) }
     var quoteShown by rememberSaveable { mutableStateOf(false) }
     ExpandedMessageCard(

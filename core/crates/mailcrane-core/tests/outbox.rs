@@ -1153,6 +1153,119 @@ async fn a_rejected_login_keeps_the_message_queued_and_stops_trying_to_send() {
     assert!(s.smtp.sent().await.is_empty());
 }
 
+/// #1873: the user signed in again after the pass read the password, so the
+/// 535 isn't recorded and the message waits for the ordinary retry.
+#[tokio::test]
+async fn a_rejection_after_signing_in_again_retries_like_a_temporary_failure() {
+    let s = setup(&[Fault::RejectLogin]).await;
+    let id = enqueue(&s.store, &draft(&s, "Hello"), 0, NOW).expect("queued");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW)
+        .expect("prepare")
+        .expect("claimed");
+    s.store.clear_sign_in_needed(s.account).expect("signed in");
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
+    let outcome = record_attempt(&s.store, id, attempt, NOW, &|_| ())
+        .await
+        .expect("recorded");
+    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
+    assert!(!s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued, "not failed");
+    assert_ne!(m.last_error.as_deref(), Some("sign_in_again"));
+}
+
+/// #1873 review: a message queued more than a day ago (a long-scheduled
+/// one, or one waiting for a sign-in) isn't given up on because a stale
+/// rejection came back as a connection error: it is retried.
+#[tokio::test]
+async fn a_stale_rejection_of_an_old_message_is_retried_not_failed() {
+    let s = setup(&[Fault::RejectLogin]).await;
+    let id = enqueue(&s.store, &draft(&s, "Old"), 0, NOW).expect("queued");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW)
+        .expect("prepare")
+        .expect("claimed");
+    s.store.clear_sign_in_needed(s.account).expect("signed in");
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
+    let later = NOW + 3 * mailcrane_core::outbox::GIVE_UP_AFTER_SECS;
+    let outcome = record_attempt(&s.store, id, attempt, later, &|_| ())
+        .await
+        .expect("recorded");
+    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued, "not failed");
+}
+
+/// Reads from `inner`, and the user signs in again as the password is read:
+/// after the pass took its sign-in count, before the server's answer.
+struct SignsInOnRead {
+    inner: MemorySecretStore,
+    db: std::path::PathBuf,
+    account: AccountId,
+}
+
+impl SecretStore for SignsInOnRead {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        let got = self.inner.get(key);
+        Store::open(&self.db)
+            .expect("store")
+            .clear_sign_in_needed(self.account)
+            .expect("signed in");
+        got
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+}
+
+/// #1873: a scheduled message's hold, rejected with a password the user
+/// replaced as it was read, signs nothing out and stays undecided.
+#[tokio::test]
+async fn a_scheduled_rejection_after_signing_in_again_is_not_recorded() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_full(
+        &[Fault::RejectLogin],
+        &[Quirk::FutureRelease],
+        file_store(&dir),
+    )
+    .await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    let racing = SignsInOnRead {
+        inner: MemorySecretStore::new(),
+        db: dir.path().join("m.db"),
+        account: s.account,
+    };
+    racing
+        .put(
+            &SecretKey::account_password(s.account.0),
+            &Secret::from_string(PASSWORD.into()),
+        )
+        .expect("password");
+    decide_scheduled(&s.store, &racing, s.account, &options(&s), NOW)
+        .await
+        .expect("decide");
+    assert!(!s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued);
+    assert_eq!(m.schedule_mode, ScheduleMode::Pending);
+    assert_eq!(m.attempts, 0);
+}
+
 #[tokio::test]
 async fn undo_keeps_the_chosen_priority() {
     // #949: a message sent as High, undone, comes back as High, and its queued copy is marked.
@@ -1546,6 +1659,73 @@ async fn a_sent_message_whose_copy_failed_comes_back_sent_and_is_not_sent_again(
     assert_eq!(state(&s, id), before);
     send_due_at(&s, NOW + 3_600).await;
     assert_eq!(s.smtp.sent().await.len(), 1, "sent once, before the delete");
+}
+
+// ---- One send pass (#1943) ------------------------------------------------
+
+/// #1943: the pass reads its clock at each write, not once: a pass with
+/// many slow messages runs for minutes, and each is recorded sent when it
+/// went.
+#[tokio::test]
+async fn the_send_pass_reads_its_clock_at_each_write() {
+    let s = setup(&[]).await;
+    let first = enqueue(&s.store, &draft(&s, "First"), 0, NOW).expect("queued");
+    let second = enqueue(&s.store, &draft(&s, "Second"), 0, NOW).expect("queued");
+    let readings = std::cell::RefCell::new(Vec::new());
+    // Moves on a minute each time it is read.
+    let clock = || {
+        let mut r = readings.borrow_mut();
+        let at = NOW + 60 * i64::try_from(r.len()).expect("small");
+        r.push(at);
+        at
+    };
+    let pass = send_pass(
+        &s.store,
+        &s.secrets,
+        s.account,
+        &options(&s),
+        &clock,
+        &PassHooks::NONE,
+    )
+    .await
+    .expect("pass");
+    assert_eq!((pass.sent, pass.failed), (2, 0));
+    assert!(pass.undecided.is_none());
+    let readings = readings.into_inner();
+    let at_first = state(&s, first).sent_at.expect("sent");
+    let at_second = state(&s, second).sent_at.expect("sent");
+    assert!(at_first > NOW, "not the pass's start: {readings:?}");
+    assert!(at_second > at_first, "each at its own record");
+    assert!(readings.contains(&at_first) && readings.contains(&at_second));
+}
+
+/// #1943 (#1938 review): a store error deciding who sends the scheduled
+/// messages never stops the account's due mail. `send_due` returns it once
+/// they went.
+#[tokio::test]
+async fn a_failed_decide_is_returned_after_the_due_mail_went() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open(dir.path().join("m.db").to_str().expect("utf-8")).expect("store");
+    let s = setup_with(&[], store).await;
+    let due = enqueue(&s.store, &draft(&s, "Due"), 0, NOW).expect("queued");
+    let scheduled = schedule(&s.store, &draft(&s, "Scheduled"), NOW + 60, NOW).expect("scheduled");
+    // Deciding, which changes only who sends a queued message, fails; a
+    // claim (queued to sending) doesn't.
+    rusqlite::Connection::open(dir.path().join("m.db"))
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER fail_decide BEFORE UPDATE ON outbox
+             WHEN OLD.state = 'queued' AND NEW.state = 'queued'
+               AND NEW.schedule_mode <> OLD.schedule_mode
+             BEGIN SELECT RAISE(FAIL, 'test'); END;",
+        )
+        .expect("trigger");
+    let result = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW + 120).await;
+    assert!(result.is_err(), "the decide error is returned");
+    assert_eq!(state(&s, due).state, OutboxState::Sent, "due mail went");
+    // Its time has come: the claim gives it to the device and it goes too.
+    assert_eq!(state(&s, scheduled).state, OutboxState::Sent);
+    assert_eq!(s.smtp.sent().await.len(), 2);
 }
 
 // ---- Scheduled send: decide_scheduled's edge cases (#1940)

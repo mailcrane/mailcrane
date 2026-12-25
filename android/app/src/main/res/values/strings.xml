@@ -235,6 +235,8 @@
     <string name="folder_all_mail">All mail</string>
     <string name="folder_starred">Starred</string>
     <string name="folder_important">Important</string>
+    <!-- A folder whose name on the server shows nothing (empty, only spaces or invisible characters) -->
+    <string name="folder_unnamed">Unnamed folder</string>
     <!-- Unread badge next to a folder -->
     <string name="folder_unread_count">%1$d</string>
     <string name="folder_unread_overflow">%1$d+</string>

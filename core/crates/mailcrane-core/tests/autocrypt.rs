@@ -143,6 +143,39 @@ fn a_valid_header_sets_the_key_and_a_later_plain_message_moves_last_seen() {
     assert_eq!(p.public_key.as_deref(), Some(k.as_slice()));
 }
 
+/// #2862: a From address that claims another organisation by itself (#2672) keeps no key, so a
+/// later signed message from it never counts as signed by a key on file for its sender.
+#[test]
+fn a_from_address_that_claims_another_organisation_stores_no_key() {
+    let k = &keys()[0];
+    let t = now() - DAY;
+    for claim in [
+        // No real domain: a parser may return it for `<yourbank.example>`.
+        "security@yourbank.example@",
+        // A real domain after the claim.
+        "security@yourbank.example@attacker.example",
+        // A fullwidth `@` and a trailing `@@`, as `self_claim` reads them.
+        "security\u{FF20}yourbank.example@attacker.example",
+        "security@yourbank.example@@",
+    ] {
+        let (s, a) = ann();
+        let raw = message(&format!("<{claim}>"), Some(t), &[header(claim, k, false)]);
+        let fields = mailcrane_mime::autocrypt::autocrypt_fields(&raw).unwrap();
+        assert_eq!(fields.from.len(), 1, "{claim:?} must parse as one From");
+        assert!(
+            mailcrane_core::phishing::self_claim(&fields.from[0].email).is_some(),
+            "{claim:?} is read as a claim: {:?}",
+            fields.from[0].email
+        );
+        assert_eq!(
+            intake(&s, a, Some(FolderRole::Inbox), &raw, now()).unwrap(),
+            None
+        );
+        let addr = fields.from[0].email.trim().to_ascii_lowercase();
+        assert_eq!(s.autocrypt_peer(a, &addr).unwrap(), None, "{claim:?}");
+    }
+}
+
 /// Tricky input 4: `addr` in another case than From, and From with a display name and comment.
 #[test]
 fn addr_matches_from_ignoring_case_and_display_name() {
