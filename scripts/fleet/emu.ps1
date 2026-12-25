@@ -461,7 +461,7 @@ function Test-PortOpen([int] $Port = $script:port) {
 # connect is 'closed' only when no socket a 127.0.0.1 connect reaches listens on the port (Test-PortListener); one
 # that does is 'open', and one WMI can't tell about is 'refused' (#2651 self-review), which Wait-PortClosed weighs
 # on its own.
-function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
+function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000, $State = $null) {
     $c = New-Object Net.Sockets.TcpClient
     try {
         try { $null = $c.Client.IOControl([int]-1744830447, [byte[]](0xFF, 0xFF, 0xFE, 0), $null) } catch { }
@@ -474,25 +474,98 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
         while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
         if (-not ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused)) { return 'unknown' }
     } finally { $c.Close() }
-    switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000)))) {
+    switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000))) $State) {
         'no' { return 'closed' }
         'yes' { return 'open' }
         default { return 'refused' }
     }
 }
 
+# The OperationTimeoutSec of a WMI call made while a port wait runs (#2740 review): what is left of the wait's
+# deadline (at least 1 s, at most 10), so a hanging WMI can't run the wait far past it; 10 s outside a wait.
+$script:wmiDeadline = $null
+$script:portOrphan = $false
+function Get-WmiTimeoutSec {
+    if (-not $script:wmiDeadline) { return 10 }
+    return [int][Math]::Max(1, [Math]::Min(10, [Math]::Ceiling(($script:wmiDeadline - [DateTime]::UtcNow).TotalSeconds)))
+}
 # Whether a socket a 127.0.0.1 connect reaches listens on $Port: 'yes', 'no', or 'unknown' when WMI fails or hasn't
-# answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0, or a
-# dual-mode one on [::] (WMI shows it as '::') or ::ffff:127.0.0.1 (#2651 self-review): WMI can't tell a dual-mode
-# [::] from an IPv6-only one, so both make stop wait. A listener on [::1] or another address never does. The query is
-# Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no listener is no rows, not an error.
-function Test-PortListener([int] $Port, [int] $TimeoutSec = 5) {
+# answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0 (any
+# owner: someone else's server still holds the port; ::ffff:127.0.0.1 is the same, #2651 self-review), or a
+# dual-mode one on [::] (WMI shows it as '::'). WMI can't tell a dual-mode [::] from an IPv6-only one, so the owner decides
+# (#2740): with a record ($State), such a row counts only when its owner is the recorded keeper or run or one of
+# their descendants; an IPv6-only listener of another process doesn't hold dev-mail's port. With no record, every
+# such row counts, as before. An owner WMI can't place makes the answer 'unknown'. A listener on [::1] or another
+# address never counts. The query is Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no
+# listener is no rows, not an error.
+function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
     try {
         $ls = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -OperationTimeoutSec $TimeoutSec -ErrorAction Stop |
             Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::', '::ffff:127.0.0.1' })
     } catch { $script:portWmiUnknown = $true; return 'unknown' }
-    if ($ls.Count -gt 0) { return 'yes' }
+    # A v4-mapped loopback listener is reached by any 127.0.0.1 connect: not ambiguous, any owner counts.
+    if (@($ls | Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::ffff:127.0.0.1' }).Count -gt 0) { return 'yes' }
+    $unknown = $false
+    $ctx = @{}
+    foreach ($row in $ls) {
+        switch (Test-RecordedOwner $row.OwningProcess $State $ctx) {
+            'yes' { return 'yes' }
+            'orphan' { $unknown = $true; $script:portOrphan = $true }
+            'unknown' { $unknown = $true }
+        }
+    }
+    if ($unknown) { $script:portWmiUnknown = $true; return 'unknown' }
     return 'no'
+}
+
+# Whether process $Owner is the recorded keeper, the recorded run (heavy.ps1 and its children, or a direct run) or
+# started by one of them: 'yes', 'no', or 'unknown' when WMI didn't answer. With no record, 'yes' (#2740). The
+# keeper and the run are the live ones Test-Keeper and Get-HeavyRunIds vouch for (start time and command line, never
+# the pid alone). The walk up the parent chain is bounded by creation times (#2740 review): a descendant is never
+# older than the record's earliest start, so the first process older than that ends the walk with 'no' (an app
+# started from Explorer reaches explorer.exe, which is older, long before userinit.exe is gone); a parent pid that
+# now belongs to a newer process was reused and is read as gone; and a link to a recorded pid counts only when the
+# child is not older than that process's start. A chain that ends in a gone parent after the record's start could
+# be an orphan of the run (its keeper and heavy run were killed first): 'orphan' (Test-PortListener reads it as
+# unknown and sets $script:portOrphan, so Wait-PortClosed never takes three refusals as closed), never 'no'.
+function Test-RecordedOwner($Owner, $State, $Ctx = @{}) {
+    if (-not $State) { return 'yes' }
+    # The keeper and the run are looked up once per listener check ($Ctx), not once per row.
+    if (-not $Ctx.ContainsKey('keeper')) {
+        $Ctx.keeper = Test-Keeper $State
+        $script:directUnknown = $false
+        $ids = @(Get-HeavyRunIds $State)
+        $Ctx.directUnknown = [bool]$script:directUnknown
+        $runStart = if ($State.mode -eq 'direct') { $State.runStart } else { $State.heavyStart }
+        $Ctx.floor = @{}
+        foreach ($i in $ids) { if ($runStart) { $Ctx.floor[[int]$i] = [long]$runStart } }
+        if ($Ctx.keeper -eq 'yes' -and $State.start) { $Ctx.floor[[int]$State.pid] = [long]$State.start }
+        $starts = @(@($State.start, $State.heavyStart, $State.runStart) | Where-Object { $_ } | ForEach-Object { [long]$_ })
+        $Ctx.min = if ($starts.Count -gt 0) { ($starts | Measure-Object -Minimum).Minimum } else { 0 }
+    }
+    if ($Ctx.keeper -eq 'unknown' -or $Ctx.directUnknown) { return 'unknown' }
+    $floor = $Ctx.floor
+    $p = [int]$Owner
+    if ($floor.ContainsKey($p)) { return 'yes' }
+    $tol = 10000
+    $childBorn = $null
+    for ($depth = 0; $depth -lt 8 -and $p -gt 0; $depth++) {
+        if ($script:wmiDeadline -and [DateTime]::UtcNow -ge $script:wmiDeadline) { return 'unknown' }
+        try { $w = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop } catch { return 'unknown' }
+        if (-not $w) { if ($depth -eq 0) { return 'no' } else { return 'orphan' } }
+        $born = if ($w.CreationDate) { $w.CreationDate.ToUniversalTime().Ticks } else { $null }
+        if ($null -eq $born) { return 'unknown' }
+        # A parent newer than its child holds a reused pid: the real parent is gone.
+        if ($null -ne $childBorn -and $born -gt $childBorn) { return 'orphan' }
+        # Older than every recorded start: not a descendant of the keeper or the run, nor are its ancestors.
+        if ($Ctx.min -gt 0 -and $born -lt $Ctx.min - $tol) { return 'no' }
+        $pp = [int]$w.ParentProcessId
+        if ($floor.ContainsKey($pp) -and $born -ge $floor[$pp] - $tol) { return 'yes' }
+        $childBorn = $born
+        $p = $pp
+    }
+    # The walk ran out of steps (eight) without reaching an older process: not placed, never 'no'.
+    return 'orphan'
 }
 
 # Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.
@@ -541,10 +614,10 @@ function Test-Recorded($Id, $Start, [string] $Like) {
     if ($null -eq $ticks -or $ticks -ne [long]$Start) { return 'no' }
     for ($try = 1; $try -le 3; $try++) {
         try {
-            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Id)" -ErrorAction Stop
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Id)" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop
             if (-not $p) { return 'no' }
             if ($p.CommandLine -and $p.CommandLine -like $Like) { return 'yes' } else { return 'no' }
-        } catch { Start-Sleep -Milliseconds 300 }
+        } catch { if ($script:wmiDeadline -and [DateTime]::UtcNow -ge $script:wmiDeadline) { break }; Start-Sleep -Milliseconds 300 }
     }
     return 'unknown'
 }
@@ -558,11 +631,15 @@ function Test-Keeper($State) {
 # or WMI didn't answer: never a guess.
 function Get-HeavyRunIds($State) {
     if ($State -and $State.mode -eq 'direct') { return @(Get-DirectRunIds $State) }
+    $script:directUnknown = $false
     if (-not $State -or -not $State.heavyPid) { return @() }
-    if ((Test-Recorded $State.heavyPid $State.heavyStart '*heavy*') -ne 'yes') { return @() }
+    # WMI not answering is not the run being gone: flagged like a direct run's, so callers keep the record (#2740 review).
+    $rec = Test-Recorded $State.heavyPid $State.heavyStart '*heavy*'
+    if ($rec -eq 'unknown') { $script:directUnknown = $true; return @() }
+    if ($rec -ne 'yes') { return @() }
     $ids = @([int]$State.heavyPid)
     $kids = @()
-    try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$State.heavyPid)" -ErrorAction Stop) } catch { }
+    try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$State.heavyPid)" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
     foreach ($k in $kids) {
         # A child older than the run has a parent id Windows gave out before: not this run's (heavy.ps1's
         # 1 ms tolerance).
@@ -582,7 +659,7 @@ function Get-DirectRunIds($State) {
     if ($rec -eq 'unknown') { $script:directUnknown = $true; return @() }
     if ($rec -ne 'yes') { return @() }
     $all = @()
-    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
+    try { $all = @(Get-CimInstance Win32_Process -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
     $ids = @([int]$State.runPid)
     $from = @{ ([int]$State.runPid) = [long]$State.runStart }
     $queue = [Collections.Generic.Queue[int]]::new()
@@ -706,7 +783,7 @@ function Start-DevMail {
         $left = @(Get-DirectRunIds $st)
         if ($script:directUnknown) { Exit-Refused "can't list the processes of the earlier direct dev-mail run (WMI didn't answer); the record is kept. Nothing was started. Try again." }
         foreach ($id in $left) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-        $null = Wait-PortClosed 10
+        $null = Wait-PortClosed 10 $st
     }
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
     $src = Assert-TrustedSource
@@ -756,24 +833,40 @@ function Invoke-HeavyStatus {
 # WMI can't fail a stop whose server is gone ($script:portClosedByRefusals says so). An 'open' or 'unknown' read
 # starts both counts again. A count one read short at the deadline gets one more read. Each connect waits at most
 # the time left (at least 250 ms), and so does the WMI query after a refused one (at least 1 s), so the wait ends
-# near $Seconds (#2650 self-review).
-function Wait-PortClosed([int] $Seconds) {
+# near $Seconds (#2650 self-review). A full accept queue refuses connects too, so with a record ($State) the third
+# refusal counts only when its keeper and run are gone; a live one starts the count again (#2740).
+# $script:portConfirmedClosed says WMI confirmed 'closed' at least once.
+function Wait-PortClosed([int] $Seconds, $Record = $null) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $script:wmiDeadline = $deadline
+    try {
     $closedReads = 0
     $refusedReads = 0
+    # Each wait says its own: stop makes two.
+    $script:portConfirmedClosed = $false
+    $script:portClosedByRefusals = $false
     do {
         $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
-        $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left)))
+        $script:portOrphan = $false
+        $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left))) -State $Record
         if ($state -eq 'closed' -or $state -eq 'refused') {
             if ($state -eq 'closed') { $closedReads++ }
             $refusedReads++
+            if ($state -eq 'closed') { $script:portConfirmedClosed = $true }
             if ($closedReads -ge 2) { return $true }
-            if ($refusedReads -ge 3) { $script:portClosedByRefusals = $true; return $true }
+            if ($refusedReads -ge 3) {
+                $script:directUnknown = $false
+                if ($Record -and ($script:portOrphan -or (Test-Keeper $Record) -ne 'no' -or @(Get-HeavyRunIds $Record).Count -gt 0 -or $script:directUnknown)) {
+                    $refusedReads = 0
+                    $closedReads = 0
+                } else { $script:portClosedByRefusals = $true; return $true }
+            }
         } else { $closedReads = 0; $refusedReads = 0 }
         Start-Sleep -Milliseconds $portPollMs
     } while ([DateTime]::UtcNow -lt $deadline -or $closedReads -eq 1 -or $refusedReads -eq 2)
     return $false
+    } finally { $script:wmiDeadline = $null }
 }
 
 # The link start made, from the record (also when its keeper was killed without stop): adb disconnect <serial>.
@@ -792,7 +885,7 @@ function Stop-DevMail {
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
     $run = @(Get-HeavyRunIds $st)
     # A keeper that is still alive is stopped first, and takes its direct run with it (its job object).
-    if ($script:directUnknown -and $alive -ne 'yes') { Exit-Refused "can't list the processes of the direct dev-mail run (WMI didn't answer); the record is kept. Try again." }
+    if ($script:directUnknown -and $alive -ne 'yes') { Exit-Refused "can't list the processes of the dev-mail run (WMI didn't answer); the record is kept. Try again." }
     if ($alive -eq 'no' -and $run.Count -eq 0) {
         # Nothing of ours is left to stop, so the record goes; a port still open is someone else's server.
         Disconnect-Recorded $st
@@ -808,7 +901,7 @@ function Stop-DevMail {
         Write-Output "emu: stopped the keeper (pid $id); waiting for port $port to close."
         # A direct run (#2020) has no heavy.ps1 watchdog: it is stopped here, with what it started.
         if ($st.mode -eq 'direct') { foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue } }
-        $closed = Wait-PortClosed 30
+        $closed = Wait-PortClosed 30 $st
     }
     # heavy stops its server when the keeper goes. If it hasn't, stop the keeper's own heavy run (recorded
     # pid and start time, and its relaunched child), never `heavy.ps1 -Cancel`, which would cancel this
@@ -819,7 +912,7 @@ function Stop-DevMail {
             Write-Output "emu: port $port is still open; stopping the keeper's $(if ($st.mode -eq 'direct') { 'direct run' } else { 'heavy.ps1 run' }) (pid $($run -join ', '))."
             foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue }
         }
-        $closed = Wait-PortClosed 10
+        $closed = Wait-PortClosed 10 $st
     }
     if (-not $closed) {
         # Kept, so a retry can still reach the run while it lives.
@@ -828,7 +921,10 @@ function Stop-DevMail {
     }
     Disconnect-Recorded $st
     Clear-State
-    if ($script:portClosedByRefusals) { Write-Output "emu: WARNING: port $port refused three connects in a row, but WMI never confirmed nothing listens there; taken as closed." }
+    if ($script:portClosedByRefusals) {
+        $wmi = if ($script:portConfirmedClosed) { 'WMI confirmed nothing listens there only once' } else { 'WMI never confirmed nothing listens there' }
+        Write-Output "emu: WARNING: port $port refused three connects in a row, but $wmi; taken as closed."
+    }
     Write-Output 'emu: dev-mail stopped.'
     exit 0
 }

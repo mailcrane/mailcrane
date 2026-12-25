@@ -240,6 +240,15 @@ pub fn default_port(server: MailServer, security: ConnectionSecurity) -> u16 {
     core::default_port(server.into(), security.into())
 }
 
+/// What is wrong with the sender name `name`, or nothing when it can be saved
+/// (#1839): the core's check, with no account and no network, so Sign in with
+/// Google can refuse a bad name before it opens the browser. The same rule
+/// the save makes, so the two can't drift.
+#[uniffi::export]
+pub fn check_sender_name(name: String) -> Option<FieldProblem> {
+    core::sender_name_problem(&name).map(|_| FieldProblem::InvalidCharacters)
+}
+
 /// Checks the form without contacting any server. An empty list means every
 /// field is fine. The password is checked by `add_account_manual`.
 #[uniffi::export]
@@ -964,6 +973,46 @@ async fn add_with_reporting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1839: Sign in with Google asks this before the browser opens; it is
+    /// the check the manual form and the save make, so the answers match.
+    #[test]
+    fn check_sender_name_refuses_what_a_save_refuses() {
+        for bad in ["Ann \u{202E}moc", "Ann\u{200F}", "Ann\nBob"] {
+            assert_eq!(
+                check_sender_name(bad.into()),
+                Some(FieldProblem::InvalidCharacters),
+                "{bad:?}"
+            );
+            let mut form = config();
+            form.display_name = bad.into();
+            assert!(
+                validate_manual_account(form)
+                    .iter()
+                    .any(|e| e.field == Field::DisplayName),
+                "{bad:?}"
+            );
+        }
+        for good in [
+            "",
+            "Ann",
+            "\u{200B}",
+            "\u{3164}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
+            "\u{200F}\u{05D3}",
+        ] {
+            assert_eq!(check_sender_name(good.into()), None, "{good:?}");
+            let mut form = config();
+            form.display_name = good.into();
+            assert!(
+                validate_manual_account(form)
+                    .iter()
+                    .all(|e| e.field != Field::DisplayName),
+                "{good:?}"
+            );
+        }
+    }
 
     /// Only a hang guard: a busy machine (a Gradle build, disk or memory
     /// pressure) can stall the fake servers for seconds, and a short limit

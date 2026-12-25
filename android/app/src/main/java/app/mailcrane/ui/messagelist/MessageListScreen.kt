@@ -47,6 +47,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -983,7 +984,16 @@ internal fun SwipeableRow(
                     SwipeToDismissBoxValue.Settled -> SwipeAction.NONE
                 }
             currentOnSwipeToward == null && currentRemovesRow(action)
-        }.collect { currentOnLeaving(it) }
+        }.collectLatest { leaving ->
+            // Told two frames late: a fling back after the threshold clears `pressed` before the settle picks its
+            // target, which would say "leaving" for a frame and hide the body (#2870). A target that is back at rest
+            // by then cancels this one.
+            if (leaving) {
+                withFrameNanos {}
+                withFrameNanos {}
+            }
+            currentOnLeaving(leaving)
+        }
     }
     // Kept while the labels are, so [content] gets the same list and an unchanged row skips
     // recomposing; each action calls the latest handler. Like a swipe (gesturesEnabled below), only a row

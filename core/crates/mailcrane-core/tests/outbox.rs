@@ -1164,7 +1164,7 @@ async fn a_rejection_after_signing_in_again_retries_like_a_temporary_failure() {
         .expect("claimed");
     s.store.clear_sign_in_needed(s.account).expect("signed in");
     let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
-    let outcome = record_attempt(&s.store, id, attempt, NOW, &|_| ())
+    let outcome = record_attempt(&s.store, id, attempt, NOW)
         .await
         .expect("recorded");
     assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
@@ -1190,7 +1190,7 @@ async fn a_stale_rejection_of_an_old_message_is_retried_not_failed() {
     s.store.clear_sign_in_needed(s.account).expect("signed in");
     let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
     let later = NOW + 3 * mailcrane_core::outbox::GIVE_UP_AFTER_SECS;
-    let outcome = record_attempt(&s.store, id, attempt, later, &|_| ())
+    let outcome = record_attempt(&s.store, id, attempt, later)
         .await
         .expect("recorded");
     assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
@@ -1661,6 +1661,73 @@ async fn a_sent_message_whose_copy_failed_comes_back_sent_and_is_not_sent_again(
     assert_eq!(s.smtp.sent().await.len(), 1, "sent once, before the delete");
 }
 
+// ---- One send pass (#1943) ------------------------------------------------
+
+/// #1943: the pass reads its clock at each write, not once: a pass with
+/// many slow messages runs for minutes, and each is recorded sent when it
+/// went.
+#[tokio::test]
+async fn the_send_pass_reads_its_clock_at_each_write() {
+    let s = setup(&[]).await;
+    let first = enqueue(&s.store, &draft(&s, "First"), 0, NOW).expect("queued");
+    let second = enqueue(&s.store, &draft(&s, "Second"), 0, NOW).expect("queued");
+    let readings = std::cell::RefCell::new(Vec::new());
+    // Moves on a minute each time it is read.
+    let clock = || {
+        let mut r = readings.borrow_mut();
+        let at = NOW + 60 * i64::try_from(r.len()).expect("small");
+        r.push(at);
+        at
+    };
+    let pass = send_pass(
+        &s.store,
+        &s.secrets,
+        s.account,
+        &options(&s),
+        &clock,
+        &PassHooks::NONE,
+    )
+    .await
+    .expect("pass");
+    assert_eq!((pass.sent, pass.failed), (2, 0));
+    assert!(pass.undecided.is_none());
+    let readings = readings.into_inner();
+    let at_first = state(&s, first).sent_at.expect("sent");
+    let at_second = state(&s, second).sent_at.expect("sent");
+    assert!(at_first > NOW, "not the pass's start: {readings:?}");
+    assert!(at_second > at_first, "each at its own record");
+    assert!(readings.contains(&at_first) && readings.contains(&at_second));
+}
+
+/// #1943 (#1938 review): a store error deciding who sends the scheduled
+/// messages never stops the account's due mail. `send_due` returns it once
+/// they went.
+#[tokio::test]
+async fn a_failed_decide_is_returned_after_the_due_mail_went() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open(dir.path().join("m.db").to_str().expect("utf-8")).expect("store");
+    let s = setup_with(&[], store).await;
+    let due = enqueue(&s.store, &draft(&s, "Due"), 0, NOW).expect("queued");
+    let scheduled = schedule(&s.store, &draft(&s, "Scheduled"), NOW + 60, NOW).expect("scheduled");
+    // Deciding, which changes only who sends a queued message, fails; a
+    // claim (queued to sending) doesn't.
+    rusqlite::Connection::open(dir.path().join("m.db"))
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER fail_decide BEFORE UPDATE ON outbox
+             WHEN OLD.state = 'queued' AND NEW.state = 'queued'
+               AND NEW.schedule_mode <> OLD.schedule_mode
+             BEGIN SELECT RAISE(FAIL, 'test'); END;",
+        )
+        .expect("trigger");
+    let result = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW + 120).await;
+    assert!(result.is_err(), "the decide error is returned");
+    assert_eq!(state(&s, due).state, OutboxState::Sent, "due mail went");
+    // Its time has come: the claim gives it to the device and it goes too.
+    assert_eq!(state(&s, scheduled).state, OutboxState::Sent);
+    assert_eq!(s.smtp.sent().await.len(), 2);
+}
+
 // ---- Scheduled send: decide_scheduled's edge cases (#1940)
 
 /// A [`setup_full`] with a fake that offers `FUTURERELEASE` (up to a week).
@@ -2051,7 +2118,6 @@ async fn a_hand_over_is_marked_from_before_its_claim_until_it_is_recorded() {
             seen.note();
             seen
         },
-        &|_, _, _| (),
     )
     .await
     .expect("decide");
@@ -2243,26 +2309,17 @@ async fn holding_in_file(dir: &tempfile::TempDir) -> Setup {
     .await
 }
 
-/// The unrecorded holds `decide_scheduled_marking` reported.
-type Reported = std::sync::Mutex<Vec<(OutboxMessage, Vec<String>, i64)>>;
+/// Whether a pass deciding who sends the scheduled messages succeeded.
+async fn decide_ok(s: &Setup, now: i64) -> bool {
+    decide_scheduled(&s.store, &s.secrets, s.account, &options(s), now)
+        .await
+        .is_ok()
+}
 
-async fn decide_reporting(s: &Setup, now: i64, reported: &Reported) -> bool {
-    decide_scheduled_marking(
-        &s.store,
-        &s.secrets,
-        s.account,
-        &options(s),
-        now,
-        &|_| (),
-        &|message, rejected, at| {
-            reported
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((message.clone(), rejected.to_vec(), at));
-        },
-    )
-    .await
-    .is_ok()
+/// A process restart as recovery sees it (#1978): what core kept unrecorded
+/// is lost with the process.
+fn restart(s: &Setup) {
+    forget_unrecorded(&s.store);
 }
 
 /// #1978: the server accepted the hold and the first write recording it
@@ -2275,8 +2332,7 @@ async fn a_hold_whose_record_fails_once_is_recorded_on_the_next_try() {
     let s = holding_in_file(&dir).await;
     let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
     fail_held_writes(&dir, 1);
-    let reported = Reported::default();
-    assert!(decide_reporting(&s, NOW, &reported).await, "recorded");
+    assert!(decide_ok(&s, NOW).await, "recorded");
     assert_eq!(failures_left(&dir), 0, "the first try failed");
     let m = state(&s, id);
     assert_eq!(
@@ -2285,7 +2341,7 @@ async fn a_hold_whose_record_fails_once_is_recorded_on_the_next_try() {
     );
     assert_copy_due_at(&s, id, NOW + 3_600);
     assert_eq!(m.rejected, ["carol@example.com"]);
-    assert!(reported.lock().expect("lock").is_empty());
+    assert!(!is_unrecorded(s.store.cache_scope(), id), "nothing kept");
     assert_eq!(s.smtp.sent().await.len(), 1, "handed over once");
     // Nothing for recovery to give to the device.
     assert_eq!(
@@ -2295,27 +2351,23 @@ async fn a_hold_whose_record_fails_once_is_recorded_on_the_next_try() {
 }
 
 /// #1978: every try fails: the error is returned as before, the message
-/// stays `sending` and undecided, and the caller is told what the server
-/// holds, so it can record it later with `record_held`.
+/// stays `sending` and undecided, and core keeps what the server holds
+/// (#2001), so the next pass records it with `record_held`.
 #[tokio::test]
-async fn a_hold_whose_record_always_fails_is_reported_and_recorded_later() {
+async fn a_hold_whose_record_always_fails_is_kept_and_recorded_later() {
     let dir = tempfile::tempdir().expect("dir");
     let s = holding_in_file(&dir).await;
     let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
     fail_held_writes(&dir, 3);
-    let reported = Reported::default();
-    assert!(
-        !decide_reporting(&s, NOW, &reported).await,
-        "the store error"
-    );
+    let held = s.store.get_outbox(id).expect("read").expect("there");
+    assert!(!decide_ok(&s, NOW).await, "the store error");
     assert_eq!(failures_left(&dir), 0, "three tries in all");
-    let reported = reported.into_inner().expect("lock");
-    let ids: Vec<_> = reported
-        .iter()
-        .map(|(m, rejected, at)| (m.id, rejected.clone(), *at))
-        .collect();
-    assert_eq!(ids, [(id, vec!["carol@example.com".to_owned()], NOW)]);
-    let held = &reported[0].0;
+    let scope = s.store.cache_scope();
+    assert_eq!(
+        unrecorded_rejected(scope, id),
+        Some(vec!["carol@example.com".to_owned()]),
+        "kept with what the server refused"
+    );
     let m = state(&s, id);
     assert_eq!(
         (m.state, m.schedule_mode),
@@ -2323,7 +2375,8 @@ async fn a_hold_whose_record_always_fails_is_reported_and_recorded_later() {
     );
     // Later, with the database working: recorded as the hand-over at `NOW`,
     // not the retry's time, and the refused recipient kept.
-    assert!(record_held(&s.store, held, &["carol@example.com".to_owned()], NOW).expect("record"));
+    record_unrecorded(&s.store);
+    assert!(!is_unrecorded(scope, id), "forgotten once recorded");
     let m = state(&s, id);
     assert_eq!(
         (m.state, m.schedule_mode, m.sent_at),
@@ -2332,21 +2385,12 @@ async fn a_hold_whose_record_always_fails_is_reported_and_recorded_later() {
     assert_copy_due_at(&s, id, NOW + 3_600);
     assert_eq!(m.rejected, ["carol@example.com"]);
     assert!(
-        !record_held(&s.store, held, &[], NOW + 60).expect("again"),
+        !record_held(&s.store, &held, &[], NOW + 60).expect("again"),
         "recorded once"
     );
     assert_eq!(state(&s, id).sent_at, Some(NOW));
     decide_at(&s, NOW + 60).await;
     assert_eq!(s.smtp.sent().await.len(), 1, "never handed over twice");
-}
-
-/// The one message `decide_reporting` reported, as the hand-over read it.
-fn only_reported(reported: &Reported) -> OutboxMessage {
-    let mut reported = reported
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert_eq!(reported.len(), 1, "one unrecorded hold");
-    reported.remove(0).0
 }
 
 /// #1978: an unrecorded hold whose message moved on before the retry
@@ -2356,15 +2400,15 @@ fn only_reported(reported: &Reported) -> OutboxMessage {
 async fn a_late_hold_record_never_touches_a_message_that_moved_on() {
     let dir = tempfile::tempdir().expect("dir");
     let s = holding_in_file(&dir).await;
-    let reported = Reported::default();
 
     // Given to the device by a later process's recovery, and the device
     // has claimed it since.
     let sending = schedule(&s.store, &draft(&s, "Sending"), NOW + 3_600, NOW).expect("scheduled");
     fail_held_writes(&dir, 3);
-    assert!(!decide_reporting(&s, NOW, &reported).await);
-    let held = only_reported(&reported);
-    assert_eq!(held.id, sending);
+    let held = s.store.get_outbox(sending).expect("read").expect("there");
+    assert!(!decide_ok(&s, NOW).await);
+    assert!(is_unrecorded(s.store.cache_scope(), sending));
+    restart(&s);
     assert_eq!(
         recover_interrupted_holds(&s.store, s.account, NOW + 60, &|_| false).expect("recover"),
         1,
@@ -2383,9 +2427,9 @@ async fn a_late_hold_record_never_touches_a_message_that_moved_on() {
     // Given to the device, then rescheduled by hand.
     let moved = schedule(&s.store, &draft(&s, "Moved"), NOW + 3_600, NOW).expect("scheduled");
     fail_held_writes(&dir, 3);
-    assert!(!decide_reporting(&s, NOW, &reported).await);
-    let held = only_reported(&reported);
-    assert_eq!(held.id, moved);
+    let held = s.store.get_outbox(moved).expect("read").expect("there");
+    assert!(!decide_ok(&s, NOW).await);
+    restart(&s);
     assert_eq!(
         recover_interrupted_holds(&s.store, s.account, NOW + 60, &|_| false).expect("recover"),
         1
@@ -2402,9 +2446,9 @@ async fn a_late_hold_record_never_touches_a_message_that_moved_on() {
 
     let gone = schedule(&s.store, &draft(&s, "Gone"), NOW + 3_600, NOW).expect("scheduled");
     fail_held_writes(&dir, 3);
-    assert!(!decide_reporting(&s, NOW, &reported).await);
-    let held = only_reported(&reported);
-    assert_eq!(held.id, gone);
+    let held = s.store.get_outbox(gone).expect("read").expect("there");
+    assert!(!decide_ok(&s, NOW).await);
+    restart(&s);
     rusqlite::Connection::open(dir.path().join("m.db"))
         .expect("db")
         .execute("DELETE FROM outbox WHERE id = ?1", [gone.0])
@@ -2423,9 +2467,9 @@ async fn a_hold_record_takes_back_a_message_a_recovery_queued_meanwhile() {
     let s = holding_in_file(&dir).await;
     let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
     fail_held_writes(&dir, 3);
-    let reported = Reported::default();
-    assert!(!decide_reporting(&s, NOW, &reported).await);
-    let held = only_reported(&reported);
+    let held = s.store.get_outbox(id).expect("read").expect("there");
+    assert!(!decide_ok(&s, NOW).await);
+    restart(&s);
     assert_eq!(
         recover_interrupted_holds(&s.store, s.account, NOW + 60, &|_| false).expect("recover"),
         1
@@ -2953,4 +2997,120 @@ async fn record_sent_writes_once_and_never_brings_a_message_back() {
         ..sent
     };
     assert!(!record_sent(&s.store, &gone).expect("store"));
+}
+
+// ---- Sends and holds the server accepted but core couldn't record (#2001)
+
+/// #2001: the server accepted a device send and every try to record it
+/// failed. Core's own callers pass no hook, so before the fix nothing
+/// kept it from a recovery run later in the same process: the recovery
+/// queued it again and the next `send_due` sent it a second time. Now core
+/// keeps it, and the next pass records it without sending.
+#[tokio::test]
+async fn a_send_whose_record_always_fails_is_not_sent_again_after_a_recovery() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = refusing_carol_in_file(&dir).await;
+    let id = enqueue(&s.store, &draft(&s, "Kept"), 0, NOW).expect("queued");
+    fail_sent_writes(&dir, 3);
+    let scope = s.store.cache_scope();
+    let failed = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW).await;
+    assert!(failed.is_err(), "the store error");
+    assert_eq!(sent_failures_left(&dir), 0, "three tries in all");
+    assert_eq!(state(&s, id).state, OutboxState::Sending, "left sending");
+    assert_eq!(s.smtp.sent().await.len(), 1);
+    assert!(is_unrecorded(scope, id), "kept by core");
+
+    // A recovery run later in this process (nothing in flight to the
+    // caller) leaves it alone.
+    assert_eq!(
+        recover_local_interrupted(&s.store, s.account, NOW + 60, &|_| false).expect("recover"),
+        0
+    );
+    assert_eq!(state(&s, id).state, OutboxState::Sending);
+
+    // The next pass records it first, and sends nothing.
+    let report = send_due_at(&s, NOW + 120).await;
+    assert_eq!((report.sent, report.remaining), (0, 0));
+    let m = state(&s, id);
+    assert_eq!((m.state, m.sent_at), (OutboxState::Sent, Some(NOW)));
+    assert_eq!(m.rejected, ["carol@example.com"], "kept from the send");
+    assert!(!is_unrecorded(scope, id), "forgotten once recorded");
+    assert_eq!(s.smtp.sent().await.len(), 1, "sent once");
+}
+
+/// #2001 review: when every try to record an accepted send fails, the error
+/// carries what the server refused. A caller reads nothing from the shared
+/// kept set afterwards: a pass running meanwhile may have recorded the send
+/// and forgotten it (the FFI reported `Storage` for a send the server had
+/// accepted, and the user sent it twice).
+#[tokio::test]
+async fn a_send_that_could_not_be_recorded_reports_what_the_server_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = refusing_carol_in_file(&dir).await;
+    let id = enqueue(&s.store, &draft(&s, "Kept"), 0, NOW).expect("queued");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW)
+        .expect("prepare")
+        .expect("claimed");
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |_, _| {}).await;
+    fail_sent_writes(&dir, 3);
+    let error = record_attempt(&s.store, id, attempt, NOW)
+        .await
+        .expect_err("the store error");
+    let scope = s.store.cache_scope();
+    assert!(is_unrecorded(scope, id), "kept by core");
+
+    // The background pass records it and forgets it before the caller looks.
+    record_unrecorded(&s.store);
+    assert!(!is_unrecorded(scope, id));
+    assert_eq!(
+        error.accepted,
+        Some(vec!["carol@example.com".to_owned()]),
+        "from the failure itself"
+    );
+}
+
+/// #2001: the same for a hold: `send_due` hands it to the server, the
+/// record fails on every try, a recovery run later leaves it alone, and
+/// neither the next pass nor the message's time sends it again.
+#[tokio::test]
+async fn a_hold_whose_record_always_fails_is_not_sent_again_after_a_recovery() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = holding_in_file(&dir).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    fail_held_writes(&dir, 3);
+    let failed = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW).await;
+    assert!(failed.is_err(), "the store error");
+    assert_eq!(s.smtp.sent().await.len(), 1, "handed over");
+    assert!(is_unrecorded(s.store.cache_scope(), id));
+    assert_eq!(
+        recover_interrupted_holds(&s.store, s.account, NOW + 60, &|_| false).expect("recover"),
+        0,
+        "not given to the device"
+    );
+    send_due_at(&s, NOW + 60).await;
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.sent_at),
+        (OutboxState::Sent, ScheduleMode::Server, Some(NOW))
+    );
+    assert_eq!(send_due_at(&s, NOW + 3_600).await.sent, 0);
+    assert_eq!(s.smtp.sent().await.len(), 1, "never twice");
+}
+
+/// #2001: what is kept belongs to its database: another store's message
+/// with the same id is recovered as usual.
+#[tokio::test]
+async fn what_core_keeps_unrecorded_is_per_database() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = refusing_carol_in_file(&dir).await;
+    let other = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Kept"), 0, NOW).expect("queued");
+    fail_sent_writes(&dir, 3);
+    assert!(send_due(&s.store, &s.secrets, s.account, &options(&s), NOW)
+        .await
+        .is_err());
+    assert!(is_unrecorded(s.store.cache_scope(), id));
+    assert!(!is_unrecorded(other.store.cache_scope(), id));
+    assert!(has_unrecorded(s.store.cache_scope()));
+    assert!(!has_unrecorded(other.store.cache_scope()));
 }
