@@ -4,7 +4,7 @@
 //! with the queue, so the mailbox is never half-changed.
 
 use super::narrow;
-use crate::{AccountId, FolderId, MessageId, Store, StoreError};
+use crate::{colour_bit, AccountId, FolderId, MessageId, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 /// Row id of a queued action.
@@ -636,14 +636,35 @@ const SAME_MESSAGE: &str = "WHERE id = ?1 AND folder_id = ?2 AND uid = ?3";
 
 /// `keywords_json` with keyword `?4` added (`add`) or removed, compared
 /// without case; every other keyword is kept as it is (#262). Unreadable
-/// JSON counts as no keywords, never an error.
-fn keywords_with(add: bool) -> String {
-    json_list_with("keywords_json", add)
+/// JSON counts as no keywords, never an error. `colour` is the label when `?4` is a colour
+/// keyword, `None` for any other (see [`json_list_with`]).
+fn keywords_with(add: bool, colour: Option<ColourLabel>) -> String {
+    json_list_with("keywords_json", add, colour)
 }
 
 /// [`keywords_with`] for any JSON keyword column.
-fn json_list_with(column: &str, add: bool) -> String {
-    let list = format!("CASE WHEN json_valid({column}) THEN {column} ELSE '[]' END");
+///
+/// A colour keyword (`colour` is its label, #1124) is added only if
+/// [`colour_mask`](crate::colour_mask), the scanner every reader of colours uses (the row
+/// dots, `label:`), doesn't already see it, and goes at the front of the list: `json_each`
+/// decodes JSON escapes the scanner skips and has no 256-element cap, so a list the SQL
+/// calls "has it" could still read as "no colour" and the set would do nothing. A remove drops
+/// every element equal to it without case, as it always did. Any other keyword keeps the
+/// plain case-insensitive check and is appended.
+fn json_list_with(column: &str, add: bool, colour: Option<ColourLabel>) -> String {
+    // Anything but a JSON array (invalid text, an object, a scalar, null) reads as the empty list.
+    let list = format!(
+        "CASE WHEN json_valid({column}) THEN \
+         CASE WHEN json_type({column}) = 'array' THEN {column} ELSE '[]' END ELSE '[]' END"
+    );
+    if let (true, Some(label)) = (add, colour) {
+        let bit = colour_bit(label);
+        return format!(
+            "CASE WHEN colour_mask({column}) & {bit} <> 0 THEN {column} ELSE \
+             '[' || json_quote(?4) || CASE WHEN json_array_length({list}) > 0 THEN ',' ELSE '' END \
+             || substr(json({list}), 2) END"
+        );
+    }
     if add {
         format!(
             "CASE WHEN EXISTS (SELECT 1 FROM json_each({list}) WHERE lower(value) = lower(?4)) \
@@ -706,7 +727,7 @@ fn keep_mdn_sent_in(
                 &format!(
                     "UPDATE local_colours SET keywords_json = {} \
                      WHERE account_id = ?1 AND message_id_header = ?2",
-                    json_list_with("keywords_json", true).replace("?4", "?3")
+                    json_list_with("keywords_json", true, None).replace("?4", "?3")
                 ),
                 params![account, header, MDN_SENT],
             )?;
@@ -716,7 +737,7 @@ fn keep_mdn_sent_in(
             tx.execute(
                 &format!(
                     "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-                    json_list_with("local_keywords_json", true)
+                    json_list_with("local_keywords_json", true, None)
                 ),
                 params![m.message_id.0, folder.0, m.uid, MDN_SENT],
             )?;
@@ -792,7 +813,7 @@ fn local_colour_in_session(
             tx.execute(
                 &format!(
                     "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-                    json_list_with("local_keywords_json", on)
+                    json_list_with("local_keywords_json", on, Some(label))
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
@@ -967,7 +988,7 @@ fn set_shared(
         &format!(
             "UPDATE local_colours SET keywords_json = {} \
              WHERE account_id = ?1 AND message_id_header = ?2",
-            json_list_with("keywords_json", on).replace("?4", "?3")
+            json_list_with("keywords_json", on, Some(label)).replace("?4", "?3")
         ),
         params![account, header, label.keyword()],
     )?;
@@ -1437,7 +1458,7 @@ fn apply_local(
             let n = tx.execute(
                 &format!(
                     "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                    keywords_with(true)
+                    keywords_with(true, None)
                 ),
                 params![m.message_id.0, folder.0, m.uid, MDN_SENT],
             )?;
@@ -1448,7 +1469,7 @@ fn apply_local(
             let n = tx.execute(
                 &format!(
                     "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                    keywords_with(add)
+                    keywords_with(add, Some(label))
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
@@ -1476,11 +1497,11 @@ fn kept_on_device(
     Ok(tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(local_keywords_json) \
-                 THEN local_keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-                 FROM messages {SAME_MESSAGE}"
+                "SELECT colour_mask(local_keywords_json) & {} <> 0 \
+                 FROM messages {SAME_MESSAGE}",
+                colour_bit(label)
             ),
-            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            params![m.message_id.0, folder.0, m.uid],
             |r| r.get(0),
         )
         .optional()?
@@ -1516,11 +1537,11 @@ fn in_mirror(
     let found: Option<bool> = tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
-                 THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-                 FROM messages {SAME_MESSAGE}"
+                "SELECT colour_mask(keywords_json) & {} <> 0 \
+                 FROM messages {SAME_MESSAGE}",
+                colour_bit(label)
             ),
-            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            params![m.message_id.0, folder.0, m.uid],
             |r| r.get(0),
         )
         .optional()?;
@@ -1599,7 +1620,7 @@ fn revert_local(
         let n = tx.execute(
             &format!(
                 "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                keywords_with(false)
+                keywords_with(false, Some(label))
             ),
             params![m.message_id.0, folder.0, m.uid, label.keyword()],
         )?;
@@ -1717,6 +1738,10 @@ pub struct DroppedOp {
     /// How far a multi-command action had got on the server (see
     /// [`PendingOp::step`]); 0 if it hadn't started.
     pub step: u8,
+    /// For a move into a folder: the destination is still there, only not
+    /// selectable (#2513), so the move failed rather than its folder
+    /// being removed (#1430).
+    pub dest_kept: bool,
 }
 
 /// A queued move or expunge partly carried out on the server (#541), with
@@ -1793,6 +1818,7 @@ pub(crate) fn take_folder_ops(
             folder_id: folder,
             message_ids,
             step: narrow(step, "step")?,
+            dest_kept: false,
         });
     }
     Ok(dropped)
@@ -1818,9 +1844,16 @@ const STEP_COPIED: u8 = 1;
 /// harm. Accepted cost: at step 1 it also clears a `\Deleted` another
 /// client set and didn't expunge; bringing that message back beats losing
 /// the only copy. A move that hadn't copied yet needs nothing.
+///
+/// With `kept` the folder stays on the server, only marked not selectable
+/// (#2513): a move that had already copied is left queued, since its copy
+/// is in the folder still and undoing it would leave the message in both
+/// places; the replay finishes it, as it needs only the source from there
+/// on. Only the moves that hadn't copied are undone and dropped.
 pub(crate) fn take_ops_into(
     tx: &Transaction<'_>,
     folder: FolderId,
+    kept: bool,
 ) -> Result<Vec<DroppedOp>, StoreError> {
     let now = unix_now();
     let ops: Vec<(i64, i64, String, i64, i64)> = {
@@ -1838,6 +1871,9 @@ pub(crate) fn take_ops_into(
         let kind = OpKind::parse(&kind)?;
         let source = FolderId(source);
         let step: u8 = narrow(step, "step")?;
+        if kept && kind == OpKind::Move && step >= STEP_COPIED {
+            continue;
+        }
         let mut shown = Vec::new();
         for m in load_messages(tx, OpId(id))? {
             if revert_local(tx, id, kind, source, m)? {
@@ -1862,6 +1898,7 @@ pub(crate) fn take_ops_into(
             folder_id: source,
             message_ids: shown.iter().map(|m| m.message_id).collect(),
             step,
+            dest_kept: kept,
         });
     }
     Ok(dropped)

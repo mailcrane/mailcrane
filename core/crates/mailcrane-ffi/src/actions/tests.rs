@@ -449,6 +449,111 @@ mod bulk {
         );
     }
 
+    /// #1942: every export that takes ids refuses more than `MAX_BULK` of
+    /// them before it touches anything.
+    #[test]
+    fn every_id_list_export_refuses_more_than_the_cap_and_changes_nothing() {
+        let f = fixture();
+        let over = vec![f.a[0]; mailcrane_core::actions::MAX_BULK + 1];
+        assert_eq!(
+            f.engine.apply_action(over.clone(), MessageAction::Flag),
+            Err(ActionFailure::TooMany)
+        );
+        assert_eq!(
+            f.engine
+                .apply_undoable_action(over.clone(), MessageAction::Delete),
+            Err(ActionFailure::TooMany)
+        );
+        assert_eq!(
+            f.engine.undo_bulk_action(over.clone()),
+            Err(ActionFailure::TooMany)
+        );
+        assert_eq!(
+            f.engine
+                .apply_bulk_action(f.select(&over), MessageAction::Delete),
+            Err(ActionFailure::TooMany)
+        );
+        assert_eq!(
+            f.engine.count_deleted_for_good(f.select(&over)),
+            Err(ActionFailure::TooMany)
+        );
+        assert_eq!(f.visible(f.a_inbox), 3, "nothing was hidden");
+        let store = Store::open(&f.path).expect("store");
+        let account = store
+            .get_folder(f.a_inbox)
+            .expect("read")
+            .expect("folder")
+            .details
+            .account_id;
+        assert_eq!(store.count_pending_ops(account).expect("count"), 0);
+    }
+
+    #[test]
+    fn exactly_the_cap_is_not_refused_for_its_size() {
+        let f = fixture();
+        let at_cap = vec![f.a[0]; mailcrane_core::actions::MAX_BULK];
+        assert_ne!(
+            f.engine.apply_action(at_cap, MessageAction::Flag),
+            Err(ActionFailure::TooMany)
+        );
+    }
+
+    /// #1942: the cap counts messages, not the conversation rows that stand
+    /// for them.
+    #[test]
+    fn conversation_rows_count_by_their_messages() {
+        let f = fixture();
+        let half = mailcrane_core::actions::MAX_BULK / 2 + 1;
+        let store = Store::open(&f.path).expect("store");
+        let account = store
+            .get_folder(f.a_inbox)
+            .expect("read")
+            .expect("folder")
+            .details
+            .account_id;
+        let thread = store.create_thread(account, "Big", 1_000).expect("thread");
+        let headers: Vec<NewMessageHeader> = (0..half)
+            .map(|i| NewMessageHeader {
+                folder_id: f.a_inbox,
+                uid: 1_000 + u32::try_from(i).expect("small"),
+                message_id_header: Some(format!("big{i}@x")),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: Some(thread),
+                subject: "Big".into(),
+                from_name: None,
+                from_addr: None,
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 2_000,
+                internal_date: 2_000,
+                size: 1,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .collect();
+        store.upsert_message_headers(&headers).expect("seed");
+        drop(store);
+        // Two rows (the same one twice) stand for more than the cap.
+        let selection = BulkSelection {
+            message_ids: Vec::new(),
+            folder_id: f.a_inbox.0,
+            thread_ids: vec![thread.0, thread.0],
+        };
+        assert_eq!(
+            f.engine
+                .apply_bulk_action(selection.clone(), MessageAction::Flag),
+            Err(ActionFailure::TooMany)
+        );
+        assert_eq!(
+            f.engine.count_deleted_for_good(selection),
+            Err(ActionFailure::TooMany)
+        );
+    }
+
     #[test]
     fn the_app_can_tell_ahead_which_deletes_are_for_good() {
         let f = fixture();

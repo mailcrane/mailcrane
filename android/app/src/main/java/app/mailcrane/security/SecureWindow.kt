@@ -81,7 +81,8 @@ fun SecureWindowWhileShown() {
 
 /**
  * Sets FLAG_SECURE while [lockSecure] asks for it (app lock on, screenshots not allowed: M5-03) or any of
- * [requests] is open (#2316), and clears it otherwise. Call once, from `onCreate`.
+ * [requests] is open (#2316), and clears it otherwise; [QaCapture] (debug, emulator only) may drop the requests'
+ * part, never the lock's. Call once, from `onCreate`.
  */
 fun ComponentActivity.keepWindowSecure(
     lockSecure: Flow<Boolean>,
@@ -89,8 +90,11 @@ fun ComponentActivity.keepWindowSecure(
 ) {
     var lock = false
     var requested = false
+    // The debug build's emulator-only QA switch (#2886) lets a request go unsecured; the lock never is. Read once,
+    // here, not per frame. The release build's answer is a constant false.
+    val qaCapture = QaCapture.allowed(this)
     val apply = {
-        if (lock || requested) {
+        if (lock || (requested && !qaCapture)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)

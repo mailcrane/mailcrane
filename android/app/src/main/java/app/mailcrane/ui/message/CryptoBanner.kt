@@ -33,6 +33,7 @@ import app.mailcrane.core.CryptoCoverage
 import app.mailcrane.core.CryptoEncryption
 import app.mailcrane.core.CryptoSignature
 import app.mailcrane.core.CryptoStatus
+import app.mailcrane.core.MessageDetail
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.LocalMailcraneExtendedColors
 import app.mailcrane.ui.theme.MailcraneExtendedColors
@@ -53,6 +54,15 @@ internal data class CryptoBannerModel(
     /** The body's key opens after the screen lock: the banner offers Unlock (#2764). */
     val unlockable: Boolean = false,
 )
+
+/**
+ * The banner for [message]'s protection: [cryptoBannerOf] naming the address its signature was checked against
+ * (`cryptoSender`, #2702). A key is on file for an address, so this is never `from.email`, which shows only the real
+ * domain, or nothing, for an address that claims another organisation. The core leaves `cryptoSender` blank for such
+ * an address (#2861 review), so the banner names no one and is never positive.
+ */
+internal fun cryptoBannerFor(message: MessageDetail): CryptoBannerModel? =
+    cryptoBannerOf(message.crypto, message.cryptoSender.trim())
 
 /**
  * The banner for [status] (#529's truth table and docs/encryption.md's reading rules), or null for a message with no
@@ -109,18 +119,25 @@ private fun signatureBanner(
                         detail = encryptedDetail(encrypted),
                         fingerprint = signature.fingerprint,
                     )
+                // No address to name (#2702): a title without one, never "Signed by " and nothing. And never
+                // positive (#2861 review): a blank sender is also one the reader hides or marks (a claim of another
+                // organisation, a hidden character, padding), which a green shield must not vouch for.
                 encrypted ->
                     CryptoBannerModel(
-                        CryptoTone.POSITIVE,
-                        R.string.pgp_banner_encrypted_signed,
-                        titleArg = sender,
+                        if (sender.isBlank()) CryptoTone.NEUTRAL else CryptoTone.POSITIVE,
+                        if (sender.isBlank()) {
+                            R.string.pgp_banner_encrypted_signed_no_sender
+                        } else {
+                            R.string.pgp_banner_encrypted_signed
+                        },
+                        titleArg = sender.takeUnless { it.isBlank() },
                         fingerprint = signature.fingerprint,
                     )
                 else ->
                     CryptoBannerModel(
                         CryptoTone.NEUTRAL,
-                        R.string.pgp_banner_signed,
-                        titleArg = sender,
+                        if (sender.isBlank()) R.string.pgp_banner_signed_no_sender else R.string.pgp_banner_signed,
+                        titleArg = sender.takeUnless { it.isBlank() },
                         fingerprint = signature.fingerprint,
                     )
             }

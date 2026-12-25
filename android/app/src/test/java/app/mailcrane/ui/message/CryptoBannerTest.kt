@@ -22,6 +22,10 @@ import app.mailcrane.core.CryptoCoverage
 import app.mailcrane.core.CryptoEncryption
 import app.mailcrane.core.CryptoSignature
 import app.mailcrane.core.CryptoStatus
+import app.mailcrane.core.MessageAddress
+import app.mailcrane.core.MessageBody
+import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneLightExtendedColors
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -275,6 +279,78 @@ class CryptoBannerTest {
         assertEquals(R.string.pgp_banner_not_on_file_no_sender, model.title)
         assertNull(model.titleArg)
     }
+
+    /**
+     * #2702: a key is checked against the whole From address, so the banner names `cryptoSender`, never the real
+     * domain the reader shows for one that claims another organisation. The core leaves it blank for such an address
+     * (#2861 review), so even a key on file for the claim gets no name and no green shield.
+     */
+    @Test
+    fun theBannerNamesTheAddressTheKeyWasCheckedAgainst() {
+        val claim =
+            message(
+                MessageAddress("", "attacker.example"),
+                cryptoSender = "",
+                crypto = status(CryptoSignature.Valid(fpr, true)),
+            )
+        val model = cryptoBannerFor(claim)!!
+        assertEquals(CryptoTone.NEUTRAL, model.tone)
+        assertEquals(R.string.pgp_banner_encrypted_signed_no_sender, model.title)
+        assertNull(model.titleArg)
+        // An ordinary sender reads as before.
+        val plain =
+            cryptoBannerFor(
+                message(
+                    MessageAddress("", sender),
+                    cryptoSender = " $sender ",
+                    crypto = status(CryptoSignature.Valid(fpr, true)),
+                ),
+            )!!
+        assertEquals(R.string.pgp_banner_encrypted_signed, plain.title)
+        assertEquals(sender, plain.titleArg)
+        assertEquals(CryptoTone.POSITIVE, plain.tone)
+    }
+
+    /** #2702: a valid signature with no address to name says so in a title without a name, never "Signed by ". */
+    @Test
+    fun aValidSignatureWithNoSenderNamesNoAddress() {
+        for (blank in listOf("", "  ")) {
+            val signed =
+                cryptoBannerOf(status(CryptoSignature.Valid(fpr, true), encryption = CryptoEncryption.None), blank)!!
+            assertEquals(R.string.pgp_banner_signed_no_sender, signed.title)
+            assertNull(signed.titleArg)
+            val encrypted = cryptoBannerOf(status(CryptoSignature.Valid(fpr, true)), blank)!!
+            // Never positive for a sender the reader hides (#2861 review).
+            assertEquals(CryptoTone.NEUTRAL, encrypted.tone)
+            assertEquals(R.string.pgp_banner_encrypted_signed_no_sender, encrypted.title)
+            assertNull(encrypted.titleArg)
+            assertEquals(
+                R.string.pgp_banner_not_on_file_no_sender,
+                cryptoBannerOf(status(CryptoSignature.Valid(fpr, false)), blank)!!.title,
+            )
+        }
+    }
+
+    private fun message(
+        from: MessageAddress,
+        cryptoSender: String,
+        crypto: CryptoStatus,
+    ) = MessageDetail(
+        priority = Priority.NORMAL,
+        id = 1,
+        folderId = 1,
+        from = from,
+        to = emptyList(),
+        cc = emptyList(),
+        date = 0,
+        subject = "Hi",
+        isSeen = true,
+        isFlagged = false,
+        body = MessageBody.Plain("Hi"),
+        attachments = emptyList(),
+        crypto = crypto,
+        cryptoSender = cryptoSender,
+    )
 
     /** #2032 self-review: a changed message that was encrypted still says it was. */
     @Test

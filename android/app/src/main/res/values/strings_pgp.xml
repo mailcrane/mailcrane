@@ -34,6 +34,9 @@
     <string name="compose_error_keys_not_checked">The recipients\' keys couldn\'t be checked, so nothing was sent. Try again.</string>
     <string name="pgp_banner_encrypted_signed">Encrypted · Signed by %1$s</string>
     <string name="pgp_banner_signed">Signed by %1$s</string>
+    <!-- The same two, for a message with no From address to name (#2702). -->
+    <string name="pgp_banner_encrypted_signed_no_sender">Encrypted · Signed by this sender\'s key</string>
+    <string name="pgp_banner_signed_no_sender">Signed by this sender\'s key</string>
     <string name="pgp_banner_encrypted_unsigned">Encrypted, not signed</string>
     <string name="pgp_banner_not_on_file">Signed by a key that isn\'t the one on file for %1$s</string>
     <!-- The same, for a message with no From address. -->

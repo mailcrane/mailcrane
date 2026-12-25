@@ -56,6 +56,8 @@
     <string name="message_share_chooser">Share message</string>
     <!-- The print job's name for a message without a subject (#1407). -->
     <string name="message_print_untitled">Message</string>
+    <!-- Shown when a message took too long to get ready for printing and the print was dropped (#2908). -->
+    <string name="message_print_timed_out">Couldn\'t prepare the message for printing. Try again.</string>
     <!-- The header rows on top of a printed message (#1407): each label is followed by the message's own value. -->
     <string name="message_print_subject">Subject</string>
     <string name="message_print_from">From</string>
@@ -82,6 +84,8 @@
     <string name="invite_organiser_mismatch">Sent by %1$s, not by the organiser</string>
     <!-- In invite_organiser_mismatch, when the message has no From address. -->
     <string name="invite_unknown_sender">an unknown sender</string>
+    <!-- Under the organiser when the message's From is another address of the organiser's organisation (#2670), such as another account at one free-mail provider: the From address. -->
+    <string name="invite_sent_by">Sent by %1$s</string>
     <!-- The event's time as the invite gave it, when the phone's time zone differs: "9:00 AM New York". -->
     <string name="invite_original_time">%1$s (%2$s)</string>
     <string name="invite_all_day">%1$s, all day</string>
