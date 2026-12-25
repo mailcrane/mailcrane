@@ -94,32 +94,41 @@ function New-Pr {
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
-# Runs merge.ps1 in its own process (it calls exit) and checks the exit code and a line of its output.
 # Runs merge.ps1 in this process (#2967): a powershell child per case cost about 1 s each (process start,
 # loading the script and its six dot-sourced files), 155 s over 157 cases. `exit` in a script run with `&`
 # ends only that script and sets $LASTEXITCODE, as `-File` would; a terminating error is exit 1, as `-File`
 # gives. The arguments are the ones a command line would hold, so each -Name is bound to the value after it
 # (a switch takes none): an array splat would pass '-DryRun' as a plain string.
-function Invoke-MergeScript([string[]] $Arguments) {
+function Invoke-MergeScript([string[]] $Arguments, [switch] $Child) {
+    if ($Child) {
+        $o = (& powershell -NoProfile -File $merge @Arguments) -join "`n"
+        return $o
+    }
     $switches = (Get-Command -Name $merge).Parameters.Values | Where-Object { $_.SwitchParameter } | ForEach-Object { $_.Name }
     $bound = @{}
     for ($i = 0; $i -lt $Arguments.Count; $i++) {
         $name = $Arguments[$i].TrimStart('-')
-        if ($switches -contains $name) { $bound[$name] = $true } else { $bound[$name] = $Arguments[++$i] }
+        if ($switches -contains $name) { $bound[$name] = $true; continue }
+        if (-not (Get-Command -Name $merge).Parameters.ContainsKey($name) -or $i + 1 -ge $Arguments.Count) {
+            throw "Invoke-MergeScript: '$($Arguments[$i])' is not a parameter of merge.ps1 with a value after it"
+        }
+        $bound[$name] = $Arguments[++$i]
     }
     $global:LASTEXITCODE = 0
+    # Stdout only, as the child's was (the information stream is what Write-Host prints to stdout).
+    $out = @()
     try {
-        $out = & $merge @bound *>&1
+        & $merge @bound 6>&1 2>$null 3>$null 4>$null 5>$null | ForEach-Object { $out += "$_" }
     } catch {
-        $out = @($_.Exception.Message)
+        $out += $_.Exception.Message
         $global:LASTEXITCODE = 1
     }
-    return (@($out) | ForEach-Object { "$_" }) -join "`n"
+    return $out -join "`n"
 }
 
 function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect, [string[]] $Extra = @(),
     [string] $Threads = '0', [string] $State = '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":2},"autoMergeRequest":null}',
-    [string] $Statuses = $cleared) {
+    [string] $Statuses = $cleared, [switch] $Child) {
     $env:MERGE_PS1_GH = $fake
     $env:FAKE_STATUSES = $Statuses
     $env:FAKE_DIR = $dir
@@ -128,7 +137,7 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
     $env:FAKE_STATE = $State
     Remove-Item -LiteralPath (Join-Path $dir 'merged.txt'), (Join-Path $dir 'comment.txt'), (Join-Path $dir 'checkruns.txt') -ErrorAction SilentlyContinue
     if ($Extra -notcontains '-ReviewedHead') { $Extra = @('-ReviewedHead', 'abcdef1') + $Extra }
-    $out = Invoke-MergeScript (@('-Pr', '7') + $Extra)
+    $out = Invoke-MergeScript (@('-Pr', '7') + $Extra) -Child:$Child
     $script:lastOut = $out
     $exit = $LASTEXITCODE
     $queued = Test-Path -LiteralPath (Join-Path $dir 'merged.txt')
@@ -140,6 +149,10 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
 
 try {
     # #690: review clears a head with a commit status; only the newest for the context counts.
+    # A few cases run in a real `powershell -NoProfile -File` child, the way the fleet runs it (the other cases run in
+    # this process, #2967): a refusal, a dry run that passes, and an error.
+    Test-Merge 'own process: no clearance status' (New-Pr) 2 "review hasn't cleared this head: no mailbot-review/cleared status" -Statuses '[]' -Child
+    Test-Merge 'own process: dry run passes' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun') -Child
     Test-Merge 'no clearance status' (New-Pr) 2 "review hasn't cleared this head: no mailbot-review/cleared status" -Statuses '[]'
     Test-Merge 'clearance set by someone else' (New-Pr) 2 "review hasn't cleared this head" -Statuses '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"an-outsider"}}]'
     Test-Merge 'clearance taken back' (New-Pr) 2 "review hasn't cleared this head" -Statuses ('[{"context":"mailbot-review/cleared","state":"failure","created_at":"2026-11-28T20:10:00Z","creator":{"login":"fleet-account"}},' +
@@ -411,6 +424,7 @@ try {
     Test-Merge 'no ci-ok in either source' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing, not success'
     $env:FAKE_CHECKRUNS = 'not json at all'
     Test-Merge 'check runs that are not JSON' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
+    Test-Merge 'own process: check runs that are not JSON' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read" -Child
     $env:FAKE_CHECKRUNS = ''
     $env:FAKE_CHECKRUNS_FAIL = '1'
     Test-Merge 'the check-runs read fails' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
