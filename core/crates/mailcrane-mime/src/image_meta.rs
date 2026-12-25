@@ -157,7 +157,7 @@ fn keep_segment(code: u8, data: &[u8]) -> bool {
         // Adobe TN 5116: says whether a 3- or 4-channel image is YCC or CMYK.
         APP14 => data.starts_with(b"Adobe"),
         // Exif and XMP (APP1), IPTC (APP13) and every other application segment.
-        0xE0..=0xEF => false,
+        _ if (APP0..=0xEF).contains(&code) => false,
         COM => false,
         _ => true,
     }
@@ -225,7 +225,10 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             // EOI. A trailing FF is half a marker, so stripping this copy
             // again gives it back unchanged.
             if pos >= bytes.len() {
-                let len = scan.iter().rposition(|&b| b != 0xFF).map_or(0, |i| i.saturating_add(1));
+                let len = scan
+                    .iter()
+                    .rposition(|&b| b != 0xFF)
+                    .map_or(0, |i| i.saturating_add(1));
                 out.extend_from_slice(scan.get(..len)?);
                 out.extend_from_slice(&[0xFF, EOI]);
                 break;

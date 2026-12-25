@@ -325,7 +325,11 @@ fn image_meta_every_truncated_photo_is_unreadable_or_loses_its_details() {
                 Stripped::Removed(out) if name.ends_with(".jpg") => {
                     assert_no_details(&out);
                     assert!(out.ends_with(&[0xFF, 0xD9]), "{name} cut at {cut}: an EOI");
-                    assert_eq!(strip_photo_details(&out), Stripped::Clean, "{name} cut at {cut}");
+                    assert_eq!(
+                        strip_photo_details(&out),
+                        Stripped::Clean,
+                        "{name} cut at {cut}"
+                    );
                 }
                 other => panic!("{name} cut at {cut}: {other:?}"),
             }

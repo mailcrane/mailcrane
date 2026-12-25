@@ -569,7 +569,7 @@ Noon?\r\n";
             let scheduled = schedule(&store, &d, NOW + 3_600, NOW).expect("scheduled");
             for id in [queued, scheduled] {
                 if keep {
-                    assert_eq!(files_in(&raw_of(id)), [original.clone()]);
+                    assert_eq!(files_in(&raw_of(id)), std::slice::from_ref(&original));
                 } else {
                     assert_stripped(&raw_of(id), 1);
                 }
@@ -635,7 +635,7 @@ Noon?\r\n";
                     .map(|id| store.get_outbox(id).expect("read").expect("queued").raw);
                 for raw in std::iter::once(&built).chain(raws.iter()) {
                     if keep {
-                        assert_eq!(files_in(raw), [original.clone()], "{name}");
+                        assert_eq!(files_in(raw), std::slice::from_ref(&original), "{name}");
                     } else {
                         assert_stripped(raw, 1);
                     }
