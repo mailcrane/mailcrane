@@ -103,8 +103,9 @@ impl SyncEngine {
     /// messages a search for `query` has not looked into (#2144): true when
     /// the folder of a running download, for `account_id` or with `None` for
     /// any account, holds a message that search counts as unsearched
-    /// (`search_unsearched_count` for that folder, with the query's own
-    /// filters). A run covers only the folder it was started for, so
+    /// (`search_unsearched_count` counted for that folder's rows only, with the
+    /// query's own filters; a copy searched in another folder leaves the
+    /// message out, as it does from the search's count). A run covers only the folder it was started for, so
     /// "Still indexing." is honest only then; a run for another folder
     /// leaves the count as it is. False when the database can't be read.
     /// A `BackgroundDownloadEnded` event says when a run ends.
@@ -119,7 +120,7 @@ impl SyncEngine {
         };
         let query = mailcrane_core::search::parse_query(&query);
         folders.into_iter().any(|folder| {
-            mailcrane_core::search::unsearched_count(&store, account, Some(folder), &query)
+            mailcrane_core::search::unsearched_count_in_folder(&store, account, folder, &query)
                 .is_ok_and(|n| n > 0)
         })
     }

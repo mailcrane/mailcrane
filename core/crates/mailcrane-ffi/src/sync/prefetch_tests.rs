@@ -1160,12 +1160,12 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
             })
             .expect("folder")
     };
-    let message = |folder_id: FolderId, uid: u32| {
+    let message_with = |folder_id: FolderId, uid: u32, message_id: String| {
         store
             .upsert_message_header(&NewMessageHeader {
                 folder_id,
                 uid,
-                message_id_header: Some(format!("<{}-{uid}@example.org>", folder_id.0)),
+                message_id_header: Some(message_id),
                 in_reply_to: None,
                 references_json: "[]".into(),
                 thread_id: None,
@@ -1185,8 +1185,16 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
             })
             .expect("message")
     };
+    let message = |folder_id: FolderId, uid: u32| {
+        message_with(
+            folder_id,
+            uid,
+            format!("<{}-{uid}@example.org>", folder_id.0),
+        )
+    };
     let ann = account("ann@example.org");
     let ben = account("ben@example.com");
+    let cy = account("cy@example.org");
     let ann_inbox = folder(ann, "INBOX", Some(FolderRole::Inbox));
     let ann_archive = folder(ann, "Archive", Some(FolderRole::Archive));
     let ben_inbox = folder(ben, "INBOX", Some(FolderRole::Inbox));
@@ -1196,6 +1204,15 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
         .expect("body"));
     message(ann_archive, 1);
     message(ben_inbox, 1);
+    // One message stored in two folders (a Gmail-style account): the Archive
+    // copy's text is searched, the inbox copy's is not (#2144).
+    let cy_inbox = folder(cy, "INBOX", Some(FolderRole::Inbox));
+    let cy_archive = folder(cy, "Archive", Some(FolderRole::Archive));
+    message_with(cy_inbox, 1, "<shared@example.org>".into());
+    let searched_copy = message_with(cy_archive, 1, "<shared@example.org>".into());
+    assert!(store
+        .store_body(searched_copy, b"Subject: x\r\n\r\nlunch\r\n", 1)
+        .expect("body"));
     drop(store);
     let _lease = share_for_test();
     let engine = SyncEngine::new(path, Arc::new(Collect::default()));
@@ -1239,4 +1256,12 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
     assert!(!any(Some(ann.0), "lunch"), "a run that ended says nothing");
     assert!(any(None, "lunch"), "the other account's run still counts");
     drop(ben_run);
+
+    // The inbox copy of a message whose Archive copy is searched is no
+    // unsearched text: the run for that inbox has nothing to index for the
+    // search, which already counts the message as searched.
+    let cy_run = engine.prefetch.hold_for_test(cy, cy_inbox);
+    assert!(!any(Some(cy.0), "lunch"), "the Archive copy is searched");
+    assert!(!any(None, "lunch"));
+    drop(cy_run);
 }
