@@ -264,10 +264,16 @@ sealed interface MessageState {
 internal const val WHERE_IT_WENT_MS = 10 * 60 * 1000L
 
 /**
- * How long a save-as of a decrypted part whose key is behind the screen lock waits for the message's load, and its
- * unlock, to end (#1871 review): long enough to answer the prompt, never a save that hangs with no answer.
+ * How long a save-as of a decrypted part the core refused waits for the message's load running now to end (#1871
+ * review): a load may download the body first. Never a save that hangs with no answer.
  */
 internal const val SAVE_WAITS_FOR_LOAD_MS = 60_000L
+
+/**
+ * How long such a save waits for a load to start when none runs (#1871 self-review): a conversation card back from
+ * the picker reads again as it comes back, as [app.mailcrane.ui.conversation.CardFiles] waits for its return.
+ */
+internal const val SAVE_WAITS_FOR_A_READ_MS = 10_000L
 
 /**
  * One open message. Downloads the body if it isn't stored yet, marks the message as read as the
@@ -456,8 +462,26 @@ class MessageViewModel
         private var seenWhileLoading = false
         private var loading: Job? = null
 
-        /** Loads that ran to their end, Ready or Failed (not cancelled): what a locked save waits on (#1871 review). */
+        /**
+         * Loads started, and those that ran to their end (not cancelled): what a refused save-as waits on (#1871
+         * review).
+         */
+        private val loadsStarted = MutableStateFlow(0)
         private val loadsEnded = MutableStateFlow(0)
+
+        /** Runs [read] as the message's one load, cancelling the one before; [loadsStarted], [loadsEnded] count it. */
+        private fun startLoad(read: suspend () -> Unit) {
+            loading?.cancel()
+            loadsStarted.update { it + 1 }
+            loading =
+                viewModelScope.launch {
+                    try {
+                        read()
+                    } finally {
+                        if (isActive) loadsEnded.update { it + 1 }
+                    }
+                }
+        }
 
         /** A link tap waiting for the link settings to be read (#696). */
         private var linkTap: Job? = null
@@ -676,28 +700,26 @@ class MessageViewModel
             // (#1514). [onShown] reads it afresh when it comes back (#555 review).
             if (inlineClosed) return
             val ready = _state.value as? MessageState.Ready ?: return
-            loading?.cancel()
-            loading =
-                viewModelScope.launch {
-                    try {
-                        // The tap's own flag, not the shown state's: a refresh that cancels a Show images load
-                        // still loads them, and keeps the button from going dead (#555 self-review).
-                        val message = core.getMessage(messageId, remoteAllowed)
-                        // From what shows now, not when the refresh began: the card may have been seen meanwhile, its
-                        // page loaded again with its images (#2225 self-review).
-                        val now = _state.value as? MessageState.Ready ?: ready
-                        _state.value =
-                            now.copy(
-                                message = message,
-                                remoteAllowed = remoteAllowed,
-                                unsubscribe = unsubscribeOffer(),
-                                snooze = snoozeOf(),
-                                remoteHeld = !imagesSeen,
-                            )
-                    } catch (e: SyncFailure.Failed) {
-                        showFailed(MessageState.Failed(e.kind))
-                    }
+            startLoad {
+                try {
+                    // The tap's own flag, not the shown state's: a refresh that cancels a Show images load
+                    // still loads them, and keeps the button from going dead (#555 self-review).
+                    val message = core.getMessage(messageId, remoteAllowed)
+                    // From what shows now, not when the refresh began: the card may have been seen meanwhile, its
+                    // page loaded again with its images (#2225 self-review).
+                    val now = _state.value as? MessageState.Ready ?: ready
+                    _state.value =
+                        now.copy(
+                            message = message,
+                            remoteAllowed = remoteAllowed,
+                            unsubscribe = unsubscribeOffer(),
+                            snooze = snoozeOf(),
+                            remoteHeld = !imagesSeen,
+                        )
+                } catch (e: SyncFailure.Failed) {
+                    showFailed(MessageState.Failed(e.kind))
                 }
+            }
         }
 
         /** Reads the shown message again, without the loading state: its calendar invite's answer changed (#263). */
@@ -723,14 +745,7 @@ class MessageViewModel
             if (!keepShown) _state.value = savedFailure ?: MessageState.Loading
             // A kept page is this message's own: one that a follow switched to its copy shows the failure (#2137 review).
             val startId = messageId
-            loading =
-                viewModelScope.launch {
-                    try {
-                        readOnce(keepShown, startId)
-                    } finally {
-                        if (isActive) loadsEnded.update { it + 1 }
-                    }
-                }
+            startLoad { readOnce(keepShown, startId) }
         }
 
         /** [loadFrom]'s read: shows the message, or its failure. */
@@ -988,23 +1003,21 @@ class MessageViewModel
             if (remoteAllowed) return
             remoteAllowed = true
             if (_state.value !is MessageState.Ready) return
-            loading?.cancel()
-            loading =
-                viewModelScope.launch {
-                    try {
-                        val unsubscribe = (_state.value as? MessageState.Ready)?.unsubscribe
-                        _state.value =
-                            MessageState.Ready(
-                                core.getMessage(messageId, true),
-                                true,
-                                unsubscribe = unsubscribe,
-                                snooze = snoozeOf(),
-                                remoteHeld = !imagesSeen,
-                            )
-                    } catch (e: SyncFailure.Failed) {
-                        showFailed(MessageState.Failed(e.kind))
-                    }
+            startLoad {
+                try {
+                    val unsubscribe = (_state.value as? MessageState.Ready)?.unsubscribe
+                    _state.value =
+                        MessageState.Ready(
+                            core.getMessage(messageId, true),
+                            true,
+                            unsubscribe = unsubscribe,
+                            snooze = snoozeOf(),
+                            remoteHeld = !imagesSeen,
+                        )
+                } catch (e: SyncFailure.Failed) {
+                    showFailed(MessageState.Failed(e.kind))
                 }
+            }
         }
 
         /**
@@ -1299,11 +1312,14 @@ class MessageViewModel
          * be written (M2-04). A decrypted message's attachment goes to this screen's own folder under
          * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526).
          *
-         * With [afterLoad] (a save-as result, #1871 review), a decrypted part the core refuses because its key is
-         * behind the screen lock waits, up to [SAVE_WAITS_FOR_LOAD_MS], for the message's load running now or next
-         * to end, and is written then if it loaded: after a process death the result comes back before the load's
-         * unlock, and a card back from the picker reads again to unlock it. A load that has failed, with none
-         * running, answers at once. A tap to open never waits: it answers as before.
+         * The core writes a decrypted part from the copy the message's open load decrypted; with neither, it needs
+         * the key, which may be behind the screen lock. With [afterLoad] (a save-as result, #1871 review), a part it
+         * refuses for that waits for the message's load to end and is written then, if the message loaded: after a
+         * process death the result comes back before the load, and a conversation card back from the picker reads
+         * again as it returns. It waits up to [SAVE_WAITS_FOR_LOAD_MS] for a load running, and up to
+         * [SAVE_WAITS_FOR_A_READ_MS] for one to start when none runs; a failed load with none running answers at
+         * once. Nothing prompts for the key here: a load that couldn't use it either leaves the save refused. A tap
+         * to open never waits: it answers as before.
          */
         suspend fun attachmentFile(
             partId: String,
@@ -1338,7 +1354,12 @@ class MessageViewModel
         /** Whether a load has ended since [ended] was read, waiting for one if it may still come (#1871 review). */
         private suspend fun loadEndedSince(ended: Int): Boolean {
             if (loadsEnded.value != ended) return true
-            if (_state.value is MessageState.Failed && loading?.isActive != true) return false
+            if (loading?.isActive != true) {
+                if (_state.value is MessageState.Failed) return false
+                val started = loadsStarted.value
+                withTimeoutOrNull(SAVE_WAITS_FOR_A_READ_MS) { loadsStarted.first { it != started } }
+                    ?: return loadsEnded.value != ended
+            }
             return withTimeoutOrNull(SAVE_WAITS_FOR_LOAD_MS) { loadsEnded.first { it != ended } } != null
         }
 
