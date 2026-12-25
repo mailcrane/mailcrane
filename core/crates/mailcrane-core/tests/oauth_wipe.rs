@@ -575,7 +575,25 @@ fn signed_in_tokens(
 /// `17 03 03`. The raw replies below are written so that every TLS record
 /// opens with framing: a part never passes a record's 16 KiB, except a
 /// `Content-Length` body that holds no secret past its first record.
+///
+/// Also hyper's read buffer once it has grown for a reply at the limit
+/// (#2552): 122880 bytes (120 KiB), more than the core ever allocates for a
+/// reply (`read_body` sizes its one buffer to the `Content-Length` or the
+/// 64 KiB limit, and never grows it). It is a `bytes::BytesMut` freed when the
+/// body is dropped (stack: `bytes::bytes_mut::release_shared`, from
+/// `read_body`'s end), and it starts with the status line when the earlier
+/// reads were not yet reused, or, once its front is reused for a later read,
+/// with the reply's padding, the token lower in the same block: that is
+/// the shape that failed on a Linux runner. The core's own block for such a
+/// reply is exactly the limit and starts with the body's `{`; so a block over
+/// the limit that starts with the padding (`p`, as the reply here is built)
+/// is the connection's. A block over the limit that starts any other way,
+/// such as a regrown copy of the body, is still reported.
 fn connection_buffer(block: &Freed) -> bool {
+    const REPLY_LIMIT: usize = 64 * 1024;
+    if block.size > REPLY_LIMIT && block.kept.first() == Some(&b'p') {
+        return true;
+    }
     let chunk_size_line = {
         let digits = block
             .kept
@@ -1049,4 +1067,40 @@ fn a_reply_that_stalls_mid_body_leaves_none_of_what_came() {
         assert!(matches!(outcome, Err(OAuthError::Network)), "{outcome:?}");
         assert_none_holds(&freed, came.as_bytes(), "first half of the access token");
     }
+}
+
+/// #2552: what `connection_buffer` excuses of a block over the reply limit,
+/// and what it still reports.
+#[test]
+fn only_a_block_over_the_limit_that_is_not_the_core_s_is_the_connection_s() {
+    let hyper_reused = Freed {
+        size: 122_880,
+        kept: b"pppppppp".to_vec(),
+    };
+    assert!(connection_buffer(&hyper_reused));
+    // The core's own buffer for a reply at the limit: the limit exactly,
+    // starting with the body.
+    let core = Freed {
+        size: 64 * 1024,
+        kept: b"{\"access_token\":\"x\"".to_vec(),
+    };
+    assert!(!connection_buffer(&core));
+    // Exactly the limit, even when it starts with padding: the core's shape.
+    let at_limit = Freed {
+        size: 64 * 1024,
+        kept: b"pppppppp".to_vec(),
+    };
+    assert!(!connection_buffer(&at_limit));
+    // hyper's block that still starts with the status line.
+    let with_status = Freed {
+        size: 122_880,
+        kept: b"HTTP/1.1 200 Reply\r\n".to_vec(),
+    };
+    assert!(connection_buffer(&with_status));
+    // A copy of the body that grew past the limit would still be reported.
+    let grown = Freed {
+        size: 122_880,
+        kept: b"{\"access_token\":\"x\"".to_vec(),
+    };
+    assert!(!connection_buffer(&grown));
 }

@@ -299,8 +299,10 @@ pub async fn sync_moved_into(
 /// ([`copies_before_renumber`]): only the messages with a copy there are
 /// finished as for step 1 (step 1 is saved when all of them have one); the
 /// rest were never copied and stay in the action, which the reset drops
-/// and reports as before. None found: the action is left to the reset
-/// untouched.
+/// and reports as before. A message with a copy that then can't be finished
+/// is in both folders, so it leaves the action for one of its own at step 1
+/// ([`Store::split_op_messages`], #2238), which the reset reports as
+/// half-done. None found: the action is left to the reset untouched.
 ///
 /// An action whose messages are all finished, or gone already, is
 /// completed. A message that can't be told apart for sure (no
@@ -414,9 +416,9 @@ pub(crate) async fn finish_half_done(
         let mut finished: Vec<MessageId> = Vec::new();
         let mut found: Vec<(MessageId, u32)> = Vec::new();
         let mut unfinished = false;
-        for (m, copied) in op.messages.iter().zip(copied) {
+        for (m, was_copied) in op.messages.iter().zip(copied.iter().copied()) {
             // Never copied: stays in the action, its original untouched.
-            if !copied {
+            if !was_copied {
                 unfinished = true;
                 continue;
             }
@@ -460,7 +462,27 @@ pub(crate) async fn finish_half_done(
             }
         }
         let saved = if unfinished {
-            store.drop_op_messages(op.id, &finished).map(|_| ())
+            // Copied but not finished while others never were (#2238): they
+            // are in both folders, so they leave the step-0 op for one at
+            // the copied step, which the reset reports as half-done and not
+            // as never sent. Only then: with every message copied the step
+            // was saved above. Before the finished ones are dropped, so a
+            // failure in between leaves them in the op to be found again.
+            let split = if unfinished_copy {
+                let copied_unfinished: Vec<MessageId> = op
+                    .messages
+                    .iter()
+                    .zip(&copied)
+                    .filter(|(m, copied)| **copied && !finished.contains(&m.message_id))
+                    .map(|(m, _)| m.message_id)
+                    .collect();
+                store
+                    .split_op_messages(op.id, &copied_unfinished, STEP_COPIED)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            split.and_then(|()| store.drop_op_messages(op.id, &finished).map(|_| ()))
         } else {
             done = done.saturating_add(1);
             store.complete_op(op.id, false)

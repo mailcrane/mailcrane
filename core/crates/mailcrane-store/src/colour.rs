@@ -57,6 +57,25 @@ pub(crate) fn register(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Registers `shown_name(text)` on `conn` (#2629): an account name as the app
+/// shows it ([`mailcrane_mime::shown_name`]), so the local search's `account:`
+/// matches what the user reads. A value that is not text is an empty name.
+pub(crate) fn register_shown_name(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    conn.create_scalar_function(
+        "shown_name",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                ValueRef::Text(text) => mailcrane_mime::shown_name(&String::from_utf8_lossy(text)),
+                _ => String::new(),
+            })
+        },
+    )
+}
+
 /// Which of [`ColourLabel::ALL`] the array holds; `None` if malformed.
 fn scan(bytes: &[u8]) -> Option<[bool; 5]> {
     let mut found = [false; 5];

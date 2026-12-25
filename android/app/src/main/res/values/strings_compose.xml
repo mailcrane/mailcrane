@@ -31,8 +31,8 @@
     <string name="compose_error_no_key_for_alias">This From address has no key of its own, so the message can’t be signed as it. Send it from your main address.</string>
     <!-- Outbox row: not sent because it was to be signed as an alias address that has no OpenPGP key of its own (#1661, #1677). -->
     <string name="outbox_failed_no_key_for_alias">Not sent: this From address has no key of its own to sign with. Edit it to send from your main address.</string>
-    <!-- Outbox row: given up after a day because the phone's secure storage stayed locked (not unlocked since it restarted), so the password couldn't be read; nothing reached the server (#1601). -->
-    <string name="outbox_failed_secrets_unavailable">Not sent: the password couldn’t be read because the phone stayed locked. Unlock it, then retry.</string>
+    <!-- Outbox row: given up after a day because the phone's secure storage couldn't be read (any Keystore failure; the app runs only after the first unlock, so not a locked phone), so the password couldn't be read; nothing reached the server (#1601, reworded in #2928). -->
+    <string name="outbox_failed_secrets_unavailable">Not sent: your saved sign-in couldn’t be read for a day. Retry it.</string>
     <!-- Outbox row: not sent because the app's own storage or secure storage failed; nothing reached the server (#1601). -->
     <string name="outbox_failed_storage">Not sent: something saved on this device couldn’t be read. Retry, and if it fails again, update the account’s password.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
@@ -109,4 +109,6 @@
     <string name="compose_draft_not_synced">Not synced: this draft stays on this device until you fix or remove “%1$s”.</string>
     <!-- #2619: under the recipients while a Bcc address isn't valid and To and Cc are fine. %1$s is that address as its chip shows it. The draft still syncs (its server copy never carries Bcc), so this doesn't say "not synced"; Send stays off until it's fixed. -->
     <string name="compose_bcc_invalid">Fix or remove “%1$s”: it isn’t a valid address.</string>
+    <!-- #2928: the notice after Send when the message was kept in the Outbox because the phone's secure storage couldn't be read just then (any Keystore failure; the app runs only after the first unlock, so not a locked phone), so the account's sign-in couldn't be read. The Outbox tries again by itself, so this doesn't say "back online" as compose_queued does. -->
+    <string name="compose_queued_locked">Saved to your Outbox. Your sign-in couldn’t be read just now; it will be sent automatically.</string>
 </resources>
