@@ -576,6 +576,27 @@ impl std::fmt::Debug for ForwardedFile {
     }
 }
 
+/// Whether compose asks "Forgot the attachment?" before sending `draft`
+/// (#3019): its subject or its own body text (not a quote, signature or
+/// forwarded message) mentions a file, and it carries none, of its own or
+/// kept from a forward's original. The database is read only for a forward
+/// whose text mentions a file. False when it can't be read: the question is
+/// a reminder, never a reason not to send. Works offline.
+#[uniffi::export]
+pub fn compose_forgot_attachment(db_path: String, draft: ComposeDraft) -> bool {
+    let draft: core::ComposeDraft = draft.into();
+    if !core::attachment_hint::mentions_attachment(&draft) {
+        return false;
+    }
+    if draft.forward_attachments_of.is_none() {
+        return draft.attachments.is_empty();
+    }
+    let Ok(store) = Store::open(&db_path) else {
+        return false;
+    };
+    core::attachment_hint::forgot_attachment(&store, &draft).unwrap_or(false)
+}
+
 /// The files a forward of `message_id` carries along (#1349), for compose to
 /// show as chips. `own` is the files the user attached: one with the same
 /// bytes as a forwarded file goes once, as theirs, so that forwarded file
@@ -1141,6 +1162,39 @@ mod tests {
         };
         let back = ComposeDraft::from(core::ComposeDraft::from(d));
         assert_eq!(back.identity, Some(chosen));
+    }
+
+    /// #3019: a mention with nothing attached asks; a file, no mention, or
+    /// only a quoted mention doesn't. No database is needed for these.
+    #[test]
+    fn forgot_attachment_asks_only_for_an_own_mention_without_a_file() {
+        let no_db = String::from("/nonexistent/mailcrane-test.db");
+        let mention = ComposeDraft {
+            body_text: "Hi, I attached the report.".into(),
+            ..draft(1)
+        };
+        assert!(compose_forgot_attachment(no_db.clone(), mention.clone()));
+        let with_file = ComposeDraft {
+            attachments: vec![ComposeAttachment {
+                filename: "report.pdf".into(),
+                mime_type: "application/pdf".into(),
+                bytes: b"%PDF".to_vec(),
+            }],
+            ..mention.clone()
+        };
+        assert!(!compose_forgot_attachment(no_db.clone(), with_file));
+        assert!(!compose_forgot_attachment(no_db.clone(), draft(1)));
+        let quoted = ComposeDraft {
+            body_text: "Thanks!\n\nOn Tue, Ann wrote:\n> I attached it.\n".into(),
+            ..draft(1)
+        };
+        assert!(!compose_forgot_attachment(no_db.clone(), quoted));
+        // A forward whose database can't be read never blocks a send.
+        let forward = ComposeDraft {
+            forward_attachments_of: Some(7),
+            ..mention
+        };
+        assert!(!compose_forgot_attachment(no_db, forward));
     }
 
     #[test]
