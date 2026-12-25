@@ -15,6 +15,7 @@
 //! one. That can remove an image drawn at 2 px or less at most, which was
 //! not visible anyway.
 
+use super::visible::{font_attr_size, font_set, FontSet};
 use super::{
     css_number, dimension_px_at, hidden, holds_open, html_dimension, split_important, unescape,
 };
@@ -114,12 +115,25 @@ fn winner<T>(
     props: &[&str],
     read: impl Fn(&str, &str) -> Option<T>,
 ) -> Option<Option<T>> {
-    let mut best: Option<(Option<T>, bool)> = None;
-    for d in decls.iter().filter(|d| props.contains(&d.prop.as_str())) {
+    winning(decls, |d| {
+        props
+            .contains(&d.prop.as_str())
+            .then(|| read(&d.prop, d.value))
+    })
+}
+
+/// The cascade [`winner`] runs, over the declarations `read` takes (`Some`):
+/// the last one, unless an earlier `!important` one beats it. A declaration
+/// `read` skips (`None`) is one a browser drops, so it never wins.
+fn winning<T>(decls: &[Decl<'_>], read: impl Fn(&Decl<'_>) -> Option<T>) -> Option<T> {
+    let mut best: Option<(T, bool)> = None;
+    for d in decls {
         if matches!(best, Some((_, true))) && !d.important {
             continue;
         }
-        best = Some((read(&d.prop, d.value), d.important));
+        if let Some(v) = read(d) {
+            best = Some((v, d.important));
+        }
     }
     best.map(|(v, _)| v)
 }
@@ -242,17 +256,19 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
         })
         .collect();
 
-    let font_px = match winner(&decls, &["font-size", "font"], |prop, v| {
-        if prop == "font" {
-            font_shorthand_size(v, parent.font_px)
-        } else {
-            font_size_of(v, parent.font_px)
+    // Read as the visible-text check reads it (#2945): `<font size>`, then the
+    // style's `font-size` and `font`, which win over it.
+    let font_px = match winning(&decls, |d| font_set(&d.prop, d.value)) {
+        Some(FontSet::Size(size) | FontSet::AtLeast(size)) => {
+            css_number::saturate(size.px(parent.font_px))
         }
-    }) {
-        None => parent.font_px,
-        Some(Some(px)) => css_number::saturate(px),
+        Some(FontSet::Parent) => parent.font_px,
         // Declared and not readable: the root's, as the check read it before.
-        Some(None) => Context::ROOT.font_px,
+        Some(FontSet::Unknown) => Context::ROOT.font_px,
+        None => attr("size")
+            .filter(|_| name == "font")
+            .and_then(|s| font_attr_size(&s))
+            .map_or(parent.font_px, |size| size.px(parent.font_px)),
     };
 
     // An inline box has no size of its own: its children measure against the
@@ -273,7 +289,7 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
         let min = format!("min-{axis}");
         decls
             .iter()
-            .any(|d| d.prop == min && holds_open(d.value, axis))
+            .any(|d| d.prop == min && holds_open(d.value, axis, font_px))
     };
     // A declared length in px, a `%` against the parent's definite size.
     let length = |v: &str, of: Option<f32>| -> Option<f32> {
@@ -346,60 +362,6 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
     }
 }
 
-/// A `font-size` value in px for an element whose parent's font is
-/// `parent_px`, or `None` for one a browser ignores or this doesn't read (the
-/// parent's stands): a negative or unitless non-zero size, `calc()`, `var()`,
-/// a global keyword, `smaller` and `larger`.
-fn font_size_of(value: &str, parent_px: f32) -> Option<f32> {
-    let value = value.trim().to_ascii_lowercase();
-    if let Some(px) = keyword_px(&value) {
-        return Some(px);
-    }
-    let d = css_number::single(&value)?;
-    if d.value < 0.0 {
-        return None;
-    }
-    match d.unit.as_str() {
-        "" => (d.value == 0.0).then_some(0.0),
-        "%" => Some(d.value * parent_px / 100.0),
-        _ => dimension_px_at(&d, parent_px),
-    }
-}
-
-/// The fixed font-size keywords at a 16 px medium (CSS Fonts 4 §2.5).
-fn keyword_px(value: &str) -> Option<f32> {
-    Some(match value {
-        "xx-small" => 9.0,
-        "x-small" => 10.0,
-        "small" => 13.0,
-        "medium" => 16.0,
-        "large" => 18.0,
-        "x-large" => 24.0,
-        "xx-large" => 32.0,
-        "xxx-large" => 48.0,
-        _ => return None,
-    })
-}
-
-/// The size in a `font` shorthand: the first length with a unit (or a bare
-/// `0`) before any `/`; the weight is a bare number and the family follows.
-pub(super) fn font_shorthand_size(value: &str, parent_px: f32) -> Option<f32> {
-    let before_slash = value.split('/').next().unwrap_or_default();
-    before_slash
-        .split(css_number::is_css_space)
-        .find_map(|token| {
-            let d = css_number::single(token)?;
-            (!d.unit.is_empty() || d.value == 0.0).then(|| font_size_of(token, parent_px))
-        })
-        .flatten()
-        .or_else(|| {
-            // A keyword size (`font:large serif`).
-            before_slash
-                .split(css_number::is_css_space)
-                .find_map(|t| keyword_px(&t.to_ascii_lowercase()))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,14 +385,24 @@ mod tests {
         let zero = ctx("font-size:0", root);
         assert_eq!(ctx("font-size:2em", zero).font_px, 0.0);
         assert_eq!(ctx("font-size:1e30em", zero).font_px, 0.0);
-        // The last one wins. A value that can't be read makes the font unknown, the root's:
-        // an earlier 0 or 12px never shows through it (#2941 review).
+        // The last one wins. A value that may be valid but can't be priced makes the
+        // font unknown, the root's: an earlier 0 never shows through it (#2941 review).
         assert_eq!(ctx("font-size:0;font-size:12px", root).font_px, 12.0);
-        assert_eq!(ctx("font-size:0;font-size:-1px", root).font_px, 16.0);
-        assert_eq!(ctx("font-size:abc", ten).font_px, 16.0);
-        assert_eq!(ctx("font-size:inherit", ten).font_px, 16.0);
         assert_eq!(ctx("font-size:0;font-size:calc(1px)", ten).font_px, 16.0);
-        assert_eq!(ctx("font:inherit", zero).font_px, 16.0);
+        assert_eq!(ctx("font-size:0;font-size:2lh", ten).font_px, 16.0);
+        // One no browser reads is dropped, as CSS drops it: the one before stands
+        // (#2945 review).
+        assert_eq!(ctx("font-size:0;font-size:-1px", root).font_px, 0.0);
+        assert_eq!(ctx("font-size:0;font-size:12", root).font_px, 0.0);
+        assert_eq!(ctx("font-size:abc", ten).font_px, 10.0);
+        assert_eq!(
+            ctx("font-size:0 !important;font-size:abc !important", ten).font_px,
+            0.0
+        );
+        // A global keyword is the parent's font, as the visible-text check reads it (#2945).
+        assert_eq!(ctx("font-size:inherit", ten).font_px, 10.0);
+        assert_eq!(ctx("font:inherit", zero).font_px, 0.0);
+        assert_eq!(ctx("font-size:unset", zero).font_px, 0.0);
         // `!important` beats a later plain one.
         assert_eq!(
             ctx("font-size:0 !important;font-size:12px", root).font_px,
@@ -442,6 +414,47 @@ mod tests {
         assert_eq!(ctx("font:bold 12px/1.5 serif", root).font_px, 12.0);
         assert_eq!(ctx("font:0px serif", root).font_px, 0.0);
         assert_eq!(ctx("font:700 italic 20px 'a/b'", root).font_px, 20.0);
+        // #2945: a shorthand with no family is dropped, so it never wins.
+        assert_eq!(ctx("font:0px", root).font_px, 16.0);
+        assert_eq!(ctx("font-size:0;font:0px", root).font_px, 0.0);
+        // Keywords relative to the parent.
+        assert_eq!(ctx("font-size:smaller", ten).font_px, 10.0 * 0.83);
+        assert_eq!(ctx("font-size:larger", ten).font_px, 12.0);
+    }
+
+    fn font(size: &str, style: &str, parent: Context) -> f32 {
+        context_of("font", &[("size", size), ("style", style)], parent).font_px
+    }
+
+    /// #2945: `<font size>` sets the font as HTML's legacy table does, and a
+    /// style beats it.
+    #[test]
+    fn a_font_element_size_sets_the_font() {
+        let root = Context::ROOT;
+        for (size, px) in [
+            ("1", 10.0),
+            ("2", 13.0),
+            ("3", 16.0),
+            ("4", 18.0),
+            ("5", 24.0),
+            ("6", 32.0),
+            ("7", 48.0),
+            ("+1", 18.0),
+            ("-1", 13.0),
+            ("7\u{a0}", 48.0),
+            ("7x", 48.0),
+            ("0", 10.0),
+        ] {
+            assert_eq!(font(size, "", root), px, "{size:?}");
+        }
+        // Not a number: the parent's.
+        assert_eq!(font("x", "", root), 16.0);
+        // The style wins, and a dropped shorthand doesn't.
+        assert_eq!(font("7", "font-size:0", root), 0.0);
+        assert_eq!(font("1", "font:0px", root), 10.0);
+        assert_eq!(font("1", "font-size:inherit", root), 16.0);
+        // Only `<font>` reads the attribute.
+        assert_eq!(context_of("div", &[("size", "1")], root).font_px, 16.0);
     }
 
     /// Hand-computed definite sizes: a `%` of a `%`, an auto box passing the

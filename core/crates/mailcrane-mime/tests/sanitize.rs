@@ -3656,6 +3656,80 @@ fn an_em_size_under_a_zero_font_is_a_tracker() {
 }
 
 #[test]
+fn the_tracker_check_reads_fonts_as_the_visible_text_check_does() {
+    // #2945: `<font size>` sets the font, a shorthand with no family is
+    // dropped, and a global keyword is the parent's font.
+    let cases: Vec<(String, u32)> = vec![
+        // size=1 is 10 px: a 1em image is 10 px, kept.
+        (format!("<font size=\"1\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></font>"), 0),
+        // `font:0px` has no family, so a browser drops it: 16 px, kept.
+        (format!("<div style=\"font:0px\"><img src=\"{HERO}\" style=\"width:1em\"></div>"), 0),
+        // With a family it is 0 px: removed.
+        (format!("<div style=\"font:0px serif\"><img src=\"{PIXEL}\" style=\"width:1em\"></div>"), 1),
+        // `inherit` under a zero font is zero: removed.
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:inherit\"><img src=\"{PIXEL}\" style=\"width:1em\"></div></div>"), 1),
+        // A size no browser reads is dropped: the zero before it stands (#2945 review).
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:-1px\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:12\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        // A shorthand whose size can't be read is dropped from the output, so the
+        // zero before it is what the browser draws (#2945 review).
+        (format!("<div style=\"font-size:0;font:calc(1em) serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:2lh serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // A style on `<font>` beats its size.
+        (format!("<font size=\"7\" style=\"font-size:0\"><img src=\"{PIXEL}\" style=\"width:1em\"></font>"), 1),
+        // A shorthand the output keeps sets the font even when its size has
+        // only a lower bound here (#2952 review): about 0.1 px, removed.
+        (format!("<div style=\"font:0.01cap serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font:0.01rex serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // One with no price at all is unknown (16 px), not skipped: the zero
+        // before it doesn't stand.
+        (format!("<div style=\"font-size:0;font:0.5lh serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // Chromium's `-webkit-xxx-large` is 48 px (#2952 review): kept.
+        (format!("<div style=\"font-size:0;font-size:-webkit-xxx-large\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        (format!("<div style=\"font-size:0;font:-webkit-xxx-large serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // A unit that is no CSS length makes the declaration invalid, so the zero
+        // before it stands (#2952 review): removed.
+        (format!("<div style=\"font-size:0;font-size:1foo\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:1foo serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+    for value in ["calc(1em)", "2lh"] {
+        let out = run(
+            &format!("<div style=\"font-size:0;font:{value} serif\">x</div>"),
+            true,
+        );
+        assert!(!out.html.contains("serif"), "{}", out.html);
+    }
+}
+
+#[test]
+fn a_min_size_in_em_is_read_at_the_element_font() {
+    // #2944: `min-width:1em` under a zero font is 0 px and holds nothing open.
+    let img = |src: &str, style: &str| format!("<img src=\"{src}\" style=\"{style}\">");
+    let under_zero =
+        |src: &str, style: &str| format!("<div style=\"font-size:0\">{}</div>", img(src, style));
+    let cases: Vec<(String, u32)> = vec![
+        // Both axes held by an em minimum, so each row fails without #2944
+        // (at 16 px a 1em minimum held the image open).
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:fit-content(1em);min-height:1em"), 1),
+        (img(PIXEL, "font-size:0;width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        // A 20 px font: 1em is 20 px, the image is held open.
+        (img(HERO, "font-size:20px;width:1px;height:1px;min-width:1em;min-height:1em"), 0),
+        // `rem` is the root's 16 px, whatever the element's font.
+        (under_zero(HERO, "width:1px;height:1px;min-width:1rem;min-height:1rem"), 0),
+        // A wrapper's min-width in em under a zero font is 0 px: its 2 px width stands.
+        (format!("<div style=\"font-size:0\"><div style=\"width:2px;min-width:1em\"><img src=\"{PIXEL}\" style=\"width:100%\"></div></div>"), 1),
+        (format!("<div style=\"width:2px;min-width:1em\"><img src=\"{HERO}\" style=\"width:100%\"></div>"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
 fn a_percentage_size_resolves_against_the_nearest_sized_ancestor() {
     // #2933: 100% of 2 px is 2 px, 50% of 3 px is 1.5 px, 80% of 3 px is 2.4 px.
     let cases = [
@@ -3795,14 +3869,9 @@ fn a_size_that_cannot_be_priced_is_unknown_not_skipped() {
             ),
             0,
         ),
-        (
-            wrapped_hero(
-                "<div style=\"font-size:0\"><div style=\"font:inherit\">",
-                "</div></div>",
-                "width:50em;height:50em",
-            ),
-            0,
-        ),
+        // `font:inherit` under a zero font was here; it is the parent's 0 px
+        // now (#2945), so `the_tracker_check_reads_fonts_as_the_visible_text_check_does`
+        // has it. An unreadable font is still unknown: `ancestors`' unit tests.
     ]);
 }
 

@@ -1280,7 +1280,7 @@ fn without_hex_colours(value: &str) -> Cow<'_, str> {
 /// which can be as tall as `MAX_REACHABLE_PX`, so more than one is out of
 /// reach. `None` for anything that isn't a length.
 ///
-/// The other table, [`dimension_px`], is a lower bound (a 16 px font, a
+/// The other table, [`dimension_px_at`], is a lower bound (the element's font, a
 /// 400 px phone) for "is this tiny?": the two mustn't be mixed up.
 fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<f32> {
     let n = d.value;
@@ -1316,8 +1316,10 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
 /// height (#1118 review). `auto` (0 for an image outside flex and grid),
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
-/// unknown doesn't hold a 1px image open either.
-fn holds_open(value: &str, axis: &str) -> bool {
+/// unknown doesn't hold a 1px image open either. `em` and its kin are shares
+/// of the element's own font `font_px` (#2944): `min-width:1em` under
+/// `font-size:0` is 0 px and holds nothing open.
+fn holds_open(value: &str, axis: &str, font_px: f32) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
     let v = value.trim().to_ascii_lowercase();
@@ -1339,12 +1341,12 @@ fn holds_open(value: &str, axis: &str) -> bool {
     {
         return css_number::single(inner)
             .filter(|d| d.unit != "%")
-            .and_then(|d| dimension_px(&d))
+            .and_then(|d| dimension_px_at(&d, font_px))
             .is_some_and(|px| px > max);
     }
     match css_number::single(&v) {
         Some(d) if d.unit == "%" => axis == "width" && d.value > 0.0,
-        Some(d) => dimension_px(&d).is_some_and(|px| px > max),
+        Some(d) => dimension_px_at(&d, font_px).is_some_and(|px| px > max),
         None => false,
     }
 }
@@ -1595,14 +1597,9 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// One number and unit in pixels at the root's 16 px font, a lower bound (a
-/// 400 px phone), right for "is this tiny?". The reach
-/// cap wants an upper bound and uses [`reach_px`] (#1123).
-fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
-    dimension_px_at(d, ancestors::Context::ROOT.font_px)
-}
-
-/// [`dimension_px`] for an element whose font is `font_px` (#2932): `em`, `ex`,
+/// One number and unit in pixels for an element whose font is `font_px`
+/// (#2932), a lower bound (a 400 px phone), right for "is this tiny?". The
+/// reach cap wants an upper bound and uses [`reach_px`] (#1123). `em`, `ex`,
 /// `ch`, `cap` and `ic` are shares of it (`ex`, `ch`, `cap` and `ic` at half
 /// an `em`, the lower bound), `rem` and the other root units stay at 16 px
 /// (a message can't set the root's font). A zero is 0 px in any unit that is
@@ -1788,7 +1785,7 @@ fn size_or_visibility(attrs: &[(&str, &str)], parent: ancestors::Context) -> Opt
                     declarations.iter().any(|d| {
                         d.split_once(':').is_some_and(|(p, v)| {
                             p.trim().eq_ignore_ascii_case(&min)
-                                && holds_open(split_important(v.trim()).0, axis)
+                                && holds_open(split_important(v.trim()).0, axis, font_px)
                         })
                     })
                 };
