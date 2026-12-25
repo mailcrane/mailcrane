@@ -36,7 +36,9 @@ function Get-SelfReviewProblem([string] $Body, [bool] $Renovate, [string[]] $Fil
         return "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
     }
     if (("$Body" -replace '(?s)<!--.*?-->', '') -cnotmatch "(?m)$pattern") {
-        return "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form: run /code-review on the whole diff, push the fixes, then fill it in; remarks go on the next line (#981, #1200)."
+        # A body that has a Self-review line the pattern refuses may be refused by an older copy of the pattern (#1620).
+        $staleHint = if ("$Body" -match '(?i)self-review:') { " If the line is already in that form, this copy's scripts/fleet/self-review.pattern may be older than main's: refresh it (git pull, or restart the seat for the trusted copy) and run this again (#1620)." } else { '' }
+        return "its body has no 'Self-review: done (medium, <n> findings, <m> fixed)' line of its own, in exactly that form (the level is the one /code-review ran at: low, medium, high, xhigh, max or ultra, and it may be left out): run /code-review on the whole diff, fix what it finds, fill the line in (before the first push, when you can); remarks go on the next line (#981, #1200).$staleHint"
     }
     return $null
 }
