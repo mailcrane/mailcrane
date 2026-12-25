@@ -266,7 +266,8 @@ jobs:
             lint_files=false
             # android/ files the Rust tests read (#2972): xtask's tests read android/app/build.gradle.kts,
             # android/app/licences, android/app/src/main and android/gradlew; ffi's build.rs reads res.
-            # Fails closed: only the paths named below as Kotlin tests or Maestro flows leave it false.
+            # Fails closed: only android/app/src/test, android/app/src/androidTest and android/maestro
+            # leave it false. (prepush.* is read by xtask's pin test too, but lint runs the same check.)
             android_rust=false
             fleet_scripts=false
             workflows=false
