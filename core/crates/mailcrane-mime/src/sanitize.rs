@@ -1754,9 +1754,11 @@ fn tracker_hit(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<Tra
 pub(crate) use ancestors::Context as SizeContext;
 
 /// Raw attributes, `width`, `height` and `style` at least, as the tracker
-/// pass reads them after cleaning (#2939): each `style` as the style filter
-/// leaves it, so a value it drops (`calc()`, `min()`, `var()`) prices nothing
-/// here either. Escaped again, as the cleaned output is, for the readers'
+/// pass reads them after cleaning (#2939): only those the element may keep,
+/// each as the attribute filter leaves it, so a style value it drops
+/// (`calc()`, `min()`, `var()`) prices nothing here either. A style's hidden
+/// mark is taken off, as `hidden::drop_hidden` takes it off before the
+/// tracker pass. Escaped again, as the cleaned output is, for the readers'
 /// `unescape`.
 fn read_as_cleaned<R>(
     element: &str,
@@ -1764,23 +1766,38 @@ fn read_as_cleaned<R>(
     read: impl FnOnce(&[(&str, &str)]) -> R,
 ) -> R {
     let element = element.to_ascii_lowercase();
-    let cleaned: Vec<(&str, Cow<'_, str>)> = attrs
+    let own = policy::TAG_ATTRIBUTES
         .iter()
+        .find(|(tag, _)| *tag == element)
+        .map_or(&[] as &[&str], |(_, attrs)| *attrs);
+    let cleaned: Vec<(&str, String)> = attrs
+        .iter()
+        .filter(|(name, _)| policy::GENERIC_ATTRIBUTES.contains(name) || own.contains(name))
         .filter_map(|&(name, raw)| {
-            if name != "style" {
-                return Some((name, Cow::Borrowed(raw)));
-            }
-            filter_attribute(&element, name, &unescape(raw), None)
-                .map(|style| (name, Cow::Owned(escape(&style))))
+            let decoded = unescape(raw);
+            let value = filter_attribute(&element, name, &decoded, None)?;
+            let value = value
+                .strip_prefix(hidden::HIDDEN_MARK)
+                .or_else(|| value.strip_prefix(hidden::VISIBILITY_MARK))
+                .unwrap_or(&value);
+            Some((name, escape(value)))
         })
         .collect();
-    let view: Vec<(&str, &str)> = cleaned.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+    let view: Vec<(&str, &str)> = cleaned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     read(&view)
 }
 
 /// The context element `name` with these raw attributes gives its children
-/// inside `parent`, as the tracker pass reads it (#2939).
+/// inside `parent`, as the tracker pass reads it (#2939). An element the
+/// sanitiser strips (not in `policy::TAGS`) gives none of its own: its
+/// children are the parent's.
 pub(crate) fn size_context(name: &str, attrs: &[(&str, &str)], parent: SizeContext) -> SizeContext {
+    if !policy::TAGS
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+    {
+        return parent;
+    }
     read_as_cleaned(name, attrs, |attrs| {
         ancestors::context_of(name, attrs, parent)
     })

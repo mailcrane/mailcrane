@@ -308,20 +308,36 @@ pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
     })
 }
 
-/// [`font_set`] as the tracker size check reads it (#2939): a `font-size` in
-/// a viewport unit is at least its share of the 320 px viewport the check
-/// prices every viewport unit at. The visible-text check keeps its own
-/// reading (`len_of`: a plain `vw` at 4 px, a prefixed one unknown).
+/// [`font_set`] as the tracker size check reads it (#2939): a size in a
+/// viewport unit, in `font-size` or the `font` shorthand, is at least its
+/// share of the 320 px viewport the check prices every viewport unit at. The
+/// visible-text check keeps its own reading (`len_of`: a plain `vw` at 4 px,
+/// a prefixed one unknown).
 pub(super) fn tracker_font_set(name: &str, value: &str) -> Option<FontSet> {
-    if name == "font-size" {
-        let viewport = super::css_number::single(trim_css(value))
-            .filter(|d| d.value >= 0.0 && super::is_viewport_unit(&d.unit));
-        if let Some(d) = viewport {
-            return super::dimension_px_at(&d, DEFAULT_FONT_PX)
-                .map(|px| FontSet::AtLeast(FontSize::Px(px)));
-        }
-    }
-    font_set(name, value)
+    let set = font_set(name, value)?;
+    let viewport = |word: &str| {
+        super::css_number::single(word)
+            .filter(|d| d.value >= 0.0 && super::is_viewport_unit(&d.unit))
+            .and_then(|d| super::dimension_px_at(&d, DEFAULT_FONT_PX))
+    };
+    let value = trim_css(value).to_ascii_lowercase();
+    let px = match (name, set) {
+        ("font-size", _) => viewport(&value),
+        // The shorthand's size is its first word that reads as one, as
+        // `font_shorthand_size` finds it.
+        ("font", FontSet::Size(_) | FontSet::Unknown) => value
+            .split(is_css_space)
+            .filter(|word| !word.is_empty())
+            .filter_map(|word| word.split('/').next())
+            .find_map(|word| {
+                viewport(word)
+                    .map(Some)
+                    .or_else(|| parse_font_size(word).map(|_| None))
+            })
+            .flatten(),
+        _ => None,
+    };
+    Some(px.map_or(set, |px| FontSet::AtLeast(FontSize::Px(px))))
 }
 
 /// A `font-size` value [`parse_font_size`] can't read that no browser reads

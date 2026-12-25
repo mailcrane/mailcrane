@@ -219,6 +219,56 @@ fn the_quote_split_and_the_sanitiser_agree_on_trackers() -> R {
             ),
             false,
         ),
+        // A wrapper hidden by `visibility`, which the image undoes: the
+        // sanitiser keeps the wrapper's size (#2939 self-review).
+        (
+            format!(
+                "<div style=\"width:2px;visibility:hidden\">{}</div>",
+                img("visibility:visible;width:100%")
+            ),
+            true,
+        ),
+        // The `font` shorthand's size, like `font-size`'s; the style filter
+        // drops one whose size it can't read (`svw`), in both.
+        (
+            format!(
+                "<div style=\"font:0.5svw serif\">{}</div>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "<div style=\"font:bold 0.6vw/2 serif\">{}</div>",
+                img("width:1em")
+            ),
+            true,
+        ),
+        (
+            format!("<div style=\"font:5svw serif\">{}</div>", img("width:1em")),
+            false,
+        ),
+        // A tag the sanitiser strips takes its style with it.
+        (
+            format!(
+                "<x-wrap style=\"font-size:0\">{}</x-wrap>",
+                img("width:1em")
+            ),
+            false,
+        ),
+        (
+            format!("<x-wrap style=\"width:2px\">{}</x-wrap>", img("width:100%")),
+            false,
+        ),
+        // `<font size>` is kept; a `size` on a `<div>` is not.
+        (
+            format!("<font size=\"1\">{}</font>", img("width:0.15em")),
+            true,
+        ),
+        (
+            format!("<div size=\"1\">{}</div>", img("width:0.15em")),
+            false,
+        ),
     ];
     let opts = SanitizeOptions {
         allow_remote_content: true,

@@ -1086,6 +1086,14 @@ mod tests {
         assert!(!pixel(&format!(
             r#"<div style="width:300px">{share}</div>"#
         )));
+        // A wrapper hidden by `visibility` keeps its size once the image
+        // undoes it; a tag the sanitiser strips takes its style with it.
+        assert!(pixel(
+            r#"<div style="width:2px;visibility:hidden"><img src="https://t.example.com/o.gif" style="visibility:visible;width:100%"></div>"#
+        ));
+        assert!(!pixel(&format!(
+            r#"<x-wrap style="font-size:0">{img}</x-wrap>"#
+        )));
         // A closed wrapper no longer applies.
         assert!(!pixel(&format!(r#"<div style="font-size:0"></div>{img}"#)));
     }
