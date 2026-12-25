@@ -1,4 +1,4 @@
-//! Templates and canned replies (#253). See `migrations/0076_templates.sql`.
+//! Templates and canned replies (#253). See `migrations/0082_templates.sql`.
 //! Values arrive checked by mailcrane-core (`templates`); the store keeps
 //! them as they are.
 
