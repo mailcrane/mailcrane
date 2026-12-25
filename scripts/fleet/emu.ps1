@@ -5,6 +5,7 @@ emulator named in qa-emulators.json that says it is one, and only the app id app
 
 .DESCRIPTION
     scripts/fleet/emu.ps1 install -Apk <path> [-Emulator <name>]
+    scripts/fleet/emu.ps1 capture on|off|status [-Emulator <name>]
     scripts/fleet/emu.ps1 dev-mail start [-NewMailEvery <s>] [-Emulator <name>]
     scripts/fleet/emu.ps1 dev-mail stop | status
     scripts/fleet/emu.ps1 restore [-NoDevMail] [-NewMailEvery <s>] [-Emulator <name>]
@@ -31,6 +32,17 @@ install:
   read that copy, so a file swapped after the check is never what gets installed. Deleted afterwards.
 - Then `adb -s <serial> install -r <copy>`, no other flag. Success needs exit 0 and a `Success` line.
 - Never uninstall or pm: a signature mismatch is reported, and QA clears it by hand.
+
+capture (#2886): the debug app's QA switch that lets the emulator screenshot the screens FLAG_SECURE blocks (the
+password fields). `on` makes the file files/qa-capture in app.mailcrane.debug's private folder, then stops the app
+(`am force-stop`), because the app reads the file once, at a cold start; `off` removes it; `status` says which.
+- The same device rules as install, checked first: the config's emulator, `get-state` is `device`, ro.kernel.qemu or
+  ro.boot.qemu is exactly 1. A phone or anything else exits 1 before any write.
+- Only fixed commands, on the constant app id app.mailcrane.debug (never a release id, never a parameter):
+  `adb -s <serial> shell run-as app.mailcrane.debug touch files/qa-capture` (on), `rm -f files/qa-capture` (off),
+  `ls files/qa-capture` (status). The debug app also checks for an emulator itself, and the release app has no
+  such code (cargo xtask ci --only android-release scans its dex).
+- Use it for the shot, then `capture off`: the app lock's own secure window is never lifted by it.
 
 dev-mail:
 - start: the device check, then the source check (#2618): dev-mail is built only from the trusted source tree,
@@ -95,10 +107,10 @@ confirmed gone), the VM stopped and confirmed `stopped`. Exits 1 if the tunnel p
 (a tunnel this script didn't open) or dev-mail didn't stop.
 
 .PARAMETER Verb
-install, dev-mail, restore, shutdown, or keep-dev-mail (internal, started only by `dev-mail start`).
+install, capture, dev-mail, restore, shutdown, or keep-dev-mail (internal, started only by `dev-mail start`).
 
 .PARAMETER Action
-For dev-mail: start, stop or status. For install, the APK path may be given here instead of -Apk.
+For dev-mail: start, stop or status. For capture: on, off or status. For install, the APK path may be given here instead of -Apk.
 
 .PARAMETER Apk
 The debug APK to install.
@@ -128,7 +140,7 @@ program, a file or a folder (all but EMU_PORT, EMU_WAIT_SECONDS, EMU_KEEPER_DELA
 EMU_STOP_WAIT_SECONDS) must also lie under the temp folder (%LOCALAPPDATA%\Temp, never TMP or TEMP) with no link on the way, or the run is refused (#1962, #2072).
 #>
 param(
-    [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'dev-mail', 'keep-dev-mail', 'restore', 'shutdown')] [string] $Verb,
+    [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'capture', 'dev-mail', 'keep-dev-mail', 'restore', 'shutdown')] [string] $Verb,
     [Parameter(Position = 1)] [string] $Action,
     [string] $Apk,
     [string] $Emulator,
@@ -436,6 +448,47 @@ function Install-Copy([string] $Aapt2, [string] $Copy, [string] $Full, $Entry) {
         $why += " The installed $DebugAppId is signed with another key. This script never uninstalls: the QA seat clears it by hand."
     }
     Exit-Refused $why
+}
+
+# ---- capture (#2886)
+
+# The flag file, relative to the app's private folder (run-as starts there).
+$CaptureFlag = 'files/qa-capture'
+
+function Invoke-Capture {
+    if (@('on', 'off', 'status') -cnotcontains $Action) { Exit-Refused 'capture needs on, off or status.' }
+    $entry = Resolve-Emulator
+    # A refusal after the connect (a phone, a failed write) closes the link this run opened, as install does.
+    $script:onRefuse = { Disconnect-Ours }
+    $serial = Assert-Emulator $entry
+    # Fixed argument lists: nothing the caller typed goes to the device.
+    $runAs = @('shell', 'run-as', $DebugAppId)
+    switch ($Action) {
+        'on' {
+            # files/ is made by the app's first run; a fixed mkdir first, so a fresh install works.
+            $null = Invoke-Adb $serial ($runAs + @('mkdir', '-p', 'files')) -KeepErr
+            $r = Invoke-Adb $serial ($runAs + @('touch', $CaptureFlag)) -KeepErr
+            if ($r.Code -ne 0) { Exit-Refused "capture on failed on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
+            # The app reads the file once, at a cold start.
+            $null = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            Write-Output "emu: capture on for $DebugAppId on $serial (app stopped; open it again). Run 'capture off' when done."
+        }
+        'off' {
+            $r = Invoke-Adb $serial ($runAs + @('rm', '-f', $CaptureFlag)) -KeepErr
+            if ($r.Code -ne 0) { Exit-Refused "capture off failed on $serial (exit $($r.Code)): $($r.Out.Trim())." }
+            $null = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            Write-Output "emu: capture off for $DebugAppId on $serial (app stopped)."
+        }
+        'status' {
+            $r = Invoke-Adb $serial ($runAs + @('ls', $CaptureFlag)) -KeepErr
+            # Only a plain missing file is "off": run-as failing (app not installed, not debuggable) is an error.
+            $state = if ($r.Code -eq 0) { 'on' } elseif ($r.Out -match 'No such file or directory') { 'off' } else { $null }
+            if (-not $state) { Exit-Refused "can't read the capture flag on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
+            Write-Output "emu: capture is $state for $DebugAppId on $serial."
+        }
+    }
+    Disconnect-Ours
+    exit 0
 }
 
 # ---- dev-mail
@@ -1573,6 +1626,7 @@ switch ($Verb) {
     'restore' { Invoke-Restore }
     'shutdown' { Invoke-Shutdown }
     'install' { Invoke-Install }
+    'capture' { Invoke-Capture }
     'keep-dev-mail' { Invoke-Keeper }
     'dev-mail' {
         switch ($Action) {
