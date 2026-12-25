@@ -336,7 +336,9 @@ const MAX_OPEN: usize = 1024;
 /// search for an `<li>` (or `<dd>`, `<dt>`) to close stops. A shorter list
 /// would only mark more HTML as diverged, which is safe; a longer one is
 /// not, as html5ever closes the item past it (`search` and `keygen` aren't
-/// special in html5ever 0.40, #2961 review).
+/// special in html5ever 0.40, #2961 review). `head` and `frameset` are
+/// special, but html5ever ignores them in the body, so they are never open
+/// there to stop it (#2999 review).
 const STOPS_ITEM_CLOSE: &[&str] = &[
     "applet",
     "area",
@@ -363,14 +365,12 @@ const STOPS_ITEM_CLOSE: &[&str] = &[
     "footer",
     "form",
     "frame",
-    "frameset",
     "h1",
     "h2",
     "h3",
     "h4",
     "h5",
     "h6",
-    "head",
     "header",
     "hgroup",
     "hr",
@@ -571,7 +571,17 @@ fn is_special(node: &Node) -> bool {
         || STOPS_ITEM_CLOSE.contains(&name)
         || matches!(
             name,
-            "address" | "div" | "p" | "li" | "dd" | "dt" | "isindex" | "search" | "keygen"
+            "address"
+                | "div"
+                | "p"
+                | "li"
+                | "dd"
+                | "dt"
+                | "head"
+                | "frameset"
+                | "isindex"
+                | "search"
+                | "keygen"
         )
 }
 
@@ -644,9 +654,14 @@ fn start_diverges(name: &str, b: &Builder) -> bool {
         // In a `<ruby>`, implied end tags close a `<p>` or `<li>` (#2961).
         "rb" | "rp" | "rt" | "rtc" => is_open("ruby"),
         "image" => true,
-        n if HEADINGS.contains(&n) => top_name.is_some_and(|t| HEADINGS.contains(&t)),
+        n if HEADINGS.contains(&n) => b.top_in_body().is_some_and(is_heading),
         _ => false,
     }
+}
+
+/// An HTML heading, `<h1>` to `<h6>`.
+fn is_heading(node: &Node) -> bool {
+    !node.foreign && HEADINGS.contains(&node.name.as_str())
 }
 
 /// One fewer element named `name` is open.
@@ -682,6 +697,17 @@ impl Builder {
     /// The current node.
     fn top(&self) -> Option<&Node> {
         self.stack.last().and_then(|&s| self.tree.nodes.get(s))
+    }
+
+    /// The top of html5ever's stack: the split's, past the `<head>` and
+    /// `<frameset>` it keeps open in the body where html5ever ignores them
+    /// (#2999 review).
+    fn top_in_body(&self) -> Option<&Node> {
+        self.stack
+            .iter()
+            .rev()
+            .filter_map(|&s| self.tree.nodes.get(s))
+            .find(|n| n.foreign || !IGNORED_IN_BODY.contains(&n.name.as_str()))
     }
 
     /// Where what opens now goes in the tree.
@@ -1156,10 +1182,10 @@ impl Tree {
                     }
                     // A heading then closes the heading the `<p>` was in
                     // (HTML §13.2.6.4.7, #2978).
-                    if HEADINGS.contains(&name)
-                        && b.top()
-                            .is_some_and(|t| !t.foreign && HEADINGS.contains(&t.name.as_str()))
-                    {
+                    if HEADINGS.contains(&name) && b.top_in_body().is_some_and(is_heading) {
+                        while b.top().is_some_and(|t| !is_heading(t)) {
+                            b.pop(markup);
+                        }
                         b.pop(markup);
                     }
                 }

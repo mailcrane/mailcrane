@@ -689,6 +689,21 @@ fn the_quote_split_and_the_sanitiser_agree_on_hidden_content() -> R {
         ),
         ("", "<head><title>x</title></head>", true),
         ("", "<frameset>MARK", false),
+        // An ignored `<head>` or `<frameset>` doesn't stop the next `<li>`
+        // closing the hidden one, nor the next heading the hidden heading
+        // (#2999 review).
+        (
+            "",
+            "<ul><li style=\"display:none\">a<head><li>MARK</li></ul>",
+            false,
+        ),
+        (
+            "",
+            "<ul><li style=\"display:none\">a<frameset><li>MARK</li></ul>",
+            false,
+        ),
+        ("", "<h1 style=\"display:none\">a<head><h2>MARK", false),
+        ("", "<h1 style=\"display:none\">a<frameset><h2>MARK", false),
         // Where html5ever moves what the split would have hidden.
         ("", "<ul><li style=\"display:none\">a<li>MARK", false),
         ("", "<svg><p>MARK</p></svg>", false),
