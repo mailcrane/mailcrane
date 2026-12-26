@@ -87,18 +87,37 @@ function Test-CloseCommand([string]$Text) {
     return $false
 }
 
+# What the hook does when it can't check a command (#3075): an exception anywhere in it, or a tool call that isn't
+# JSON. Exit 1 would be a non-blocking error to Claude Code, and the command would run unchecked. It refuses when the
+# raw tool call could close an issue (it names gh and issue, api or graphql: every form Test-CloseCommand refuses
+# does), and lets anything else through, so a fault can't stop a seat's other work. A fixed -match can't throw.
+function Exit-Unchecked([string]$Raw, [string]$Why) {
+    if ($Raw -match '(?i)\bgh(\.exe)?\b' -and $Raw -match '(?i)issue|graphql|\bapi\b') {
+        [Console]::Error.WriteLine("Refused (#3075): close-guard could not check this command ($Why), and it may close an issue. Close issues only through scripts/fleet/close-issue.ps1; if this command doesn't close one, write it more simply, and if it keeps failing, post in alerts.")
+        exit 2
+    }
+    [Console]::Error.WriteLine("close-guard: could not check this command ($Why); let through, as it names no gh issue call.")
+    exit 0
+}
+
 # Tests call the functions above directly (scripts/fleet/close-issue.test.ps1).
 if ($env:MAILCRANE_CLOSE_GUARD_LIB -eq '1') { return }
 # Not a fleet seat: the fleet's rules don't bind anyone else.
 if (-not $env:DEV_SYNC_SEAT) { exit 0 }
 
+$raw = ''
+# Everything below runs inside one try: an exception goes to Exit-Unchecked. `exit` inside it is not an exception.
+try {
 $raw = [Console]::In.ReadToEnd()
 if (-not $raw) { exit 0 }
 try {
     $call = $raw | ConvertFrom-Json
 } catch {
-    exit 0
+    Exit-Unchecked $raw 'the tool call is not JSON'
 }
+# A test hook (heavy-guard-failclosed.test.ps1): before the check, it can only turn a let-through into a refusal of
+# a command that names a gh issue call, which the check would refuse anyway when it closes one.
+if ($env:MAILCRANE_CLOSE_GUARD_THROW -eq '1') { throw 'MAILCRANE_CLOSE_GUARD_THROW is set' }
 $text = $call.tool_input.command
 if (-not $text) { exit 0 }
 if (Test-CloseCommand $text) {
@@ -110,3 +129,6 @@ if (Test-CloseCommand $text) {
     exit 2
 }
 exit 0
+} catch {
+    Exit-Unchecked $raw "an error in the hook: $($_.Exception.Message -replace '[\r\n]+', ' ')"
+}

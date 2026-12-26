@@ -509,8 +509,6 @@ try {
 } catch {
     Exit-Unchecked 'the tool call is not JSON'
 }
-# A test hook (heavy-guard-failclosed.test.ps1): it can only make the hook ask or refuse.
-if ($env:MAILCRANE_HEAVY_GUARD_THROW -eq '1') { throw 'MAILCRANE_HEAVY_GUARD_THROW is set' }
 $text = $call.tool_input.command
 if (-not $text) { exit 0 }
 $parts = @(Get-CommandParts $text)
@@ -532,6 +530,9 @@ if (Test-HeavyCommand $text) {
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
 }
+# A test hook (heavy-guard-failclosed.test.ps1), honoured only on review and QA and only after the refusals above, so
+# it can't weaken them: from here an exception only turns a let-through or an ask into an ask or a refusal.
+if ($env:MAILCRANE_HEAVY_GUARD_THROW -eq '1' -and $env:DEV_SYNC_SEAT -in $script:BranchBuildSeats) { throw 'MAILCRANE_HEAVY_GUARD_THROW is set' }
 if ($env:MAILCRANE_UNATTENDED -eq '1') {
     foreach ($part in $parts) {
         $why = Get-UnattendedAskRefusal $part

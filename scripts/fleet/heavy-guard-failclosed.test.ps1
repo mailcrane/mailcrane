@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-Tests that heavy-guard.ps1 fails closed on the review and QA seats when something inside it throws (#3075).
+Tests that heavy-guard.ps1 fails closed on the review and QA seats when something inside it throws, and close-guard.ps1
+when it might close an issue (#3075).
 
 .DESCRIPTION
 An exception in the hook used to end it with exit 1, which Claude Code treats as a non-blocking error: the command ran
@@ -8,8 +9,10 @@ unchecked. Now any exception, and a tool call that isn't JSON, gets the hook's "
 unattended). Dev seats, the lead and non-seats are let through as before, with the error on stderr.
 
 Cases: a trusted folder holding an unmatched '[' (it made Test-PlainCommand's -like throw on every git or gh command),
-an exception forced through MAILCRANE_HEAVY_GUARD_THROW (it can only make the hook refuse or ask), and a tool call
-that isn't JSON. Expected answers are literals. Nothing here runs cargo or Gradle.
+an exception forced through MAILCRANE_HEAVY_GUARD_THROW (honoured only on review and QA, after the #602 refusal), and
+a tool call that isn't JSON. close-guard.ps1 had the same root cause: a fault there now refuses a command that names a
+gh issue call (MAILCRANE_CLOSE_GUARD_THROW forces one) and lets anything else through. Expected answers are literals.
+Nothing here runs cargo or Gradle.
 
 .EXAMPLE
 scripts/fleet/heavy-guard-failclosed.test.ps1
@@ -66,6 +69,9 @@ foreach ($case in @(
         @{ Seat = 'mailbot.qa'; Unattended = $false; Cmd = 'git status'; Throw = $true; Want = 'ask' },
         @{ Seat = 'mailbot.review'; Unattended = $true; Cmd = 'git status'; Throw = $true; Want = 'refuse' },
         @{ Seat = 'mailbot.qa'; Unattended = $true; Cmd = 'git status'; Throw = $true; Want = 'refuse' },
+        # The test switch is honoured only on review and QA, after the #602 refusal: it never weakens a refusal.
+        @{ Seat = 'mailbot.review'; Unattended = $false; Cmd = 'cargo test'; Throw = $true; Want = 'refuse' },
+        @{ Seat = 'mailbot.dev1'; Unattended = $true; Cmd = 'cargo test'; Throw = $true; Want = 'refuse' },
         @{ Seat = 'mailbot.dev1'; Unattended = $true; Cmd = 'git status'; Throw = $true; Want = 'none' },
         @{ Seat = 'mailbot.lead'; Unattended = $false; Cmd = 'git status'; Throw = $true; Want = 'none' },
         # A tool call that isn't JSON: the same.
@@ -77,6 +83,41 @@ foreach ($case in @(
     $got = Invoke-Guard $case.Seat $case.Cmd $case.Unattended $t ([bool]$case.Throw) $raw
     $what = if ($raw) { "stdin '$raw'" } else { "'$($case.Cmd)'" }
     Check ($got -ceq $case.Want) "$($case.Seat) unattended=$($case.Unattended) trusted=$t throw=$([bool]$case.Throw) $what is $($case.Want) (got $got)"
+}
+
+# --- close-guard.ps1, the same root cause: a fault refuses a command that names a gh issue call, nothing else ------
+$closeGuard = Join-Path $PSScriptRoot 'close-guard.ps1'
+function Invoke-CloseGuard([string] $Command, [bool] $Throw = $false, [string] $Raw = '') {
+    $before = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $saved = @{}
+    foreach ($n in 'DEV_SYNC_SEAT', 'MAILCRANE_CLOSE_GUARD_THROW') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+    try {
+        $env:DEV_SYNC_SEAT = 'mailbot.dev1'
+        if ($Throw) { $env:MAILCRANE_CLOSE_GUARD_THROW = '1' } else { Remove-Item Env:MAILCRANE_CLOSE_GUARD_THROW -ErrorAction SilentlyContinue }
+        $json = if ($Raw) { $Raw } else { @{ tool_name = 'Bash'; tool_input = @{ command = $Command } } | ConvertTo-Json -Compress }
+        $null = $json | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $closeGuard 2>$null
+        $code = $LASTEXITCODE
+        if ($code -eq 2) { return 'refuse' }
+        if ($code -eq 0) { return 'none' }
+        return "exit $code"
+    } finally {
+        foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+        $ErrorActionPreference = $before
+    }
+}
+foreach ($case in @(
+        @{ Cmd = 'gh issue close 5'; Want = 'refuse' },
+        @{ Cmd = 'gh issue view 5'; Want = 'none' },
+        @{ Cmd = 'gh issue close 5'; Throw = $true; Want = 'refuse' },
+        @{ Cmd = 'gh api repos/o/r/issues/5 -X PATCH -f state=closed'; Throw = $true; Want = 'refuse' },
+        @{ Cmd = 'gh api graphql -f query=x'; Throw = $true; Want = 'refuse' },
+        @{ Cmd = 'git status'; Throw = $true; Want = 'none' },
+        @{ Raw = '{"tool_input":{"command":"gh issue close 5"'; Want = 'refuse' },
+        @{ Raw = '{not json: git status'; Want = 'none' })) {
+    $raw = if ($case.ContainsKey('Raw')) { $case.Raw } else { '' }
+    $got = Invoke-CloseGuard $case.Cmd ([bool]$case.Throw) $raw
+    $what = if ($raw) { "stdin '$raw'" } else { "'$($case.Cmd)'" }
+    Check ($got -ceq $case.Want) "close-guard throw=$([bool]$case.Throw) $what is $($case.Want) (got $got)"
 }
 
 Write-Output "heavy-guard-failclosed: $passed passed, $failed failed"
