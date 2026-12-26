@@ -220,6 +220,13 @@ Check (-not (Test-TestPort) -and @(Get-Keepers).Count -eq 0) 'after shutdown: no
 $r = Run @('shutdown')
 CheckRun $r ($r.Code -eq 0 -and -not ((Get-SshCalls $r) -contains 'stop')) 'a second shutdown: exit 0, no stop sent'
 CheckRun $r ($r.Out -match 'WARNING: the navigation mode was not put back \(navmode\.ps1 exit 1\)' -and (Test-Path -LiteralPath $navFile)) 'a navigation mode that does not come back: a warning, the saved file kept'
+# A device whose adb call hangs doesn't hold the shutdown: navmode.ps1 is stopped at the deadline, a warning.
+$env:FAKE_NAVMODE_HANG = '1'
+$env:EMU_NAVMODE_SECONDS = '3'
+$navStarted = Get-Date
+$r = Run @('shutdown')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'not put back \(navmode\.ps1 exit none: stopped after 3 s\)' -and ((Get-Date) - $navStarted).TotalSeconds -lt 45 -and (Test-Path -LiteralPath $navFile)) 'a navmode restore that hangs is stopped at its deadline: a warning, shutdown goes on'
+Remove-Item Env:\FAKE_NAVMODE_HANG, Env:\EMU_NAVMODE_SECONDS -ErrorAction SilentlyContinue
 [IO.File]::Delete($navFile)
 Remove-Item Env:\QA_SETTLE_MS -ErrorAction SilentlyContinue
 
