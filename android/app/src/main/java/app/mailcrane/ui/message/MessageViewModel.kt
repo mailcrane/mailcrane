@@ -86,6 +86,7 @@ sealed interface MessageEffect {
                 this !is AttachmentNeedsUnlock &&
                 this !is StillLocked &&
                 this !is ScreenLockMissing &&
+                this !is AttachmentKeysUnavailable &&
                 this !is UnlockBusy &&
                 this !is AttachmentSaved &&
                 this !is AttachmentNotSaved
@@ -152,6 +153,13 @@ sealed interface MessageEffect {
     data object ScreenLockMissing : MessageEffect
 
     /**
+     * The secret keys that open the message can't be unlocked on this device any more (#2777 QA): clearing the screen
+     * lock invalidated the key that wrapped them, for good. Setting a lock again doesn't bring them back, so the screen
+     * says what does: remove them, then create or import a key again.
+     */
+    data object AttachmentKeysUnavailable : MessageEffect
+
+    /**
      * A tap asked for the screen lock while another message's prompt was up (#2777 review): it isn't shown, and the
      * screen says to finish the other one first.
      */
@@ -204,6 +212,9 @@ enum class SaveRefusal {
 
     /** The screen lock was needed and the device has none. */
     NO_SCREEN_LOCK,
+
+    /** The secret keys can't be unlocked on this device any more (`AttachmentFailure.KeysUnavailable`, #2777 QA). */
+    KEYS_UNAVAILABLE,
 }
 
 /** What writing an attachment gave (#2764). */
@@ -214,6 +225,9 @@ sealed interface AttachmentResult {
 
     /** The part is encrypted and its key opens only after the screen lock (`AttachmentFailure.AuthenticationRequired`). */
     data object NeedsUnlock : AttachmentResult
+
+    /** The part is encrypted and its secret keys are lost on this device (`AttachmentFailure.KeysUnavailable`). */
+    data object KeysUnavailable : AttachmentResult
 
     /** Anything else: not found, a storage error, or a close deleting the copy as it was written. */
     data object Failed : AttachmentResult
@@ -1445,6 +1459,8 @@ class MessageViewModel
                 file?.let { AttachmentResult.Written(it) } ?: AttachmentResult.Failed
             } catch (_: app.mailcrane.core.AttachmentFailure.AuthenticationRequired) {
                 AttachmentResult.NeedsUnlock
+            } catch (_: app.mailcrane.core.AttachmentFailure.KeysUnavailable) {
+                AttachmentResult.KeysUnavailable
             } catch (_: app.mailcrane.core.AttachmentFailure) {
                 AttachmentResult.Failed
             }
@@ -1521,18 +1537,16 @@ class MessageViewModel
         fun openAttachment(
             attachment: AttachmentInfo,
             dir: java.io.File,
-            screenLockSet: () -> Boolean = { true },
         ) {
             if (_pendingOpen.value != null || _unlock.value != null) return
             if (!openingAttachment.compareAndSet(false, true)) return
-            open(attachment, dir, afterUnlock = false, screenLockSet)
+            open(attachment, dir, afterUnlock = false)
         }
 
         private fun open(
             attachment: AttachmentInfo,
             dir: java.io.File,
             afterUnlock: Boolean,
-            screenLockSet: () -> Boolean = { true },
         ) {
             val generation = openGeneration.get()
             viewModelScope.launch {
@@ -1549,10 +1563,8 @@ class MessageViewModel
                             } else {
                                 effects.post(MessageEffect.AttachmentNeedsUnlock)
                             }
-                        // Clearing the screen lock invalidates a key that needs it: the decrypt fails, and the fix is
-                        // to set one up again, not another app (#2777 QA).
-                        file == null && lockGone(attachment, screenLockSet) ->
-                            effects.post(MessageEffect.ScreenLockMissing)
+                        result == AttachmentResult.KeysUnavailable ->
+                            effects.post(MessageEffect.AttachmentKeysUnavailable)
                         file == null -> effects.post(MessageEffect.AttachmentCantOpen)
                         core.attachmentAsksFirst(attachment.name, file.name, attachment.mimeType) ->
                             _pendingOpen.value = PendingOpen(file, attachment.name, attachment.mimeType)
@@ -1601,15 +1613,13 @@ class MessageViewModel
             attachment: AttachmentInfo,
             dir: java.io.File,
             target: SaveTarget,
-            screenLockSet: () -> Boolean = { true },
-        ) = save(attachment, dir, target, afterUnlock = false, screenLockSet)
+        ) = save(attachment, dir, target, afterUnlock = false)
 
         private fun save(
             attachment: AttachmentInfo,
             dir: java.io.File,
             target: SaveTarget,
             afterUnlock: Boolean,
-            screenLockSet: () -> Boolean = { true },
         ) {
             val generation = openGeneration.get()
             viewModelScope.launch {
@@ -1639,8 +1649,8 @@ class MessageViewModel
                             } else {
                                 effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK))
                             }
-                        result == AttachmentResult.Failed && lockGone(attachment, screenLockSet) ->
-                            effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NO_SCREEN_LOCK))
+                        result == AttachmentResult.KeysUnavailable ->
+                            effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.KEYS_UNAVAILABLE))
                         else -> effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED))
                     }
                 } finally {
@@ -1648,16 +1658,6 @@ class MessageViewModel
                 }
             }
         }
-
-        /**
-         * Whether an encrypted [attachment] that failed to decrypt failed because the device has no screen lock
-         * (#2777 QA): Android invalidates a key that needs one once the lock is cleared, and the core reports a plain
-         * failure, not a prompt. Asked only after a failure, so a working key never pays for the check.
-         */
-        private fun lockGone(
-            attachment: AttachmentInfo,
-            screenLockSet: () -> Boolean,
-        ): Boolean = isProtectedPart(attachment.partId) && !screenLockSet()
 
         /** Removes Save as's [target] (#2764), even once this view model is cleared. */
         private fun removeLater(target: SaveTarget) {

@@ -4111,33 +4111,43 @@ class MessageViewModelTest {
         }
 
     @Test
-    fun anEncryptedAttachmentThatFailsWithNoScreenLockSaysToSetOneUp() =
+    fun anEncryptedAttachmentWhoseKeysAreLostSaysSoWithNoPrompt() =
         withCache { cache ->
-            // #2777 QA row 9: clearing the screen lock invalidates a key that needs one, and the core reports a plain
-            // failure. With no lock set, the tap says to set one up, with no prompt; it's not "no app can open it".
-            val (core, _) = lockedCore(failure = { AttachmentFailure.Storage() })
+            // #2777 QA row 9: clearing the screen lock invalidates the key that wrapped the secret keys, for good, and the
+            // core says KeysUnavailable. The tap says the keys can't be unlocked here any more, with no prompt; it's not
+            // "no app can open it", and not "set up a screen lock", which wouldn't bring them back.
+            val (core, _) = lockedCore(failure = { AttachmentFailure.KeysUnavailable() })
             val vm = messageViewModel(core = core)
-            vm.openAttachment(attachment(partId = "pgp/2"), cache) { false }
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
             assertNull(vm.unlock.value)
             assertTrue(openedFiles(vm).isEmpty())
-            assertEquals(listOf<MessageEffect>(MessageEffect.ScreenLockMissing), effectsOf(vm))
+            assertEquals(listOf<MessageEffect>(MessageEffect.AttachmentKeysUnavailable), effectsOf(vm))
             // Save as says the same, and the picked document goes.
             val target = FakeTarget()
-            vm.saveAttachment(attachment(partId = "pgp/2"), cache, target) { false }
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, target)
             assertNull(vm.unlock.value)
             assertTrue(target.removed)
-            assertEquals(MessageEffect.AttachmentNotSaved(SaveRefusal.NO_SCREEN_LOCK), effectsOf(vm).last())
-            // With a lock set, the same failure is an ordinary one.
-            vm.openAttachment(attachment(partId = "pgp/2"), cache) { true }
-            assertEquals(MessageEffect.AttachmentCantOpen, effectsOf(vm).last())
-            vm.saveAttachment(attachment(partId = "pgp/2"), cache, FakeTarget()) { true }
-            assertEquals(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED), effectsOf(vm).last())
-            // So is an ordinary attachment's failure with no lock: its key never needed one.
-            vm.openAttachment(attachment(partId = "2"), cache) { false }
-            assertEquals(MessageEffect.AttachmentCantOpen, effectsOf(vm).last())
-            vm.saveAttachment(attachment(partId = "2"), cache, FakeTarget()) { false }
-            assertEquals(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED), effectsOf(vm).last())
+            assertEquals(MessageEffect.AttachmentNotSaved(SaveRefusal.KEYS_UNAVAILABLE), effectsOf(vm).last())
+            // Another failure of the same part is an ordinary one.
+            val (failing, _) = lockedCore(failure = { AttachmentFailure.Storage() })
+            val other = messageViewModel(core = failing)
+            other.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals(MessageEffect.AttachmentCantOpen, effectsOf(other).last())
+            other.saveAttachment(attachment(partId = "pgp/2"), cache, FakeTarget())
+            assertEquals(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED), effectsOf(other).last())
         }
+
+    @Test
+    fun theLostKeysNoticeIsTheKeysText() {
+        assertEquals(
+            R.string.pgp_failure_keys_unavailable,
+            attachmentNoticeText(MessageEffect.AttachmentKeysUnavailable),
+        )
+        assertEquals(
+            R.string.pgp_failure_keys_unavailable,
+            attachmentNoticeText(MessageEffect.AttachmentNotSaved(SaveRefusal.KEYS_UNAVAILABLE)),
+        )
+    }
 
     @Test
     fun unlockingTheBodyReadsTheMessageAgain() {

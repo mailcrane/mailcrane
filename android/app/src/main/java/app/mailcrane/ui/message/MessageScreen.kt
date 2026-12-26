@@ -312,7 +312,8 @@ fun MessageScreen(
             MessageEffect.AttachmentCantOpen ->
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
             MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
-            MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved, is MessageEffect.AttachmentNotSaved,
+            MessageEffect.AttachmentKeysUnavailable, MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved,
+            is MessageEffect.AttachmentNotSaved,
             -> snackbar.showSnackbar(resources.getString(attachmentNoticeText(effect)))
             MessageEffect.TrustFailed ->
                 snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
@@ -1910,10 +1911,7 @@ internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): Attachment
     var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
-    val openChecked: (AttachmentInfo) -> Unit = { a ->
-        // No screen lock: a key that needed one is gone, and the view model says to set one up (#2777 QA).
-        viewModel.openAttachment(a, attachmentCacheDir(context)) { DeviceAuth.available(context) }
-    }
+    val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
     val createDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val a = saving
@@ -1925,7 +1923,7 @@ internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): Attachment
                     a,
                     attachmentCacheDir(context),
                     DocumentTarget(context.applicationContext, uri),
-                ) { DeviceAuth.available(context) }
+                )
             }
         }
     UnlockPrompt(viewModel)
@@ -2051,7 +2049,7 @@ internal suspend fun awaitPromptClosed(
 /**
  * What the reader and a conversation's cards say for Save as's and the screen lock's notices (#2764): one of
  * [MessageEffect.AttachmentNeedsUnlock], [MessageEffect.StillLocked], [MessageEffect.ScreenLockMissing],
- * [MessageEffect.UnlockBusy],
+ * [MessageEffect.AttachmentKeysUnavailable], [MessageEffect.UnlockBusy],
  * [MessageEffect.AttachmentSaved] or [MessageEffect.AttachmentNotSaved].
  */
 internal fun attachmentNoticeText(effect: MessageEffect): Int =
@@ -2059,6 +2057,7 @@ internal fun attachmentNoticeText(effect: MessageEffect): Int =
         MessageEffect.AttachmentNeedsUnlock -> R.string.attachment_needs_unlock_open
         MessageEffect.StillLocked -> pgpRetryRefusedText()
         MessageEffect.ScreenLockMissing -> R.string.app_lock_no_credential
+        MessageEffect.AttachmentKeysUnavailable -> R.string.pgp_failure_keys_unavailable
         MessageEffect.UnlockBusy -> R.string.unlock_busy
         MessageEffect.AttachmentSaved -> R.string.attachment_saved
         is MessageEffect.AttachmentNotSaved ->
@@ -2066,6 +2065,7 @@ internal fun attachmentNoticeText(effect: MessageEffect): Int =
                 SaveRefusal.FAILED -> R.string.attachment_cant_save
                 SaveRefusal.NEEDS_UNLOCK -> R.string.attachment_needs_unlock_save
                 SaveRefusal.NO_SCREEN_LOCK -> R.string.app_lock_no_credential
+                SaveRefusal.KEYS_UNAVAILABLE -> R.string.pgp_failure_keys_unavailable
             }
         else -> error("Not an attachment notice: $effect")
     }
