@@ -230,6 +230,10 @@ pub struct OutboxMessage {
     pub last_error: Option<String>,
     pub rejected: Vec<String>,
     pub created_at: i64,
+    /// When its give-up day starts (#2804): when it was last due, which is
+    /// its queueing or scheduled time, a move to a new time, a Retry, or
+    /// the last time it was held back for a sign-in. Never before `created_at`.
+    pub give_up_from: i64,
     pub sent_at: Option<i64>,
     /// Its copy in the Sent folder, once sent.
     pub sent_copy: SentCopy,
@@ -320,7 +324,7 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
     draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, identity_email, \
-    request_read_receipt, receipt, security_scheme, security_chosen";
+    request_read_receipt, receipt, security_scheme, security_chosen, give_up_from";
 
 /// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
 /// deleted message moves there and back with nothing lost. A column added
@@ -330,7 +334,7 @@ const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, messa
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
     draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, \
-    identity_email, request_read_receipt, receipt, security_scheme, security_chosen";
+    identity_email, request_read_receipt, receipt, security_scheme, security_chosen, give_up_from";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -373,6 +377,7 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
         last_error: r.get(17)?,
         rejected: split(&r.get::<_, String>(18)?),
         created_at: r.get(19)?,
+        give_up_from: r.get(38)?,
         sent_at: r.get(20)?,
         sent_copy: SentCopy::parse(&r.get::<_, String>(21)?)?,
         copy_attempts: narrow(r.get(22)?, "copy_attempts")?,
@@ -502,9 +507,9 @@ pub(crate) fn insert_row(
              next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
              draft_message_id, draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, \
              pgp_encrypt, identity_id, identity_email, request_read_receipt, receipt, \
-             security_scheme, security_chosen) \
+             security_scheme, security_chosen, give_up_from) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
         params![
             m.account_id.0,
             m.raw,
@@ -535,7 +540,8 @@ pub(crate) fn insert_row(
             f.request_read_receipt,
             receipt,
             f.security.scheme.to_column(),
-            f.security.chosen
+            f.security.chosen,
+            now.max(m.not_before)
         ],
     )?;
     Ok(OutboxId(conn.last_insert_rowid()))
@@ -793,8 +799,8 @@ impl Store {
     /// server already holds it.
     pub fn reschedule_outbox(&self, id: OutboxId, send_at: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET not_before = ?2, next_attempt_at = ?2, schedule_mode = 'pending', \
-             last_error = NULL WHERE id = ?1 AND state = 'queued' AND schedule_mode != 'none'",
+            "UPDATE outbox SET not_before = ?2, next_attempt_at = ?2, give_up_from = max(created_at, ?2), \
+             schedule_mode = 'pending', last_error = NULL WHERE id = ?1 AND state = 'queued' AND schedule_mode != 'none'",
             params![id.0, send_at],
         )?;
         Ok(n > 0)
@@ -1167,6 +1173,21 @@ impl Store {
         Ok(())
     }
 
+    /// It is held back for a sign-in (#766): its give-up day starts again
+    /// at `now`, as the failure that follows the sign-in is the message's own
+    /// (#2804). So does every other queued message of its account due by
+    /// `now`: the send pass stops at this one, so they wait for the same
+    /// sign-in untried (#2874 review).
+    pub fn outbox_held_for_sign_in(&self, id: OutboxId, now: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE outbox SET give_up_from = max(give_up_from, ?2) WHERE id = ?1 \
+             OR (account_id = (SELECT account_id FROM outbox WHERE id = ?1) \
+             AND state = 'queued' AND not_before <= ?2)",
+            params![id.0, now],
+        )?;
+        Ok(())
+    }
+
     /// It failed for good (or for too long).
     pub fn outbox_failed(
         &self,
@@ -1188,8 +1209,8 @@ impl Store {
     /// it was failed.
     pub fn requeue_outbox(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2 \
-             WHERE id = ?1 AND state = 'failed'",
+            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2, \
+             give_up_from = max(give_up_from, ?2) WHERE id = ?1 AND state = 'failed'",
             params![id.0, now],
         )?;
         Ok(n > 0)
