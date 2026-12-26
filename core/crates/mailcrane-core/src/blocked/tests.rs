@@ -71,6 +71,11 @@ impl Fixture {
     }
 
     fn add_in(&self, folder: FolderId, uid: u32, from: Option<&str>) -> MessageId {
+        self.add_at(folder, uid, from, NOW - 60)
+    }
+
+    /// A message the server received at `received`.
+    fn add_at(&self, folder: FolderId, uid: u32, from: Option<&str>, received: i64) -> MessageId {
         let h = NewMessageHeader {
             folder_id: folder,
             uid,
@@ -84,8 +89,8 @@ impl Fixture {
             from_addr: from.map(Into::into),
             to_json: "[]".into(),
             cc_json: "[]".into(),
-            date: NOW - 60,
-            internal_date: NOW - 60,
+            date: received,
+            internal_date: received,
             size: 1,
             flags: Default::default(),
             keywords_json: "[]".into(),
@@ -474,4 +479,22 @@ fn the_block_list_alone_runs_no_user_rule() {
     assert_eq!(f.visible(f.inbox), [1, 2, 4]);
     assert!(f.visible(work).is_empty());
     assert!(f.store.take_rules_pending(f.account).expect("p").is_empty());
+}
+
+/// An entry bins only mail the server received after it was made (less the
+/// slack), never older mail the device looks at later: a JMAP inbox's
+/// history, or older mail loaded by scrolling (#3017 self-review).
+#[test]
+fn a_block_bins_only_mail_received_after_it() {
+    let f = fixture(true);
+    f.block(BlockKind::Address, "ann@example.org", &[])
+        .expect("a");
+    let slack = BLOCK_SLACK_SECS;
+    f.add_at(f.inbox, 1, Some("ann@example.org"), NOW - 400 * 86_400);
+    f.add_at(f.inbox, 2, Some("ann@example.org"), NOW - slack - 1);
+    f.add_at(f.inbox, 3, Some("ann@example.org"), NOW - slack);
+    f.add_at(f.inbox, 4, Some("ann@example.org"), NOW + 60);
+    let report = apply_new(&f.store, f.account, NOW + 120, &NoListener).expect("rules");
+    assert_eq!(report.blocked, 2);
+    assert_eq!(f.visible(f.inbox), [1, 2]);
 }

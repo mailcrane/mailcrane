@@ -108,9 +108,14 @@ fn apply_pending(
             Some(m) => store.rules_seen(account, m)?,
             None => false,
         };
-        let is_blocked = !already
-            && !blocked.is_empty()
-            && engine::any_matches(&blocked, &MessageFacts::new(&header, None, now, true));
+        let is_blocked = !already && !blocked.is_empty() && {
+            let facts = MessageFacts::new(&header, None, now, true);
+            let received = header.details.internal_date;
+            blocked.iter().any(|(condition, since)| {
+                received.saturating_add(crate::blocked::BLOCK_SLACK_SECS) >= *since
+                    && engine::any_matches(std::slice::from_ref(condition), &facts)
+            })
+        };
         if is_blocked {
             if let Some(action) = bin {
                 bin_one(store, header.id, action, now, listener)?;

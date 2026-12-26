@@ -230,24 +230,35 @@ pub fn is_blocked(store: &Store, account: AccountId, address: &str) -> Result<bo
     let Some(address) = normalize(BlockKind::Address, address) else {
         return Ok(false);
     };
-    Ok(conditions(store, account)?.iter().any(|c| match c {
+    Ok(conditions(store, account)?.iter().any(|(c, _)| match c {
         RuleCondition::FromAddress(v) => *v == address,
         RuleCondition::FromDomain(d) => address_in_domain(&address, d),
         _ => false,
     }))
 }
 
-/// The block list as rule conditions, any one of which matches.
+/// How long before an entry was made the server may have received mail it
+/// still bins: the server's clock against the device's, and mail that came
+/// in while the user was choosing to block.
+pub(crate) const BLOCK_SLACK_SECS: i64 = 600;
+
+/// The block list as rule conditions, any one of which matches, each with
+/// when it was made: an entry bins only mail the server received after
+/// that (less [`BLOCK_SLACK_SECS`]), never older mail the device comes to
+/// look at later (a JMAP inbox's history, older mail loaded by scrolling).
 pub(crate) fn conditions(
     store: &Store,
     account: AccountId,
-) -> Result<Vec<RuleCondition>, StoreError> {
+) -> Result<Vec<(RuleCondition, i64)>, StoreError> {
     Ok(store
         .blocked_senders(account)?
         .into_iter()
-        .map(|b| match b.kind {
-            BlockKind::Address => RuleCondition::FromAddress(b.value),
-            BlockKind::Domain => RuleCondition::FromDomain(b.value),
+        .map(|b| {
+            let condition = match b.kind {
+                BlockKind::Address => RuleCondition::FromAddress(b.value),
+                BlockKind::Domain => RuleCondition::FromDomain(b.value),
+            };
+            (condition, b.created_at)
         })
         .collect())
 }
