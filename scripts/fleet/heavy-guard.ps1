@@ -232,7 +232,13 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         # Short options only where they take text: gh's -b, -t, -q (--jq), and git commit's -m. Elsewhere git's -q,
         # -t and -b take no value, so the quoted word after them is an argument, maybe a path (#3084 self-review).
         $short = if ($first -match '^gh') { '|-b|-t|-q' } elseif ($words[1] -eq 'commit') { '|-m' } else { '' }
-        $prose = [regex]::Replace($Text, "(?<=(^|\s)(--body|--title|--message|--grep|--jq|--notes|--search$short)(\s+|=))(`"[^`"]*`"|'[^']*')", '""')
+        # Never in `gh repo` (#3086 review): clone and fork --clone write to a path given as an argument, and an
+        # option taking a value can swallow the text option (`gh repo clone o/r -u --body "<trusted>/x"` clones into
+        # the quoted path), so every word there is checked as a path. No other read here writes to a named path.
+        # Search text holding the folder's name or a `..` (git grep "fleet-trusted", --format="%h .. %s") is
+        # checked too and asks: a false ask, accepted, since the guard can't tell a pattern from a path.
+        $prose = if ($first -match '^gh' -and $words[1] -eq 'repo') { $Text } else {
+            [regex]::Replace($Text, "(?<=(^|\s)(--body|--title|--message|--grep|--jq|--notes|--search$short)(\s+|=))(`"[^`"]*`"|'[^']*')", '""') }
         $leafName = if ($Dir) { (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
         foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
             $p = ($w -replace "['`"]", '') -replace '\\', '/'

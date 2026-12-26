@@ -55,7 +55,16 @@ $asks = @(
     'gh repo clone o/r C:/x/Fleet-Trusted/y',
     "gh repo clone o/r 'C:/x/FLEET-TRUSTED/y'",
     'git -C C:/Users/X/AppData/Local/mailcrane/fleet-trusted status',
-    'gh api repos/o/r/contents/x --cache 1h --hostname fleet-trusted'
+    'gh api repos/o/r/contents/x --cache 1h --hostname fleet-trusted',
+    # A text option swallowed as another option's value: gh reads --body as -u's value, the quoted word as the
+    # clone's folder (#3086 review). In gh repo no quoted word is text.
+    "gh repo clone o/r -u --body `"$trusted/x`"",
+    "gh repo clone o/r -u --title 'C:/x/fleet-trusted/y'",
+    'gh repo clone o/r -u -b "../x"',
+    "gh repo fork o/r --clone --remote-name --body `"$trusted/x`"",
+    # Deliberate false asks: search text holding the folder's name or a `..` segment is checked as a path.
+    'git grep "fleet-trusted"',
+    'git log --format="%h .. %s"'
 )
 $plain = @(
     'gh pr view 5',
@@ -73,6 +82,7 @@ $plain = @(
     "gh pr create -t 'fleet-trusted asks' -b 'see ../x and MAILCR~1/y'",
     "gh api repos/o/r -q '.fleet-trusted'",
     'gh repo clone o/r C:/tmp/x',
+    "gh repo view o/r --json name -q '.name'",
     'git show HEAD~1:scripts/fleet/heavy-guard.ps1',
     'git diff origin/main~1',
     'git log -- ~/notes'
