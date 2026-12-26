@@ -175,8 +175,11 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     // a stripped file writes it at the same place.
     let mut exif_at = None;
     loop {
-        if *bytes.get(pos)? != 0xFF {
-            return None;
+        // Stray bytes before a marker are skipped and dropped, as libjpeg's
+        // `next_marker` does ("extraneous bytes before marker"): decoders show
+        // such a photo, so it must lose its details too (#3039 review).
+        while *bytes.get(pos)? != 0xFF {
+            pos = pos.checked_add(1)?;
         }
         // Fill bytes before a marker (T.81 B.1.1.2) are dropped.
         while *bytes.get(pos)? == 0xFF {
@@ -184,6 +187,10 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let code = *bytes.get(pos)?;
         pos = pos.checked_add(1)?;
+        // FF 00 outside a scan is not a marker: stray too.
+        if code == 0x00 {
+            continue;
+        }
         if code != APP0 && exif_at.is_none() {
             exif_at = Some(out.len());
         }
@@ -195,8 +202,8 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&[0xFF, code]);
             continue;
         }
-        // 0x00 is not a marker, and a second SOI is not one image.
-        if code == 0x00 || code == 0xD8 {
+        // A second SOI is not one image.
+        if code == 0xD8 {
             return None;
         }
         let length = usize::from(be16(bytes, pos)?);
@@ -245,11 +252,13 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// A JFIF APP0 segment (`FF E0` and its length onwards) as JFIF 1.02 §B.2
 /// lays it out, without the RGB thumbnail it may carry, which can show the
-/// photo before it was cropped or edited. One too short to hold a
-/// thumbnail is copied as it is.
+/// photo before it was cropped or edited. One no longer than 16 bytes can't
+/// hold a thumbnail and is copied as it is, so the copy never grows, however
+/// many short JFIF segments a file has (#3039 review).
 fn jfif(segment: &[u8]) -> Vec<u8> {
     // "JFIF\0", version, units and densities; then no thumbnail (0 x 0).
-    let Some(fields) = segment.get(2..14) else {
+    let fields = segment.get(2..14).filter(|_| segment.len() > 16);
+    let Some(fields) = fields else {
         let mut out = vec![0xFF, APP0];
         out.extend_from_slice(segment);
         return out;
@@ -347,11 +356,14 @@ fn orientation_exif(orientation: u16) -> Vec<u8> {
 /// ancillary chunks are dropped: text (tEXt, zTXt, iTXt), eXIf, tIME and any
 /// this doesn't know. A critical chunk this doesn't know is kept, since the
 /// image can't be shown without it.
-const PNG_KEPT: [&[u8; 4]; 18] = [
+///
+/// The HDR chunks go by their names in the Recommendation (`mDCV`, `cLLI`)
+/// and in its drafts (`mDCv`, `cLLi`), which files were written with.
+const PNG_KEPT: [&[u8; 4]; 20] = [
     b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"sBIT",
-    b"pHYs", b"acTL", b"fcTL",
-    b"fdAT", // Colour and display chunks: they change how it looks.
-    b"bKGD", b"cICP", b"mDCv", b"cLLi",
+    b"pHYs", b"acTL", b"fcTL", b"fdAT",
+    // Colour and display chunks: they change how it looks.
+    b"bKGD", b"cICP", b"mDCV", b"cLLI", b"mDCv", b"cLLi",
 ];
 
 /// The largest chunk length PNG allows (§5.3).
@@ -385,9 +397,10 @@ fn png(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         first = false;
         if kind == b"eXIf" && orientation.is_none() {
+            // Some writers put Exif's own "Exif\0\0" header first, as in WebP.
             orientation = chunk
                 .get(8..chunk.len().saturating_sub(4))
-                .and_then(exif_orientation);
+                .and_then(|data| exif_orientation(data.strip_prefix(b"Exif\0\0").unwrap_or(data)));
         }
         let critical = kind.first().is_some_and(|b| b & 0x20 == 0);
         if critical || PNG_KEPT.contains(&kind) {
