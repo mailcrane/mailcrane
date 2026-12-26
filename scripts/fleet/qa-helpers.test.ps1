@@ -185,6 +185,7 @@ $helpers = @(
     @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') },
     @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') },
     @{ File = 'share.ps1'; Args = @('-Serial', $S, '-Text', 'hi') },
+    @{ File = 'mailto.ps1'; Args = @('-Serial', $S, '-Length', '65537') },
     @{ File = 'navmode.ps1'; Args = @('-Serial', $S, '-Mode', 'threebutton') }
 )
 foreach ($h in $helpers) {
