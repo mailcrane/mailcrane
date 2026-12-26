@@ -181,7 +181,8 @@ $helpers = @(
     @{ File = 'install-main.ps1'; Args = @('-Serial', $S, '-ApkDir', (Join-Path $dir 'phone-apk2')) },
     @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
     @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') },
-    @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') }
+    @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') },
+    @{ File = 'share.ps1'; Args = @('-Serial', $S, '-Text', 'hi') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
