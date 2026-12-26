@@ -4,6 +4,7 @@ Sends a share (ACTION_SEND or ACTION_SEND_MULTIPLE) to the debug app on the emul
 
 .DESCRIPTION
     scripts/fleet/qa/share.ps1 -Text <text> | -EmptyText [-Subject <s>] [-Twice] [-Serial <adb serial>] [-Config <emulators.json>]
+    scripts/fleet/qa/share.ps1 -TextLength <n> [-Subject <s>] [-Twice] [...]
     scripts/fleet/qa/share.ps1 -File <device path> [<device path> ...] [-Subject <s>] [-Text <text>] [-Twice] [...]
 
 Raw `adb` is refused for QA by design, and no other helper sends a share; this is the trusted way. The device is
@@ -21,6 +22,14 @@ Give -Text or at least one -File; -Text with -File sends both extras.
 
 -Twice sends the same share two times about a second apart, for the "second share replaces one still waiting" case (#2849).
 
+-TextLength <n> (#3070) sends a generated text of exactly n characters (1 to 120000) as android.intent.extra.TEXT, for the
+long-share cases past -Text's cap (the app cuts a shared body at 50,000 characters and says so). The text is made ON the
+device, so nothing long is on the host command line: `yes 'qa-long-line 0123456789' | head -c <n>`, lines of 23 ASCII
+characters each ended by a newline, cut at n (the trailing-`x` trick keeps a final newline). Only the digits of n reach
+the device shell. 120000 is the hard cap because one exec argument is limited to 131,072 bytes (Linux MAX_ARG_STRLEN)
+and `am` gets the text as one argument. Not with -Text or -EmptyText; -Subject, -File and -Twice still work. n must be
+plain digits (no sign, exponent or leading zero); anything else is refused (exit 2).
+
 Quoting for the device shell: `adb shell` joins its arguments and the device's sh parses the result, so no text is
 ever put in that command line as text. -Text and -Subject travel as base64 (alphabet A-Za-z0-9+/=) that the device
 decodes into a shell variable, expanded with field splitting and globbing off (`set -f; IFS=`), so spaces, quotes,
@@ -36,6 +45,7 @@ QA_ADB swaps adb for a fake in the tests.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [AllowEmptyString()] [string] $Text,
+    [string] $TextLength,
     [string] $Subject,
     [switch] $EmptyText,
     [string[]] $File,
@@ -49,8 +59,17 @@ $QaName = 'qa/share'
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 $MaxTextBytes = 18000   # -Text and -Subject together: base64 of both must keep the whole command under Windows' 32,767-character limit
+$MaxTextLength = 120000 # -TextLength: one exec argument is at most 131,072 bytes on Linux (MAX_ARG_STRLEN), and `am` gets the text as one
 $hasText = $PSBoundParameters.ContainsKey('Text') -or $EmptyText
 if ($EmptyText) { if ($PSBoundParameters.ContainsKey('Text')) { Exit-Refused 'give -Text or -EmptyText, not both.' }; $Text = '' }
+$genLength = 0
+if ($PSBoundParameters.ContainsKey('TextLength')) {
+    if ($hasText) { Exit-Refused 'give -TextLength or -Text (or -EmptyText), not both.' }
+    if ($TextLength -cnotmatch '\A[1-9][0-9]{0,5}\z' -or [int]$TextLength -gt $MaxTextLength) {
+        Exit-Refused "-TextLength needs a whole number from 1 to $MaxTextLength (one exec argument on the device is at most 131,072 bytes); got '$($TextLength -replace '[^\x20-\x7e]', '?')'."
+    }
+    $genLength = [int]$TextLength
+}
 $hasSubject = $PSBoundParameters.ContainsKey('Subject')
 $files = @(@($File) + @($MoreFile) | Where-Object { $null -ne $_ })
 
@@ -95,7 +114,7 @@ function Get-QaVarAssign([string] $Var, [string] $Value) {
 }
 
 # ---- the arguments, before any device is touched
-if (-not $hasText -and $files.Count -eq 0) { Exit-Refused 'give -Text or at least one -File.' }
+if (-not $hasText -and $genLength -eq 0 -and $files.Count -eq 0) { Exit-Refused 'give -Text, -TextLength or at least one -File.' }
 $tb = if ($hasText) { [Text.Encoding]::UTF8.GetByteCount($Text) } else { 0 }
 $sb2 = if ($hasSubject) { [Text.Encoding]::UTF8.GetByteCount($Subject) } else { 0 }
 if ($tb + $sb2 -gt $MaxTextBytes) { Exit-Refused "-Text and -Subject together are over $MaxTextBytes bytes." }
@@ -110,6 +129,11 @@ else { $amArgs += @('-a', 'android.intent.action.SEND', '-t', 'text/plain') }
 if ($hasText) {
     $parts += Get-QaVarAssign 't' $Text
     $amArgs += @('--es', 'android.intent.extra.TEXT', $(if ($Text -eq '') { "''" } else { '$t' }))
+}
+elseif ($genLength -gt 0) {
+    # Made on the device: only the digits of $genLength reach its shell. The trailing x keeps a final newline that $(...) would drop.
+    $parts += "t=`$(yes 'qa-long-line 0123456789'|head -c $genLength;echo x);t=`${t%x}"
+    $amArgs += @('--es', 'android.intent.extra.TEXT', '$t')
 }
 if ($hasSubject) {
     $parts += Get-QaVarAssign 's' $Subject
@@ -132,5 +156,6 @@ for ($i = 1; $i -le $sends; $i++) {
         exit 1
     }
 }
-Write-Output "qa/share: sent $sends share(s) to $QaPackage on $dev"
+$what = if ($genLength -gt 0) { " with a generated text of $genLength characters" } else { '' }
+Write-Output "qa/share: sent $sends share(s)$what to $QaPackage on $dev"
 exit 0
