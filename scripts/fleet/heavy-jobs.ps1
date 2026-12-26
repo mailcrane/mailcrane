@@ -26,6 +26,8 @@ spares nothing; a parent that has exited ends the chain, so an orphan is stopped
 
 The job type is compiled (Add-Type) only when a function needs it, never for the records alone, and a
 failed compile means no job: the callers fall back to stopping by process id.
+The records use a second small type (FleetFile, MoveFileEx) for an atomic write; when it won't compile the record
+is written in place, so a record never depends on a compile (#2848).
 #>
 
 # Shared by every seat; never stopped with a run's job, nor what they started inside it (#1686).
@@ -301,6 +303,56 @@ function Test-HeavyJobAlive([int] $Id, [long] $StartTicks, $EndedTicks = $null) 
 
 function Get-HeavyJobRecordPath([string] $LockPath, [int] $Id) { return "$LockPath.job-$Id.json" }
 
+# Writes a job record whole or not at all (#2848). Set-Content empties the file first, so a reader in that
+# moment saw nothing and a run killed during the write (-Cancel stops a holder while it rewrites its own
+# record) left an empty record: every later read of it failed quietly and the run got no log row. The text goes
+# to a file beside it, which then takes the record's place in one step (MoveFileEx with MOVEFILE_REPLACE_EXISTING,
+# one NTFS operation: [IO.File]::Replace goes through a backup file and, killed in the middle, leaves no record
+# at all). Windows PowerShell 5.1 readers open a file without FILE_SHARE_DELETE, so the move fails (error 5 or
+# 32) while one has the record open: it is tried again for about 3 s. Any other way it can't be done, a type that
+# won't compile (cached, like FleetJob) or a reader that holds on, falls back to writing the record in place, as
+# before: a late write is better than a lost one. The text is UTF-8 with a BOM, which the 5.1 readers need to
+# read a non-ASCII path back.
+$script:RecordEncoding = [Text.UTF8Encoding]::new($true)
+# Compiles the FleetFile type on first use. $false when it can't be (csc blocked, TEMP unwritable); not tried again.
+function Initialize-FleetFileType {
+    if ($script:FleetFileFailed) { return $false }
+    if ('FleetFile' -as [type]) { return $true }
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class FleetFile {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool MoveFileExW(string from, string to, int flags);
+    public static int Replace(string from, string to) { return MoveFileExW(from, to, 1 | 8) ? 0 : Marshal.GetLastWin32Error(); }
+}
+'@
+        return $true
+    } catch {
+        $script:FleetFileFailed = $true
+        return $false
+    }
+}
+function Write-HeavyRecordFile([string] $Path, [string] $Json) {
+    if (Initialize-FleetFileType) {
+        $tmp = "$Path.tmp-$PID"
+        try {
+            [IO.File]::WriteAllText($tmp, $Json, $script:RecordEncoding)
+            for ($try = 1; $try -le 60; $try++) {
+                $err = [FleetFile]::Replace($tmp, $Path)
+                if ($err -eq 0) { return }
+                if ($err -ne 5 -and $err -ne 32) { break }
+                Start-Sleep -Milliseconds 50
+            }
+        } catch {
+            # The temp file couldn't be written: the in-place write below may still work.
+        } finally {
+            Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        }
+    }
+    [IO.File]::WriteAllText($Path, $Json, $script:RecordEncoding)
+}
+
 # Every job record beside this lock file, each with its Path. Unreadable ones are skipped.
 function Get-HeavyJobRecords([string] $LockPath) {
     $dir = Split-Path -Parent $LockPath
@@ -327,7 +379,7 @@ function Complete-HeavyJobRecord([string] $LockPath, [int] $Id, [long] $StartTic
         if ($null -ne $r.endedTicks -and -not ($How -eq 'cancelled' -and "$($r.exit)" -eq 'killed')) { return }
         if ($null -eq $r.endedTicks) { $r.endedTicks = [DateTime]::UtcNow.Ticks }
         $r.exit = $How
-        $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+        Write-HeavyRecordFile $path ($r | ConvertTo-Json -Compress)
     } catch {}
 }
 
@@ -341,6 +393,6 @@ function Undo-HeavyJobRecordEnd([string] $LockPath, [int] $Id, [long] $StartTick
         if ([long]$r.pidStart -ne $StartTicks -or "$($r.exit)" -ne $How) { return }
         $r.endedTicks = $null
         $r.exit = $null
-        $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+        Write-HeavyRecordFile $path ($r | ConvertTo-Json -Compress)
     } catch {}
 }

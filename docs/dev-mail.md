@@ -10,6 +10,7 @@ The mail is synthetic: every `.eml` file in `tests/fixtures/`, some of them host
 cargo xtask dev-mail
 cargo xtask dev-mail --new-mail-every 60   # also deliver a new message every 60 s (IDLE, notifications)
 cargo xtask dev-mail --no-build            # run the already built binary; never starts cargo (#2035)
+cargo xtask dev-mail --fetch-body-delay-ms 3000   # hold each body FETCH 3 s (a slow text download, below)
 ```
 
 It prints the account settings and keeps running until you press Ctrl+C.
@@ -66,6 +67,34 @@ It offers three identities to send as, which compose's From picker lists:
 - `*@example.net`, a wildcard: you can send as any address at `example.net`.
 
 Mail sent through it is stored in its Sent folder and goes nowhere else.
+
+## A slow text download
+
+Against dev-mail's small mailbox the app's background download of message text finishes in moments, too fast to see what the app shows while it runs, such as "Still indexing." under a search. `--fetch-body-delay-ms <ms>` (1 to 8000, off by default) makes the IMAP server answer each `FETCH` or `UID FETCH` that carries message bytes beyond the header (`BODY[]`, `BODY.PEEK[1.2]`, `BINARY[...]`, `RFC822`, `RFC822.TEXT`) only after that pause, one pause per command (#3002). Header, flag and size fetches are answered at once, so folders still list at full speed. Opening a message whose body isn't downloaded yet waits too. The cap keeps two held fetches in a row (an open waiting for a connection a held download is using, then its own held fetch) well under the 20 s an open or a server search waits, so a held fetch is slow, never failed. JMAP is not delayed.
+
+The environment variable `MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS` sets the same value, for a launcher that passes no flags through: QA's `emu.ps1 dev-mail start` starts its server with the environment of the shell that ran it. The flag wins over the variable. The startup banner says when the delay is on. It lives only in the testkit's `dev-mail` server; the app has no such switch.
+
+```powershell
+# QA: stop a running dev-mail first (a running one keeps its settings), then start it with the delay
+powershell -NoProfile -File <trusted>/emu.ps1 dev-mail stop
+$env:MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS = '5000'; powershell -NoProfile -File <trusted>/emu.ps1 dev-mail start
+```
+
+Clear the variable and restart dev-mail to go back to full speed.
+
+## A folder with a chosen name
+
+The fixtures have fixed folders. A check that needs another one, say a name made only of combining marks (`&AwEDAQ-`, #2758) or an accented name, creates it on the running server with `scripts/fleet/dev-mail-folder.ps1` (#2818). QA's unattended seat runs it from the trusted copy, since it may not run an inline interpreter (#2770):
+
+```
+powershell -NoProfile -File <trusted>/dev-mail-folder.ps1 -Name '&AwEDAQ-'
+powershell -NoProfile -File <trusted>/dev-mail-folder.ps1 -Name 'Zeta' -User test2@example.org
+powershell -NoProfile -File <trusted>/dev-mail-folder.ps1 -CodePoints '0301,0301'
+```
+
+It connects over TLS 1.2 or newer and checks the server certificate against dev-mail's own CA file (`mailcrane-dev-ca.crt` in the state folder, `-CaFile` to name another), for `127.0.0.1`: no other certificate is accepted, so the dev password only goes to the real dev-mail. It logs in with the account and password as plain tokens, which is the form dev-mail's test server matches.
+
+Give exactly one of `-Name` (the IMAP name in modified UTF-7, RFC 3501 section 5.1.3), `-Unicode` (the name as text) or `-CodePoints` (hexadecimal code points, comma separated, exact whatever the shell does to non-ASCII text). Quote the name: `&` starts a command in a shell. `-User` is a `<name>@example.org` account (default `test@example.org`, password `password`). The script connects to `127.0.0.1:1993` only (no host parameter), logs in, sends one `CREATE` and logs out. A folder that exists already is not an error. Dev-mail keeps folders in memory, so run it again after a restart. Exit 0: the folder exists; exit 1: refused, with the reason.
 
 ## What it can't do
 

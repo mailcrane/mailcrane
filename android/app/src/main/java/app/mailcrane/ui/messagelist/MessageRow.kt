@@ -63,6 +63,7 @@ import app.mailcrane.ui.message.drawnIcon
 import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.rowSubjectDirection
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
@@ -145,14 +146,16 @@ fun MessageRow(
         MaterialTheme.typography.labelSmall
             .toSpanStyle()
             .copy(color = colors.onSurfaceVariant)
-    // Compact: the subject and preview share one line.
+    // Compact: the subject and preview share one line. The preview is in an isolate of its own, so its text keeps
+    // its own direction inside a line the subject's sets (an English preview's "!" stays at its end after an
+    // Arabic subject) and its bidi controls can't reorder the subject (#3000).
     val subjectLine =
         buildAnnotatedString {
             append(subject)
             if (!comfortable && message.snippet.isNotBlank()) {
                 withStyle(muted) {
                     append("  ")
-                    append(message.snippet)
+                    append(isolate(message.snippet))
                 }
             }
         }
@@ -315,7 +318,12 @@ fun MessageRow(
                 Text(
                     text = subjectLine,
                     modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodyMedium,
+                    // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868), and with no prefix its
+                    // own first strong character does, not the layout (#3000); never the compact preview after it.
+                    style =
+                        MaterialTheme.typography.bodyMedium.let { style ->
+                            rowSubjectDirection(subject)?.let { style.copy(textDirection = it) } ?: style
+                        },
                     fontWeight = weight,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
