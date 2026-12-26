@@ -58,7 +58,8 @@ foreach ($cmd in @(
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"-f x`"",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"use make`" -Note `"hash sort`"",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note 'it''s make'",
-        "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"say `"`"go`"`" now`"",
+        "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"checked with gh pr checks`"",
+        "powershell -NoProfile -File $trusted/qa-pass.ps1 -Pr 5 -Sha abcdef1 -Note 'rebased on git main'",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -note `"use make`"",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note 'cost `$5 to make'",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"use make; then | hash & sort`"",
@@ -116,6 +117,17 @@ $asks = @(
     "powershell -NoProfile -File $trusted/run-fleet-tests.ps1 -Dir `"scripts/fleet`"",
     "$trusted/merge-check.ps1 -Pr 5 -RepoDir `"scripts/x.sh`"",
     "$trusted/clear.ps1 -Pr 5 -Sha `"make`"",
+    # Only the parameters each script declares, spelled in full: a shortened name binds to a longer parameter
+    # (reviewed-head.ps1 -Body is its -BodyFile, which it writes), and an undeclared one binds by position.
+    "powershell -NoProfile -File $trusted/reviewed-head.ps1 -Pr 5 -Body 'scripts/x.sh'",
+    "$trusted/qa/dev-mail-thread.ps1 -Title `"scripts/x`" -Count 2",
+    "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Not `"scripts/x`"",
+    "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Evidence `"scripts/x`"",
+    # A quote or backslash inside a value: Windows PowerShell 5.1 hands it to powershell.exe unescaped, where it can
+    # end the value and add parameters (-Config) the check never saw; so the value is read as words.
+    "powershell -NoProfile -File $trusted/qa/share.ps1 -Text 'a `" -Config scripts/x.json'",
+    "powershell -NoProfile -File $trusted/qa/share.ps1 -Text 'a b\' -Subject 'c -Config scripts/x.json'",
+    "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"say `"`"go`"`" now`"",
     # heavy.ps1 runs its arguments: nothing in its command is masked.
     "$trusted/heavy.ps1 cargo test -Note `"x`"",
     "powershell -NoProfile -File $trusted/heavy.ps1 -Note `"use make`"",

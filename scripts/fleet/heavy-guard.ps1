@@ -247,17 +247,26 @@ function Test-TrustedPowerShellRun([string]$Text, [string]$Dir) {
     $script = $words[$i + 1]
     return ((Test-InTrusted $script $Dir) -and ($script -replace '\\', '/') -match '^[^/]*(/[^/]+)*/[A-Za-z0-9_.-]+\.ps1$')
 }
-# Free-text parameters of the trusted fleet scripts (#3068): clear.ps1 and qa-pass.ps1 -Note/-Reason, close-issue.ps1
-# -Reason/-Evidence, qa/share.ps1 -Text/-Subject, qa/dev-mail-thread.ps1 -Subject/-Body. Each script posts or sends
-# the value as text and never runs it. A path parameter (-Dir, -RepoDir, -Config, -ApkDir...) is not here: a script
-# reads or runs what it names, so its value is still checked like any other word.
-$script:FreeTextParams = @('Note', 'Reason', 'Evidence', 'Text', 'Subject', 'Body', 'Title', 'Message', 'Comment', 'Summary')
+# Free-text parameters of the trusted fleet scripts (#3068), by the script's path under the trusted folder: each
+# script declares these and posts or sends the value as text, never runs or opens it. Only these names, spelled in
+# full, on these scripts: PowerShell binds a shortened name to a longer parameter (-Body to a -BodyFile it writes),
+# and a script without the parameter binds the value to another one by position. A path parameter (-Dir, -RepoDir,
+# -Config, -ApkDir...) is never here: a script reads or runs what it names, so its value is checked like any word.
+$script:FreeTextParams = @{
+    'clear.ps1'              = @('Note', 'Reason')
+    'qa-pass.ps1'            = @('Note', 'Reason')
+    'close-issue.ps1'        = @('Reason', 'Evidence')
+    'qa/share.ps1'           = @('Text', 'Subject')
+    'qa/dev-mail-thread.ps1' = @('Subject', 'Body')
+}
 # The command with the value of each free-text parameter of a trusted script run blanked to "" (#3068), so a note
 # such as "just a note" or "covers clear.test.ps1" isn't read as command words. Only when the command is one part
-# that runs a trusted .ps1 or .sh other than heavy.ps1 / heavy.sh (which runs its arguments), as the command word or
-# as a trusted PowerShell run's -File; and only a value that is one whole quoted word right after a `-<Param>` word,
-# which no shell expands: single-quoted, or double-quoted with no `$` (a doubled quote inside stays literal in both
-# shells). The command is returned unchanged when anything could make the quotes read differently in bash and
+# that runs a script listed in FreeTextParams, as the command word or as a trusted PowerShell run's -File; and only
+# a value that is one whole quoted word right after one of that script's `-<Param>` words, which no shell expands:
+# single-quoted, or double-quoted with no `$` (a doubled quote inside stays literal in both shells). A value holding
+# a `"` (other than its own quotes) or a `\` is kept: Windows PowerShell 5.1 passes a value to powershell.exe
+# without escaping either, so `'a \" -Config x'` or a trailing `\` would hand the script parameters the check never
+# saw. The command is returned unchanged when anything could make the quotes read differently in bash and
 # PowerShell: a backtick, a backslash before a quote, a typographic quote (PowerShell closes a string on one), a
 # newline, or a quote left open. A value naming the trusted folder (or a short name) is kept: a write into the copy
 # is what the check exists for. Anything else in the command is checked as before.
@@ -293,15 +302,18 @@ function Get-MaskedTrustedRun([string]$Text, [string]$Dir) {
         $script = $words[[array]::IndexOf($words, '-File') + 1]
     }
     if (-not $script) { return $Text }
-    if ((($script.Trim("'", '"') -replace '\\', '/') -split '/')[-1] -match '^heavy\.(ps1|sh)$') { return $Text }
+    $relative = ($script.Trim("'", '"') -replace '\\', '/').Substring($Dir.Length)
+    $params = @($script:FreeTextParams.GetEnumerator() | Where-Object { $_.Key -eq $relative } | ForEach-Object { $_.Value })
+    if ($params.Count -eq 0) { return $Text }
     $trustedName = (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1]
     $out = [System.Text.StringBuilder]::new($Text)
     # Right to left, so each span's place stays valid as earlier ones are replaced.
     for ($k = $spans.Count - 1; $k -ge 1; $k--) {
         $name = $Text.Substring($spans[$k - 1][0], $spans[$k - 1][1])
-        if ($name -notmatch '^-([A-Za-z]+)$' -or $Matches[1] -notin $script:FreeTextParams) { continue }
+        if ($name -notmatch '^-([A-Za-z]+)$' -or $Matches[1] -notin $params) { continue }
         $value = $Text.Substring($spans[$k][0], $spans[$k][1])
-        if ($value -notmatch '^(''(?:[^'']|'''')*''|"(?:[^"$]|"")*")$') { continue }
+        if ($value -notmatch '^(''(?:[^''"\\]|'''')*''|"(?:[^"$\\]|"")*")$') { continue }
+        if ($value.Substring(1, $value.Length - 2) -match '"') { continue }
         $plain = $value -replace '\\', '/'
         if ($plain.IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }
         if ($trustedName.Length -ge 4 -and $plain.IndexOf($trustedName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { continue }
@@ -316,7 +328,9 @@ function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted 
     $parts = @(Get-CommandParts $Text)
     if (Test-PlainCommand $Text $parts $dir) { return $false }
     # A trusted script's free-text values (-Note "...", -Reason '...') are text, not command words (#3068).
+    # $parts is split again from the blanked text, so the git/gh check below doesn't read a note either.
     $Text = Get-MaskedTrustedRun $Text $dir
+    $parts = @(Get-CommandParts $Text)
     if (Test-DynamicCommand $Text) { return $true }
     # A command word with a path separator outside the trusted copy (core\target\debug\mailcrane-cli, bin/tool,
     # "C:/x/y.exe"): a file the branch committed or built, whatever its extension (PowerShell fills one in from
