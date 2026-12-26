@@ -276,7 +276,7 @@ $roleScripts = @{
         'qa-shots.ps1 -Pr 1 -Sha abc', 'qa/device.ps1', 'qa/foreground.ps1 -Serial 127.0.0.1:5557', 'qa/phone-sync.ps1 -Pr 1',
         'qa/modes.ps1 -Shot inbox -Pr 1 -Sha abc', 'qa/install-pr.ps1 -Pr 1', 'qa/push-files.ps1 -Count 60', 'qa/dev-mail-thread.ps1 -Account test@example.org -Count 600 -Subject Long -Unseen 5', 'qa/dev-mail-folder.ps1 -Name "   "', 'qa/slow-image.ps1 -Account test@example.org -Seconds 60', 'qa/device-state.ps1 -Idle Force', 'qa/device-state.ps1 -Dump Services', 'qa/pgp-fixture.ps1 -Only key', 'qa/pgp-fixture.ps1 -Clear', 'qa/logcat.ps1 -Minutes 30', 'qa/logcat.ps1 -ThreadDump', 'qa/teardown.ps1 -Gradle',
         'qa/lock.ps1 -Set', 'qa/lock.ps1 -Clear', 'qa/language.ps1 -Set ar-EG', 'qa/language.ps1 -Restore', 'qa/share.ps1 -Text hello -Twice', 'qa/clear-data.ps1', 'qa/clear-data.ps1 -Serial 127.0.0.1:5557', 'qa/share.ps1 -File /sdcard/Download/qa-share/qa-share-001.txt /sdcard/Download/qa-share/qa-share-002.txt', 'qa/dev-mail-thread.ps1 -Account test@example.org -Count 2 -Subject rtl -Body hello', 'dev-mail-folder.ps1 -Name Zeta', "dev-mail-folder.ps1 -Name '&AwEDAQ-' -User test2@example.org", 'dev-mail-folder.ps1 -CodePoints 0301,0301',
-        'qa/mailto.ps1 -Length 65537', 'qa/mailto.ps1 -Recipients 101 -Subject Many')
+        'qa/mailto.ps1 -Length 65537', 'qa/mailto.ps1 -Recipients 101 -Subject Many', 'qa/share.ps1 -TextLength 50001')
 }
 foreach ($seat in 'review', 'qa') {
     $s = Get-SeatPermissionSettings $seat

@@ -2840,6 +2840,19 @@ Check ($null -eq $script:g -and ($o -join ' ') -match 'insteadOf') 'an insteadOf
 $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
 Check ($null -eq $script:g -and ($o -join ' ') -match 'remote\.') 'a remote named after the fixed URL is refused'
 & git -C $fxClone config --remove-section "remote.$rtBare" 2>$null
+# The exemption is for origin as git spells it: a subsection keeps its case, so remote.Origin is another remote (#2903 review).
+& git -C $fxClone config remote.Origin.url $fxPlantedBare
+$o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+Check ($null -eq $script:g -and ($o -join ' ') -cmatch 'remote\.Origin\.url') 'a remote.Origin.* key is refused: only remote.origin.* is exempt, case-sensitively'
+& git -C $fxClone config --remove-section remote.Origin 2>$null
+# A git config read that fails (exit above 1; an old git refuses --show-scope with 129) stops the fetch instead of
+# passing the scan with nothing found (#2903 review: behaviour, not the source).
+$fxRealGit = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+function git { if ($args -contains '--show-scope') { $global:LASTEXITCODE = 129; return }; & $fxRealGit @args }
+try {
+    $o = & { $script:g = Sync-FleetMain $fxClone } 6>&1 | ForEach-Object { "$_" }
+} finally { Remove-Item Function:git }
+Check ($null -eq $script:g -and ($o -join ' ') -match 'could not be read') 'a git config read that fails (exit above 1) stops the fetch instead of passing the scan'
 & git -C $fxClone config remote.origin.uploadpack 'planted-program'
 $got = Sync-FleetMain $fxClone 6>$null
 Check ($got -ceq $fxForced) 'remote.origin.* keys alone are not refused (git never looks origin up by the URL)'
