@@ -180,6 +180,16 @@ try {
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'can sign in again') '-Restore of an account that is not signed out: exit 0'
     Check (@(Get-ChildItem -LiteralPath $state -Filter 'signed-out.tmp-*').Count -eq 0) 'no temporary file is left behind'
 
+    # ---- runs at once edit the list one at a time (#3069 review): each run's user is kept
+    $procs = foreach ($acct in @('test', 'test2', 'test', 'test2')) {
+        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Account', $acct)
+    }
+    $procs | ForEach-Object { $_.WaitForExit(60000) | Out-Null }
+    $codes = @($procs | ForEach-Object { $_.ExitCode })
+    Check ((($codes | Where-Object { $_ -ne 0 }).Count -eq 0) -and @(Get-SignedOut).Count -eq 2 -and (@(Get-SignedOut) -ccontains 'test@example.org') -and (@(Get-SignedOut) -ccontains 'test2@example.org')) "four runs at once (test, test2, test, test2): all exit 0 and both are named once (exits: $($codes -join ','); file: $(@(Get-SignedOut) -join ','))"
+    $null = Invoke-Signout @('-Account', 'test', '-Restore'); $null = Invoke-Signout @('-Account', 'test2', '-Restore')
+    Check (-not (Test-Path -LiteralPath $signedOut)) 'restoring both after the parallel runs removes the file'
+
     # ---- dev-mail does not take the change
     $env:FAKE_IGNORE = '1'
     Start-Server
