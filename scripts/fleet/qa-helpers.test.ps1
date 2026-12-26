@@ -334,6 +334,16 @@ foreach ($c in @(@{ FAKE_ART_EXPIRED = '1' }, @{ FAKE_ART_SHA = $other }, @{ FAK
     $r = IpRun 'cr8' @('-Crypto') $c
     CheckRun $r (Refused $r) "-Crypto (listed) is refused like the default build when $k is $($c[$k])"
 }
+# #3070: -Sharer takes android-qa-sharer-apk the same way, saved as <sha>-qa-sharer.apk; never with -Crypto.
+$three = 'android-debug-apk,android-debug-apk-crypto-ui,android-qa-sharer-apk'
+$r = IpRun 'sh1' @('-Sharer') @{ FAKE_ART_NAMES = $three }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed PR #5 at $sha \(run 777, pull_request, QA sharer\)" -and @($r.Log | Where-Object { $_ -match '^gh run download 777 .*-n android-qa-sharer-apk -D ' }).Count -eq 1 -and $r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $dir 'ip-sh1') "$sha-qa-sharer.apk")") 'install-pr.ps1 -Sharer downloads android-qa-sharer-apk and installs it as <sha>-qa-sharer.apk'
+$r = IpRun 'sh2' @('-Sharer') @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'has an android-qa-sharer-apk' -and -not ($r.Log -match 'run download')) '-Sharer refuses a run without the sharer APK, and names it'
+$r = IpRun 'sh3' @('-Sharer', '-Run', '9') @{ FAKE_ART_NAMES = $three; FAKE_RUN_CONCL = 'failure' }
+CheckRun $r (Refused $r) '-Sharer -Run is refused like the default build for a failed run'
+$r = IpRun 'sh4' @('-Sharer', '-Crypto') @{ FAKE_ART_NAMES = $three }
+CheckRun $r ((Refused $r) -and $r.Out -match 'not both' -and $r.Log.Count -eq 0) '-Sharer with -Crypto is refused before anything runs'
 
 # ---- install-main.ps1 (#2884)
 $apkM = Join-Path $dir 'apkm1'

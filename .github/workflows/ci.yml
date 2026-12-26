@@ -11,11 +11,12 @@
 #                 doesn't cancel the other jobs; ci-ok still needs it
 #   test          the core's tests, in three parallel shards (#2045)
 #   android-lint  ktlint, then Android lint
-#   android-test  the app's unit tests; retried once on a resolution error (#2720)
+#   android-test  the app's and the QA sharer's unit tests; retried once on a resolution error (#2720)
 #   android-apk   the debug build and its checks (retried once on a resolution error, #2720); uploads the debug APK
 #                 (android-debug-apk, which QA installs) and the device tests' APK
 #                 (android-debug-androidtest-apk, #1494) and a debug APK with the
-#                 crypto screens on (android-debug-apk-crypto-ui, #2530); the release build too,
+#                 crypto screens on (android-debug-apk-crypto-ui, #2530) and QA's sharer app
+#                 (android-qa-sharer-apk, #3070); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows-lint  fmt and clippy of the core on Windows, to keep it portable
 #   windows       the core's tests on Windows, in three parallel shards (#1617, #2360)
@@ -941,6 +942,16 @@ jobs:
         with:
           name: android-debug-androidtest-apk
           path: android/app/build/outputs/apk/androidTest/debug/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      # The QA sharer (#3070, docs/decisions/0017-qa-sharer-app.md), built by the same assembleDebug: a separate
+      # debug-only app that sends real multi-file shares to the debug app. QA installs it with
+      # `qa/install-pr.ps1 -Sharer`. It has no release variant, so no release build makes it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-qa-sharer-apk
+          path: android/qa-sharer/build/outputs/apk/debug/*.apk
           retention-days: 7
           if-no-files-found: error
 

@@ -29,3 +29,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "mailcrane"
 include(":app")
+// QA's sharer (#3070, docs/decisions/0017-qa-sharer-app.md): a debug-only helper app for the emulator. It has no
+// release variant, and F-Droid builds android/app alone, so no release ever makes or ships it.
+include(":qa-sharer")

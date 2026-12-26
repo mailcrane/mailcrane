@@ -1,0 +1,1 @@
+QA can send the app a real share of many files from the emulator, through a small debug-only helper app that is never released (`android/qa-sharer`, `qa/share.ps1 -Links`, `qa/install-pr.ps1 -Sharer`; #3070).

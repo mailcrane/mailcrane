@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Tests scripts/fleet/qa/share.ps1 (#3037) against a fake adb: the argument checks, the emulator-only guard, the exact
+Tests scripts/fleet/qa/share.ps1 (#3037, -Links #3070) against a fake adb: the argument checks, the emulator-only guard, the exact
 `am start` arguments for a text, a subject, one file and several files, the path guard, -Twice, the exit codes,
 and the shell quoting. The quoting is proved by running the command the script sends in a real POSIX sh (bash)
 with a stand-in `am` that records its arguments: every tricky text must arrive as one unchanged argument.
@@ -166,7 +166,7 @@ $sw.Stop()
 CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 2 -and $r.Cmds[0] -ceq $r.Cmds[1] -and $r.Out -match 'sent 2 share') '-Twice sends the same command two times'
 Check ($sw.Elapsed.TotalSeconds -ge 1) '-Twice waits about a second between the sends'
 $r = Run @('-Text', 'x', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'unable to resolve') 'exit 1 with am''s output when no activity takes the intent'
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'unable to resolve' -and $r.Out -notmatch 'QA sharer') 'exit 1 with am''s output when no activity takes the intent (no sharer hint for a text share)'
 $r = Run @('-Text', 'x', '-Twice', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }
 Check ($r.Code -eq 1 -and $r.Cmds.Count -eq 1) 'a failed first send stops -Twice'
 $r = Run @('-Text', 'x', '-Serial', $S) @{ FAKE_AM_EXIT = '1' }
@@ -175,6 +175,50 @@ $r = Run @('-Text', 'x', '-Twice', '-Serial', $S) @{ FAKE_AM_WARN = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 2) 'am''s "intent has been delivered to the running instance" warning is a success'
 $r = Run @('--cmd', "-Text ('a' * 18000) -Serial '$S'")
 CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0].Length -lt 30000) 'a text at the 18,000-byte cap is sent in a command under 30,000 characters'
+
+# ---- -Links: the QA sharer, a separate debug-only app (#3070)
+$relay = 'am start -n app.mailcrane.qasharer/app.mailcrane.qasharer.SendActivity'
+foreach ($case in @(
+        @{ A = @('-Links', '0'); W = '-Links 0' },
+        @{ A = @('-Links', '201'); W = '-Links over 200' },
+        @{ A = @('-Links', '-5'); W = 'a negative -Links' },
+        @{ A = @('-Links', '1e3'); W = 'an exponent' },
+        @{ A = @('-Links', '060'); W = 'a leading zero' },
+        @{ A = @('-Links', '6 0'); W = 'a space' },
+        @{ A = @('-Links', '60;id'); W = 'a shell character' },
+        @{ A = @('-Links', '99999999999'); W = 'past an Int' },
+        @{ A = @('-Links', '3', '-LongLinks', '4'); W = '-LongLinks over -Links' },
+        @{ A = @('-Links', '100', '-LongLinks', '21'); W = '-LongLinks over 20' },
+        @{ A = @('-Links', '3', '-NullLinks', '21'); W = '-NullLinks over 20' },
+        @{ A = @('-Links', '3', '-Bytes', '40000001'); W = '-Bytes over 40,000,000' },
+        @{ A = @('-Links', '3', '-StallMs', '180001'); W = '-StallMs over 180000' },
+        @{ A = @('-Links', '3', '-StallMs', '-1'); W = 'a negative -StallMs' },
+        @{ A = @('-Links', '3', '-Text', 'x'); W = '-Links with -Text' },
+        @{ A = @('-Links', '3', '-EmptyText'); W = '-Links with -EmptyText' },
+        @{ A = @('-Links', '3', '-Subject', 'x'); W = '-Links with -Subject' },
+        @{ A = @('-Links', '3', '-File', $f1); W = '-Links with -File' },
+        @{ A = @('-Links', '3', 'stray'); W = '-Links with a stray argument' },
+        @{ A = @('-LongLinks', '1', '-Text', 'x'); W = '-LongLinks without -Links' },
+        @{ A = @('-NoGrant', '-Text', 'x'); W = '-NoGrant without -Links' },
+        @{ A = @('-StallMs', '100', '-File', $f1); W = '-StallMs without -Links' })) {
+    $r = Run ($case.A + @('-Serial', $S))
+    CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) "refused with no adb call: $($case.W)"
+}
+$r = Run @('-Links', '60', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0] -ceq "$relay --ei count 60" -and $r.Out -match 'started the QA sharer 1 time\(s\) for 60 link') '-Links 60 starts the sharer with only the count'
+$r = Run @('-Links', '200', '-LongLinks', '20', '-NullLinks', '20', '-Bytes', '40000000', '-StallMs', '180000', '-NoGrant', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0] -ceq "$relay --ei count 200 --ei long 20 --ei nulls 20 --ei bytes 40000000 --ei stall_ms 180000 --ez grant false") 'every sharer option at its upper bound is passed as an Int (grant as a Boolean)'
+$r = Run @('-Links', '1', '-LongLinks', '0', '-NullLinks', '0', '-Bytes', '0', '-StallMs', '0', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "$relay --ei count 1 --ei long 0 --ei nulls 0 --ei bytes 0 --ei stall_ms 0") 'the lower bounds are accepted'
+$r = Run @('-Links', '3', '-LongLinks', '3', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "$relay --ei count 3 --ei long 3") '-LongLinks may equal -Links'
+Check ($r.Cmds[0] -cmatch '\A[A-Za-z0-9 ./_-]+\z') 'the sharer command holds only letters, digits, spaces and . / _ -'
+$r = Run @('-Links', '2', '-Twice', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 2 -and $r.Cmds[0] -ceq $r.Cmds[1] -and $r.Out -match '2 time') '-Links with -Twice starts the sharer two times'
+$r = Run @('-Links', '2', '-Serial', $S) @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Cmds.Count -eq 0) '-Links on a phone is refused before any am call'
+$r = Run @('-Links', '2', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'QA sharer \(app\.mailcrane\.qasharer\) installed\? .*android-qa-sharer-apk') 'a sharer am start that fails (not installed) exits 1 and says how to install it'
 
 # ---- the quoting, run for real
 $nl = "`n"
