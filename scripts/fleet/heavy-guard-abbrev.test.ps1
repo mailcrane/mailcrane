@@ -8,6 +8,8 @@ git's parse-options takes any unambiguous abbreviation of a long option, but Tes
 --clobber) by their full names only. So `git grep --open-files-in=x`, `git fetch --upload-p=x` and `git diff --outp=x`
 passed as plain reads. Now any `--` word that is a prefix of one of those names makes the command ask. Common read
 options that only share a first letter (--oneline, --stat, --name-only, --detach, --dirstat, --json) still go through.
+The option is read as git gets it: quoted ("--upload-p=x", --"upload-pack"=x) or after a backslash, and a short-option
+group asks when any of its letters is c, o, O or D (-nOcalc). A quoted value after a text option (--body, -m) is text.
 Expected answers are literals. Nothing here runs cargo or Gradle.
 
 .EXAMPLE
@@ -49,6 +51,16 @@ $asks = @(
     'git diff --out C:/x/evil.txt',
     'gh run download 1 --di C:/x',
     'gh release download v1 --clob',
+    # The shell strips quotes and backslashes before git reads the word (#3088 self-review).
+    'git fetch "--upload-p=calc" origin',
+    "git fetch '--upload-pack=calc' origin",
+    'git fetch --"upload-pack"=calc origin',
+    'git fetch \--upload-p=calc origin',
+    'git diff "--outp=C:/x/evil.txt"',
+    # A short-option group hiding -O, -o, -c or -D after its first letter.
+    'git grep -nOcalc foo',
+    'git grep -iOcalc foo',
+    'git ls-files -zo',
     # The full names still ask.
     'git grep --open-files-in-pager=x pattern',
     'git fetch --upload-pack=x origin',
@@ -68,7 +80,11 @@ $plain = @(
     'gh pr list --repo o/r --state open',
     'gh pr comment 5 --body "pass --upload-p=x to fetch"',
     'git commit -m "--outp is an abbreviation"',
-    'git diff origin/main...HEAD -- scripts/fleet/heavy-guard.ps1'
+    'git diff origin/main...HEAD -- scripts/fleet/heavy-guard.ps1',
+    'git log -p -n 5',
+    'git status -sb',
+    'git log --grep "--outp"',
+    'gh pr create -t "x" -b "-O and --upload-p are options"'
 )
 foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
     foreach ($cmd in $asks) { Check (Test-BranchBuildCommand $cmd $seat) "$seat asks on '$cmd'" }

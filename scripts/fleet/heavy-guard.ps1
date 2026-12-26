@@ -233,7 +233,6 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         if ($words.Count -lt 2) { return $true }
         # Options and paths outside quotes: a quoted --body or --grep is text.
         $bare = @($unquoted.Trim() -split '\s+' | Where-Object { $_ })
-        if (@($bare | Where-Object { $_ -match '^(-c|-x|-O|-o|-D)(=|$)' -or $_ -match '^-[cDo].' -or (Test-RiskyLongOption $_) }).Count -gt 0) { return $false }
         # A substring test, not -like: a trusted folder holding '[' made -like throw on every git or gh command (#3075).
         if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/').IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { return $false }
         # The trusted copy named another way, quoted or not (#3084): a word holding its folder's name, a short name
@@ -250,6 +249,13 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         # checked too and asks: a false ask, accepted, since the guard can't tell a pattern from a path.
         $prose = if ($first -match '^gh' -and $words[1] -eq 'repo') { $Text } else {
             [regex]::Replace($Text, "(?<=(^|\s)(--body|--title|--message|--grep|--jq|--notes|--search$short)(\s+|=))(`"[^`"]*`"|'[^']*')", '""') }
+        # Options as git gets them (#3088 self-review): the shell strips quotes and backslashes, so "--upload-p=x",
+        # --"upload-pack"=x and \--upload-p=x are options; only a quoted value after a text option is text. A
+        # short-option group asks when any letter in it is c, o, O or D (-nOcalc is -n -O calc), not only its first.
+        foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
+            $o = $w -replace "['`"\\]", ''
+            if ($o -match '^(-c|-x|-O|-o|-D)(=|$)' -or $o -match '^-[cDo].' -or $o -cmatch '^-[A-Za-z]*[cDoO]' -or (Test-RiskyLongOption $o)) { return $false }
+        }
         $leafName = if ($Dir) { (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
         foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
             $p = ($w -replace "['`"]", '') -replace '\\', '/'
