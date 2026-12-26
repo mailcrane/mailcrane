@@ -3656,6 +3656,80 @@ fn an_em_size_under_a_zero_font_is_a_tracker() {
 }
 
 #[test]
+fn the_tracker_check_reads_fonts_as_the_visible_text_check_does() {
+    // #2945: `<font size>` sets the font, a shorthand with no family is
+    // dropped, and a global keyword is the parent's font.
+    let cases: Vec<(String, u32)> = vec![
+        // size=1 is 10 px: a 1em image is 10 px, kept.
+        (format!("<font size=\"1\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></font>"), 0),
+        // `font:0px` has no family, so a browser drops it: 16 px, kept.
+        (format!("<div style=\"font:0px\"><img src=\"{HERO}\" style=\"width:1em\"></div>"), 0),
+        // With a family it is 0 px: removed.
+        (format!("<div style=\"font:0px serif\"><img src=\"{PIXEL}\" style=\"width:1em\"></div>"), 1),
+        // `inherit` under a zero font is zero: removed.
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:inherit\"><img src=\"{PIXEL}\" style=\"width:1em\"></div></div>"), 1),
+        // A size no browser reads is dropped: the zero before it stands (#2945 review).
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:-1px\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        (format!("<div style=\"font-size:0\"><div style=\"font-size:12\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div></div>"), 1),
+        // A shorthand whose size can't be read is dropped from the output, so the
+        // zero before it is what the browser draws (#2945 review).
+        (format!("<div style=\"font-size:0;font:calc(1em) serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:2lh serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // A style on `<font>` beats its size.
+        (format!("<font size=\"7\" style=\"font-size:0\"><img src=\"{PIXEL}\" style=\"width:1em\"></font>"), 1),
+        // A shorthand the output keeps sets the font even when its size has
+        // only a lower bound here (#2952 review): about 0.1 px, removed.
+        (format!("<div style=\"font:0.01cap serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font:0.01rex serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // One with no price at all is unknown (16 px), not skipped: the zero
+        // before it doesn't stand.
+        (format!("<div style=\"font-size:0;font:0.5lh serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // Chromium's `-webkit-xxx-large` is 48 px (#2952 review): kept.
+        (format!("<div style=\"font-size:0;font-size:-webkit-xxx-large\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        (format!("<div style=\"font-size:0;font:-webkit-xxx-large serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // A unit that is no CSS length makes the declaration invalid, so the zero
+        // before it stands (#2952 review): removed.
+        (format!("<div style=\"font-size:0;font-size:1foo\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0;font:1foo serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+    for value in ["calc(1em)", "2lh"] {
+        let out = run(
+            &format!("<div style=\"font-size:0;font:{value} serif\">x</div>"),
+            true,
+        );
+        assert!(!out.html.contains("serif"), "{}", out.html);
+    }
+}
+
+#[test]
+fn a_min_size_in_em_is_read_at_the_element_font() {
+    // #2944: `min-width:1em` under a zero font is 0 px and holds nothing open.
+    let img = |src: &str, style: &str| format!("<img src=\"{src}\" style=\"{style}\">");
+    let under_zero =
+        |src: &str, style: &str| format!("<div style=\"font-size:0\">{}</div>", img(src, style));
+    let cases: Vec<(String, u32)> = vec![
+        // Both axes held by an em minimum, so each row fails without #2944
+        // (at 16 px a 1em minimum held the image open).
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        (under_zero(PIXEL, "width:1px;height:1px;min-width:fit-content(1em);min-height:1em"), 1),
+        (img(PIXEL, "font-size:0;width:1px;height:1px;min-width:1em;min-height:1em"), 1),
+        // A 20 px font: 1em is 20 px, the image is held open.
+        (img(HERO, "font-size:20px;width:1px;height:1px;min-width:1em;min-height:1em"), 0),
+        // `rem` is the root's 16 px, whatever the element's font.
+        (under_zero(HERO, "width:1px;height:1px;min-width:1rem;min-height:1rem"), 0),
+        // A wrapper's min-width in em under a zero font is 0 px: its 2 px width stands.
+        (format!("<div style=\"font-size:0\"><div style=\"width:2px;min-width:1em\"><img src=\"{PIXEL}\" style=\"width:100%\"></div></div>"), 1),
+        (format!("<div style=\"width:2px;min-width:1em\"><img src=\"{HERO}\" style=\"width:100%\"></div>"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
 fn a_percentage_size_resolves_against_the_nearest_sized_ancestor() {
     // #2933: 100% of 2 px is 2 px, 50% of 3 px is 1.5 px, 80% of 3 px is 2.4 px.
     let cases = [
@@ -3795,14 +3869,9 @@ fn a_size_that_cannot_be_priced_is_unknown_not_skipped() {
             ),
             0,
         ),
-        (
-            wrapped_hero(
-                "<div style=\"font-size:0\"><div style=\"font:inherit\">",
-                "</div></div>",
-                "width:50em;height:50em",
-            ),
-            0,
-        ),
+        // `font:inherit` under a zero font was here; it is the parent's 0 px
+        // now (#2945), so `the_tracker_check_reads_fonts_as_the_visible_text_check_does`
+        // has it. An unreadable font is still unknown: `ancestors`' unit tests.
     ]);
 }
 
@@ -3844,6 +3913,143 @@ fn padding_and_border_are_not_part_of_the_content_box() {
                 "width:100%",
             ),
             0,
+        ),
+    ]);
+}
+
+#[test]
+fn viewport_units_are_priced_at_a_320px_viewport() {
+    // #2939, the lead's decision: every viewport unit at a 320 px viewport,
+    // 1vw = 3.2 px, with the small, large and dynamic prefixes too.
+    let img = |src: &str, style: &str| format!("<img src=\"{src}\" style=\"{style}\">");
+    let mut cases: Vec<(String, u32)> = [
+        "width:0.5vw",    // 1.6 px
+        "width:0.6vw",    // 1.92 px (2.4 px at the old 400 px)
+        "width:0.62vw",   // 1.984 px
+        "width:0.5svw",   // 1.6 px
+        "width:0.5dvh",   // 1.6 px
+        "width:0.5vmin",  // 1.6 px
+        "height:0.5lvh",  // 1.6 px
+        "width:0.6vi",    // 1.92 px
+        "height:0.6vb",   // 1.92 px
+        "width:0.6dvmax", // 1.92 px
+        "max-width:0.6svmin",
+        "WIDTH:0.6LVW",
+    ]
+    .iter()
+    .map(|s| (img(PIXEL, s), 1))
+    .collect();
+    cases.extend(
+        [
+            "width:1vw",    // 3.2 px
+            "width:1.1vw",  // 3.52 px
+            "width:0.7vw",  // 2.24 px
+            "width:0.63vw", // 2.016 px
+            "width:1svw",
+            "height:1lvh",
+            "width:1dvmin",
+            // A container can be any size: only a zero is priced.
+            "width:0.5cqw",
+        ]
+        .iter()
+        .map(|s| (img(HERO, s), 0)),
+    );
+    // A viewport-sized wrapper is a definite width: 50% of 0.6vw is 0.96 px.
+    cases.push((
+        format!("<div style=\"width:0.6svw\"><img src=\"{PIXEL}\" style=\"width:50%\"></div>"),
+        1,
+    ));
+    // A minimum in a viewport unit is priced at 400 px, as before #2939
+    // (#2939 self-review): 0.6vw is 2.4 px and holds the image open; 0.5vw
+    // is 2 px and 0.2vw 0.8 px, which hold nothing open.
+    cases.push((img(HERO, "width:1px;min-width:0.6svw"), 0));
+    cases.push((img(HERO, "height:1px;min-height:0.6vh"), 0));
+    cases.push((img(HERO, "width:1px;min-width:1svw"), 0));
+    cases.push((img(PIXEL, "width:1px;min-width:0.1svw"), 1));
+    cases.push((img(PIXEL, "width:1px;min-width:0.2vw"), 1));
+    cases.push((img(PIXEL, "width:0.5vw;min-width:0.5vw"), 1));
+    cases.push((
+        format!(
+            "<div style=\"width:1px;min-width:0.2vw\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>"
+        ),
+        1,
+    ));
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
+fn a_viewport_font_size_sets_the_tracker_checks_font() {
+    // #2939: `0.5svw` is 1.6 px at a 320 px viewport, so a 1em image is too.
+    let cases: Vec<(String, u32)> = vec![
+        (format!("<div style=\"font-size:0.5svw\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font-size:0.6dvh\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        // The `font` shorthand's size too (#2939 self-review), prefixed
+        // viewport units included (#2952 review): 0.5svw is 1.6 px.
+        (format!("<div style=\"font:0.5svw serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font:italic 0.6vw/1.2 serif\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>"), 1),
+        (format!("<div style=\"font:5svw serif\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+        // 5svw is 16 px: kept.
+        (format!("<div style=\"font-size:5svw\"><img src=\"{HERO}\" style=\"width:1em;height:1em\"></div>"), 0),
+    ];
+    for (html, want) in &cases {
+        assert_trackers(&[(html.as_str(), *want)]);
+    }
+}
+
+#[test]
+fn css_math_is_dropped_before_the_tracker_check() {
+    // #2939: the style filter lets no `calc()`, `min()`, `max()` or `clamp()`
+    // through (only colour functions take a `(`), so the browser never sees
+    // one: the image is drawn at its own size, here its HTML attributes, and
+    // the check reads what is drawn.
+    let deep = format!("{}1px", "calc(".repeat(10_000));
+    let values = [
+        "calc(1px*0)",
+        "calc(0*1px)",
+        "calc(2px)",
+        "calc(1px - 1px)",
+        "min(1px,100%)",
+        "max(0px,1px)",
+        "clamp(0px,1px,2px)",
+        "calc(min(1px,3px)*1)",
+        "-webkit-calc(0px)",
+        "-moz-calc(0px)",
+        "CALC(0px)",
+        "calc(1em*0)",
+        "var(--x)",
+        "env(x)",
+        deep.as_str(),
+    ];
+    for value in values {
+        let html = format!(
+            "<img src=\"{HERO}\" width=\"600\" height=\"300\" style=\"width:{value};height:{value};max-width:{value}\">"
+        );
+        assert_trackers(&[(html.as_str(), 0)]);
+        let out = run(&html, true).html.to_ascii_lowercase();
+        for function in ["calc(", "min(", "max(", "clamp(", "var(", "env("] {
+            assert!(!out.contains(function), "{value}: {out}");
+        }
+    }
+    // The declaration before a dropped one is what the browser draws.
+    assert_trackers(&[
+        (
+            format!("<img src=\"{PIXEL}\" style=\"width:1px;width:calc(100px)\">").as_str(),
+            1,
+        ),
+        (
+            format!("<div style=\"font-size:0;font-size:calc(1em)\"><img src=\"{PIXEL}\" style=\"width:1em;height:1em\"></div>").as_str(),
+            1,
+        ),
+        (
+            format!("<div style=\"width:2px;width:min(100px,50%)\"><img src=\"{PIXEL}\" style=\"width:100%\"></div>").as_str(),
+            1,
+        ),
+        // A dropped minimum holds nothing open.
+        (
+            format!("<img src=\"{PIXEL}\" style=\"width:1px;min-width:calc(100px)\">").as_str(),
+            1,
         ),
     ]);
 }

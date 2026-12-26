@@ -122,6 +122,8 @@ class SettingsRegistryTest {
         val expected =
             mapOf(
                 "undo" to ("undo_send_seconds" to "General"),
+                // #3019: found by its synonyms too.
+                "forgot" to ("attachment_reminder" to "General"),
                 "swipe" to ("swipe_right" to "General"),
                 "conversation" to ("group_by_conversation" to "General"),
                 "push" to ("unifiedpush.enabled" to "Advanced › Push wake-ups"),

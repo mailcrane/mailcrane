@@ -11,11 +11,12 @@
 #                 doesn't cancel the other jobs; ci-ok still needs it
 #   test          the core's tests, in three parallel shards (#2045)
 #   android-lint  ktlint, then Android lint
-#   android-test  the app's unit tests; retried once on a resolution error (#2720)
+#   android-test  the app's and the QA sharer's unit tests; retried once on a resolution error (#2720)
 #   android-apk   the debug build and its checks (retried once on a resolution error, #2720); uploads the debug APK
 #                 (android-debug-apk, which QA installs) and the device tests' APK
 #                 (android-debug-androidtest-apk, #1494) and a debug APK with the
-#                 crypto screens on (android-debug-apk-crypto-ui, #2530); the release build too,
+#                 crypto screens on (android-debug-apk-crypto-ui, #2530) and QA's sharer app
+#                 (android-qa-sharer-apk, #3070); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows-lint  fmt and clippy of the core on Windows, to keep it portable
 #   windows       the core's tests on Windows, in three parallel shards (#1617, #2360)
@@ -154,6 +155,8 @@ jobs:
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
+      # The Rust test shards (#2972): linux, less the android/ files no Rust test reads.
+      rust: ${{ steps.pick.outputs.rust }}
       apk: ${{ steps.pick.outputs.apk }}
       windows: ${{ steps.pick.outputs.windows }}
       fleet: ${{ steps.pick.outputs.fleet }}
@@ -243,6 +246,7 @@ jobs:
           # Hand-started runs, and a push without a usable previous commit, check everything.
           lint=true
           linux=true
+          rust=true
           apk=true
           windows=true
           fleet=true
@@ -258,6 +262,14 @@ jobs:
             android=false
             core=false
             fleet_files=false
+            # Fleet-class files that lint reads (#2972): prepush.sh and prepush.ps1 (the ktlint pin
+            # check), the Python tests under scripts/ (test_maestro_mail_env.py reads maestro.yml).
+            lint_files=false
+            # android/ files the Rust tests read (#2972): xtask's tests read android/app/build.gradle.kts,
+            # android/app/licences, android/app/src/main and android/gradlew; ffi's build.rs reads res.
+            # Fails closed: only android/app/src/test, android/app/src/androidTest and android/maestro
+            # leave it false. (prepush.* is read by xtask's pin test too, but lint runs the same check.)
+            android_rust=false
             fleet_scripts=false
             workflows=false
             other=false
@@ -283,13 +295,20 @@ jobs:
                 # It also lists the tracked files here (git ls-files) to check screens.json's path
                 # rules: a file deleted or renamed away (not at HEAD) can break a rule.
                 android/app/src/main/*)
-                  android=true
+                  android=true; android_rust=true
                   if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
                   ;;
-                android/*) android=true ;;
-                core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                # Kotlin tests: no Rust test reads them (#2972).
+                android/app/src/test/* | android/app/src/androidTest/*) android=true ;;
+                android/*) android=true; android_rust=true ;;
+                # qa-pgp-fixture.test.ps1 serves these fixtures to the script it tests.
+                core/crates/mailcrane-pgp/tests/fixtures/qa/*) core=true; fleet_reads=true ;;
+                # cargo-net-retry.test.ps1 reads both cargo config files (#2839).
+                .cargo/* | core/.cargo/*) core=true; fleet_reads=true ;;
+                core/* | Cargo.* | rust-toolchain*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
                 scripts/fleet/fixtures/actionlint/*) actionlint=true ;;
+                scripts/fleet/prepush.sh | scripts/fleet/prepush.ps1) fleet_files=true; fleet_scripts=true; lint_files=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 # actionlint's configuration, fleet work like the workflows it reads (#1201).
                 .github/actionlint.yaml) fleet_files=true; actionlint=true ;;
@@ -299,11 +318,11 @@ jobs:
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
                 .github/actions/*) workflows=true; other=true; actionlint=true ;;
-                .github/workflows/*) fleet_files=true; actionlint=true; fleet_reads=true ;;
+                .github/workflows/*) fleet_files=true; actionlint=true; fleet_reads=true; lint_files=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
-                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
-                scripts/*.py) fleet_files=true ;;
+                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true; lint_files=true ;;
+                scripts/*.py) fleet_files=true; lint_files=true ;;
                 # The nightly's Gradle retry: its test is a fleet test (#1988), whatever the file links.
                 scripts/ci/gradle-retry.sh) other=true; fleet_reads=true ;;
                 scripts/*.md | scripts/*.ps1 | scripts/*.sh | scripts/*.yml)
@@ -328,8 +347,18 @@ jobs:
             # a class known not to need it; any other path (a new top-level file,
             # .cargo, .github/actions) runs it.
             linux="$code"
+            # The Rust test shards (#2972): not for an android/ change no Rust test reads.
+            rust=false
+            if [ "$core" = true ] || [ "$other" = true ] || [ "$android_rust" = true ]; then rust=true; fi
+            # lint reads only core, android/app, design/, the scripts/ Python tests, prepush.* and
+            # the workflow files (#2972): a fleet change outside those skips it and advisories.
             lint=false
-            if [ "$code" = true ] || [ "$fleet_files" = true ]; then lint=true; fi
+            if [ "$code" = true ] || [ "$lint_files" = true ]; then lint=true; fi
+            # A merge group keeps every job it ran before (#2972): the queue is the full check.
+            if [ "$EVENT" = merge_group ]; then
+              rust="$linux"
+              if [ "$fleet_files" = true ]; then lint=true; fi
+            fi
             # Skipped only for docs and fleet files.
             apk="$code"
             # Skipped only for docs, fleet files and android/**.
@@ -358,14 +387,16 @@ jobs:
               fi
               lint=false
               linux=false
+              rust=false
               windows=false
               fleet=false
             fi
           fi
-          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
+          echo "lint=$lint linux=$linux rust=$rust apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
           {
             echo "lint=$lint"
             echo "linux=$linux"
+            echo "rust=$rust"
             echo "apk=$apk"
             echo "windows=$windows"
             echo "fleet=$fleet"
@@ -794,7 +825,7 @@ jobs:
   test:
     name: test (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -939,6 +970,16 @@ jobs:
         with:
           name: android-debug-androidtest-apk
           path: android/app/build/outputs/apk/androidTest/debug/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      # The QA sharer (#3070, docs/decisions/0017-qa-sharer-app.md), built by the same assembleDebug: a separate
+      # debug-only app that sends real multi-file shares to the debug app. QA installs it with
+      # `qa/install-pr.ps1 -Sharer`. It has no release variant, so no release build makes it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-qa-sharer-apk
+          path: android/qa-sharer/build/outputs/apk/debug/*.apk
           retention-days: 7
           if-no-files-found: error
 
@@ -1127,22 +1168,22 @@ jobs:
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
   # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
   # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
-  # change here. Ten shards (#2100, #2212, #2305, #2485, #2621: three, then four, then five were full at 600 s each, so every new test
+  # change here. Thirteen shards (#2100, #2212, #2305, #2485, #2621, #3007, #3046: three, then four, then five were full at 600 s each, so every new test
   # failed the plan check, and one slow runner ran shard 4 into its deadline; run-fleet-tests.test.ps1 checks that -Shards, the matrix and the job name agree), split by the measured seconds in
   # scripts/fleet/test-times.d, one file per test (#1351, #2040, #2127): two shards dealt by name left one at
   # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
-  # passing. Each shard is planned at about 340 s, at most 420 (70% of 600 s), which leaves room for new tests. The 780 s deadline stays as the backstop
+  # passing. The eleventh came with #3007 and the twelfth and thirteenth with #3046: at eleven the plan was 425 s a shard, over 420, and at thirteen it is about 355 s, which leaves room for new tests. ten tests had no time file, and with their CI times the plan was over 420 s at ten shards. Each shard is planned at about 340 s, at most 420 (70% of 600 s), which leaves room for new tests. The 780 s deadline stays as the backstop
   # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs
   # the job, not shard names. Not fail-fast: a cancelled shard would hide its own
   # failures (#681).
   fleet:
-    name: fleet (${{ matrix.shard }}/10)
+    name: fleet (${{ matrix.shard }}/13)
     needs: changes
     if: needs.changes.outputs.fleet == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -1164,7 +1205,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           FLEET_PROGRESS_FILE: ${{ runner.temp }}\fleet-progress-${{ matrix.shard }}.log
-        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 240 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 10
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 240 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 13
 
       # The runner's own progress lines (start, tick, end per test; #2248), kept even when the job is cancelled
       # (always() also runs then), so a silent hang shows which test it stopped in. If the runner VM itself is lost,

@@ -111,6 +111,11 @@ fn a_draft_deleted_with_an_upload_unfinished_leaves_its_floor() -> R {
     assert_eq!(left[0].first_uidnext, 40);
     assert_eq!(left[0].message_id_header, "a@example.org");
     assert_eq!(left[0].hashes, vec![[1; 32], [2; 32]]);
+    assert_eq!(
+        left[0].field_hashes,
+        vec![[3; 32]],
+        "the trigger keeps them (#2823)"
+    );
     store.forget_draft_upload_leftover(left[0].id)?;
     assert!(store.draft_upload_leftovers(account)?.is_empty());
     Ok(())
@@ -136,12 +141,18 @@ fn a_live_drafts_floor_moves_to_the_leftovers_in_one_write() -> R {
     assert_eq!(left[0].first_uidnext, 40);
     assert_eq!(left[0].message_id_header, "a@example.org");
     assert_eq!(left[0].hashes, vec![[1; 32], [2; 32]]);
+    assert_eq!(left[0].field_hashes, vec![[3; 32]]);
 
     store.forget_draft_upload_leftover(left[0].id)?;
     store.set_draft_upload_floor(id, Some(&floor(drafts, 1)))?;
     store.leave_draft_upload_leftovers(id)?;
     assert_eq!(store.draft_upload_floor(id)?, None);
     assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
+    assert_eq!(
+        store.draft_upload_leftovers(account)?[0].field_hashes,
+        vec![[3; 32]],
+        "leave_draft_upload_leftovers keeps them (#2823)"
+    );
     // No floor, no row.
     store.leave_draft_upload_leftovers(id)?;
     assert_eq!(store.draft_upload_leftovers(account)?.len(), 1);
@@ -333,5 +344,45 @@ fn a_copy_with_its_uid_unknown_is_recorded_or_forgotten() -> R {
         (draft.server_folder_id, draft.server_uid),
         (Some(drafts), Some(50))
     );
+    Ok(())
+}
+
+/// #2823, migration 0078: a leftover row from before it has no digests, and
+/// both ways a leftover is written fill the column afterwards.
+#[test]
+fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digests() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let (account, drafts) = {
+        let (_store, account, drafts) = fixture_in(Store::open(&path)?)?;
+        (account, drafts)
+    };
+    {
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "DROP TRIGGER drafts_upload_leftover;
+             ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
+             PRAGMA user_version = 77;",
+        )?;
+        db.execute(
+            "INSERT INTO draft_upload_leftovers \
+             (account_id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes) \
+             VALUES (?1, ?2, 1, 40, 'old@example.org', x'01')",
+            rusqlite::params![account.0, drafts.0],
+        )?;
+    }
+    let store = Store::open(&path)?;
+    assert_eq!(store.schema_version()?, 78);
+    let left = store.draft_upload_leftovers(account)?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].message_id_header, "old@example.org");
+    assert!(left[0].field_hashes.is_empty(), "what it had");
+
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.set_draft_upload_floor(id, Some(&floor(drafts, 1)))?;
+    store.delete_draft(id)?;
+    let left = store.draft_upload_leftovers(account)?;
+    assert_eq!(left.len(), 2);
+    assert_eq!(left[1].field_hashes, vec![[3; 32]], "the trigger");
     Ok(())
 }

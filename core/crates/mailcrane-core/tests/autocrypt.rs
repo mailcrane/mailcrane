@@ -1323,6 +1323,181 @@ fn an_autocrypt_key_encrypts_when_none_is_on_file() {
     assert_eq!(gossiped(&bob, &p.main), Vec::<String>::new());
 }
 
+/// The addresses #2862's tests use, each read as a claim of another organisation.
+const CLAIMS: [&str; 4] = [
+    "security@yourbank.example@",
+    "security@yourbank.example@attacker.example",
+    "security\u{FF20}yourbank.example@attacker.example",
+    "security@yourbank.example@@",
+];
+
+/// #2911: a row stored before #2862's guards, for an address that claims another organisation
+/// (written straight to the store, as an old build did), never counts: not to encrypt to, not
+/// recommended, not listed, not acknowledged. An ordinary address beside it behaves as before.
+#[test]
+fn a_stored_key_for_an_address_that_claims_another_organisation_never_counts() {
+    let carol = seat("carol@example.org");
+    let (k1, k2) = (&keys()[0], &keys()[1]);
+    let t = now() - 2 * DAY;
+    for claim in CLAIMS {
+        assert!(
+            mailcrane_core::phishing::self_claim(claim).is_some(),
+            "{claim:?}"
+        );
+        let alice = sender(&[&carol]);
+        let (s, a, n) = (&alice.store, alice.account, now());
+        // Both sources, and an ordinary address with the same keys on file.
+        s.update_autocrypt_peer(
+            a,
+            claim,
+            t,
+            Some(AutocryptSeen {
+                key: k1,
+                prefer_encrypt: true,
+            }),
+        )
+        .unwrap();
+        s.update_autocrypt_gossip(a, claim, t, k2).unwrap();
+        s.update_autocrypt_peer(
+            a,
+            "dave@example.org",
+            t,
+            Some(AutocryptSeen {
+                key: k1,
+                prefer_encrypt: true,
+            }),
+        )
+        .unwrap();
+        assert!(
+            s.autocrypt_peer(a, claim).unwrap().is_some(),
+            "the row is on file"
+        );
+
+        // Not recommended: it reads as an address with no key.
+        assert_eq!(
+            recommend(s, a, &[claim], false, n).unwrap(),
+            Recommendation::Disable,
+            "{claim:?}"
+        );
+        assert_eq!(
+            recommend(s, a, &["dave@example.org"], false, n).unwrap(),
+            Recommendation::Available,
+            "an ordinary address is unchanged"
+        );
+        // Not encrypted to: the send is refused for want of a key.
+        let d = OutgoingMessage {
+            from: addr("alice@example.org"),
+            to: vec![addr(claim)],
+            body_text: "hello".into(),
+            ..OutgoingMessage::default()
+        };
+        let security = Security {
+            sign: false,
+            encrypt: true,
+        };
+        assert!(
+            matches!(
+                pgp::protect(s, &alice.kw, a, &d, security, n),
+                Err(pgp::ProtectError::MissingKeys { .. })
+            ),
+            "{claim:?}"
+        );
+        // Not listed.
+        let listed: Vec<String> = peer_keys(s, a, None, 10, n)
+            .unwrap()
+            .into_iter()
+            .map(|k| k.entry.addr)
+            .collect();
+        assert_eq!(listed, ["dave@example.org"], "{claim:?}");
+        // Nothing to acknowledge, even for a marked row.
+        assert!(!acknowledge_key_change(s, a, claim, &fingerprint(k1), t, n).unwrap());
+    }
+}
+
+/// #2911: the page of the keys list is still full when flagged rows sit in it, and the cursor
+/// moves past them.
+#[test]
+fn flagged_rows_do_not_shorten_a_page_of_the_keys_list() {
+    let (s, a) = ann();
+    let (k, t) = (&keys()[0], now() - DAY);
+    for addr in [
+        "aaa@example.org",
+        "security@yourbank.example@",
+        "security@yourbank.example@attacker.example",
+        "zzz@example.org",
+    ] {
+        s.update_autocrypt_peer(
+            a,
+            addr,
+            t,
+            Some(AutocryptSeen {
+                key: k,
+                prefer_encrypt: false,
+            }),
+        )
+        .unwrap();
+    }
+    let page = |after: Option<(&str, PeerKeySource)>, limit| -> Vec<String> {
+        peer_keys(&s, a, after, limit, now())
+            .unwrap()
+            .into_iter()
+            .map(|k| k.entry.addr)
+            .collect()
+    };
+    assert_eq!(page(None, 2), ["aaa@example.org", "zzz@example.org"]);
+    assert_eq!(
+        page(Some(("aaa@example.org", PeerKeySource::Autocrypt)), 1),
+        ["zzz@example.org"]
+    );
+}
+
+/// #2911 and #2862's gossip guard: a decrypted message whose `Autocrypt-Gossip` names an address
+/// that claims another organisation stores no row. The outgoing builder refuses such a Cc, so the
+/// opened message is edited by hand; with an ordinary address in its place the same message does
+/// store one, so the claim is what stops it.
+#[test]
+fn gossip_for_an_address_that_claims_another_organisation_stores_no_row() {
+    let (bob, carol) = (seat("bob@example.org"), seat("carol@example.org"));
+    let alice = sender(&[&bob, &carol]);
+    let d = OutgoingMessage {
+        from: addr("alice@example.org"),
+        to: vec![addr("bob@example.org")],
+        cc: vec![addr("carol@example.org")],
+        subject: "group".into(),
+        body_text: "hello".into(),
+        ..OutgoingMessage::default()
+    };
+    let p = encrypted(&alice, &d);
+    let swap = |name: &str| -> usize {
+        let outer = String::from_utf8_lossy(&p.main).replacen(
+            "Cc: carol@example.org",
+            &format!("Cc: {name}"),
+            1,
+        );
+        let mut opened = pgp::open_stored(&bob.store, &bob.kw, &p.main, "alice@example.org")
+            .unwrap()
+            .unwrap();
+        let content = opened.content.as_mut().unwrap();
+        let inner = String::from_utf8_lossy(&content.bytes)
+            .replace("addr=carol@example.org", &format!("addr={name}"));
+        *content.bytes = inner.into_bytes();
+        let fresh = Store::open_in_memory().unwrap();
+        let id = account(&fresh, "bob@example.org");
+        let stored = gossip_intake(&fresh, id, None, outer.as_bytes(), &opened, now()).unwrap();
+        let rows = peer_keys(&fresh, id, None, 10, now()).unwrap().len();
+        assert_eq!(stored, rows, "{name:?}");
+        stored
+    };
+    assert_eq!(
+        swap("dora@example.org"),
+        1,
+        "the control: an ordinary address is stored"
+    );
+    for claim in CLAIMS {
+        assert_eq!(swap(claim), 0, "{claim:?}");
+    }
+}
+
 /// Header out on the real send path (`compose::build_for_sending`): with the account's own key,
 /// one `Autocrypt` header; without one, none (keys are never made automatically).
 #[test]
