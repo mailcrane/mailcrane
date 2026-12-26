@@ -157,6 +157,9 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
              ALTER TABLE messages DROP COLUMN text_dropped;
              ALTER TABLE messages DROP COLUMN text_bytes;
              DROP TABLE one_time_fixups;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              PRAGMA user_version = 75;",
         )?;
         db.execute("UPDATE drafts SET pgp_sign = 1 WHERE id = ?1", [signed.0])?;
