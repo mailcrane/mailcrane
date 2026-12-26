@@ -173,6 +173,31 @@ interface MailboxCore {
         shownIds: List<Long>,
     ): List<MessageSummary>? = null
 
+    /**
+     * [searchMatchesNow] for every account at once, as search from All inboxes merges each account's server matches
+     * (#1573): each row names its account, and the same message in two accounts is listed for each. @throws SyncFailure
+     */
+    suspend fun searchMatchesNowEveryAccount(
+        query: String,
+        messageIds: List<Long>,
+        shownIds: List<Long>,
+    ): List<MessageSummary>? = null
+
+    /**
+     * Each account's Inbox, which search from All inboxes asks the server about (#1573), with whether the account
+     * is signed out for receiving and so not asked. An account without an Inbox is left out.
+     */
+    suspend fun searchInboxes(): List<SearchInbox> = emptyList()
+
+    /**
+     * Whether [query]'s `in:` and `account:` keep [folderId] (#1573 review): search from All inboxes counts an Inbox
+     * the server search didn't ask as searched only when they leave it out. True when it can't tell.
+     */
+    suspend fun searchServerWouldAsk(
+        query: String,
+        folderId: Long,
+    ): Boolean = true
+
     /** Searches the stored mail of every account (M4-21); each row names its account. Pages as [searchMessages]. */
     suspend fun searchAllAccounts(
         query: String,
@@ -286,13 +311,15 @@ interface MailboxCore {
     ): List<ThreadSummary> = emptyList()
 
     /**
-     * Every message of a conversation across folders, oldest first. Opened from a conversation row of a Trash or
-     * Spam folder ([originFolderId], #2150), that folder's messages of it instead, as the row counted them; null
-     * (the Unified Inbox, search) or any other folder reads across folders.
+     * A conversation's messages across folders, oldest first: the newest 500 by arrival, and up to 250 older ones
+     * that are unread or in [keep] (#2905), so a message the screen shows doesn't leave once it is read. Opened from
+     * a conversation row of a Trash or Spam folder ([originFolderId], #2150), that folder's messages of it instead,
+     * as the row counted them; null (the Unified Inbox, search) or any other folder reads across folders.
      */
     suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long? = null,
+        keep: List<Long> = emptyList(),
     ): List<MessageSummary> = emptyList()
 
     /**
@@ -663,7 +690,8 @@ class UniffiMailboxCore(
     override suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long?,
-    ): List<MessageSummary> = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId) }
+        keep: List<Long>,
+    ): List<MessageSummary> = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId, keep) }
 
     override suspend fun stillListed(
         folderId: Long?,
@@ -726,6 +754,27 @@ class UniffiMailboxCore(
         withContext(io) {
             searchMatchesNow(dbPath, accountId, wellFormedUtf16(query), messageIds, shownIds)
         }
+
+    override suspend fun searchMatchesNowEveryAccount(
+        query: String,
+        messageIds: List<Long>,
+        shownIds: List<Long>,
+    ): List<MessageSummary> =
+        withContext(io) { searchMatchesNowEveryAccount(dbPath, wellFormedUtf16(query), messageIds, shownIds) }
+
+    override suspend fun searchInboxes(): List<SearchInbox> =
+        withContext(io) {
+            listAccounts(dbPath).mapNotNull { account ->
+                listFolders(dbPath, account.id)
+                    .firstOrNull { it.role == FolderRole.INBOX }
+                    ?.let { SearchInbox(account.id, it.id, account.receivingSignedOut, account.color) }
+            }
+        }
+
+    override suspend fun searchServerWouldAsk(
+        query: String,
+        folderId: Long,
+    ): Boolean = withContext(io) { searchServerWouldAsk(dbPath, wellFormedUtf16(query), folderId) }
 
     override suspend fun searchAllAccounts(
         query: String,
@@ -979,4 +1028,15 @@ data class AccountSyncFailure(
  */
 data class UnifiedSyncReport(
     val failures: List<AccountSyncFailure> = emptyList(),
+)
+
+/**
+ * An account's Inbox, which search from All inboxes asks (#1573); [signedOut] for receiving, so not asked. [color] is
+ * the account's marker colour, as its rows show it.
+ */
+data class SearchInbox(
+    val accountId: Long,
+    val folderId: Long,
+    val signedOut: Boolean = false,
+    val color: UInt = 0u,
 )

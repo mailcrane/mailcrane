@@ -19,7 +19,8 @@ import app.mailcrane.settings.swipeOptions
 
 /**
  * General (#1282): what Inbox and reading, Writing and Swipe actions had (#774), as four sections: Conversations,
- * Reading (mark as read, after moving, the view the app opens on), Writing ("Undo send") and Swipe actions.
+ * Reading (mark as read, after moving, the view the app opens on), Writing ("Undo send", the forgotten-attachment
+ * reminder) and Swipe actions.
  */
 @Composable
 internal fun GeneralScreen(
@@ -28,6 +29,9 @@ internal fun GeneralScreen(
     /** Null until read: the row shows no value and a tap opens nothing (#921). */
     undoSendSeconds: Int?,
     onUndoSendChange: (Int) -> Unit,
+    /** Null until read, as [undoSendSeconds]. */
+    attachmentReminder: Boolean?,
+    onAttachmentReminderChange: (Boolean) -> Unit,
     sections: GroupSections,
     onBack: () -> Unit,
 ) {
@@ -53,6 +57,14 @@ internal fun GeneralScreen(
                 options = UNDO_SEND_CHOICES.map { ChoiceOption(it, undoSendLabel(it)) },
                 selected = undoSendSeconds,
                 onSelect = onUndoSendChange,
+            )
+        }
+        Highlightable(listOf("attachment_reminder")) {
+            SwitchRow(
+                title = R.string.settings_attachment_reminder,
+                summary = R.string.settings_attachment_reminder_summary,
+                checked = attachmentReminder,
+                onChange = onAttachmentReminderChange,
             )
         }
         // The sample row's own "Swipe actions" heading opens the section, then one choice row per direction (#1281).

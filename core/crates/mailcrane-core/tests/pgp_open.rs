@@ -309,6 +309,7 @@ fn every_fixture_gets_its_status() {
         "signed-wrong-protocol.eml",
         "signed-no-signature.eml",
         "inline-encrypted-partial.eml",
+        "inline-encrypted-html-related.eml",
     ];
     for name in plain {
         assert!(open_as_alice(name, FROM, &[]).is_none(), "{name}");

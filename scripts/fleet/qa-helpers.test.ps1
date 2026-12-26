@@ -42,8 +42,34 @@ elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($j -eq 'shell dumpsys window') {
     if ($env:FAKE_FOCUS) { "  mCurrentFocus=$($env:FAKE_FOCUS)" } else { '  mCurrentFocus=Window{1a2b u0 app.mailcrane.debug/app.mailcrane.MainActivity}' }
 }
+elseif ($env:FAKE_OLD_ERR0 -and $j -match 'set-pin --old') { "Error: old credential doesn't match"; exit 0 }
+elseif ($env:FAKE_CLEAR_NOPIN -and $j -match 'locksettings clear') { 'Old password: no password is set'; exit 1 }
+elseif ($j -eq 'shell locksettings verify --old 1234') {
+    # FAKE_VERIFY: ok (default, the AOSP success line), nomatch (exit 1 and the mismatch line), nomatch0 (the mismatch line with exit 0), silent (exit 0, no text), noisy (success line between warnings, CRLF).
+    $plain = (Get-Content -LiteralPath $env:FAKE_LOG) -contains 'adb -s 127.0.0.1:5557 shell locksettings set-pin 1234'
+    switch ($env:FAKE_VERIFY) {
+        'afterplain' { if ($plain) { 'Lock credential verified successfully' } else { "Old password '1234' didn't match"; exit 1 } }
+        'nomatch' { "Old password '1234' didn't match"; exit 1 }
+        'nomatch0' { "Old password '1234' didn't match" }
+        'silent' { }
+        'noisyerr' { 'error: stray warning, fail to flush'; 'Lock credential verified successfully' }
+        'offline' { 'error: device offline'; exit 1 }
+        'noisy' { "WARNING: linker: stray`r"; "Lock credential verified successfully`r"; "note: trailing`r" }
+        default { 'Lock credential verified successfully' }
+    }
+}
 elseif ($j -eq 'shell cmd uimode night') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; "Night mode: $(if ($env:FAKE_NIGHT0) { $env:FAKE_NIGHT0 } else { 'yes' })" }
 elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; if ($env:FAKE_SCALE0) { $env:FAKE_SCALE0 } else { 'null' } }
+elseif ($j -match '^shell cmd locale get-app-locales app\.mailcrane\.debug$') {
+    # The per-app locale list lives in FAKE_LOCALE_FILE (empty or missing: none). FAKE_LOCALE_GARBAGE=1 answers with text that has no list.
+    if ($env:FAKE_LOCALE_GARBAGE) { 'Error: Unknown command: get-app-locales'; exit 0 }
+    $cur = if ($env:FAKE_LOCALE_FILE -and (Test-Path $env:FAKE_LOCALE_FILE)) { (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() } else { '' }
+    "Locales for app.mailcrane.debug for user 0 are [$cur]"
+}
+elseif ($j -match '^shell cmd locale set-app-locales app\.mailcrane\.debug') {
+    # FAKE_LOCALE_NOOP=1: exits 0 and changes nothing.
+    if (-not $env:FAKE_LOCALE_NOOP) { $v = if ($j -match '--locales (\S+)$') { $Matches[1] } else { '' }; if ($env:FAKE_LOCALE_CANON -and $v -eq 'he') { $v = 'iw' }; Set-Content -LiteralPath $env:FAKE_LOCALE_FILE -Value $v }
+}
 elseif ($rest[0] -eq 'pull') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'pulls.txt'
     $n = 1 + $(if (Test-Path $c) { [int](Get-Content $c) } else { 0 })
@@ -82,10 +108,13 @@ elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') {
 elseif ($args[0] -eq 'api' -and "$args" -match 'commits/main') { if (-not $env:FAKE_MAIN_FAIL) { $env:FAKE_MAIN } }
 elseif ($args[0] -eq 'api' -and "$args" -match '--jq') { if (-not $env:FAKE_NOAPK -and ("$args" -match 'runs/777/' -or -not $env:FAKE_SKIP)) { 'android-debug-apk' } }
 elseif ($args[0] -eq 'api' -and "$args" -match 'actions/runs/(\d+)/artifacts$') {
-    # install-pr reads artifact objects: FAKE_NOAPK_IDS is a regex of run ids with no artifact, FAKE_ART_SHA the sha the artifact says.
+    # install-pr reads artifact objects: FAKE_NOAPK_IDS is a regex of run ids with no artifact, FAKE_ART_SHA the sha the artifact says,
+    # FAKE_ART_NAMES the comma-separated artifact names (android-debug-apk when unset, #3006).
     $id = $Matches[1]
+    $names = if ($env:FAKE_ART_NAMES) { $env:FAKE_ART_NAMES -split ',' } else { @('android-debug-apk') }
+    $one = ',"expired":' + $(if ($env:FAKE_ART_EXPIRED) { 'true' } else { 'false' }) + ',"workflow_run":{"head_sha":"' + $(if ($env:FAKE_ART_SHA) { $env:FAKE_ART_SHA } else { $env:FAKE_RUN_SHA }) + '"}}'
     if ($env:FAKE_NOAPK -or ($env:FAKE_NOAPK_IDS -and $id -match $env:FAKE_NOAPK_IDS)) { '{"artifacts":[]}' }
-    else { '{"artifacts":[{"name":"android-debug-apk","expired":' + $(if ($env:FAKE_ART_EXPIRED) { 'true' } else { 'false' }) + ',"workflow_run":{"head_sha":"' + $(if ($env:FAKE_ART_SHA) { $env:FAKE_ART_SHA } else { $env:FAKE_RUN_SHA }) + '"}}]}' }
+    else { '{"artifacts":[' + (($names | ForEach-Object { '{"name":"' + $_ + '"' + $one }) -join ',') + ']}' }
 }
 elseif ($args[0] -eq 'api' -and "$args" -match 'actions/runs/(\d+)$') {
     # One run, from the FAKE_RUN_* variables; FAKE_RUN_BODY replaces the whole answer (empty, bad JSON, null fields).
@@ -127,7 +156,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_VERIFY', 'FAKE_CLEAR_NOPIN', 'FAKE_OLD_ERR0', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO', 'FAKE_ART_NAMES') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -151,7 +180,8 @@ $helpers = @(
     @{ File = 'install-pr.ps1'; Args = @('-Serial', $S, '-Pr', '5', '-ApkDir', (Join-Path $dir 'phone-apk')) },
     @{ File = 'install-main.ps1'; Args = @('-Serial', $S, '-ApkDir', (Join-Path $dir 'phone-apk2')) },
     @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
-    @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') }
+    @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') },
+    @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
@@ -281,6 +311,28 @@ $r = IpRun 'two' @() @{ FAKE_TWO = '1'; FAKE_NOAPK_IDS = '^777$'; FAKE_RUN_EVENT
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 778, pull_request') 'a newer run without the artifact falls through to the older run that has it'
 $r = IpRun 'two2' @() @{ FAKE_TWO = '1'; FAKE_RUN_EVENT = 'workflow_dispatch'; FAKE_RUN_EVENT_778 = 'pull_request' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 777, workflow_dispatch') 'with both a dispatched and a pull_request run, the newest one with the artifact is used'
+# #3006: -Crypto takes android-debug-apk-crypto-ui through the same checks; the default never takes it.
+$both = 'android-debug-apk,android-debug-apk-crypto-ui'
+$r = IpRun 'cr1' @('-Crypto') @{ FAKE_ART_NAMES = $both }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed PR #5 at $sha \(run 777, pull_request, crypto-ui build\)" -and @($r.Log | Where-Object { $_ -match '^gh run download 777 .*-n android-debug-apk-crypto-ui -D ' }).Count -eq 1 -and $r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $dir 'ip-cr1') "$sha-crypto-ui.apk")") 'install-pr.ps1 -Crypto downloads android-debug-apk-crypto-ui and installs it as <sha>-crypto-ui.apk'
+$r = IpRun 'cr2' @() @{ FAKE_ART_NAMES = $both }
+CheckRun $r ($r.Code -eq 0 -and @($r.Log | Where-Object { $_ -match '^gh run download 777 .*-n android-debug-apk -D ' }).Count -eq 1 -and $r.Out -notmatch 'crypto') 'without -Crypto, install-pr.ps1 still downloads android-debug-apk'
+$r = IpRun 'cr3' @('-Crypto') @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'has an android-debug-apk-crypto-ui' -and -not ($r.Log -match 'run download')) '-Crypto refuses a run that has only android-debug-apk, and names the crypto artifact'
+$r = IpRun 'cr4' @() @{ FAKE_ART_NAMES = 'android-debug-apk-crypto-ui' }
+CheckRun $r ((Refused $r) -and $r.Out -match 'has an android-debug-apk \(' -and -not ($r.Log -match 'run download')) 'without -Crypto, a run with only the crypto APK is refused'
+$r = IpRun 'cr5' @('-Crypto', '-Run', '9') @{ FAKE_ART_NAMES = $both; FAKE_RUN_EVENT = 'workflow_dispatch' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 9, workflow_dispatch, crypto-ui build' -and -not ($r.Log -match 'run list')) '-Crypto -Run installs the crypto APK of the named run'
+$r = IpRun 'cr6' @('-Crypto', '-Run', '9') @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'no unexpired android-debug-apk-crypto-ui') '-Crypto -Run refuses a run with no crypto APK, and names it'
+foreach ($c in @(@{ FAKE_ART_EXPIRED = '1' }, @{ FAKE_ART_SHA = $other }, @{ FAKE_RUN_SHA = $other }, @{ FAKE_RUN_PATH = '.github/workflows/nightly.yml' }, @{ FAKE_RUN_CONCL = 'failure' }, @{ FAKE_RUN_EVENT = 'push' })) {
+    $c['FAKE_ART_NAMES'] = 'android-debug-apk-crypto-ui'
+    $k = @($c.Keys | Where-Object { $_ -ne 'FAKE_ART_NAMES' })[0]
+    $r = IpRun 'cr7' @('-Crypto', '-Run', '9') $c
+    CheckRun $r (Refused $r) "-Crypto -Run is refused like the default build when $k is $($c[$k])"
+    $r = IpRun 'cr8' @('-Crypto') $c
+    CheckRun $r (Refused $r) "-Crypto (listed) is refused like the default build when $k is $($c[$k])"
+}
 
 # ---- install-main.ps1 (#2884)
 $apkM = Join-Path $dir 'apkm1'
@@ -315,15 +367,43 @@ CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match '^gh ')) 'install-main.ps1 r
 
 # ---- lock.ps1 (#2819)
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set')
-CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set tries --old 1234 first and stops when that works'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Clear')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234") -and ($r.Log -contains "adb -s $S shell locksettings verify --old 1234") -and $r.Out -match 'PIN set') 'lock.ps1 -Set tries --old 1234 first, stops when that works, and verifies the PIN (#3041)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'nomatch' }
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings clear --old 1234") -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear clears it with --old 1234'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin --old' }
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin --old'; FAKE_VERIFY = 'afterplain' }
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234") -and ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set on a device with no PIN falls back to the plain set-pin'
-$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin' }
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_FAIL = 'locksettings set-pin'; FAKE_VERIFY = 'nomatch' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'set-pin failed') 'lock.ps1 -Set exits 1 when the lock command fails'
 $r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_FAIL = 'locksettings clear' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'clear failed') 'lock.ps1 -Clear exits 1 when the lock command fails'
+# #3041: set-pin and clear can exit 0 and change nothing, so the result is read back with `verify --old 1234`.
+foreach ($v in 'nomatch', 'nomatch0', 'silent') {
+    $r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = $v }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -notmatch 'PIN set to' -and $r.Out -match 'not in place' -and $r.Out -match 'set-pin said' -and $r.Out -match 'verify said') "lock.ps1 -Set exits 1 and prints both outputs when set-pin exits 0 but verify says $v"
+}
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'noisy' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN set to') 'lock.ps1 -Set finds the verify success line among warnings and CR/LF'
+# The emulator case (#3041): --old on a device with no PIN prints an error and exits 0; verify fails; the plain call follows; verify passes.
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'noisyerr' }
+CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set: a verify success line with a stray "error"/"fail" warning still counts (no plain set-pin follows)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_VERIFY = 'offline' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'verify could not run' -and -not ($r.Log -contains "adb -s $S shell locksettings set-pin 1234")) 'lock.ps1 -Set: a verify that cannot run exits 1 and does not try the plain set-pin'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'offline' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'verify could not run') 'lock.ps1 -Clear: a verify that cannot run is not taken as cleared (exit 1)'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_OLD_ERR0 = '1'; FAKE_VERIFY = 'afterplain' }
+$i = @($r.Log | ForEach-Object { $_ -replace '^adb -s \S+ shell locksettings ', '' } | Where-Object { $_ })
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN set to' -and ($i -join '|') -match 'set-pin --old 1234 1234\|verify --old 1234\|set-pin 1234\|verify --old 1234$') 'lock.ps1 -Set: --old exits 0 with an error, verify fails, the plain set-pin follows, verify passes, exit 0'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Set') @{ FAKE_OLD_ERR0 = '1'; FAKE_VERIFY = 'nomatch' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'not in place' -and $r.Out -notmatch 'PIN set to') 'lock.ps1 -Set exits 1 when neither set-pin call makes verify pass'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'ok' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still verifies' -and $r.Out -match 'verify said: Lock credential verified') 'lock.ps1 -Clear exits 1 and prints verify when clear exited 0 but 1234 still verifies'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_VERIFY = 'silent' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'PIN cleared') 'lock.ps1 -Clear accepts a verify that says nothing (no credential left)'
+# The "no PIN" branch of clear: clear fails with that text, verify fails too: exit 0.
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_CLEAR_NOPIN = '1'; FAKE_VERIFY = 'nomatch' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'no screen-lock PIN') 'lock.ps1 -Clear on a device with no PIN (clear fails, verify fails) exits 0'
+$r = Run 'lock.ps1' @('-Serial', $S, '-Clear') @{ FAKE_CLEAR_NOPIN = '1'; FAKE_VERIFY = 'ok' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still verifies') 'lock.ps1 -Clear exits 1 when clear said there was no PIN but 1234 verifies'
 foreach ($a in @(@('-Set'), @('-Clear'))) {
     $r = Run 'lock.ps1' (@('-Serial', $S) + $a) @{ FAKE_PHONE = '1' }
     $calls = @($r.Log | Where-Object { $_ -match '^adb ' })
@@ -335,6 +415,74 @@ foreach ($a in @(@(), @('-Set', '-Clear'))) {
 }
 $r = Run 'lock.ps1' @('-Serial', $S, '-Set', '-Pin', '9999')
 CheckRun $r (-not ($r.Log -match '9999') -and ($r.Log -contains "adb -s $S shell locksettings set-pin --old 1234 1234")) 'lock.ps1 has no PIN parameter: another PIN is never sent'
+
+# ---- language.ps1 (#3034): the per-app locale route against the fake adb
+$env:QA_LANG_STATE_DIR = Join-Path $dir 'langstate'
+$env:FAKE_LOCALE_FILE = Join-Path $dir 'applocale.txt'
+function Reset-Lang([string] $Start = '') {
+    Remove-Item -Recurse -Force $env:QA_LANG_STATE_DIR -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $env:QA_LANG_STATE_DIR | Out-Null
+    Set-Content -LiteralPath $env:FAKE_LOCALE_FILE -Value $Start
+    foreach ($k in 'FAKE_LOCALE_NOOP', 'FAKE_LOCALE_GARBAGE') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+}
+$setCall = "adb -s $S shell cmd locale set-app-locales app.mailcrane.debug --locales ar-EG"
+Reset-Lang 'en-US'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar-EG')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains $setCall) -and $r.Out -match 'previous app language on \S+ en-us' -and $r.Out -match 'per-app locale' -and $r.Out -match 'not the system language') 'language.ps1 -Set ar-EG sets it per app, prints the previous language and the method, exit 0'
+CheckRun $r ((Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq 'ar-EG' -and -not ($r.Log -match 'setprop|\broot\b')) 'language.ps1 -Set changed the app locale and used neither root nor setprop'
+# A second -Set while already in ar keeps the first original, so -Restore goes back to en-US.
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'previous app language on \S+ ar-eg') 'language.ps1 -Set while already in another language: exit 0, previous language printed'
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell cmd locale set-app-locales app.mailcrane.debug --locales en-us") -and (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq 'en-us') 'language.ps1 -Restore puts the first original back (read before the change), exit 0'
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'nothing to restore' -and -not ($r.Log -match 'set-app-locales')) 'language.ps1 -Restore twice: the second says there is nothing to restore (exit 1), changes nothing'
+# An original with no per-app locale: -Restore sends no --locales (that clears the list).
+Reset-Lang ''
+$null = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+$r = Run 'language.ps1' @('-Serial', $S, '-Clear')
+CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell cmd locale set-app-locales app.mailcrane.debug") -and (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq '') 'language.ps1 -Clear on an original with none clears the per-app list (no --locales), exit 0'
+# The change did not take: exit 1 with the output.
+Reset-Lang 'en-US'
+$env:FAKE_LOCALE_NOOP = '1'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'did not become ar' -and $r.Out -match 'get-app-locales now says: en-us') 'language.ps1 -Set exits 1 and prints the output when the read-back does not show the tag'
+Remove-Item Env:FAKE_LOCALE_NOOP
+# An unreadable original is warned about and never restored to a guess.
+Reset-Lang 'en-US'
+$env:FAKE_LOCALE_GARBAGE = '1'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Out -match 'warning: .*could not be read') 'language.ps1 -Set warns when the original language is unreadable'
+Remove-Item Env:FAKE_LOCALE_GARBAGE
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'warning: .*unreadable' -and -not ($r.Log -match '--locales')) 'language.ps1 -Restore of an unreadable original warns, writes no guess, exit 1'
+# Android reads he back as iw: not a failure.
+Reset-Lang 'en-US'
+$env:FAKE_LOCALE_CANON = '1'
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'he')
+CheckRun $r ($r.Code -eq 0) 'language.ps1 -Set he accepts the canonical read-back iw'
+Remove-Item Env:FAKE_LOCALE_CANON
+# A second -Set says it kept the earlier original; an unreadable saved original is replaced once the language can be read.
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'keeping the original saved by an earlier -Set \(en-us\)') 'language.ps1 -Set says it keeps the original saved by an earlier -Set'
+Reset-Lang 'en-US'
+Set-Content -LiteralPath (Join-Path $env:QA_LANG_STATE_DIR "qa-language-$($S -replace '[^A-Za-z0-9._-]', '_').txt") -Value '?'
+$null = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar')
+$r = Run 'language.ps1' @('-Serial', $S, '-Restore')
+CheckRun $r ($r.Code -eq 0 -and (Get-Content -LiteralPath $env:FAKE_LOCALE_FILE -Raw).Trim() -eq 'en-us') 'language.ps1: a saved "unreadable" original is replaced by the readable one, so -Restore works'
+Reset-Lang 'en-US'
+foreach ($bad in 'a', 'ar_EG', 'ar EG', 'ar;reboot', 'toolonglang-x', ('a' * 200), 'ar-', '12') {
+    $r = Run 'language.ps1' @('-Serial', $S, '-Set', $bad)
+    CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "language.ps1 refuses the tag '$($bad.Substring(0, [Math]::Min(14, $bad.Length)))' (exit 2) before any adb call"
+}
+foreach ($a in @(@(), @('-Restore', '-Clear', '-Set', 'ar'), @('-Set', 'ar', '-Restore'))) {
+    $r = Run 'language.ps1' (@('-Serial', $S) + $a)
+    CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) "language.ps1 with '$($a -join ' ')' is refused before any adb call"
+}
+$r = Run 'language.ps1' @('-Serial', $S, '-Set', 'ar') @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'locale') ) 'language.ps1 refuses a phone before any locale command'
+Remove-Item -Recurse -Force $env:QA_LANG_STATE_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:QA_LANG_STATE_DIR, Env:FAKE_LOCALE_FILE -ErrorAction SilentlyContinue
 
 # ---- teardown.ps1
 $r = Run 'teardown.ps1' @('-Serial', 'emulator-5554')
