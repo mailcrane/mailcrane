@@ -258,7 +258,18 @@ class SendActivity : Activity() {
  * share's grant lets the app read them. Read only; any other link is not found.
  */
 class FilesProvider : ContentProvider() {
-    override fun onCreate(): Boolean = true
+    /** Held from choosing a cached file to opening it, so no eviction runs in between (#3098 self-review). */
+    private val cache = Any()
+
+    override fun onCreate(): Boolean {
+        // No open runs yet: a temp file here was left by a process that died while writing it.
+        File(checkNotNull(context).cacheDir, "qa-share")
+            .listFiles()
+            .orEmpty()
+            .filter { it.name.endsWith(".tmp") }
+            .forEach { it.delete() }
+        return true
+    }
 
     override fun query(
         uri: Uri,
@@ -290,7 +301,9 @@ class FilesProvider : ContentProvider() {
         val (bytes, stall) = Sharer.fileSpec(uri) ?: throw FileNotFoundException("not a QA share link")
         if (stall > 0) Thread.sleep(stall.toLong())
         val name = uri.lastPathSegment.orEmpty()
-        return ParcelFileDescriptor.open(fileOf(name, bytes), ParcelFileDescriptor.MODE_READ_ONLY)
+        return synchronized(cache) {
+            ParcelFileDescriptor.open(fileOf(name, bytes), ParcelFileDescriptor.MODE_READ_ONLY)
+        }
     }
 
     /**
@@ -298,6 +311,7 @@ class FilesProvider : ContentProvider() {
      * aside, then renamed in) and named by the name's hash, never the name. Before a new one is made, the oldest go
      * until fewer than [Sharer.MAX_LINKS] are left and they hold at most [MAX_CACHE_BYTES] with it, so one share's
      * files fit and the cache never grows past that; a file the app still has open stays readable once deleted.
+     * Called holding [cache] only, so a single file is written at a time.
      */
     private fun fileOf(
         name: String,
@@ -325,8 +339,8 @@ class FilesProvider : ContentProvider() {
     }
 
     /**
-     * Deletes the least recently used cached files until another of [bytes] fits under both caps. A temp file is
-     * left alone: another open may be writing it, and it deletes its own.
+     * Deletes the least recently used cached files until another of [bytes] fits under both caps. Temp files are
+     * not counted: the one being written is this open's own, and [onCreate] clears any a dead process left.
      */
     private fun makeRoom(
         dir: File,

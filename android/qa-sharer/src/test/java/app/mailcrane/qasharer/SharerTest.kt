@@ -234,4 +234,14 @@ class SharerTest {
         assertTrue("${left.size} files", left.size <= Sharer.MAX_LINKS)
         assertTrue(left.none { it.name.endsWith(".tmp") })
     }
+
+    @Test
+    fun aTempFileLeftByADeadProcessIsClearedWhenTheProviderStarts() {
+        val dir = java.io.File(context.cacheDir, "qa-share").apply { mkdirs() }
+        val left = java.io.File(dir, "qa-share123.tmp").apply { writeText("half written") }
+        val kept = java.io.File(dir, "${Sharer.nameHash("qa-share-1.txt")}-12.txt").apply { writeText("qa-share 012") }
+        Robolectric.setupContentProvider(FilesProvider::class.java, Sharer.AUTHORITY)
+        assertFalse(left.exists())
+        assertTrue(kept.exists())
+    }
 }
