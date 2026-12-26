@@ -1230,18 +1230,26 @@ private fun PlainBody(
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     // One Text per piece (#2250): one Text holding a long unbroken line froze the app while it was laid out.
-    val chunks = remember(text) { chunkPlain(text) }
+    // Each block of lines takes the direction of its first strong character, so a hard-wrapped right-to-left
+    // paragraph doesn't flip at a line that starts with a Latin word (#1867): a block whose lines would disagree is a
+    // piece of its own, laid out in the block's direction.
+    val cut = remember(text) { plainPieces(text) }
+    val chunks = cut.pieces
+    val directions = cut.directions
     if (chunks.size <= 1) {
         // An ordinary body is one piece and renders exactly as before, one Text tagged [tag].
         SelectionContainer {
             val annotated = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
             // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest
             // line's (#1859 QA).
-            PlainText(annotated, TextDirection.Content, Modifier.fillMaxWidth().padding(16.dp).testTag(tag))
+            PlainText(
+                annotated,
+                textDirection(directions.firstOrNull()),
+                Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
+            )
         }
         return
     }
-    val directions = remember(chunks) { continuedDirections(chunks) }
     // Links are found in the whole text once and each piece takes its slice, so a link a cut runs through is
     // tappable in both pieces and opens the whole URL, not the half in one piece.
     val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
@@ -1262,15 +1270,9 @@ private fun PlainBody(
                             remember(annotatedText, i) {
                                 annotatedText.subSequence(starts[i], starts[i] + chunks[i].length)
                             }
-                        val direction =
-                            when (directions[i]) {
-                                true -> TextDirection.Rtl
-                                false -> TextDirection.Ltr
-                                null -> TextDirection.Content
-                            }
                         PlainText(
                             annotated,
-                            direction,
+                            textDirection(directions[i]),
                             Modifier.testTag("$tag-$i").fillMaxWidth(),
                             dropTrailingBreak = true,
                         )
@@ -1293,6 +1295,14 @@ private fun PlainBody(
     }
 }
 
+/** A piece's direction from [plainPieces]: right to left, left to right, or each paragraph its own (null). */
+private fun textDirection(rtl: Boolean?): TextDirection =
+    when (rtl) {
+        true -> TextDirection.Rtl
+        false -> TextDirection.Ltr
+        null -> TextDirection.Content
+    }
+
 /** [text] as a plain body shows it: with its links made tappable unless [links] is false (#667). */
 private fun plainAnnotated(
     text: String,
@@ -1311,9 +1321,9 @@ private fun plainAnnotated(
 /**
  * One Text of a plain body, with [modifier]. [direction] is [TextDirection.Content], so each paragraph takes its
  * direction from its own first strong character, not the device's (#1344), unless the Text continues a paragraph cut
- * in pieces (#2250). With [dropTrailingBreak], a piece that ends with its paragraph's line
- * break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the empty line a trailing
- * break adds: the next piece starts on the next line anyway.
+ * in pieces (#2250) or is a block of lines that would disagree (#1867). With [dropTrailingBreak], a piece that ends
+ * with its paragraph's line break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the
+ * empty line a trailing break adds: the next piece starts on the next line anyway.
  */
 @Composable
 private fun PlainText(
