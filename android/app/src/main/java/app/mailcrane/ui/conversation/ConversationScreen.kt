@@ -120,6 +120,7 @@ import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.message.actionRefusalText
+import app.mailcrane.ui.message.attachmentNoticeText
 import app.mailcrane.ui.message.followLink
 import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
@@ -1568,7 +1569,7 @@ private fun LoadedMessageBody(
             composeTo = composeTo,
         )
     }
-    val attachments = rememberAttachmentHandlers(viewModel, snackbar)
+    val attachments = rememberAttachmentHandlers(viewModel)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     linkPreview?.let { preview ->
         LinkPreviewDialog(
@@ -1596,6 +1597,7 @@ private fun LoadedMessageBody(
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = attachments.open,
         onSaveAttachment = attachments.save,
+        onUnlockBody = attachments.unlockBody,
         actions =
             CardActions(
                 onReply = { ready, kind ->
@@ -1652,6 +1654,10 @@ internal suspend fun cardEffect(
             }
         MessageEffect.AttachmentCantOpen ->
             notify(resources.getString(R.string.attachment_cant_open))
+        MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
+        MessageEffect.AttachmentKeysUnavailable, MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved,
+        is MessageEffect.AttachmentNotSaved,
+        -> notify(resources.getString(attachmentNoticeText(effect)))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
         // actions are the full reader's: nothing here sends them.
         MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
@@ -1838,6 +1844,8 @@ internal fun ExpandedMessageCard(
      * a plain-text body has it at once. A failed card is timed out: it has no body to be seen (#2311).
      */
     onLaidOut: (LaidOut) -> Unit = {},
+    /** The crypto banner's Unlock (#2764): null offers none. */
+    onUnlockBody: (() -> Unit)? = null,
 ) {
     val html = (state as? MessageState.Ready)?.message?.body is MessageBody.Html
     // A body that's slow to download doesn't hold the cards below it for ever (#2225 review): after as long as a page
@@ -1899,6 +1907,7 @@ internal fun ExpandedMessageCard(
                     onOpenAttachment = onOpenAttachment,
                     onSaveAttachment = onSaveAttachment,
                     onBodyLaidOut = onLaidOut,
+                    onUnlockBody = onUnlockBody,
                 )
                 // Wraps onto more lines at a large font, never cut off.
                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag(CARD_ACTIONS)) {
