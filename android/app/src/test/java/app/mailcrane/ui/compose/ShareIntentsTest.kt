@@ -429,6 +429,55 @@ class ShareIntentsTest {
     }
 
     @Test
+    fun linksLeftOutAreCounted() {
+        // #1956: 60 short links keep 51 and drop 9; a link of exactly 1,024 characters is kept, 1,025 is dropped.
+        fun read(uris: List<Uri>) =
+            sharedUris(
+                Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris)),
+                multiple = true,
+            )
+        val sixty = read((1..60).map { Uri.parse("content://org.example.files/$it") })
+        assertEquals(MAX_KEPT_SHARED_URIS, sixty.kept.size)
+        assertEquals(9, sixty.dropped)
+        val prefix = "content://org.example.files/"
+        val edge = read(listOf(Uri.parse(prefix + "a".repeat(MAX_SHARED_URI_CHARS - prefix.length))))
+        assertEquals(1, edge.kept.size)
+        assertEquals(0, edge.dropped)
+        val long = Uri.parse(prefix + "a".repeat(MAX_SHARED_URI_CHARS - prefix.length + 1))
+        val three = read(listOf(Uri.parse(prefix + "1"), long, Uri.parse(prefix + "2")))
+        assertEquals(listOf(prefix + "1", prefix + "2"), three.kept)
+        assertEquals(1, three.dropped)
+        // A single share with one over-long link drops it.
+        val single =
+            sharedUris(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, long), multiple = false)
+        assertEquals(SharedUris(emptyList(), 1), single)
+        // None dropped: nothing to tell.
+        assertEquals(0, read((1..3).map { Uri.parse("$prefix$it") }).dropped)
+    }
+
+    @Test
+    fun theDroppedCountReachesThePrefillAndSurvivesRecreation() {
+        val uris = ArrayList((1..60).map { Uri.parse("content://org.example.files/$it") })
+        val read =
+            shareRequestOf(Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris))
+                as ShareRequest.Open
+        assertEquals(9, read.prefill.droppedFiles)
+        val out = Bundle()
+        saveShare(read.prefill, out)
+        val parcel = Parcel.obtain()
+        val restored =
+            try {
+                out.writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                Bundle.CREATOR.createFromParcel(parcel).apply { classLoader = ComposePrefill::class.java.classLoader }
+            } finally {
+                parcel.recycle()
+            }
+        val again = shareOnCreate(Intent(Intent.ACTION_SEND), restored) as ShareRequest.Open
+        assertEquals(9, again.prefill.droppedFiles)
+    }
+
+    @Test
     fun theLogLineHoldsCountsOnly() {
         val line =
             ShareRequest

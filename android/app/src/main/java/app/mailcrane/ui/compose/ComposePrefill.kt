@@ -43,4 +43,9 @@ data class ComposePrefill(
      * the share opens. Only a share in the waiting slot carries it, never a draft, an outbox row or the store.
      */
     val replacedShare: Boolean = false,
+    /**
+     * How many of the share's links were left out before Compose (#1956): each over the length limit, and every one
+     * past the cap. Compose says so in the attach notice, once; never saved with a message.
+     */
+    val droppedFiles: Int = 0,
 ) : Serializable
