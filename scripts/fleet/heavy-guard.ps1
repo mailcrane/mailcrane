@@ -225,6 +225,23 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         if (@($bare | Where-Object { $_ -match '^(-c|--exec|-x|-O|--open-files-in-pager|--upload-pack|--receive-pack|--config-env|--output|--output-directory|-o|-D|--dir|--clobber)(=|$)' -or $_ -match '^-[cDo].' }).Count -gt 0) { return $false }
         # A substring test, not -like: a trusted folder holding '[' made -like throw on every git or gh command (#3075).
         if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/').IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { return $false }
+        # The trusted copy named another way, quoted or not (#3084): a word holding its folder's name, a short name
+        # (MAILCR~1) or a `..` path segment. A quoted path is still a path; only a quoted value right after a text
+        # option (--body, --title, -m, --grep...) is text, as a PR comment about the guard. `...` in a range
+        # (origin/main...HEAD) is not a `..` segment.
+        $prose = [regex]::Replace($Text, '(?<=(^|\s)(--body|-b|--title|-t|--message|-m|--grep|--jq|-q|--notes|--search|-S)(\s+|=))("[^"]*"|''[^'']*'')', '""')
+        $leafName = if ($Dir) { (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
+        foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
+            $p = ($w -replace "['`"]", '') -replace '\\', '/'
+            if ($leafName -and $leafName.Length -ge 4 -and $p.IndexOf($leafName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false }
+            if ($p -match '(^|/)\.\.(/|$)') { return $false }
+            # A short name is a path segment with ~ and a digit, and no ':' (HEAD~1:x is a revision): before a '/'
+            # (MAILCR~1/x), or anywhere in an absolute path (C:/.../FLEET-~1). A bare HEAD~3 or main~1 is a revision.
+            $segs = @($p -split '/')
+            for ($s = 0; $s -lt $segs.Count; $s++) {
+                if ($segs[$s] -match '~\d' -and $segs[$s] -notmatch ':' -and ($s -lt $segs.Count - 1 -or $p -match '^([A-Za-z]:)?/')) { return $false }
+            }
+        }
         if ($first -match '^git') { return ($words[1] -in $script:GitReads) }
         return ($words[1] -in $script:GhReads)
     }
