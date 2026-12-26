@@ -6,6 +6,11 @@ Adds the dev-mail test account to the debug app on an emulator, through the real
     scripts/fleet/qa/account.ps1 [-Serial <adb serial>] [-Config <emulators.json>] [-Account test|test2] [-LaunchSeconds 30]
 
 After the emulator check (refused with exit 2 on anything that isn't an emulator, before any other adb call),
+grants app.mailcrane.debug POST_NOTIFICATIONS when the device's ro.build.version.sdk is 33 or higher (#3092): from
+Android 13 it is a runtime permission that `pm clear` (qa/clear-data.ps1) revokes, and its system dialog would cover
+the first screen. Only that dialog is skipped; the app's own first-run screens stay as a user sees them. Below 33
+nothing is granted and nothing printed; an SDK that can't be read (an emulator still booting) skips the grant with
+one line, and a grant that fails prints one line with adb's output and the flow goes on. Then it
 makes sure app.mailcrane.debug is in the foreground (it starts it when it isn't), then drives Welcome ->
 Add account (and the debug-build dialog's "I understand", when the build shows it) -> Set up manually -> the IMAP, SMTP and login fields -> Sign in with qa-flow.ps1's tap-text,
 clear and text-env steps, and waits for the Inbox. The launch waits up to -LaunchSeconds (default 30) for the app's focus and then for its
@@ -44,6 +49,19 @@ $imapHost = $imap[0]; $imapPort = $imap[1]; $smtpHost = $smtp[0]; $smtpPort = $s
 # qa-flow's text step takes only these characters: a row that holds others is named here, not left to a parse error.
 foreach ($v in @(@{ N = 'email'; V = $email }, @{ N = 'password'; V = $password }, @{ N = 'IMAP server'; V = $imapHost }, @{ N = 'IMAP port'; V = $imapPort }, @{ N = 'SMTP server'; V = $smtpHost }, @{ N = 'SMTP port'; V = $smtpPort })) {
     if ($v.V -notmatch '^[A-Za-z0-9@._-]+$') { Write-Output "qa/account: the $($v.N) in docs/dev-mail.md holds characters the text step cannot type"; exit 1 }
+}
+
+# POST_NOTIFICATIONS (#3092): the package and the permission are literals, so nothing from outside picks what is
+# granted. It runs even when the app is already up: granting a granted permission changes nothing.
+$sdk = "$((Invoke-Adb $Serial @('shell', 'getprop', 'ro.build.version.sdk')).Out)".Trim()
+if ($sdk -notmatch '^\d{1,4}$') {
+    Write-Output "qa/account: could not read the SDK level of $Serial ('$sdk'), so POST_NOTIFICATIONS was not granted"
+}
+elseif ([int]$sdk -ge 33) {
+    $g = Invoke-Adb $Serial @('shell', 'pm', 'grant', $QaPackage, 'android.permission.POST_NOTIFICATIONS') -KeepErr
+    if ($g.Code -ne 0 -or $g.Out -match 'Exception|Unknown package') {
+        Write-Output "qa/account: could not grant POST_NOTIFICATIONS: $((@($g.Out -split "`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' ')"
+    }
 }
 
 if (-not (Test-Foreground $Serial)) {

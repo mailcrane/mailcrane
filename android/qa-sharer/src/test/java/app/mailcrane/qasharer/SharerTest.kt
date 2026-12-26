@@ -163,7 +163,7 @@ class SharerTest {
         val bytes = ParcelFileDescriptor.AutoCloseInputStream(provider.openFile(short, "r")).use { it.readBytes() }
         assertTrue((System.nanoTime() - started) / 1_000_000 >= 200)
         assertEquals(5_000, bytes.size)
-        // The same size again comes from the cached file.
+        // The long link is served at its size too.
         assertEquals(5_000L, provider.openFile(long, "r").use { it.statSize })
 
         val other = Uri.parse("content://${Sharer.AUTHORITY}/other")
@@ -174,5 +174,83 @@ class SharerTest {
             assertTrue("$bad", runCatching { provider.openFile(bad, "r") }.exceptionOrNull() is FileNotFoundException)
         }
         assertTrue(runCatching { provider.openFile(short, "w") }.exceptionOrNull() is FileNotFoundException)
+    }
+
+    private fun contents(
+        name: String,
+        bytes: Int,
+    ): ByteArray =
+        java.io
+            .ByteArrayOutputStream()
+            .also { Sharer.writeContents(name, bytes, it) }
+            .toByteArray()
+
+    @Test
+    fun eachLinkOfAShareHasContentsOfItsOwnAtItsExactSize() {
+        // #3098: the app drops a second file with the same contents as already attached (#1442), so n links must be n
+        // different files, at every size from 16 bytes.
+        for (n in listOf(3, 60)) {
+            for (bytes in listOf(16, 1_024, 100_000)) {
+                val all = (1..n).map { contents("qa-share-$it.txt", bytes) }
+                assertTrue("$n at $bytes", all.all { it.size == bytes })
+                assertEquals("$n at $bytes", n, all.map { it.toList() }.toSet().size)
+            }
+        }
+    }
+
+    @Test
+    fun theSameLinkGivesTheSameContentsAndZeroBytesStayEmpty() {
+        for (bytes in listOf(1, 15, 16, 1_024, 100_000)) {
+            assertTrue("$bytes", contents("qa-share-7.txt", bytes).contentEquals(contents("qa-share-7.txt", bytes)))
+        }
+        assertEquals(0, contents("qa-share-1.txt", 0).size)
+        // The name is in the first line, for whoever opens the file.
+        assertTrue(String(contents("qa-share-7.txt", 1_024)).lineSequence().first().endsWith(" qa-share-7.txt"))
+    }
+
+    @Test
+    fun aNameOverAThousandCharactersIsHashedNotWrittenOut() {
+        val one = "a".repeat(1_100) + "1.txt"
+        val two = "a".repeat(1_100) + "2.txt"
+        val first = contents(one, 2_048)
+        assertEquals(2_048, first.size)
+        assertFalse(String(first).contains("a".repeat(100)))
+        assertFalse(first.contentEquals(contents(two, 2_048)))
+    }
+
+    @Test
+    fun theProviderServesDifferentFilesForOneShareAndKeepsItsCacheBounded() {
+        val provider = Robolectric.setupContentProvider(FilesProvider::class.java, Sharer.AUTHORITY)
+        val request = ShareRequest(count = 3, long = 1, nulls = 0, bytes = 64, stallMs = 0, grant = true)
+        val read = { uri: Uri ->
+            ParcelFileDescriptor.AutoCloseInputStream(provider.openFile(uri, "r")).use { it.readBytes().toList() }
+        }
+        val served = (1..3).map { read(Sharer.link(request, it)) }
+        assertEquals(3, served.toSet().size)
+        assertTrue(served.all { it.size == 64 })
+        assertEquals(served[1], read(Sharer.link(request, 2)))
+
+        val dir = java.io.File(context.cacheDir, "qa-share")
+        for (i in 1..Sharer.MAX_LINKS + 40) {
+            read(
+                Sharer.link(
+                    request.copy(count = Sharer.MAX_LINKS, long = 0, bytes = 8 + i % 3),
+                    1 + i % Sharer.MAX_LINKS,
+                ),
+            )
+        }
+        val left = dir.listFiles().orEmpty()
+        assertTrue("${left.size} files", left.size <= Sharer.MAX_LINKS)
+        assertTrue(left.none { it.name.endsWith(".tmp") })
+    }
+
+    @Test
+    fun aTempFileLeftByADeadProcessIsClearedWhenTheProviderStarts() {
+        val dir = java.io.File(context.cacheDir, "qa-share").apply { mkdirs() }
+        val left = java.io.File(dir, "qa-share123.tmp").apply { writeText("half written") }
+        val kept = java.io.File(dir, "${Sharer.nameHash("qa-share-1.txt")}-12.txt").apply { writeText("qa-share 012") }
+        Robolectric.setupContentProvider(FilesProvider::class.java, Sharer.AUTHORITY)
+        assertFalse(left.exists())
+        assertTrue(kept.exists())
     }
 }

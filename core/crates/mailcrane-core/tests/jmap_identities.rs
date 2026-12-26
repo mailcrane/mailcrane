@@ -355,6 +355,7 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              DROP TRIGGER IF EXISTS drafts_upload_leftover;
              ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_last_at;
+             DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
              DROP TABLE jmap_paging;

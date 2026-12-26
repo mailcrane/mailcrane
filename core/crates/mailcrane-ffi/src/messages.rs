@@ -1204,9 +1204,15 @@ pub(crate) fn read_message(
                 if let Some(account) = account {
                     // The From the sender check reads (#2667).
                     let from = parsed.from.first().map(|a| a.email.as_str());
-                    detail.invite = crate::calendar::card_for(&store, account, invite, from)
-                        .ok()
-                        .flatten();
+                    // The header chip's verdict (#2675).
+                    let failed = detail
+                        .sender_check
+                        .as_ref()
+                        .is_some_and(|c| c.verdict == Some(AuthVerdict::Failed));
+                    detail.invite =
+                        crate::calendar::card_for(&store, account, invite, from, failed)
+                            .ok()
+                            .flatten();
                 }
             }
             // At most the cap of each, before the look-alike check (#2725 review).

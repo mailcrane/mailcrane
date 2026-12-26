@@ -48,7 +48,9 @@ internal fun ComposeAttachments(
     onDismissNotice: () -> Unit = {},
     onRemoveForwarded: (UInt) -> Unit = {},
 ) {
-    state.attachNotice?.let { AttachNotice(it, onDismissNotice) }
+    if (state.attachNotice != null || state.attachDropped > 0) {
+        AttachNotice(state.attachNotice.orEmpty(), state.attachDropped, onDismissNotice)
+    }
     if (state.readsPending) ReadingFiles(state.filesBeingRead.coerceAtLeast(1), closing = state.closeWhenRead)
     val forwarded = state.keptForwarded
     val forwardedUnknown = state.forwardAttachmentsOf != null && state.forwardedFiles == null
@@ -150,10 +152,12 @@ private fun AttachmentChip(
 @Composable
 private fun AttachNotice(
     refused: List<RefusedFile>,
+    dropped: Int,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val limit = Formatter.formatShortFileSize(context, MAX_ATTACHMENT_BYTES)
+    val total = refused.size + dropped
     Row(
         modifier =
             Modifier
@@ -169,13 +173,21 @@ private fun AttachNotice(
                 .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
         ) {
             Text(
-                text = pluralStringResource(R.plurals.compose_attach_refused, refused.size, refused.size),
+                text = pluralStringResource(R.plurals.compose_attach_refused, total, total),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
             )
             refused.forEach { file ->
                 Text(
                     text = refusedLine(file, limit, context),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            // With no refused file the first line already counts them: "and N more" would add the same ones twice.
+            if (dropped > 0 && refused.isNotEmpty()) {
+                Text(
+                    text = pluralStringResource(R.plurals.compose_attach_dropped, dropped, dropped),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -199,6 +211,7 @@ private fun refusedLine(
 ): String =
     when (file.reason) {
         RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, isolate(file.name))
+        RefusedReason.TIMED_OUT -> stringResource(R.string.compose_attach_refused_timed_out, isolate(file.name))
         RefusedReason.ALREADY_ATTACHED -> stringResource(R.string.compose_attach_refused_duplicate, isolate(file.name))
         RefusedReason.NOT_ALLOWED -> stringResource(R.string.compose_attach_refused_not_allowed, isolate(file.name))
         RefusedReason.TOO_MANY ->
