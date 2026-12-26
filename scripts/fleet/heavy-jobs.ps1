@@ -181,8 +181,10 @@ public sealed class FleetJob : IDisposable {
         // earlier round (by creation time).
         var aliveUntil = new Dictionary<int, long>();
         var told = new Dictionary<int, long>();
-        // When each in told was stopped (a file time), so a client its cargo started in the moment before the
-        // stop took is still the run's (#3083).
+        // Each this call tried to stop, whether or not that took (it may have exited by itself just before), by
+        // creation time, and when (a file time): a client its cargo started in the moment before is still the
+        // run's (#3083).
+        var tried = new Dictionary<int, long>();
         var stoppedAt = new Dictionary<int, long>();
         for (int round = 0; round < 50; round++) {
             left = 0;
@@ -191,6 +193,7 @@ public sealed class FleetJob : IDisposable {
             var create = new Dictionary<int, long>();
             var until = new Dictionary<int, long>();
             var toldNow = new Dictionary<int, long>();
+            var triedNow = new Dictionary<int, long>();
             var parent = new Dictionary<int, int>();
             var named = new List<int>();
             var ordinary = new List<int>();
@@ -224,7 +227,7 @@ public sealed class FleetJob : IDisposable {
                 if (!create.TryGetValue(id, out childTime)) continue;
                 long known;
                 if (!seenAt.TryGetValue(id, out known) || known != childTime) {
-                    char up = ParentKind(id, childTime, parent, create, seenAt, kind, aliveUntil, told, stoppedAt);
+                    char up = ParentKind(id, childTime, parent, create, seenAt, kind, aliveUntil, tried, stoppedAt);
                     // Its parent was read just before it appeared: placed next round, spared until then.
                     if (up == '?') { detached.Add(id); waiting++; continue; }
                     Remember(id, up == 'o' ? 'c' : 'd', create, seenAt, kind);
@@ -239,7 +242,7 @@ public sealed class FleetJob : IDisposable {
             }
             foreach (int id in ordinary) {
                 if (SparedByAncestry(id, create, parent, detached)) continue;
-                if (Stop(id, create, toldNow)) left++;
+                if (Stop(id, create, toldNow, triedNow)) left++;
             }
             foreach (int id in clients) {
                 // A client a daemon started (it has none, but a reused id could say so) is the daemon's.
@@ -251,10 +254,11 @@ public sealed class FleetJob : IDisposable {
                 // On the last round it goes anyway (a cargo that wouldn't stop has already been reported).
                 if (round < 49 && parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && upTime <= create[id]
                     && !(told.TryGetValue(up, out toldTime) && toldTime == upTime)) { waiting++; continue; }
-                if (Stop(id, create, toldNow)) left++;
+                if (Stop(id, create, toldNow, triedNow)) left++;
             }
             long stopped = DateTime.UtcNow.ToFileTimeUtc();
-            foreach (var t in toldNow) { told[t.Key] = t.Value; stoppedAt[t.Key] = stopped; }
+            foreach (var t in toldNow) told[t.Key] = t.Value;
+            foreach (var t in triedNow) { tried[t.Key] = t.Value; stoppedAt[t.Key] = stopped; }
             if (left == 0 && waiting == 0) return 0;
             left += waiting;
             Thread.Sleep(100);
@@ -286,22 +290,26 @@ public sealed class FleetJob : IDisposable {
     // it's not known (not in the job, never seen, or a later process under a reused id, or gone before the child
     // was created, so the id may have been reused in between), which is how a daemon started from outside the job
     // looks. '?' when the parent is still there but was last read before the child was created: ask next round.
-    // A parent this call stopped (told, by creation time) counts as alive until a second after the stop: it was
-    // read before it started the child and is gone by the next round, but it's still the run's (#3083).
-    public static char ParentKind(int id, long childTime, Dictionary<int, int> parent, Dictionary<int, long> create, Dictionary<int, long> seenAt, Dictionary<int, char> kind, Dictionary<int, long> aliveUntil, Dictionary<int, long> told, Dictionary<int, long> stoppedAt) {
+    // A parent this call tried to stop (tried, by creation time) counts as alive until a second after: it was read
+    // before it started the child and is gone by the next round (stopped, or exited by itself just before), but
+    // it's still the run's (#3083).
+    public static char ParentKind(int id, long childTime, Dictionary<int, int> parent, Dictionary<int, long> create, Dictionary<int, long> seenAt, Dictionary<int, char> kind, Dictionary<int, long> aliveUntil, Dictionary<int, long> tried, Dictionary<int, long> stoppedAt) {
         int up;
-        long upTime, last, now, toldTime, stopTime;
+        long upTime, last, now, triedTime, stopTime;
         if (!parent.TryGetValue(id, out up) || !seenAt.TryGetValue(up, out upTime) || upTime > childTime) return 'd';
         if (aliveUntil.TryGetValue(up, out last) && last >= childTime) return kind[up];
-        if (told.TryGetValue(up, out toldTime) && toldTime == upTime && stoppedAt.TryGetValue(up, out stopTime)
+        if (tried.TryGetValue(up, out triedTime) && triedTime == upTime && stoppedAt.TryGetValue(up, out stopTime)
             && childTime <= stopTime + 10000000) return kind[up];
         return create.TryGetValue(up, out now) && now == upTime ? '?' : 'd';
     }
 
     // Stops one process, if it's still in the job and the one seen this round (the same creation time), and notes
-    // it in told once Windows has taken the stop. True when it was there to stop, whether or not that worked: the
-    // round isn't the last.
-    bool Stop(int id, Dictionary<int, long> create, Dictionary<int, long> told) {
+    // it in told once Windows has taken the stop; tried notes every one this was asked to stop, by the creation time
+    // seen this round, even one already gone. True when it was there to stop, whether or not that worked: the round
+    // isn't the last.
+    bool Stop(int id, Dictionary<int, long> create, Dictionary<int, long> told, Dictionary<int, long> tried) {
+        long seen;
+        if (create.TryGetValue(id, out seen)) tried[id] = seen;
         IntPtr p = OpenProcess(ProcessAccess, false, id);
         if (p == IntPtr.Zero) return false;
         try {

@@ -341,24 +341,24 @@ Start-Sleep -Seconds 120
     $alive[1] = 400; $alive[2] = 350; $alive[3] = 950; $alive[4] = 250; $alive[5] = 280
     $now = New-Object 'System.Collections.Generic.Dictionary[int,long]'
     $now[1] = 100; $now[5] = 100
-    # 6 and 7: cargo this call stopped, last read alive at 250 and gone since; 6 stopped at 260, 7 at 260 too but
-    # remembered from a creation time (50) that isn't the one seen, so it's another process under a reused id.
+    # 6 and 7: cargo this call tried to stop (it may have exited by itself), last read alive at 250 and gone since;
+    # 6 tried at 260, 7 at 260 too but from a creation time (50) that isn't the one seen: another process under its id.
     $seen[6] = 100; $kinds[6] = [char]'o'; $alive[6] = 250
     $seen[7] = 100; $kinds[7] = [char]'o'; $alive[7] = 250
-    $told = New-Object 'System.Collections.Generic.Dictionary[int,long]'
+    $tried = New-Object 'System.Collections.Generic.Dictionary[int,long]'
     $stopped = New-Object 'System.Collections.Generic.Dictionary[int,long]'
-    $told[6] = 100; $stopped[6] = 260; $told[7] = 50; $stopped[7] = 260
+    $tried[6] = 100; $stopped[6] = 260; $tried[7] = 50; $stopped[7] = 260
     $pa = New-Object 'System.Collections.Generic.Dictionary[int,int]'
     $pa[10] = 1; $pa[11] = 2; $pa[12] = 3; $pa[13] = 99; $pa[14] = 4; $pa[15] = 5; $pa[16] = 6; $pa[17] = 6; $pa[18] = 7
-    Check ([FleetJob]::ParentKind(10, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'o') "one whose parent is the run's cargo is the run's client"
-    Check ([FleetJob]::ParentKind(11, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'c') 'one a client started (seen, even once gone) is a daemon: its parent is spared'
-    Check ([FleetJob]::ParentKind(12, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'d') 'one whose parent id was reused by a later process looks detached'
-    Check ([FleetJob]::ParentKind(13, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'d') 'one whose parent was never seen in the job looks detached'
-    Check ([FleetJob]::ParentKind(14, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'d') 'one whose parent had gone before it was created looks detached (its id may have been reused in between)'
-    Check ([FleetJob]::ParentKind(15, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'?') 'one whose living parent was read just before it was created is placed next round'
-    Check ([FleetJob]::ParentKind(16, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'o') "one the run's cargo started just before this call stopped it is the run's client, though the cargo is gone (#3083)"
-    Check ([FleetJob]::ParentKind(17, 260 + 20000000, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'d') 'one created more than a second after its parent was stopped looks detached (the id may have been reused)'
-    Check ([FleetJob]::ParentKind(18, 300, $pa, $now, $seen, $kinds, $alive, $told, $stopped) -eq [char]'d') 'a stop noted for another process under the parent id counts for nothing'
+    Check ([FleetJob]::ParentKind(10, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'o') "one whose parent is the run's cargo is the run's client"
+    Check ([FleetJob]::ParentKind(11, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'c') 'one a client started (seen, even once gone) is a daemon: its parent is spared'
+    Check ([FleetJob]::ParentKind(12, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'d') 'one whose parent id was reused by a later process looks detached'
+    Check ([FleetJob]::ParentKind(13, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'d') 'one whose parent was never seen in the job looks detached'
+    Check ([FleetJob]::ParentKind(14, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'d') 'one whose parent had gone before it was created looks detached (its id may have been reused in between)'
+    Check ([FleetJob]::ParentKind(15, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'?') 'one whose living parent was read just before it was created is placed next round'
+    Check ([FleetJob]::ParentKind(16, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'o') "one the run's cargo started just before this call tried to stop it (stopped or exited) is the run's client, though the cargo is gone (#3083)"
+    Check ([FleetJob]::ParentKind(17, 260 + 20000000, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'d') 'one created more than a second after its parent was stopped looks detached (the id may have been reused)'
+    Check ([FleetJob]::ParentKind(18, 300, $pa, $now, $seen, $kinds, $alive, $tried, $stopped) -eq [char]'d') 'a stop noted for another process under the parent id counts for nothing'
 
     # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
     # The run lets go of its job only once the watchdog holds it, so the child is still stopped.
