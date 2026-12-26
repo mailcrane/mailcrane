@@ -19,8 +19,10 @@ import org.junit.Test
 class PromptClosedTest {
     private val settle = PROMPT_CLOSED_AFTER_MS
 
+    private var showing = false
+
     private fun TestScope.watch(focused: MutableStateFlow<Boolean>) =
-        launch { awaitPromptClosed(focused, settle) }.also { runCurrent() }
+        launch { awaitPromptClosed(focused, gone = { !showing }, settleMs = settle) }.also { runCurrent() }
 
     @Test
     fun `the prompt taking the focus and giving it back for good counts as closed`() =
@@ -64,6 +66,24 @@ class PromptClosedTest {
             assertFalse(closed.isCompleted)
             // Back on the PIN screen: closed for good this time.
             focused.value = true
+            advanceTimeBy(settle + 1)
+            assertTrue(closed.isCompleted)
+        }
+
+    @Test
+    fun `a focus back while the prompt is still up isn't closed until the prompt goes`() =
+        runTest {
+            val focused = MutableStateFlow(true)
+            showing = true
+            val closed = watch(focused)
+            focused.value = false
+            runCurrent()
+            // Split screen: the user taps into the app's half while the prompt still shows.
+            focused.value = true
+            advanceTimeBy(settle * 4)
+            assertFalse(closed.isCompleted)
+            // The prompt closes with no answer: its fragment goes.
+            showing = false
             advanceTimeBy(settle + 1)
             assertTrue(closed.isCompleted)
         }

@@ -2015,8 +2015,8 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
             }
         // A prompt closed with no answer reaching us (Back on the system PIN screen, #2777 QA) counts as a cancel, so
         // the notice shows and the tap works again. An answer that did come changes the request and ends this first.
-        if (asked) {
-            awaitPromptClosed(snapshotFlow { window.isWindowFocused })
+        if (asked && activity != null) {
+            awaitPromptClosed(snapshotFlow { window.isWindowFocused }, gone = { !DeviceAuth.showing(activity) })
             answer(false)
         }
     }
@@ -2026,18 +2026,23 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
 internal const val PROMPT_CLOSED_AFTER_MS = 1_500L
 
 /**
- * Returns once the system prompt has closed (#2777 QA): the window lost its focus to it, got it back, and kept it for
- * [settleMs]. A focus back only for a moment, as when the fingerprint dialog hands over to the PIN screen, doesn't
- * count. Never returns while the prompt hasn't taken the focus.
+ * Returns once the system prompt has closed (#2777 QA): the window lost its focus to it, got it back, kept it for
+ * [settleMs], and the prompt is [gone] (its fragment removed). A focus back only for a moment, as when the fingerprint
+ * dialog hands over to the PIN screen, doesn't count, nor does one while the prompt is still up (split screen, or a
+ * window without focus when the prompt was asked for). Never returns while the prompt hasn't taken the focus.
  */
 internal suspend fun awaitPromptClosed(
     focused: Flow<Boolean>,
+    gone: () -> Boolean,
     settleMs: Long = PROMPT_CLOSED_AFTER_MS,
 ) {
     while (true) {
         focused.first { !it }
         focused.first { it }
-        if (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) return
+        // Each period the window keeps its focus, check again: the prompt's fragment goes a moment after it closes.
+        while (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) {
+            if (gone()) return
+        }
     }
 }
 
