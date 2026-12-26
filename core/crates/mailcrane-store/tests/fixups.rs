@@ -127,3 +127,29 @@ fn a_database_with_many_accounts_is_cleaned_in_one_open() -> R {
     assert!(all.iter().flatten().all(|u| !u.contains("token")));
     Ok(())
 }
+
+/// A clean-up that fails for any reason (a full disk, a read-only file, here
+/// a trigger that refuses its mark) does not stop the store from opening: it
+/// is rolled back whole and runs again at the next open (#2907 self-review).
+#[test]
+fn a_failed_clean_up_still_opens_and_runs_again_next_time() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    old_database(&path)?;
+    Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER refuse_mark BEFORE INSERT ON one_time_fixups \
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )?;
+    let store = Store::open(&path)?;
+    assert_eq!(store.list_accounts()?.len(), 8);
+    drop(store);
+    assert_eq!(
+        urls(&path)?[0],
+        Some("https://h/session?access_token=old".to_owned()),
+        "rolled back whole"
+    );
+    Connection::open(&path)?.execute_batch("DROP TRIGGER refuse_mark;")?;
+    drop(Store::open(&path)?);
+    assert_eq!(urls(&path)?[0], Some("https://h/session".to_owned()));
+    Ok(())
+}
