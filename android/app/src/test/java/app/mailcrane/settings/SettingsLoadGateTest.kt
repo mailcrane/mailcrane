@@ -124,6 +124,7 @@ class SettingsLoadGateTest {
                 onCleanLinksChange = record,
                 onConfirmLinksChange = record,
                 onHideOutsideChange = record,
+                onAttachmentReminderChange = record,
             )
         if (read) return settings
         return settings.copy(
@@ -141,6 +142,7 @@ class SettingsLoadGateTest {
             cleanLinks = null,
             confirmLinks = null,
             hideOutside = null,
+            attachmentReminder = null,
         )
     }
 

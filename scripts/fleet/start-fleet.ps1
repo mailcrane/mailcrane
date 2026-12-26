@@ -382,6 +382,9 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
             $norm = $line -replace '\\', '/'
             if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
             if (Test-UnsafeAllowLine $norm) { $dropped++; $script:droppedFleetLines.Add($line); continue }
+            # The checker's stricter test too (#2778): `Bash(./build.sh)`, `Bash(cargo build)`, `Bash(dotnet *)`, `PowerShell(Start-Process *)`
+            # run the branch's files with no prompt. Only when the trusted checker is loaded (it is, for a review or QA seat).
+            if ((Get-Command Get-UnsafeAllowReason -ErrorAction SilentlyContinue) -and (Get-UnsafeAllowReason $line $TrustedDir)) { $dropped++; $script:droppedFleetLines.Add($line); continue }
         }
         $kept.Add($line)
     }
@@ -798,10 +801,23 @@ function Move-DirectoryRetry([string] $From, [string] $To, [int] $Tries = 20, [i
     }
 }
 
+# The full commit SHA of the remote-tracking origin/main, or '' when there is none (#2791). git looks a short name up in
+# refs/heads before refs/remotes, so a local branch called 'origin/main' (any seat can make one; `gh pr checkout` of a
+# PR whose head branch has that name does too) would win a plain "origin/main" lookup and feed the trusted copy. The full
+# refs/remotes/origin/main name is matched as it stands, so no branch can shadow it. A start takes its one commit from
+# Sync-FleetMain (#2809), which sets refs/remotes/origin/main to it.
+function Get-RemoteMainSha([string] $Repo) {
+    try {
+        $sha = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
+        if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { return '' }
+        return $sha
+    } catch { return '' }
+}
+
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
 # (or sits in) a link, since a link into a worktree is the same hole. It writes next to the copy and swaps, and
 # marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
-function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
+function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'refs/remotes/origin/main') {
     $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
     Assert-TrustedFolder $full $Repo 'trusted copy'
     $env:GIT_NO_REPLACE_OBJECTS = '1'   # a refs/replace/<sha> would make git archive read another tree for the commit (#2888 review)
@@ -1822,6 +1838,7 @@ if (-not $mainSha) { Stop-Fleet 'fetching main failed.' }
 # (#2710 review). The trusted copy, refreshed from the main just fetched from the fixed URL, before any window opens and on a restart too
 # (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
 $trustedRoot = Get-TrustedFleetRoot
+# One commit for the start: the SHA Sync-FleetMain returned, never the name 'origin/main' (#2791, #2809).
 try {
     $trustedSha = Update-TrustedFleet $root $trustedRoot $mainSha
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
@@ -1855,6 +1872,12 @@ if ($checkSeat) {
     $checkFile = if ($checkFolder) { Join-Path ($checkFolder -replace '/', '\') 'branch-settings-check.ps1' } else { '' }
     if ($checkFile) { . $checkFile }
     $userProblems = if ($checkFile) { @(Get-UserSettingsProblems (Get-UserSettingsPath)) } else { @() }
+    # Each review or QA seat's own checker reads the user file too (#2778): a seat whose folder holds a different copy is not
+    # judged by the first seat's. A child scope, so the functions it defines don't replace the ones loaded above.
+    foreach ($cs in @($Seats | Where-Object { $_ -in 'review', 'qa' } | Select-Object -Skip 1)) {
+        $cf = Join-Path ((Get-BranchCheckFolder $cs) -replace '/', '\') 'branch-settings-check.ps1'
+        if ($cf -ne $checkFile) { $userProblems += @(& { . $cf; Get-UserSettingsProblems (Get-UserSettingsPath) } | Where-Object { $userProblems -notcontains $_ }) }
+    }
     if ($userProblems.Count -gt 0) {
         Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
     }
@@ -1943,6 +1966,9 @@ function Initialize-Worktree([string] $Seat) {
     # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
     # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
     if ($Seat -in 'review', 'qa' -and $script:checkFile) {
+        # This seat's own checker (#2778), not the first review or QA seat's: dot-sourced here, so it applies to this call only.
+        $seatCheck = Join-Path ((Get-BranchCheckFolder $Seat) -replace '/', '\') 'branch-settings-check.ps1'
+        if ($seatCheck -ne $script:checkFile -and (Test-Path -LiteralPath $seatCheck)) { . $seatCheck }
         # The filtered settings.local.json is kept outside every worktree too (#2776): a branch that tracks the file replaces
         # the one just written, and the hook (and this check) write this copy back over it. Same text, same bytes.
         $localSource = Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat

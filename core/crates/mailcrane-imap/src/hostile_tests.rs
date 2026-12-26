@@ -2091,17 +2091,45 @@ async fn a_stored_span_adds_at_most_the_held_cap() {
     assert_eq!(sent(&written).lines().count(), windows);
 }
 
-/// #2694 self-review: a keyed search passes the window cap, since its empty
-/// windows are answers and an old match is reached only by asking them all.
+/// #2699: a hostile `EXISTS` of 4,294,967,295 with every window of a keyed
+/// search answered empty costs the window cap's round trips, not a million.
+/// The scan says the windows below weren't asked (`unanswered`), and that
+/// every one it asked was answered (`capped`), so what it found above them,
+/// or nothing, is an answer for the newer messages only.
 #[tokio::test]
-async fn a_keyed_search_reads_past_the_window_cap() {
+async fn a_keyed_search_stops_at_the_window_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
+    let mut answers = vec!["* SEARCH 4294967295\r\n"];
+    answers.resize(windows + 1, "* SEARCH\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan(u32::MAX, 1, u32::MAX, &[crate::SearchKey::Unseen], 10)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered && scan.capped);
+    assert_eq!(scan.uids, vec![u32::MAX]);
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #2694 self-review, #2699: a keyed search of a folder its caller holds
+/// gets the held windows too, so a real folder it has read is still
+/// searched to its end.
+#[tokio::test]
+async fn a_keyed_search_of_a_held_folder_reads_to_its_end() {
     let windows = usize::try_from(crate::MAX_UID_WINDOWS * 4).expect("fits");
     let mut answers = vec!["* SEARCH\r\n"; windows];
     answers.push("* SEARCH 5\r\n");
     let (mut session, written) = scan_script(&answers);
     let exists = u32::try_from((windows + 1) * 4096).expect("fits");
     let scan = session
-        .uid_search_newest_scan(exists, 1, u32::MAX, &[crate::SearchKey::Unseen], 10)
+        .uid_search_newest_scan_held(
+            exists,
+            1,
+            u32::MAX,
+            &[crate::SearchKey::Unseen],
+            10,
+            usize::try_from(exists).expect("fits"),
+        )
         .await
         .expect("scanned");
     assert!(!scan.unanswered);
@@ -3462,6 +3490,82 @@ async fn a_message_expunged_in_the_same_answer_is_gone_not_no_body() {
             );
         }
     }
+}
+
+// ---- #1917: every short line read past counts --------------------------
+
+#[test]
+fn an_endless_run_of_short_lines_ends_at_the_budget_not_the_timeout() {
+    // `* 1 FETCH (A {0}` then `a {0}` over and over: no over-long line, so
+    // nothing was charged but the framed part. Forty-eight times the budget is
+    // sent; the skip must stop near the budget, poisoned, without reading
+    // the rest.
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 64 * 1024,
+        max_command_bytes: 1024 * 1024,
+    };
+    let total = 48 * 1024 * 1024;
+    let script = past_the_frame_cap("{0}\r\n", "a {0}\r\n", total).text("A0001 OK done\r\n");
+    let (mut session, read) = script.session_with(limits);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let first = runtime.block_on(search(&mut session));
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(session.is_poisoned(), "stopped at the budget, not in step");
+    assert!(
+        read.load(Ordering::Relaxed) < total / 2,
+        "read {} of {total}",
+        read.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn a_big_real_answer_of_small_lines_is_read_past_in_step() {
+    // A QRESYNC SELECT of a huge folder: far more than twice the command
+    // budget of small lines, then the tagged reply. The skip must not poison
+    // the session (#1917 review).
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 64 * 1024,
+        max_command_bytes: 1024 * 1024,
+    };
+    let script = past_the_frame_cap("{0}\r\n", "a {0}\r\n", 5 * 1024 * 1024)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n");
+    let (first, poisoned, second) = search_then_noop_in_time(script, limits).expect("in time");
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(!poisoned, "read past, in step");
+    assert!(second.is_ok(), "{second:?}");
+}
+
+#[test]
+fn an_answer_of_small_lines_over_the_budget_is_still_read_past_in_step() {
+    // The answer goes a little over the command budget, then ends: the skip
+    // has to get to the tagged reply, with its own count of short lines.
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 64 * 1024,
+        max_command_bytes: 1024 * 1024,
+    };
+    let script = past_the_frame_cap("{0}\r\n", "a {0}\r\n", 1024 * 1024 + 4096)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n");
+    let (first, poisoned, second) = search_then_noop_in_time(script, limits).expect("in time");
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(!poisoned, "read past, in step");
+    assert!(second.is_ok(), "{second:?}");
 }
 
 // ---- #1795: a FLAGS or PERMANENTFLAGS line over the line cap ----------
