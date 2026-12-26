@@ -46,6 +46,10 @@ $asks = @(
     'gh repo clone o/r C:/Users/X/AppData/Local/MAILCR~1/fleet-trusted/y',
     'gh repo clone o/r C:\Users\X\AppData\Local\MAILCR~1\FLEET-~1\y',
     'gh repo clone o/r C:/Users/X/AppData/Local/mailcrane/FLEET-~1',
+    'gh repo clone o/r ~/AppData/Local/mailcrane/FLEET-~1',
+    'git fetch -q "../../AppData/Local/x" main',
+    "git checkout -t '../x'",
+    'git log -b "C:/x/fleet-trusted"',
     "gh repo clone o/r `"C:/Users/X/MAILCR~1/y`"",
     'gh release download v1 --dir C:/x/fleet-trusted',
     'gh repo clone o/r C:/x/Fleet-Trusted/y',
@@ -65,6 +69,9 @@ $plain = @(
     'gh pr comment 5 --body "the fleet-trusted copy and MAILCR~1 and ../x"',
     "gh pr edit 5 --title 'fleet-trusted: quoted paths ask'",
     "git log --grep `"fleet-trusted`"",
+    'git commit -m "fleet-trusted: note about ../x"',
+    "gh pr create -t 'fleet-trusted asks' -b 'see ../x and MAILCR~1/y'",
+    "gh api repos/o/r -q '.fleet-trusted'",
     'gh repo clone o/r C:/tmp/x',
     'git show HEAD~1:scripts/fleet/heavy-guard.ps1',
     'git diff origin/main~1',
@@ -76,6 +83,13 @@ foreach ($seat in 'review', 'qa', 'mailbot.review', 'mailbot.qa') {
     foreach ($cmd in $plain) { Check (-not (Test-BranchBuildCommand $cmd $seat)) "$seat lets '$cmd' through" }
 }
 foreach ($cmd in $asks) { Check (-not (Test-BranchBuildCommand $cmd 'mailbot.dev1')) "dev1 is unchanged on '$cmd'" }
+# A trusted folder whose name is under 4 characters: its full path inside quotes still asks (#3084 self-review).
+$env:MAILCRANE_FLEET_TRUSTED = 'C:/ft/scripts/fleet'
+foreach ($cmd in @('gh repo clone o/r "C:/ft/scripts/fleet/x"', "gh repo clone o/r 'C:\ft\scripts\fleet\x'")) {
+    Check (Test-BranchBuildCommand $cmd 'mailbot.review') "short trusted folder: review asks on '$cmd'"
+}
+Check (-not (Test-BranchBuildCommand 'gh repo clone o/r C:/tmp/x' 'mailbot.review')) 'short trusted folder: review lets another path through'
+$env:MAILCRANE_FLEET_TRUSTED = $trusted
 
 # The hook as a process: asks when attended, refuses when unattended, lets a plain read through.
 function Invoke-Guard([string] $Seat, [string] $Command, [bool] $Unattended) {

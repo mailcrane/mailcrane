@@ -229,17 +229,23 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         # (MAILCR~1) or a `..` path segment. A quoted path is still a path; only a quoted value right after a text
         # option (--body, --title, -m, --grep...) is text, as a PR comment about the guard. `...` in a range
         # (origin/main...HEAD) is not a `..` segment.
-        $prose = [regex]::Replace($Text, '(?<=(^|\s)(--body|-b|--title|-t|--message|-m|--grep|--jq|-q|--notes|--search|-S)(\s+|=))("[^"]*"|''[^'']*'')', '""')
+        # Short options only where they take text: gh's -b, -t, -q (--jq), and git commit's -m. Elsewhere git's -q,
+        # -t and -b take no value, so the quoted word after them is an argument, maybe a path (#3084 self-review).
+        $short = if ($first -match '^gh') { '|-b|-t|-q' } elseif ($words[1] -eq 'commit') { '|-m' } else { '' }
+        $prose = [regex]::Replace($Text, "(?<=(^|\s)(--body|--title|--message|--grep|--jq|--notes|--search$short)(\s+|=))(`"[^`"]*`"|'[^']*')", '""')
         $leafName = if ($Dir) { (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
         foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
             $p = ($w -replace "['`"]", '') -replace '\\', '/'
             if ($leafName -and $leafName.Length -ge 4 -and $p.IndexOf($leafName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false }
+            # The full path inside quotes too ("<trusted>/x"): the check above reads only the words outside quotes.
+            if ($Dir -and $p.IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false }
             if ($p -match '(^|/)\.\.(/|$)') { return $false }
             # A short name is a path segment with ~ and a digit, and no ':' (HEAD~1:x is a revision): before a '/'
-            # (MAILCR~1/x), or anywhere in an absolute path (C:/.../FLEET-~1). A bare HEAD~3 or main~1 is a revision.
+            # (MAILCR~1/x), or anywhere in an absolute or home path (C:/.../FLEET-~1, ~/.../FLEET-~1, //host/...).
+            # A bare HEAD~3 or main~1 is a revision.
             $segs = @($p -split '/')
             for ($s = 0; $s -lt $segs.Count; $s++) {
-                if ($segs[$s] -match '~\d' -and $segs[$s] -notmatch ':' -and ($s -lt $segs.Count - 1 -or $p -match '^([A-Za-z]:)?/')) { return $false }
+                if ($segs[$s] -match '~\d' -and $segs[$s] -notmatch ':' -and ($s -lt $segs.Count - 1 -or $p -match '^(([A-Za-z]:)?/|~/)')) { return $false }
             }
         }
         if ($first -match '^git') { return ($words[1] -in $script:GitReads) }
