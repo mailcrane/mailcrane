@@ -1746,6 +1746,88 @@ async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &s
     assert!(updated.is_ok(), "{stored}: {updated:?}");
 }
 
+/// #2577: a URL saved before #2570 with a token in its query (and one in its
+/// fragment) is read without the token: the server is never sent it, and the
+/// other parameter goes through byte for byte. A server that rejects the
+/// credentials on the cleaned URL answers 401, which the password check
+/// reports as a rejected password, the same as for any account; one that
+/// accepts it is not marked.
+#[tokio::test]
+async fn a_saved_token_in_the_session_url_is_never_sent() {
+    use mailcrane_core::account::setup::{AddAccountError, Protocol, SetupOptions};
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "new-s3cret")
+        .start()
+        .await
+        .expect("server");
+    let stored = format!(
+        "{}/jmap/session?account=1&access_token=old-tok&Token=t2#api_key=frag",
+        server.base_url()
+    );
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &stored,
+        )
+        .expect("account");
+    let secrets = MemorySecretStore::new();
+    let options = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    let wrong = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("old-guess".into()),
+        &options,
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong,
+            Err(AddAccountError::AuthFailed {
+                server: Protocol::Imap
+            })
+        ),
+        "{wrong:?}"
+    );
+    let right = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("new-s3cret".into()),
+        &options,
+    )
+    .await;
+    assert!(right.is_ok(), "{right:?}");
+    let sent = server.requests().await;
+    assert!(!sent.is_empty());
+    for request in &sent {
+        // The literal text the server saw: no token, the other parameter
+        // as stored.
+        assert!(
+            request.query.is_empty() || request.query == "account=1",
+            "{request:?}"
+        );
+    }
+    assert!(sent.iter().any(|r| r.query == "account=1"), "{sent:?}");
+}
+
 #[tokio::test]
 async fn a_jmap_password_account_updates_its_password_against_its_own_server() {
     // #766 part 3: a JMAP account has no IMAP or SMTP server, so the new password is
