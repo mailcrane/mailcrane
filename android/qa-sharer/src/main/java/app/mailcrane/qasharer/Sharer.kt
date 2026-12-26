@@ -15,6 +15,8 @@ import android.provider.OpenableColumns
 import android.util.Log
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.OutputStream
+import java.security.MessageDigest
 
 /*
  * The QA sharer (#3070, docs/decisions/0017-qa-sharer-app.md). `am` can put only strings in an extra, and the app
@@ -175,6 +177,43 @@ object Sharer {
         return intent
     }
 
+    /** A name longer than this is shown in a file's first line by its hash only. */
+    private const val MAX_SHOWN_NAME = 64
+
+    private val FILLER = "qa-share 0123456789 abcdefghijklmnopqrstuvwxyz\n".toByteArray()
+
+    /** 16 hex digits of the SHA-256 of [name]: unique per link name, and safe as part of a file name. */
+    fun nameHash(name: String): String =
+        MessageDigest
+            .getInstance("SHA-256")
+            .digest(name.toByteArray())
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
+
+    /**
+     * Writes the contents of the file called [name], exactly [bytes] bytes, to [out] (#3098): a first line of
+     * [nameHash] and the name (a name over 64 characters is left out), then a line of filler repeated. Two links of
+     * one share have different names, so from 16 bytes their contents differ, and the app attaches each (it drops a
+     * second file with the same contents, #1442); under 16 bytes they differ only as far as the hash's first digits
+     * do, and 0 bytes is empty for every name. The same name and size always give the same contents.
+     */
+    fun writeContents(
+        name: String,
+        bytes: Int,
+        out: OutputStream,
+    ) {
+        val shown = if (name.length <= MAX_SHOWN_NAME) " $name" else ""
+        val first = "${nameHash(name)} qa-share file$shown\n".toByteArray()
+        var left = bytes
+        var line = first
+        while (left > 0) {
+            val n = minOf(left, line.size)
+            out.write(line, 0, n)
+            left -= n
+            line = FILLER
+        }
+    }
+
     /** The size and stall [uri] asks for, checked again here, or null for any other link. */
     fun fileSpec(uri: Uri): Pair<Int, Int>? {
         if (uri.authority != AUTHORITY) return null
@@ -250,25 +289,31 @@ class FilesProvider : ContentProvider() {
         if (mode != "r") throw FileNotFoundException("read only")
         val (bytes, stall) = Sharer.fileSpec(uri) ?: throw FileNotFoundException("not a QA share link")
         if (stall > 0) Thread.sleep(stall.toLong())
-        return ParcelFileDescriptor.open(fileOf(bytes), ParcelFileDescriptor.MODE_READ_ONLY)
+        val name = uri.lastPathSegment.orEmpty()
+        return ParcelFileDescriptor.open(fileOf(name, bytes), ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
-    /** A cached file of [bytes] bytes of text, made once per size (written aside, then renamed in). */
-    private fun fileOf(bytes: Int): File {
+    /**
+     * The cached file of link [name] at [bytes] bytes ([Sharer.writeContents]), made once per name and size (written
+     * aside, then renamed in) and named by the name's hash, never the name. Before a new one is made, the oldest go
+     * until fewer than [Sharer.MAX_LINKS] are left and they hold at most [MAX_CACHE_BYTES] with it, so one share's
+     * files fit and the cache never grows past that; a file the app still has open stays readable once deleted.
+     */
+    private fun fileOf(
+        name: String,
+        bytes: Int,
+    ): File {
         val dir = File(checkNotNull(context).cacheDir, "qa-share").apply { mkdirs() }
-        val file = File(dir, "$bytes.txt")
-        if (file.isFile && file.length() == bytes.toLong()) return file
+        val file = File(dir, "${Sharer.nameHash(name)}-$bytes.txt")
+        if (file.isFile && file.length() == bytes.toLong()) {
+            // Used again: the newest, so a share never loses its own files to the cap.
+            file.setLastModified(System.currentTimeMillis())
+            return file
+        }
+        makeRoom(dir, bytes.toLong())
         val tmp = File.createTempFile("qa-share", ".tmp", dir)
         try {
-            val line = "qa-share 0123456789 abcdefghijklmnopqrstuvwxyz\n".toByteArray()
-            tmp.outputStream().buffered().use { out ->
-                var left = bytes
-                while (left > 0) {
-                    val n = minOf(left, line.size)
-                    out.write(line, 0, n)
-                    left -= n
-                }
-            }
+            tmp.outputStream().buffered().use { Sharer.writeContents(name, bytes, it) }
             if (!tmp.renameTo(file)) {
                 file.delete()
                 if (!tmp.renameTo(file)) throw FileNotFoundException("could not write the QA share file")
@@ -277,6 +322,29 @@ class FilesProvider : ContentProvider() {
             tmp.delete()
         }
         return file
+    }
+
+    /**
+     * Deletes the least recently used cached files until another of [bytes] fits under both caps. A temp file is
+     * left alone: another open may be writing it, and it deletes its own.
+     */
+    private fun makeRoom(
+        dir: File,
+        bytes: Long,
+    ) {
+        val files =
+            dir
+                .listFiles()
+                .orEmpty()
+                .filter { it.name.endsWith(".txt") }
+                .sortedBy { it.lastModified() }
+                .toMutableList()
+        var total = files.sumOf { it.length() }
+        while (files.isNotEmpty() && (files.size >= Sharer.MAX_LINKS || total + bytes > MAX_CACHE_BYTES)) {
+            val oldest = files.removeAt(0)
+            total -= oldest.length()
+            oldest.delete()
+        }
     }
 
     override fun insert(
@@ -296,4 +364,9 @@ class FilesProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
     ): Int = 0
+
+    private companion object {
+        /** What the cached files hold at most: 25 of the largest, on an emulator's disk. */
+        const val MAX_CACHE_BYTES = 1_000_000_000L
+    }
 }
