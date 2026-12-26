@@ -73,8 +73,11 @@ object DeviceAuth {
      * shown since (#2777 review).
      */
     fun cancel(prompt: Prompt) {
-        prompt.shown?.cancelledAt = SystemClock.elapsedRealtime()
-        prompt.library.cancelAuthentication()
+        val shown = prompt.shown
+        shown?.cancelledAt = SystemClock.elapsedRealtime()
+        // The library keeps one prompt per activity: once a newer one showed, or this one's answer came, cancelling
+        // would close the newer one (#2777 review).
+        if (shown == null || up === shown) prompt.library.cancelAuthentication()
     }
 
     /**

@@ -370,6 +370,12 @@ sealed interface MessageState {
 internal const val WHERE_IT_WENT_MS = 10 * 60 * 1000L
 
 /**
+ * How long a screen-lock prompt that never took the focus keeps the app lock held off with no answer (#2777 review):
+ * long enough for one that shows late to be answered, and not for good.
+ */
+internal const val PROMPT_UNSEEN_PAUSE_MS = 60_000L
+
+/**
  * One open message. Downloads the body if it isn't stored yet, marks the message as read as the
  * "Mark as read" setting says (M4-15), and re-reads it with remote images allowed when the user asks, for this message only.
  */
@@ -545,12 +551,17 @@ class MessageViewModel
         // until it does, or can't any more, a Save as's document stays (#2777 review).
         private val unanswered = AtomicReference<UnlockRequest?>(null)
 
-        // The prompt that holds the app lock off ([promptShown]), until its first answer, its close, a newer prompt or
-        // the screen leaving ends it once (#2777 review); 0 for none. A late answer can't end the pause twice.
-        private val pausedFor = AtomicLong()
+        // The prompt that holds the app lock off ([promptShown]), until its first answer, its close, a newer prompt,
+        // [PROMPT_UNSEEN_PAUSE_MS] or the screen leaving ends it once (#2777 review). A late answer can't end the
+        // pause twice; the app lock counts it with other cards' ([AppLock.holdFor]).
+        private val paused = AtomicReference<Pause?>(null)
+
+        private class Pause(
+            val seq: Long,
+        )
 
         /** The prompt holding the app lock off, or 0: for tests. */
-        internal val pauseHolder: Long get() = pausedFor.get()
+        internal val pauseHolder: Long get() = paused.get()?.seq ?: 0L
 
         // The body's Unlock succeeded and its read is under way: a body still locked after it says so (#2764 review).
         private val bodyUnlocked =
@@ -1632,7 +1643,7 @@ class MessageViewModel
          */
         private fun dropUnlock() {
             forgetUnanswered()
-            endPause(pausedFor.get(), ok = false)
+            paused.get()?.let { endPause(it.seq, ok = false) }
             val unlock = _unlock.getAndUpdate { null } ?: return
             (unlock.purpose as? UnlockPurpose.Save)?.let { removeLater(it.target) }
         }
@@ -1644,8 +1655,10 @@ class MessageViewModel
          */
         fun promptShown(seq: Long) {
             forgetUnanswered()
-            pausedFor.set(seq)
-            appLock.beginAuthentication()
+            val pause = Pause(seq)
+            appLock.holdFor(pause)
+            // An older one of ours whose answer can't come any more lets go, after this one holds the lock off.
+            paused.getAndSet(pause)?.let { appLock.releaseFor(it, success = false) }
         }
 
         /** Ends the app-lock pause if the prompt [seq] still holds it: once per prompt. */
@@ -1653,7 +1666,8 @@ class MessageViewModel
             seq: Long,
             ok: Boolean,
         ) {
-            if (seq != 0L && pausedFor.compareAndSet(seq, 0L)) appLock.endAuthentication(ok)
+            val pause = paused.get()?.takeIf { it.seq == seq } ?: return
+            if (paused.compareAndSet(pause, null)) appLock.releaseFor(pause, ok)
         }
 
         /** No answer can come for the [unanswered] prompt any more: a Save as's document goes. */
@@ -1738,7 +1752,15 @@ class MessageViewModel
             seen: Boolean = true,
         ): Boolean {
             val request = takeUnlock(seq) ?: return false
-            if (seen) endPause(seq, ok = false)
+            if (seen) {
+                endPause(seq, ok = false)
+            } else {
+                // Not for good: one whose answer never comes would keep the app lock off while the reader is open.
+                viewModelScope.launch {
+                    delay(PROMPT_UNSEEN_PAUSE_MS)
+                    endPause(seq, ok = false)
+                }
+            }
             unanswered.set(request)
             when (val purpose = request.purpose) {
                 is UnlockPurpose.Open -> {

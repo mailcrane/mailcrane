@@ -64,6 +64,9 @@ class DeviceAuthTest {
         val older = DeviceAuth.prompt(activity, "Unlock") { }
         val newer = DeviceAuth.prompt(activity, "Unlock") { }
         DeviceAuth.cancel(older)
+        ShadowLooper.idleMainLooper()
+        // The library keeps one prompt per activity: the older one's cancel must not reach it.
+        assertNotNull(activity.supportFragmentManager.findFragmentByTag("androidx.biometric.BiometricFragment"))
         SystemClock.sleep(PROMPT_CANCEL_GRACE_MS)
         assertTrue("the newer one is still up", promptUp(newer.shown, SystemClock.elapsedRealtime(), false))
         assertEquals(-1L, newer.shown?.cancelledAt)

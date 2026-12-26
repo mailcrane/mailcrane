@@ -106,6 +106,7 @@ private fun messageViewModel(
     snoozeWakes: SnoozeWakeSchedule = SnoozeWakeSchedule {},
     saved: SavedStateHandle = SavedStateHandle(),
     markWhenShown: Boolean = false,
+    appLock: AppLock? = null,
 ) = madeViewModels.make(MessageViewModel::class) {
     MessageViewModel(
         core,
@@ -117,7 +118,7 @@ private fun messageViewModel(
         handOff,
         refresher,
         snoozeWakes,
-        AppLock(settings),
+        appLock ?: AppLock(settings),
         saved,
         ID,
         markWhenShown,
@@ -3992,6 +3993,51 @@ class MessageViewModelTest {
             vm.onHidden(leftForGood = true)
             assertEquals(0L, vm.pauseHolder)
         }
+
+    @Test
+    fun anUnseenPromptsPauseEndsAfterTheLimit() =
+        runTest {
+            // #2777 review: one whose answer never comes mustn't keep the app lock off while the reader is open.
+            val lock = AppLock(FakeAppSettings())
+            val vm = messageViewModel(appLock = lock)
+            vm.unlockBody()
+            val seq = requireNotNull(vm.unlock.value).seq
+            vm.promptShown(seq)
+            vm.unlockClosed(seq, seen = false)
+            advanceTimeBy(PROMPT_UNSEEN_PAUSE_MS - 1)
+            assertEquals(seq, vm.pauseHolder)
+            assertEquals(1, lock.pauseOwners)
+            advanceTimeBy(2)
+            assertEquals(0L, vm.pauseHolder)
+            assertEquals(0, lock.pauseOwners)
+        }
+
+    @Test
+    fun oneCardsAnswerLeavesTheAppLockHeldForAnotherCardsPrompt() {
+        // #2777 review: a conversation's cards share the app lock; card B's answer can't end card A's pause.
+        val lock = AppLock(FakeAppSettings())
+        val a = messageViewModel(appLock = lock)
+        val b = messageViewModel(appLock = lock)
+        a.unlockBody()
+        val seqA = requireNotNull(a.unlock.value).seq
+        a.promptShown(seqA)
+        a.unlockClosed(seqA, seen = false)
+        b.unlockBody()
+        val seqB = requireNotNull(b.unlock.value).seq
+        b.promptShown(seqB)
+        assertEquals(2, lock.pauseOwners)
+        b.unlockDone(seqB, ok = false)
+        assertEquals("A still holds it", 1, lock.pauseOwners)
+        a.unlockDone(seqA, ok = false)
+        assertEquals(0, lock.pauseOwners)
+        // Another screen's own prompt takes the pause over: a late release leaves it.
+        a.unlockBody()
+        val again = requireNotNull(a.unlock.value).seq
+        a.promptShown(again)
+        lock.beginAuthentication()
+        a.unlockDone(again, ok = false)
+        assertEquals(0, lock.pauseOwners)
+    }
 
     @Test
     fun aRefusedPromptKeepsTheUnansweredSaveAsAndSaysAnotherUnlockIsOpen() =
