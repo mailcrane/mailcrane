@@ -111,7 +111,7 @@ $bad = @(
     @{ A = @('-Length', '100', '-Subject', ('s' * 100), '-Serial', $S); W = 'a -Length shorter than the fixed part' },
     @{ A = @('-Length', '200', '-Subject', ('s' * 1001), '-Serial', $S); W = 'a -Subject over 1,000 characters' }
 )
-foreach ($to in 'a b@example.com', 'a&b@example.com', 'a?b@example.com', 'a#b@example.com', 'a;b@example.com', 'a$(id)@example.com', 'a`id`@example.com', "a$([char]0xE9)@example.com", 'noat.example.com', 'a@b@example.com', '@example.com', 'a@', 'a@example.com,b@example.com', 'a@exa_mple.com') {
+foreach ($to in 'a b@example.com', 'a&b@example.com', 'a?b@example.com', 'a#b@example.com', 'a;b@example.com', 'a$(id)@example.com', 'a`id`@example.com', "a$([char]0xE9)@example.com", 'noat.example.com', 'a@b@example.com', '@example.com', 'a@', 'a@example.com,b@example.com', 'a%2Cb@example.com', 'a%3Bb@example.com', 'a@exa_mple.com') {
     $bad += @{ A = @('--cmd', "-Length 200 -To ($(Get-B64Expr $to)) -Serial '$S'"); W = "-To '$to'" }
 }
 $bad += @{ A = @('--cmd', "-Length 200 -To ($(Get-B64Expr "a@example.com`n")) -Serial '$S'"); W = '-To with a trailing newline' }
@@ -170,11 +170,11 @@ else {
     $u = Get-Link @(Invoke-DeviceCommand $r.Cmds[0])
     CheckRun $r ($r.Code -eq 0 -and $u -ceq ('mailto:qa@example.com?subject=' + ('s' * 64) + '&body=')) 'a -Length that leaves no body sends an empty body= and the exact length'
     $sub = "R$([char]0xE9): it's `"x`" & y; `$(touch /tmp/pwned) ``id`` #? 100% $([char]0xD83D)$([char]0xDE00)`n end"
-    $r = Run @('--cmd', "-Length 400 -To 'qa.x_y%z+1@ex-ample.co' -Subject ($(Get-B64Expr $sub)) -Serial '$S'")
+    $r = Run @('--cmd', "-Length 400 -To 'qa.x_y-z+1@ex-ample.co' -Subject ($(Get-B64Expr $sub)) -Serial '$S'")
     $u = Get-Link @(Invoke-DeviceCommand $r.Cmds[0])
     $q = if ($u) { $u.Substring(0, $u.IndexOf('&body=')) } else { '' }
     $decoded = if ($q) { [Uri]::UnescapeDataString($q.Substring($q.IndexOf('subject=') + 8)) } else { '' }
-    CheckRun $r ($r.Code -eq 0 -and $u.Length -eq 400 -and $u.StartsWith('mailto:qa.x_y%z+1@ex-ample.co?subject=') -and $decoded -ceq $sub -and $q -cmatch '\Amailto:[^?]+\?subject=[A-Za-z0-9._~%-]+\z') 'a tricky -Subject arrives percent-encoded (no shell or URI delimiter) and decodes back unchanged'
+    CheckRun $r ($r.Code -eq 0 -and $u.Length -eq 400 -and $u.StartsWith('mailto:qa.x_y-z+1@ex-ample.co?subject=') -and $decoded -ceq $sub -and $q -cmatch '\Amailto:[^?]+\?subject=[A-Za-z0-9._~%-]+\z') 'a tricky -Subject arrives percent-encoded (no shell or URI delimiter) and decodes back unchanged'
     $null = & $bash -c 'test -e /tmp/pwned' 2>&1
     Check ($LASTEXITCODE -ne 0) 'no -Subject ran as shell (no /tmp/pwned)'
 

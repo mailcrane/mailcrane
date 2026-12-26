@@ -19,7 +19,7 @@ one exec argument is limited to 131,072 bytes on Linux (MAX_ARG_STRLEN) and `am`
 -Recipients <n> (1 to 300) sends `mailto:qa1@example.com,qa2@example.com,...` with n addresses in all (the app
 refuses more than 100, MAX_SHARED_RECIPIENTS); -To, if given, is the first of the n.
 
-Give exactly one of -Length and -Recipients. -To must be one plain address (letters, digits, `._%+-`, one `@`,
+Give exactly one of -Length and -Recipients. -To must be one plain address (letters, digits, `._+-`, one `@`,
 then letters, digits, `.-`); anything else is refused. -Subject (up to 1,000 characters) is percent-encoded into
 the link (RFC 6068 §2: every UTF-8 byte but A-Za-z0-9._~- as %XX).
 
@@ -78,7 +78,7 @@ $hasLength = $PSBoundParameters.ContainsKey('Length')
 $hasRecipients = $PSBoundParameters.ContainsKey('Recipients')
 if ($hasLength -eq $hasRecipients) { Exit-Refused 'give exactly one of -Length and -Recipients.' }
 $hasTo = $PSBoundParameters.ContainsKey('To')
-if ($hasTo -and $To -cnotmatch '\A[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\z') { Exit-Refused "-To must be one plain address (name@domain); got '$(Get-QaPrintable $To)'." }
+if ($hasTo -and $To -cnotmatch '\A[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\z') { Exit-Refused "-To must be one plain address (name@domain); got '$(Get-QaPrintable $To)'." }
 $hasSubject = $PSBoundParameters.ContainsKey('Subject')
 if ($hasSubject -and $Subject.Length -gt $MaxSubject) { Exit-Refused "-Subject is over $MaxSubject characters." }
 
