@@ -26,6 +26,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -449,6 +450,20 @@ class ComposeContentTest {
         compose.onNodeWithContentDescription("Dismiss notice").performClick()
         compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("compose-attach-notice").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun linksLeftOutBeforeComposeAreCountedOnceInTheNotice() {
+        // #1956 review: with no refused file, the first line counts them; "and 9 more" would count them twice.
+        var state by mutableStateOf(ComposeUiState(accounts = one, fromAccountId = 1, attachDropped = 9))
+        compose.setContent { MailcraneTheme { ComposeContent(state, ComposeActions()) } }
+        compose.onNodeWithText("9 files weren’t attached").assertIsDisplayed()
+        assertEquals(0, compose.onAllNodesWithText("more", substring = true).fetchSemanticsNodes().size)
+        // With a refused file of its own, the rest follow as "and N more".
+        state = state.copy(attachNotice = listOf(RefusedFile("gone.txt", RefusedReason.UNREADABLE)))
+        compose.waitForIdle()
+        compose.onNodeWithText("10 files weren’t attached").assertIsDisplayed()
+        compose.onNodeWithText("and 9 more files weren’t attached").assertIsDisplayed()
     }
 
     @Test
