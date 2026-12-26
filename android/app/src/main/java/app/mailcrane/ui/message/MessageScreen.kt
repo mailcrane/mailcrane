@@ -171,6 +171,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /** Message [messageId], opened from the list. */
@@ -1979,9 +1980,14 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
     LaunchedEffect(request) {
         val seq = request?.seq ?: return@LaunchedEffect
         val activity = context as? FragmentActivity
+        // Once per prompt: the stand-in cancel below and a real answer never both count (#2777 self-review). The
+        // library posts a real answer before it removes the prompt's fragment, so that one comes first.
+        val answered = AtomicBoolean(false)
         val answer: (Boolean) -> Unit = { ok ->
-            viewModel.appLock.endAuthentication(ok)
-            viewModel.unlockDone(seq, ok)
+            if (answered.compareAndSet(false, true)) {
+                viewModel.appLock.endAuthentication(ok)
+                viewModel.unlockDone(seq, ok)
+            }
         }
         val asked =
             when {
