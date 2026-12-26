@@ -136,20 +136,23 @@ CheckRun $r ($r.Code -eq 2 -and $r.Cmds.Count -eq 0) 'an offline device is refus
 # 'mailto:qa@example.com?body=' is 27 characters: -Length 65537 leaves 65510 a's, made from 131020 bytes of `yes a`.
 $r = Run @('-Length', '65537', '-Serial', $S)
 $fixed = B64 'mailto:qa@example.com?body='
-CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 131020|tr -d '\n');u=`$p`$b;[ `${#u} -eq 65537 ]||{ echo `"Error: the device built `${#u} characters, not 65537`";exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link of 65537 characters') '-Length 65537 sends the fixed generator command and says the length'
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 131020|tr -d '\n');u=`$p`$b;[ `${#u} -eq 65537 ]||{ echo Error: the device built `${#u} characters, not 65537;exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link of 65537 characters') '-Length 65537 sends the fixed generator command and says the length'
 Check ($r.Cmds[0].Length -lt 2000 -and $r.Cmds[0] -notmatch 'aaaa') 'the -Length command is short and holds no run of the body'
 Check (-not ($r.Log -match 'BAD')) 'the device command is one adb argument'
+# The fake adb is a .ps1, so no Windows command line is built: a double quote, which Windows PowerShell passes to
+# adb.exe unescaped and so splits the argument, is checked for here instead (#3080 self-review).
+Check (-not @($r.Cmds + (Run @('-Recipients', '3', '-To', 'me@example.org', '-Serial', $S)).Cmds | Where-Object { $_.Contains('"') }).Count) 'no device command holds a double quote'
 $pkgs = @([regex]::Matches(($r.Log -join ' '), '\b[a-z]+(?:\.[a-z0-9_]+){2,}\b') | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '^android\.|^ro\.' } | Sort-Object -Unique)
 Check ($pkgs.Count -eq 1 -and $pkgs[0] -eq $pkg) "it names only $pkg"
 Check (-not (@($r.Log | Where-Object { $_ -match 'input|keyevent|wakeup|power|locksettings|svc|settings|overlay' }).Count)) 'it never unlocks, wakes, touches the screen or changes a setting'
 
 $r = Run @('-Length', '200', '-To', 'me+tag@mail.example.org', '-Subject', 'Hi there', '-Serial', $S)
 $fixed = B64 'mailto:me+tag@mail.example.org?subject=Hi%20there&body='
-CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 290|tr -d '\n');u=`$p`$b;[ `${#u} -eq 200 ]||{ echo `"Error: the device built `${#u} characters, not 200`";exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg") '-To and -Subject go in the base64 fixed part, the body makes up the rest'
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 290|tr -d '\n');u=`$p`$b;[ `${#u} -eq 200 ]||{ echo Error: the device built `${#u} characters, not 200;exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg") '-To and -Subject go in the base64 fixed part, the body makes up the rest'
 
 $r = Run @('-Recipients', '101', '-Serial', $S)
 $p = B64 'mailto:'
-CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $p|base64 -d;echo x);p=`${p%x};q=;r=;i=1;while [ `$i -le 101 ];do r=`$r`${r:+,}qa`$i@example.com;i=`$((i+1));done;u=`$p`$r`$q;[ `${#u} -eq $(('mailto:' + ((1..101 | ForEach-Object { "qa$_@example.com" }) -join ',')).Length) ]||{ echo `"Error: the device built `${#u} characters, not $(('mailto:' + ((1..101 | ForEach-Object { "qa$_@example.com" }) -join ',')).Length)`";exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link with 101 recipient') '-Recipients 101 sends the fixed loop command and says the count'
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $p|base64 -d;echo x);p=`${p%x};q=;r=;i=1;while [ `$i -le 101 ];do r=`$r`${r:+,}qa`$i@example.com;i=`$((i+1));done;u=`$p`$r`$q;[ `${#u} -eq $(('mailto:' + ((1..101 | ForEach-Object { "qa$_@example.com" }) -join ',')).Length) ]||{ echo Error: the device built `${#u} characters, not $(('mailto:' + ((1..101 | ForEach-Object { "qa$_@example.com" }) -join ',')).Length);exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link with 101 recipient') '-Recipients 101 sends the fixed loop command and says the count'
 
 # ---- exit codes
 $r = Run @('-Length', '200', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }

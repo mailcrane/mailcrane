@@ -113,8 +113,9 @@ else {
 }
 # The link the device built must be exactly the one asked for (#3080 review): if `yes`, `head`, `tr` or `base64` is
 # missing or fails on the image, the link comes out short and the app would see a different case. Then it stops before
-# `am`, and the Error line below makes it exit 1.
-$parts += "[ `${#u} -eq $want ]||{ echo `"Error: the device built `${#u} characters, not $want`";exit 1;}"
+# `am`, and the Error line below makes it exit 1. No double quote: Windows PowerShell passes one to adb.exe unescaped,
+# which would split the command into several arguments (set -f;IFS= keep the unquoted words as they are).
+$parts += "[ `${#u} -eq $want ]||{ echo Error: the device built `${#u} characters, not $want;exit 1;}"
 $deviceCommand = (($parts + "am start -a android.intent.action.VIEW -d `$u -p $QaPackage") -join ';')
 
 $dev = Resolve-QaDevice $Serial $Config
