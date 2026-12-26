@@ -225,6 +225,35 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         if (@($bare | Where-Object { $_ -match '^(-c|--exec|-x|-O|--open-files-in-pager|--upload-pack|--receive-pack|--config-env|--output|--output-directory|-o|-D|--dir|--clobber)(=|$)' -or $_ -match '^-[cDo].' }).Count -gt 0) { return $false }
         # A substring test, not -like: a trusted folder holding '[' made -like throw on every git or gh command (#3075).
         if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/').IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { return $false }
+        # The trusted copy named another way, quoted or not (#3084): a word holding its folder's name, a short name
+        # (MAILCR~1) or a `..` path segment. A quoted path is still a path; only a quoted value right after a text
+        # option (--body, --title, -m, --grep...) is text, as a PR comment about the guard. `...` in a range
+        # (origin/main...HEAD) is not a `..` segment.
+        # Short options only where they take text: gh's -b, -t, -q (--jq), and git commit's -m. Elsewhere git's -q,
+        # -t and -b take no value, so the quoted word after them is an argument, maybe a path (#3084 self-review).
+        $short = if ($first -match '^gh') { '|-b|-t|-q' } elseif ($words[1] -eq 'commit') { '|-m' } else { '' }
+        # Never in `gh repo` (#3086 review): clone and fork --clone write to a path given as an argument, and an
+        # option taking a value can swallow the text option (`gh repo clone o/r -u --body "<trusted>/x"` clones into
+        # the quoted path), so every word there is checked as a path. No other read here writes to a named path.
+        # Search text holding the folder's name or a `..` (git grep "fleet-trusted", --format="%h .. %s") is
+        # checked too and asks: a false ask, accepted, since the guard can't tell a pattern from a path.
+        $prose = if ($first -match '^gh' -and $words[1] -eq 'repo') { $Text } else {
+            [regex]::Replace($Text, "(?<=(^|\s)(--body|--title|--message|--grep|--jq|--notes|--search$short)(\s+|=))(`"[^`"]*`"|'[^']*')", '""') }
+        $leafName = if ($Dir) { (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
+        foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
+            $p = ($w -replace "['`"]", '') -replace '\\', '/'
+            if ($leafName -and $leafName.Length -ge 4 -and $p.IndexOf($leafName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false }
+            # The full path inside quotes too ("<trusted>/x"): the check above reads only the words outside quotes.
+            if ($Dir -and $p.IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false }
+            if ($p -match '(^|/)\.\.(/|$)') { return $false }
+            # A short name is a path segment with ~ and a digit, and no ':' (HEAD~1:x is a revision): before a '/'
+            # (MAILCR~1/x), or anywhere in an absolute or home path (C:/.../FLEET-~1, ~/.../FLEET-~1, //host/...).
+            # A bare HEAD~3 or main~1 is a revision.
+            $segs = @($p -split '/')
+            for ($s = 0; $s -lt $segs.Count; $s++) {
+                if ($segs[$s] -match '~\d' -and $segs[$s] -notmatch ':' -and ($s -lt $segs.Count - 1 -or $p -match '^(([A-Za-z]:)?/|~/)')) { return $false }
+            }
+        }
         if ($first -match '^git') { return ($words[1] -in $script:GitReads) }
         return ($words[1] -in $script:GhReads)
     }
