@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import android.app.Application
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -23,6 +24,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.File
 
 /**
  * #1344: each paragraph of a plain body takes its direction from its own first strong character, as `dir="auto"`
@@ -140,6 +142,67 @@ class ParagraphDirectionTest {
     fun anEnglishParagraphStaysLeftToRightOnAnArabicDevice() {
         show(MessageBody.Plain(paragraphs.joinToString("\n\n"), quoted = null))
         assertEquals(expected, directions("message-plain", paragraphs))
+    }
+
+    /** The plain body of tests/fixtures/mime/rtl-hard-wrapped.eml, with LF line ends as the core hands it over. */
+    private fun hardWrapped(): String {
+        val eml = File("../../tests/fixtures/mime/rtl-hard-wrapped.eml").readText(Charsets.UTF_8)
+        return eml.substringAfter("\r\n\r\n").replace("\r\n", "\n")
+    }
+
+    /** The layout of each Text of the plain body under [tag]: the one Text, or each piece (#2250, #1867) in order. */
+    private fun pieceLayouts(tag: String): List<TextLayoutResult> {
+        val pieces = mutableListOf<TextLayoutResult>()
+        while (compose.onAllNodesWithTag("$tag-${pieces.size}", useUnmergedTree = true).fetchSemanticsNodes().any()) {
+            val results = mutableListOf<TextLayoutResult>()
+            compose
+                .onNodeWithTag("$tag-${pieces.size}", useUnmergedTree = true)
+                .fetchSemanticsNode()
+                .config[SemanticsActions.GetTextLayoutResult]
+                .action!!
+                .invoke(results)
+            pieces += results.single()
+        }
+        return pieces.ifEmpty { listOf(layout(tag)) }
+    }
+
+    /**
+     * The direction each line of [text] is laid out in under [tag] (null for a blank line), across the pieces it is
+     * drawn in. Checks that the pieces joined are [text], so nothing is added between them.
+     */
+    private fun lineDirections(
+        tag: String,
+        text: String,
+    ): List<ResolvedTextDirection?> {
+        val pieces = pieceLayouts(tag)
+        assertEquals(text, pieces.joinToString("") { it.layoutInput.text.text })
+        val directions = mutableListOf<ResolvedTextDirection?>()
+        for (piece in pieces) {
+            val pieceText = piece.layoutInput.text.text
+            var start = 0
+            for (line in pieceText.removeSuffix("\n").split('\n')) {
+                directions += if (line.isBlank()) null else piece.getParagraphDirection(start)
+                start += line.length + 1
+            }
+        }
+        return directions
+    }
+
+    @Test
+    fun aHardWrappedArabicParagraphIsRightToLeftOnEveryLine() {
+        // #1867: the fixture's second line starts with a Latin word and its third with a number. With each line read
+        // on its own, those two were laid out left to right.
+        val text = hardWrapped()
+        show(MessageBody.Plain(text, quoted = null))
+        assertEquals(listOf(Rtl, Rtl, Rtl, null, Ltr, Ltr), lineDirections("message-plain", text))
+    }
+
+    @Test
+    @Config(qualifiers = "ar-rEG-ldrtl")
+    fun aHardWrappedEnglishParagraphStaysLeftToRightOnAnArabicDevice() {
+        val text = hardWrapped()
+        show(MessageBody.Plain(text, quoted = null))
+        assertEquals(listOf(Rtl, Rtl, Rtl, null, Ltr, Ltr), lineDirections("message-plain", text))
     }
 
     @Test
