@@ -44,23 +44,54 @@ pub fn apply_new(
     now: i64,
     listener: &dyn EventListener,
 ) -> Result<RulesReport, StoreError> {
+    apply_pending(store, account, now, listener, true)
+}
+
+/// Runs only the block list (#3017) on new inbox mail of `account`, for a
+/// JMAP account, where the device runs no user rules: nothing when the
+/// account blocks no one, so its mail is left as before. Marks what it
+/// looked at as done, which new-mail notifications wait for.
+pub fn apply_block_list(
+    store: &Store,
+    account: AccountId,
+    now: i64,
+    listener: &dyn EventListener,
+) -> Result<RulesReport, StoreError> {
+    if crate::blocked::conditions(store, account)?.is_empty() {
+        return Ok(RulesReport::default());
+    }
+    apply_pending(store, account, now, listener, false)
+}
+
+fn apply_pending(
+    store: &Store,
+    account: AccountId,
+    now: i64,
+    listener: &dyn EventListener,
+    user_rules: bool,
+) -> Result<RulesReport, StoreError> {
     let pending = store.take_rules_pending(account)?;
     let mut report = RulesReport::default();
     if pending.is_empty() {
         return Ok(report);
     }
-    let rules: Vec<Rule> = store
-        .list_rules(Some(account))?
-        .into_iter()
-        .filter(|r| r.rule.enabled)
-        .collect();
+    let rules: Vec<Rule> = if user_rules {
+        store
+            .list_rules(Some(account))?
+            .into_iter()
+            .filter(|r| r.rule.enabled)
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Rules the server already ran on this mail (no double moves).
     let on_server = server::on_server(store, account)?;
-    // The block list (#3017) runs first, once per message. When the server
-    // ran it, a message it matched has been binned there: nothing here.
+    // The block list (#3017) runs first, once per message, also while the
+    // server's script holds it: the script files a match into the Trash on
+    // delivery, so one found in the inbox got past it (delivered before the
+    // upload) and is binned here.
     let blocked = crate::blocked::conditions(store, account)?;
-    let blocked_on_server = !blocked.is_empty() && server::blocked_on_server(store, account)?;
-    let bin = if blocked.is_empty() || blocked_on_server {
+    let bin = if blocked.is_empty() {
         None
     } else {
         Some(match crate::blocked::trash(store, account)? {
@@ -80,12 +111,8 @@ pub fn apply_new(
             && engine::any_matches(&blocked, &MessageFacts::new(&header, None, now, true));
         if is_blocked {
             if let Some(action) = bin {
-                match apply_action(store, &[header.id], action, now, listener) {
-                    Ok(_) => report.blocked += 1,
-                    Err(crate::actions::ActionError::Store(e)) => return Err(e),
-                    // A Trash that can't take mail: the message stays put.
-                    Err(_) => tracing::warn!(?action, "a blocked sender's message was not moved"),
-                }
+                bin_one(store, header.id, action, now, listener)?;
+                report.blocked += 1;
             }
         } else if !already && !rules.is_empty() {
             report.checked += 1;
@@ -107,6 +134,27 @@ pub fn apply_new(
         store.mark_rules_done(account, header.id, mid.as_deref())?;
     }
     Ok(report)
+}
+
+/// Bins a blocked sender's message with `action`. A Trash that refuses it
+/// leaves it in the inbox marked read, so it never notifies (#3017).
+fn bin_one(
+    store: &Store,
+    message: MessageId,
+    action: Action,
+    now: i64,
+    listener: &dyn EventListener,
+) -> Result<(), StoreError> {
+    let refused = match apply_action(store, &[message], action, now, listener) {
+        Ok(_) => return Ok(()),
+        Err(crate::actions::ActionError::Store(e)) => return Err(e),
+        Err(e) => e,
+    };
+    tracing::warn!(?action, error = %refused, "a blocked sender's message was not moved");
+    match apply_action(store, &[message], Action::MarkRead, now, listener) {
+        Err(crate::actions::ActionError::Store(e)) => Err(e),
+        Ok(_) | Err(_) => Ok(()),
+    }
 }
 
 /// Runs one rule (enabled or not) on the messages now in `folder`.

@@ -407,3 +407,68 @@ fn without_a_trash_new_blocked_mail_is_marked_read_and_stays() {
     let h = f.store.get_message_header(id).expect("get").expect("there");
     assert!(h.details.flags.seen);
 }
+
+/// A Trash the move is refused into (here a virtual folder) leaves the
+/// message in the inbox marked read: it never notifies (#3017 self-review).
+#[test]
+fn a_trash_that_refuses_the_move_marks_new_blocked_mail_read() {
+    let f = fixture(false);
+    f.store
+        .upsert_folder(&NewFolder {
+            account_id: f.account,
+            remote_name: "Trash".into(),
+            display_name: "Trash".into(),
+            delimiter: Some("/".into()),
+            role: Some(FolderRole::Trash),
+            uidvalidity: Some(1),
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: Some(mailcrane_store::VirtualRole::Starred),
+        })
+        .expect("folder");
+    f.block(BlockKind::Address, "ann@example.org", &[])
+        .expect("a");
+    let id = f.add(1, Some("ann@example.org"));
+    let report = apply_new(&f.store, f.account, NOW, &NoListener).expect("rules");
+    assert_eq!(report.blocked, 1);
+    assert_eq!(f.visible(f.inbox), [1]);
+    let h = f.store.get_message_header(id).expect("get").expect("there");
+    assert!(h.details.flags.seen);
+}
+
+/// JMAP (#3017 self-review): the block list runs, the user's rules don't,
+/// and an account that blocks no one keeps its mail untouched.
+#[test]
+fn the_block_list_alone_runs_no_user_rule() {
+    use crate::rules::apply_block_list;
+    let f = fixture(true);
+    let work = folder(&f.store, f.account, "Work", None);
+    f.store
+        .insert_rule(&NewRule {
+            account_id: Some(f.account),
+            name: "Work".into(),
+            enabled: true,
+            match_all: true,
+            stop_processing: false,
+            conditions: vec![RuleCondition::From("joann".into())],
+            actions: vec![RuleAction::Move(work)],
+        })
+        .expect("rule");
+    f.add(1, Some("ann@example.org"));
+    f.add(2, Some("joann@example.org"));
+    let report = apply_block_list(&f.store, f.account, NOW, &NoListener).expect("none");
+    assert_eq!(report, crate::rules::RulesReport::default());
+    // Not looked at: still pending.
+    assert_eq!(f.store.take_rules_pending(f.account).expect("p").len(), 2);
+
+    f.block(BlockKind::Address, "ann@example.org", &[])
+        .expect("a");
+    let report = apply_block_list(&f.store, f.account, NOW, &NoListener).expect("run");
+    assert_eq!(report.blocked, 1);
+    assert_eq!(report.checked, 0);
+    assert_eq!(f.visible(f.inbox), [2]);
+    assert!(f.visible(work).is_empty());
+    assert!(f.store.take_rules_pending(f.account).expect("p").is_empty());
+}

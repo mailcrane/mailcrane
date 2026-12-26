@@ -7,10 +7,11 @@
 //!
 //! Where the account's ManageSieve server runs Mailcrane's script, the
 //! block list goes into it first ([`crate::rules::server`]), so the server
-//! bins the mail before the phone sees it. Everywhere else, and until the
-//! script with the current list is up, [`crate::rules::apply_new`] moves a
-//! new message from a blocked sender to the Trash before the user's rules
-//! run, and new-mail notifications wait for that
+//! bins the mail before the phone sees it. On the device,
+//! [`crate::rules::apply_new`] (JMAP: [`crate::rules::apply_block_list`])
+//! moves a new inbox message from a blocked sender to the Trash before the
+//! user's rules run, which also catches one delivered before the script was
+//! up, and new-mail notifications wait for that
 //! (`Store::take_new_mail`). With no Trash folder, the message is marked
 //! read and stays in the inbox.
 
@@ -83,20 +84,20 @@ pub fn normalize(kind: BlockKind, value: &str) -> Option<String> {
     crate::trusted_images::normalize(kind, value)
 }
 
-/// Whether `address` (already [`normalize`]d) is in `domain` or one of its
-/// subdomains: `b@mail.example.org` is in `example.org`, `a@notexample.org`
-/// is not. Compared label by label, never as a substring.
+/// Whether `address` is in `domain` or one of its subdomains:
+/// `b@mail.example.org` is in `example.org`, `a@notexample.org` is not.
+/// Compared label by label, never as a substring. Both are [`normalize`]d
+/// already (the stored entries are): this runs for every entry on every new
+/// message, so it never normalises again.
 pub fn address_in_domain(address: &str, domain: &str) -> bool {
-    let Some(domain) = normalize(BlockKind::Domain, domain) else {
-        return false;
-    };
     let Some((_, from)) = address.rsplit_once('@') else {
         return false;
     };
-    from == domain
-        || from
-            .strip_suffix(domain.as_str())
-            .is_some_and(|rest| rest.ends_with('.'))
+    !domain.is_empty()
+        && (from == domain
+            || from
+                .strip_suffix(domain)
+                .is_some_and(|rest| rest.ends_with('.')))
 }
 
 /// The user's own addresses, on every account: each account's address

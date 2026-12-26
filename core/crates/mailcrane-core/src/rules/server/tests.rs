@@ -1395,8 +1395,9 @@ async fn a_block_list_alone_makes_a_script() {
     assert!(server.scripts()[SCRIPT_NAME].contains("\"*.example.net\""));
     assert!(blocked_on_server(&f.store, f.account).expect("on server"));
 
-    // The server ran it: the device doesn't move the message again (one in
-    // the inbox got past the script, which only files into the Trash).
+    // One in the inbox got past the script (the script files a match into
+    // the Trash on delivery, so it came before the upload): the device bins
+    // it, so it never notifies.
     let inbox = f
         .store
         .list_folders(f.account)
@@ -1431,8 +1432,8 @@ async fn a_block_list_alone_makes_a_script() {
         .expect("stored");
     let report = crate::rules::apply_new(&f.store, f.account, NOW, &crate::events::NoListener)
         .expect("rules");
-    assert_eq!(report.blocked, 0);
-    assert_eq!(f.store.count_pending_ops(f.account).expect("ops"), 0);
+    assert_eq!(report.blocked, 1);
+    assert_eq!(f.store.count_pending_ops(f.account).expect("ops"), 1);
 }
 
 #[tokio::test]

@@ -14,9 +14,10 @@
 //!
 //! The account's blocked senders (#3017) go first in the script, in groups
 //! of [`script::BLOCK_GROUP`]: a match is filed into the Trash and stops
-//! there. They are no rows in the user's rules. The device leaves the block
-//! list to the server only while the active script is the one for the
-//! current list and rules ([`blocked_on_server`]).
+//! there. They are no rows in the user's rules. The device still bins a
+//! blocked sender's mail it finds in the inbox, which got there before the
+//! upload; [`blocked_on_server`] tells whether the server holds the current
+//! list.
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
 use crate::account::autoconfig::mx::{held_by, site};
@@ -310,10 +311,10 @@ fn script_blocked(store: &Store, account: AccountId) -> Result<Vec<script::Block
     Ok(out)
 }
 
-/// Whether the server runs the account's block list right now (#3017), so
-/// the device doesn't: Mailcrane's script is active and is the one for the
-/// current block list and rules, with the block list in it. Until a change
-/// is uploaded, or after a failed upload, the device runs it.
+/// Whether the server runs the account's current block list (#3017):
+/// Mailcrane's script is active and is the one for the current block list
+/// and rules, with the block list in it. False until a change is uploaded,
+/// and after a failed upload.
 pub fn blocked_on_server(store: &Store, account: AccountId) -> Result<bool, StoreError> {
     let Some(state) = store.server_rules(account)? else {
         return Ok(false);

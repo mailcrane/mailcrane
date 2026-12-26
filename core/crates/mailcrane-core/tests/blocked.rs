@@ -258,8 +258,8 @@ async fn jmap_new_mail_from_a_blocked_sender_goes_to_the_trash() {
         "Reply-To",
     ));
     j.sync_folder(inbox).await.expect("sync");
-    apply_new(&store, account, NOW, &NoListener).expect("rules");
-    j.replay_actions(NOW + 1).await.expect("replay");
+    // What the app's JMAP sync job runs after each folder sync.
+    j.run_block_list(NOW).await;
 
     assert_eq!(subjects(&store, inbox), kept_subjects());
     assert_eq!(notified(&store, account, inbox), kept_subjects());

@@ -324,8 +324,10 @@ mod tests {
         );
 
         let listed = list_blocked_senders(path.clone(), a).expect("list");
-        let values: Vec<(BlockedSenderKind, &str)> =
+        // Oldest first, and the clock may tick between the calls: sorted.
+        let mut values: Vec<(BlockedSenderKind, &str)> =
             listed.iter().map(|b| (b.kind, b.value.as_str())).collect();
+        values.sort_by_key(|&(_, v)| v);
         assert_eq!(
             values,
             [

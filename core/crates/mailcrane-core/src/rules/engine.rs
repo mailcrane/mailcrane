@@ -61,10 +61,8 @@ fn one(c: &RuleCondition, f: &MessageFacts) -> bool {
         RuleCondition::OlderThanDays(days) => {
             !f.new_mail && f.age_secs > i64::from(*days).saturating_mul(86_400)
         }
-        RuleCondition::FromAddress(v) => f.from_addr.as_deref().is_some_and(|from| {
-            crate::blocked::normalize(crate::blocked::BlockKind::Address, v).as_deref()
-                == Some(from)
-        }),
+        // The block list's values are stored normalised (#3017).
+        RuleCondition::FromAddress(v) => f.from_addr.as_deref() == Some(v.as_str()),
         RuleCondition::FromDomain(v) => f
             .from_addr
             .as_deref()
@@ -247,8 +245,13 @@ mod tests {
     /// (From address, display name, condition, matches).
     #[test]
     fn exact_from_address_and_domain() {
-        let address = |a: &str| RuleCondition::FromAddress(a.into());
-        let domain = |d: &str| RuleCondition::FromDomain(d.into());
+        // As stored: the block list keeps its values normalised.
+        use crate::blocked::{normalize, BlockKind};
+        let address = |a: &str| {
+            RuleCondition::FromAddress(normalize(BlockKind::Address, a).unwrap_or_default())
+        };
+        let domain =
+            |d: &str| RuleCondition::FromDomain(normalize(BlockKind::Domain, d).unwrap_or_default());
         let table: &[(Option<&str>, &str, RuleCondition, bool)] = &[
             (
                 Some("ann@example.org"),
