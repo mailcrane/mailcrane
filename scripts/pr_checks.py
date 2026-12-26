@@ -630,7 +630,7 @@ def self_review_pattern():
         return ""
 
 
-SELF_REVIEW_FORM = "Self-review: done (<n> findings, <m> fixed)"
+SELF_REVIEW_FORM = "Self-review: done (medium, <n> findings, <m> fixed)"
 
 
 def self_review_problem(body, draft, labels, paths, author):
@@ -647,7 +647,8 @@ def self_review_problem(body, draft, labels, paths, author):
         return None
     return (
         f"The body has no line of its own in exactly this form: '{SELF_REVIEW_FORM}', for example "
-        "'Self-review: done (8 findings, 6 fixed)'. Anything else (kept findings, notes) goes on the next "
+        "'Self-review: done (medium, 8 findings, 6 fixed)'. The level is the one /code-review ran at (low, medium, high, "
+        "xhigh, max or ultra) and may be left out. Anything else (kept findings, notes) goes on the next "
         "line, not inside the brackets: merge.ps1 refuses the PR without it (#981, #1200). Edit the "
         "description and this check runs again."
     )

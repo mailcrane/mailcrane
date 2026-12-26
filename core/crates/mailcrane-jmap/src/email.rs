@@ -1,8 +1,8 @@
 //! Emails (RFC 8621 §4): listing a mailbox newest first, reading the list
 //! properties, following changes, and downloading the raw message.
 
-use crate::http::{send, sends_blob_credentials, Auth, ClientConfig};
-use crate::request::{call, take, MethodCall};
+use crate::http::{send, sends_blob_credentials, Auth, ClientConfig, JmapConn};
+use crate::request::{call, call_on, take, MethodCall};
 use crate::session::Session;
 use crate::JmapError;
 use hyper::Method;
@@ -882,6 +882,20 @@ pub async fn get_text_bodies(
     config: &ClientConfig,
     ids: &[String],
 ) -> Result<Vec<EmailText>, JmapError> {
+    get_text_bodies_on(&JmapConn::new(), session, auth, config, ids).await
+}
+
+/// [`get_text_bodies`] over `conn`, a connection kept for several calls
+/// (#2458): the first opens it, the next ones reuse it. A call that fails
+/// on a connection the server had closed is sent once more on a new one
+/// (`Email/get` only reads).
+pub async fn get_text_bodies_on(
+    conn: &JmapConn,
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+) -> Result<Vec<EmailText>, JmapError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -900,7 +914,7 @@ pub async fn get_text_bodies(
         }),
         id: "t0".into(),
     }];
-    let args = take(call(session, auth, config, &calls).await?, "t0")?;
+    let args = take(call_on(conn, session, auth, config, &calls).await?, "t0")?;
     parse_text_bodies(&args)
 }
 

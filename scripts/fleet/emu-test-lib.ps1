@@ -63,6 +63,7 @@ elseif ($args[0] -eq 'disconnect') { "disconnected $($args[1])" }
 elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_STATE) { $env:FAKE_STATE } else { 'device' } }
 elseif ($rest -join ' ' -eq 'shell getprop ro.kernel.qemu') { [Console]::Out.Write((Prop $env:FAKE_KERNEL '1') + "`r`n") }
 elseif ($rest -join ' ' -eq 'shell getprop ro.boot.qemu') { [Console]::Out.Write((Prop $env:FAKE_BOOT '') + "`r`n") }
+elseif ($rest[3] -eq 'ls') { if ($env:FAKE_LS_EXIT) { if ($env:FAKE_LS_OUT) { $env:FAKE_LS_OUT } else { 'ls: files/qa-capture: No such file or directory' }; exit [int]$env:FAKE_LS_EXIT } }
 elseif ($rest[0] -eq 'install') {
     # What it installs: the file's content at the moment adb reads it.
     Write-FakeLog ("adb-content " + "$(Get-Content -Raw -LiteralPath $args[-1])".Trim())
@@ -252,7 +253,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_HEAVY_LATE_CLOSE_MS', 'FAKE_HEAVY_BACKLOG', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_LS_EXIT', 'FAKE_LS_OUT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_HEAVY_ENV', 'FAKE_HEAVY_LATE_CLOSE_MS', 'FAKE_HEAVY_BACKLOG', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
