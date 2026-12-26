@@ -404,6 +404,9 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
          ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
          ALTER TABLE outbox DROP COLUMN give_up_from;
          ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+         DROP INDEX idx_messages_text_bytes;
+         ALTER TABLE messages DROP COLUMN text_dropped;
+         ALTER TABLE messages DROP COLUMN text_bytes;
          PRAGMA user_version = 76;",
     )?;
     let store = Store::open(&path)?;
