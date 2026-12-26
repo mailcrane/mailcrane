@@ -1655,6 +1655,61 @@ impl Store {
         Ok(done)
     }
 
+    /// Records a transient refusal (or a search with no answer) without
+    /// touching the step, so the give-up rule can end a run of them (#1932).
+    /// The first of a run (no `rollback_since`) starts it: `rollback_since`
+    /// is `now` and `attempts` starts again from 0, so failures before the
+    /// run (dropped connections) don't count toward the give-up. Later ones
+    /// keep both. Only if the row is still `seen`.
+    pub fn note_snooze_refusal_if(&self, seen: &SnoozeSeen, now: i64) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let done = Self::guarded(
+            &tx,
+            &format!(
+                "UPDATE snoozes SET \
+                 attempts = CASE WHEN rollback_since IS NULL THEN 0 ELSE attempts END, \
+                 rollback_since = COALESCE(rollback_since, ?8) WHERE {SEEN}"
+            ),
+            seen,
+            &[rusqlite::types::Value::Integer(now)],
+        )?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// Ends a run of refusals of a row not being rolled back (#1932): a
+    /// dropped connection came between, so the next refusal starts a new run
+    /// and the give-up counts only refusals in a row. A rollback (step 4)
+    /// keeps its run.
+    pub fn end_snooze_refusal_run(&self, id: SnoozeId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE snoozes SET rollback_since = NULL \
+             WHERE id = ?1 AND state IN ('to_snooze', 'to_wake') AND step < 4",
+            params![id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Step 1 back to step 0, after the server refused the COPY or MOVE
+    /// itself (#1932): one answered NO changed nothing (RFC 9051 §6.4.7,
+    /// §6.4.8), so no copy exists and the move can start afresh. Leaves
+    /// `rollback_since` and `attempts` alone. Only if the row is still
+    /// `seen` and at step 1.
+    pub fn cancel_snooze_move_if(&self, seen: &SnoozeSeen) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let done = Self::guarded(
+            &tx,
+            &format!(
+                "UPDATE snoozes SET step = 0, target_uidnext = NULL, copy_uid = NULL \
+                 WHERE {SEEN} AND step = 1"
+            ),
+            seen,
+            &[],
+        )?;
+        tx.commit()?;
+        Ok(done)
+    }
+
     /// [`Store::reset_snooze_step`], only if the row is still `seen`.
     pub fn reset_snooze_step_if(&self, seen: &SnoozeSeen, now: i64) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
@@ -1714,7 +1769,8 @@ impl Store {
     ) -> Result<Vec<KeywordedMessage>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.message_id_header, j.value FROM messages m, \
-             json_each(m.keywords_json) j \
+             json_each(CASE WHEN json_valid(m.keywords_json) \
+               AND json_type(m.keywords_json) = 'array' THEN m.keywords_json ELSE '[]' END) j \
              WHERE m.folder_id = ?1 AND m.deleted = 0 \
              AND substr(j.value, 1, length(?2)) = ?2 ORDER BY m.id",
         )?;

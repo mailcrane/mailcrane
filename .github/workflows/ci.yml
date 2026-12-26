@@ -287,6 +287,8 @@ jobs:
                   if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
                   ;;
                 android/*) android=true ;;
+                # qa-pgp-fixture.test.ps1 serves these fixtures to the script it tests.
+                core/crates/mailcrane-pgp/tests/fixtures/qa/*) core=true; fleet_reads=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
                 scripts/fleet/fixtures/actionlint/*) actionlint=true ;;
@@ -1127,22 +1129,22 @@ jobs:
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
   # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
   # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
-  # change here. Ten shards (#2100, #2212, #2305, #2485, #2621: three, then four, then five were full at 600 s each, so every new test
+  # change here. Thirteen shards (#2100, #2212, #2305, #2485, #2621, #3007, #3046: three, then four, then five were full at 600 s each, so every new test
   # failed the plan check, and one slow runner ran shard 4 into its deadline; run-fleet-tests.test.ps1 checks that -Shards, the matrix and the job name agree), split by the measured seconds in
   # scripts/fleet/test-times.d, one file per test (#1351, #2040, #2127): two shards dealt by name left one at
   # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
-  # passing. Each shard is planned at about 340 s, at most 420 (70% of 600 s), which leaves room for new tests. The 780 s deadline stays as the backstop
+  # passing. The eleventh came with #3007 and the twelfth and thirteenth with #3046: at eleven the plan was 425 s a shard, over 420, and at thirteen it is about 355 s, which leaves room for new tests. ten tests had no time file, and with their CI times the plan was over 420 s at ten shards. Each shard is planned at about 340 s, at most 420 (70% of 600 s), which leaves room for new tests. The 780 s deadline stays as the backstop
   # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs
   # the job, not shard names. Not fail-fast: a cancelled shard would hide its own
   # failures (#681).
   fleet:
-    name: fleet (${{ matrix.shard }}/10)
+    name: fleet (${{ matrix.shard }}/13)
     needs: changes
     if: needs.changes.outputs.fleet == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -1164,7 +1166,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           FLEET_PROGRESS_FILE: ${{ runner.temp }}\fleet-progress-${{ matrix.shard }}.log
-        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 240 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 10
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 240 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 13
 
       # The runner's own progress lines (start, tick, end per test; #2248), kept even when the job is cancelled
       # (always() also runs then), so a silent hang shows which test it stopped in. If the runner VM itself is lost,

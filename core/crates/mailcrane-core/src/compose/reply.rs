@@ -390,8 +390,30 @@ fn entries(list: &[Address], seen: &mut HashSet<String>, own: Option<&str>) -> V
         .filter(|a| !a.email.is_empty())
         .filter(|a| own != Some(a.email.to_ascii_lowercase().as_str()))
         .filter(|a| seen.insert(a.email.to_ascii_lowercase()))
-        .map(format_entry)
+        .map(|a| format_entry(&without_lookalike_name(a)))
         .collect()
+}
+
+/// `a` without its name when the name claims another organisation than the
+/// address (#2723): a reply or forward builds its To and Cc from the stored
+/// header, and a look-alike (`"YourBank.Example." <y@attacker.example>`,
+/// `"ceo@example.com" <z@attacker.example>`) would label the compose chip and
+/// go out in the new message, as the reader's rows no longer show it
+/// ([`crate::phishing::name_claims_other`], the rule they use). The address
+/// is untouched, so every recipient still gets the mail. The raw name is
+/// checked for what bidi controls make it look like, and the line it is
+/// written as for what is left of a padded one.
+fn without_lookalike_name(a: &Address) -> Address {
+    let Some(name) = a.name.as_deref() else {
+        return a.clone();
+    };
+    let written = mailcrane_mime::line_chars(name);
+    let claims = crate::phishing::name_claims_other(name, &a.email)
+        || crate::phishing::name_claims_other(&written, &a.email);
+    Address {
+        name: (!claims).then(|| name.to_owned()),
+        email: a.email.clone(),
+    }
 }
 
 /// `Name <email>` for another sender's address, quoting the name when it
@@ -502,11 +524,13 @@ fn quoted(text: &str, quote_header: &str) -> String {
 /// then its text.
 fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64) -> String {
     // The whole entry, address too: a quoted local part can hold a line
-    // separator as well (#2556).
+    // separator as well (#2556). A name that claims another address or
+    // organisation is left out (#2864): the forward's reader sees this block
+    // as plain text with no banner, so a faithful quote would mislead them.
     let list = |addrs: &[Address]| {
         addrs
             .iter()
-            .map(|a| mailcrane_mime::line_chars(&format_entry(a)))
+            .map(|a| mailcrane_mime::line_chars(&format_entry(&without_lookalike_name(a))))
             .collect::<Vec<_>>()
             .join(", ")
     };

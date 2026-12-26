@@ -83,6 +83,13 @@ class SettingsViewModel
             viewModelScope.launch { settings.setUndoSendSeconds(seconds) }
         }
 
+        val attachmentReminder: StateFlow<Boolean?> =
+            settings.attachmentReminder.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+        fun setAttachmentReminder(enabled: Boolean) {
+            viewModelScope.launch { settings.setAttachmentReminder(enabled) }
+        }
+
         val themeMode: StateFlow<ThemeMode?> =
             settings.themeMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
         val dynamicColor: StateFlow<Boolean?> =
@@ -220,6 +227,7 @@ fun SettingsScreen(
     val cleanLinks by viewModel.cleanLinks.collectAsStateWithLifecycle()
     val confirmLinks by viewModel.confirmLinks.collectAsStateWithLifecycle()
     val undoSend by viewModel.undoSendSeconds.collectAsStateWithLifecycle()
+    val attachmentReminder by viewModel.attachmentReminder.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val dynamicColor by viewModel.dynamicColor.collectAsStateWithLifecycle()
     val darkBodies by viewModel.darkMessageBodies.collectAsStateWithLifecycle()
@@ -277,6 +285,8 @@ fun SettingsScreen(
                     ),
                 undoSendSeconds = undoSend,
                 onUndoSendChange = viewModel::setUndoSendSeconds,
+                attachmentReminder = attachmentReminder,
+                onAttachmentReminderChange = viewModel::setAttachmentReminder,
                 cleanLinks = cleanLinks,
                 onCleanLinksChange = viewModel::setCleanLinks,
                 confirmLinks = confirmLinks,
