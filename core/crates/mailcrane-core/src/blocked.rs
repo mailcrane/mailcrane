@@ -196,8 +196,11 @@ pub fn block(
             applied,
         }),
         Err(e) => {
+            // Taken back; the move's error is the answer either way.
             if added {
-                store.unblock_sender(account, kind, &value)?;
+                if let Err(undo) = store.unblock_sender(account, kind, &value) {
+                    tracing::warn!(error = %undo, "a refused block was not taken back");
+                }
             }
             Err(e.into())
         }

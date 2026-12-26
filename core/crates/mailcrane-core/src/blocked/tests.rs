@@ -438,8 +438,9 @@ fn a_trash_that_refuses_the_move_marks_new_blocked_mail_read() {
     assert!(h.details.flags.seen);
 }
 
-/// JMAP (#3017 self-review): the block list runs, the user's rules don't,
-/// and an account that blocks no one keeps its mail untouched.
+/// JMAP (#3017 self-review): the block list runs, the user's rules don't;
+/// mail looked at while nothing was blocked is never binned by a later
+/// block.
 #[test]
 fn the_block_list_alone_runs_no_user_rule() {
     use crate::rules::apply_block_list;
@@ -460,15 +461,17 @@ fn the_block_list_alone_runs_no_user_rule() {
     f.add(2, Some("joann@example.org"));
     let report = apply_block_list(&f.store, f.account, NOW, &NoListener).expect("none");
     assert_eq!(report, crate::rules::RulesReport::default());
-    // Not looked at: still pending.
-    assert_eq!(f.store.take_rules_pending(f.account).expect("p").len(), 2);
+    assert!(f.store.take_rules_pending(f.account).expect("p").is_empty());
 
     f.block(BlockKind::Address, "ann@example.org", &[])
         .expect("a");
+    // Ann's old mail stays; her new mail is binned, and no user rule ran.
+    f.add(3, Some("ann@example.org"));
+    f.add(4, Some("joann@example.org"));
     let report = apply_block_list(&f.store, f.account, NOW, &NoListener).expect("run");
     assert_eq!(report.blocked, 1);
     assert_eq!(report.checked, 0);
-    assert_eq!(f.visible(f.inbox), [2]);
+    assert_eq!(f.visible(f.inbox), [1, 2, 4]);
     assert!(f.visible(work).is_empty());
     assert!(f.store.take_rules_pending(f.account).expect("p").is_empty());
 }

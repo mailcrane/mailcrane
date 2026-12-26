@@ -403,6 +403,20 @@ impl Store {
         Ok(out)
     }
 
+    /// Marks every message of `account` as looked at by the rules, for an
+    /// account whose mail the device runs no rules on (JMAP with nothing
+    /// blocked, #3017): a later block then bins only mail that came after.
+    pub fn mark_rules_done_all(&self, account: AccountId) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE messages SET rules_done = 1 WHERE rules_done = 0 AND folder_id IN \
+             (SELECT id FROM folders WHERE account_id = ?1)",
+            params![account.0],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Whether rules already handled the message with this Message-ID.
     pub fn rules_seen(
         &self,

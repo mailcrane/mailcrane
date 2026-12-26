@@ -67,7 +67,9 @@ impl Store {
         value: &str,
         now: i64,
     ) -> Result<BlockInsert, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        // IMMEDIATE, so a sync writing meanwhile waits instead of failing
+        // the upgrade from read to write.
+        let tx = self.write_tx()?;
         let there: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM blocked_senders WHERE account_id = ?1 AND kind = ?2 AND value = ?3",

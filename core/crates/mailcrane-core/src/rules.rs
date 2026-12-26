@@ -48,9 +48,10 @@ pub fn apply_new(
 }
 
 /// Runs only the block list (#3017) on new inbox mail of `account`, for a
-/// JMAP account, where the device runs no user rules: nothing when the
-/// account blocks no one, so its mail is left as before. Marks what it
-/// looked at as done, which new-mail notifications wait for.
+/// JMAP account, where the device runs no user rules. Marks what it looked
+/// at as done, which new-mail notifications wait for. With nothing blocked
+/// it only marks the mail done, so a later block bins new mail only, not
+/// the inbox's history.
 pub fn apply_block_list(
     store: &Store,
     account: AccountId,
@@ -58,6 +59,7 @@ pub fn apply_block_list(
     listener: &dyn EventListener,
 ) -> Result<RulesReport, StoreError> {
     if crate::blocked::conditions(store, account)?.is_empty() {
+        store.mark_rules_done_all(account)?;
         return Ok(RulesReport::default());
     }
     apply_pending(store, account, now, listener, false)
