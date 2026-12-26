@@ -379,6 +379,54 @@ class ConversationViewModelTest {
             assertTrue(!vm.loadFailed.value)
         }
 
+    /** #2005: a reopen whose reread fails shows the list from before the close, with the notice, not the error. */
+    @Test
+    fun aFailedRereadOnAReopenKeepsTheListFromBeforeTheClose() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val before = vm.messages.value
+            assertTrue("loaded", !before.isNullOrEmpty())
+            vm.close()
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.shown()
+            assertEquals("the list from before the close", before, vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            assertFalse("not this visit's read: an empty one would never close it (#1846)", vm.readThisVisit.value)
+            assertEquals(R.string.sync_error_busy, vm.notices.first())
+            core.readFailure = null
+            vm.retryLoad()
+            assertTrue(vm.readThisVisit.value)
+            assertFalse(vm.loadFailed.value)
+        }
+
+    /** #2005: a reopen whose reread succeeds shows the new list, as #1612 has it. */
+    @Test
+    fun aReopenThatReadsAgainShowsTheNewList() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.close()
+            core.thread = core.thread + threadMessage(99)
+            vm.shown()
+            assertEquals(core.thread, vm.messages.value)
+            assertFalse(vm.loadFailed.value)
+        }
+
+    /** #2005: an empty list is not put back: a failed reread shows the error and Try again, never a blank screen. */
+    @Test
+    fun anEmptyListIsNotPutBackAfterAFailedReread() =
+        runTest {
+            val core = FakeThreadCore().apply { thread = emptyList() }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.close()
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.shown()
+            assertNull(vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            assertFalse(vm.readThisVisit.value)
+        }
+
     /** #987: the newest read wins from the first one on: a slow first read can't overwrite a newer list. */
     @Test
     fun aSlowFirstReadDoesNotOverwriteANewerOne() =

@@ -657,6 +657,42 @@ fn malformed_envelope_or_structure_is_flagged_with_its_uid() {
     }
 }
 
+/// #2991: a literal size in the middle of a line, too big for `usize`, is
+/// a malformed FETCH like any other broken literal there (one message
+/// skipped), not `TooLarge` for the whole batch. The framer lets this line
+/// through because it ends in `)`, not `}`. RFC 9051 §4.3: `literal =
+/// "{" number64 ["+"] "}" CRLF *CHAR8`.
+#[test]
+fn an_overflowing_literal_size_mid_line_skips_one_message() {
+    for size in ["99999999999999999999999", "18446744073709551616", "5"] {
+        let bad = format!("* 1 FETCH (UID 7 BODY[] {{{size}}})\r\n");
+        let input = format!("{bad}* 2 FETCH (UID 8 FLAGS (\\Seen))\r\nA1 OK done\r\n");
+        let (first, used) = parse_response(input.as_bytes()).expect(&bad);
+        assert_eq!(
+            first,
+            Response::Untagged(Untagged::FetchMalformed { uid: Some(7) }),
+            "{bad}"
+        );
+        assert_eq!(used, bad.len(), "{bad}");
+        let (next, _) = parse_response(&input.as_bytes()[used..]).expect("next FETCH");
+        let Response::Untagged(Untagged::Fetch(d)) = next else {
+            panic!("expected the next FETCH after {bad}: {next:?}");
+        };
+        assert_eq!(d.uid, Some(8), "{bad}");
+    }
+    // `+` (LITERAL+) and a missing `}` read the same way.
+    for bad in [
+        "* 1 FETCH (UID 7 BODY[] {99999999999999999999999+})\r\n",
+        "* 1 FETCH (UID 7 BODY[] {99999999999999999999999)\r\n",
+    ] {
+        assert_eq!(
+            fetch(bad),
+            Untagged::FetchMalformed { uid: Some(7) },
+            "{bad}"
+        );
+    }
+}
+
 /// #1994: an unreadable FETCH gives back only the value of a top-level
 /// `UID` item (RFC 9051 §7.5.2, `msg-att`), never a word inside `FLAGS
 /// (...)` or a `BODY[...]` section, and only as an `nz-number` (§9). The

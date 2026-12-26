@@ -43,3 +43,15 @@ address, not by the organiser, and still offers the buttons.
 `mallory@example.com` whose ORGANIZER is `"CEO" <ceo.company@example.com>`,
 another account at the same provider (#2670): the invite card names Mallory's
 address in a neutral "Sent by" line, without #2667's warning.
+
+Three invitations to `test@example.org` for #2675:
+
+| Fixture | From | ORGANIZER | The card's line |
+| --- | --- | --- | --- |
+| `invite-organiser-sent-by.eml` | `assistant@corp.example` | `boss@company.example`, `SENT-BY` `assistant@corp.example` | "Sent by assistant@corp.example for the organiser (the sender says so)", neutral |
+| `invite-organiser-calendar-id.eml` | `colleague@company.example` | `abc123@group.calendar.google.com`, a shared Google calendar | "Sent by colleague@company.example; the organiser is a shared calendar", neutral |
+| `invite-organiser-same-org-failed.eml` | `ceo@company.example` | `ceo@company.example` | "Sent by ceo@company.example. The sender check failed for this address", a warning |
+
+The last has the provider's `Authentication-Results` (`mx1.example.org`,
+`dmarc=fail`) above its `Received` header, as `auth-fail.eml`: it is read as the provider's while the
+account has no other authserv-id set.

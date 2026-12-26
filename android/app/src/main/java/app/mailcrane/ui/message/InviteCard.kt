@@ -51,6 +51,7 @@ const val INVITE_ANSWER = "invite-answer"
 const val INVITE_ADD_TO_CALENDAR = "invite-add-to-calendar"
 const val INVITE_ORGANISER_MISMATCH = "invite-organiser-mismatch"
 const val INVITE_SENT_BY = "invite-sent-by"
+const val INVITE_SENDER_CHECK_FAILED = "invite-sender-check-failed"
 
 /**
  * Answering from the full reader (#263): [waiting] holds the buttons while an answer is being queued and the card
@@ -357,21 +358,28 @@ internal fun InviteCardView(
             }
             // Anyone can write the organiser; the From is what the sender checks show (#2667). The buttons stay.
             when (val sender = card.organiserSender) {
-                is OrganiserSender.OtherOrganisation -> {
-                    Text(
+                is OrganiserSender.OtherOrganisation ->
+                    InviteSenderLine(
                         stringResource(R.string.invite_organiser_mismatch, inviteSender(sender.from)),
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.testTag(INVITE_ORGANISER_MISMATCH),
+                        warning = true,
+                        tag = INVITE_ORGANISER_MISMATCH,
                     )
-                }
                 // Another address of the organiser's organisation, such as one free-mail provider (#2670): named, neutrally.
                 is OrganiserSender.SameOrganisation ->
-                    Text(
-                        stringResource(R.string.invite_sent_by, inviteSender(sender.from)),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.testTag(INVITE_SENT_BY),
+                    InviteSenderLine(stringResource(R.string.invite_sent_by, inviteSender(sender.from)))
+                // What the sender writes only changes the words (#2675): a SENT-BY naming the From, a shared calendar.
+                is OrganiserSender.OnBehalf ->
+                    InviteSenderLine(stringResource(R.string.invite_sent_for_organiser, inviteSender(sender.from)))
+                is OrganiserSender.SharedCalendar ->
+                    InviteSenderLine(
+                        stringResource(R.string.invite_sent_for_shared_calendar, inviteSender(sender.from)),
+                    )
+                // The organiser's own organisation, but the sender check failed (#2675): evidence, so a warning.
+                is OrganiserSender.CheckFailed ->
+                    InviteSenderLine(
+                        stringResource(R.string.invite_sender_check_failed, inviteSender(sender.from)),
+                        warning = true,
+                        tag = INVITE_SENDER_CHECK_FAILED,
                     )
                 null -> Unit
             }
@@ -384,6 +392,21 @@ internal fun InviteCardView(
             }
         }
     }
+}
+
+/** The line under the organiser naming who sent the invite: in the error colour when [warning], else neutral. */
+@Composable
+private fun InviteSenderLine(
+    text: String,
+    warning: Boolean = false,
+    tag: String = INVITE_SENT_BY,
+) {
+    Text(
+        text,
+        color = if (warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.testTag(tag),
+    )
 }
 
 /** The sender an invite card names: [from], or "an unknown sender" when the card has none to show. */

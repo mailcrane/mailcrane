@@ -236,6 +236,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE drafts DROP COLUMN upload_uidnext;
              ALTER TABLE drafts DROP COLUMN upload_version;
              ALTER TABLE drafts DROP COLUMN upload_hashes;
+            DROP TABLE one_time_fixups;
             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
              ALTER TABLE pending_ops DROP COLUMN target_uidnext;
              ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
@@ -317,7 +318,13 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE outbox DROP COLUMN rich_json;
              DROP TABLE trusted_image_senders;
              ALTER TABLE drafts DROP COLUMN security_scheme;
+             ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_scheme;
+             ALTER TABLE outbox DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN give_up_from;
+             DROP INDEX idx_messages_text_bytes;
+             ALTER TABLE messages DROP COLUMN text_dropped;
+             ALTER TABLE messages DROP COLUMN text_bytes;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 15;",
         )

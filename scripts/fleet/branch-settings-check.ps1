@@ -697,6 +697,17 @@ function Test-RepairCommand([string] $Json, [switch] $FetchOnly) {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
+# Fast path (#2898): a tool that can't run branch code (Read, Grep, Glob and the Synapse tools: the set the unreadable-ref case below
+# already lets through) skips the git calls and file checks, which cost seconds per call. Nothing is lost: a settings or agent file the
+# branch changed is put back, and that call refused, on the next shell, edit or other call, before anything can run it. stdin is read
+# here once and kept for the branches below (a second read would find it empty). A call whose stdin can't be read or parsed takes
+# the full check.
+$hookRaw = ''
+try { if ([Console]::IsInputRedirected) { $hookRaw = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF) } } catch { $hookRaw = '' }
+$fastTool = ''
+try { if ($hookRaw.Length -gt 0 -and $hookRaw.Length -lt 1048576) { $fastTool = "$((ConvertFrom-Json $hookRaw).tool_name)" } } catch { $fastTool = '' }
+if ($fastTool -cmatch '^mcp__synapse__[A-Za-z0-9_]+$' -or $fastTool -cin 'Read', 'Grep', 'Glob') { exit 0 }
+
 # Hook mode: exits 2 on the call that restored the file, so that call doesn't run under the branch's file; the next call finds
 # main's copy and exits 0. Any other failure lets the call through, so a bad branch can't lock a seat out of git switch. A missing main ref refuses all but the git fetch repair and the Synapse and read-only tools, so a failed fetch still leaves the bus working.
 $code = 0
@@ -712,10 +723,9 @@ try {
         foreach ($n in $r.Notes) { [Console]::Error.WriteLine("branch-settings-check: $n") }
         if ($r.Failed) {
             # A failed restore must not lock the seat out of the very command that repairs it (#2778): a plain git checkout,
-            # restore, switch or fetch goes through (stdin is read only now, so a call that needs no repair never waits on it).
+            # restore, switch or fetch goes through.
             # With the ref unreadable too (item 5), the Synapse and read-only tools pass as well, so a failed fetch leaves the bus working (#2887).
-            $stdin = ''
-            try { if ([Console]::IsInputRedirected) { $stdin = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF) } } catch { $stdin = '' }
+            $stdin = $hookRaw
             $tool0 = ''; try { $tool0 = "$((ConvertFrom-Json $stdin.TrimStart([char]0xFEFF)).tool_name)" } catch { $tool0 = '' }
             # With the ref unreadable only the fetch that brings it back is the repair: a checkout, restore or switch can't, and would
             # let any of them through (#2842).
@@ -735,7 +745,7 @@ try {
                 elseif ($again.Unreadable) {
                     $cmd = ''; $tool = ''
                     try {
-                        $raw = if ([Console]::IsInputRedirected) { [Console]::In.ReadToEnd().TrimStart([char]0xFEFF) } else { '' }
+                        $raw = $hookRaw
                         $in = ConvertFrom-Json $raw
                         $cmd = "$($in.tool_input.command)".Trim(); $tool = "$($in.tool_name)"
                     } catch { $cmd = ''; $tool = '' }
