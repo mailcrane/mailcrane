@@ -3840,6 +3840,111 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aPromptClosedWithNoAnswerSaysSoOnceAndFreesTheNextTap() =
+        withCache { cache ->
+            // #2777 QA: Back on the system PIN screen sent no answer; the screen's stand-in cancel says so instead.
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val seq = requireNotNull(vm.unlock.value).seq
+            assertTrue(vm.unlockClosed(seq))
+            assertNull(vm.unlock.value)
+            assertFalse("counted once", vm.unlockClosed(seq))
+            // The library's own cancel comes after all: nothing more is said.
+            vm.unlockDone(seq, ok = false)
+            assertEquals(listOf<MessageEffect>(MessageEffect.AttachmentNeedsUnlock), effectsOf(vm))
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            assertEquals("the tap works again", 2, saves.get())
+        }
+
+    @Test
+    fun anAnswerBeforeTheStandInCancelCountsAndTheStandInDoesNot() =
+        withCache { cache ->
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val seq = requireNotNull(vm.unlock.value).seq
+            vm.unlockDone(seq, ok = true)
+            assertFalse(vm.unlockClosed(seq))
+            assertEquals(2, saves.get())
+            assertEquals(1, openedFiles(vm).size)
+            assertFalse(MessageEffect.AttachmentNeedsUnlock in effectsOf(vm))
+        }
+
+    @Test
+    fun aSuccessAfterTheStandInCancelStillOpensTheAttachmentOnce() =
+        withCache { cache ->
+            // #2777 review: the user unlocked just as the screen counted the prompt closed.
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val seq = requireNotNull(vm.unlock.value).seq
+            vm.unlockClosed(seq)
+            vm.unlockDone(seq, ok = true)
+            assertEquals(2, saves.get())
+            assertEquals(1, openedFiles(vm).size)
+            vm.unlockDone(seq, ok = true)
+            assertEquals("one retry", 2, saves.get())
+        }
+
+    @Test
+    fun saveAsClosedWithNoAnswerKeepsTheDocumentUntilTheRealAnswer() =
+        withCache { cache ->
+            // #2777 review: a late success copies into it, so it isn't removed on the stand-in cancel.
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            val late = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, late)
+            val seq = requireNotNull(vm.unlock.value).seq
+            vm.unlockClosed(seq)
+            assertFalse(late.removed)
+            vm.unlockDone(seq, ok = true)
+            assertEquals(2, saves.get())
+            assertEquals(1, late.copied.size)
+            assertFalse(late.removed)
+            assertEquals(
+                listOf<MessageEffect>(
+                    MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK),
+                    MessageEffect.AttachmentSaved,
+                ),
+                effectsOf(vm),
+            )
+        }
+
+    @Test
+    fun saveAsClosedWithNoAnswerRemovesTheDocumentOnceNoAnswerCanCome() =
+        withCache { cache ->
+            val (core, saves) = lockedCore()
+            val vm = messageViewModel(core = core)
+            // The real answer is a cancel.
+            val cancelled = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, cancelled)
+            val first = requireNotNull(vm.unlock.value).seq
+            vm.unlockClosed(first)
+            vm.unlockDone(first, ok = false)
+            assertTrue(cancelled.removed)
+            // Another prompt shows: the old one's answer can't come any more, and a late one does nothing.
+            val replaced = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, replaced)
+            val second = requireNotNull(vm.unlock.value).seq
+            vm.unlockClosed(second)
+            assertFalse(replaced.removed)
+            vm.openAttachment(attachment(partId = "pgp/3"), cache)
+            assertTrue(replaced.removed)
+            val savesBefore = saves.get()
+            vm.unlockDone(second, ok = true)
+            assertEquals(savesBefore, saves.get())
+            assertEquals(emptyList<java.io.File>(), replaced.copied)
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = false)
+            // The screen left for good.
+            val left = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, left)
+            vm.unlockClosed(requireNotNull(vm.unlock.value).seq)
+            vm.onHidden(leftForGood = true)
+            assertTrue(left.removed)
+        }
+
+    @Test
     fun saveAsThatFailsOtherwiseKeepsTodaysTextAndRemovesTheDocument() =
         withCache { cache ->
             val (core, _) = lockedCore(failure = { AttachmentFailure.NotFound() })

@@ -171,7 +171,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /** Message [messageId], opened from the list. */
@@ -1980,50 +1979,47 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
     LaunchedEffect(request) {
         val seq = request?.seq ?: return@LaunchedEffect
         val activity = context as? FragmentActivity
-        // Once per prompt: the stand-in cancel below and a real answer never both count (#2777 self-review). The
-        // library posts a real answer before it removes the prompt's fragment, so that one comes first.
-        val answered = AtomicBoolean(false)
+        // Every real answer goes to the view model, even one after the stand-in cancel below: it counts the first,
+        // and a late success still retries (#2777 review).
         val answer: (Boolean) -> Unit = { ok ->
-            if (answered.compareAndSet(false, true)) {
-                viewModel.appLock.endAuthentication(ok)
-                viewModel.unlockDone(seq, ok)
-            }
+            viewModel.appLock.endAuthentication(ok)
+            viewModel.unlockDone(seq, ok)
         }
-        val asked =
+        // The prompt closed with no answer reaching us: a cancel, unless an answer came first.
+        val closed = { viewModel.unlockClosed(seq).also { if (it) viewModel.appLock.endAuthentication(false) } }
+        val shown =
             when {
                 // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review). One gone
                 // without an answer reaching us counts as a cancel, so no request or app-lock pause is left behind.
                 !viewModel.firstShow(seq) ->
-                    if (activity != null &&
-                        DeviceAuth.showing(activity)
-                    ) {
+                    if (activity != null && DeviceAuth.showing(activity)) {
                         DeviceAuth.listen(activity, answer)
-                        true
                     } else {
-                        answer(false)
-                        false
+                        closed()
+                        null
                     }
                 activity == null || !DeviceAuth.available(context) -> {
                     viewModel.unlockUnavailable(seq)
-                    false
+                    null
                 }
                 // Another message's prompt is up (a conversation's other card, #2777 review): a second one would take
                 // its answer, so this one isn't shown and says to unlock, as a cancel does.
                 DeviceAuth.showing(activity) -> {
                     viewModel.unlockDone(seq, ok = false)
-                    false
+                    null
                 }
                 else -> {
                     viewModel.appLock.beginAuthentication()
                     DeviceAuth.prompt(activity, title, answer)
-                    true
                 }
             }
         // A prompt closed with no answer reaching us (Back on the system PIN screen, #2777 QA) counts as a cancel, so
-        // the notice shows and the tap works again. An answer that did come changes the request and ends this first.
-        if (asked && activity != null) {
-            awaitPromptClosed(snapshotFlow { window.isWindowFocused }, gone = { !DeviceAuth.showing(activity) })
-            answer(false)
+        // the notice shows and the tap works again; the library is told to cancel it too, so [DeviceAuth.showing]
+        // turns false even if it keeps its fragment (#2777 review). An answer that did come changes the request and
+        // ends this first.
+        if (shown != null) {
+            awaitPromptClosed(snapshotFlow { window.isWindowFocused })
+            if (closed()) DeviceAuth.cancel(shown)
         }
     }
 }
@@ -2032,23 +2028,27 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
 internal const val PROMPT_CLOSED_AFTER_MS = 1_500L
 
 /**
- * Returns once the system prompt has closed (#2777 QA): the window lost its focus to it, got it back, kept it for
- * [settleMs], and the prompt is [gone] (its fragment removed). A focus back only for a moment, as when the fingerprint
- * dialog hands over to the PIN screen, doesn't count, nor does one while the prompt is still up (split screen, or a
- * window without focus when the prompt was asked for). Never returns while the prompt hasn't taken the focus.
+ * How long a prompt may take to take the screen's focus (#2777 review): one that doesn't by then never showed (the
+ * library refused it, or an overlay that takes no focus) and counts as closed, so the tap doesn't wait for good.
+ */
+internal const val PROMPT_SHOWS_WITHIN_MS = 3_000L
+
+/**
+ * Returns once the system prompt has closed (#2777 QA): the window lost its focus to it, got it back and kept it for
+ * [settleMs]. A focus back only for a moment, as when the fingerprint dialog hands over to the PIN screen, doesn't
+ * count. A focus back for good while the prompt is still up (the app's half of a split screen) does: the screen then
+ * cancels the prompt, so what it shows and the prompt agree. A window still focused after [showsWithinMs] never lost
+ * it to a prompt, and returns then (#2777 review); one without focus when the prompt was asked for waits for it.
  */
 internal suspend fun awaitPromptClosed(
     focused: Flow<Boolean>,
-    gone: () -> Boolean,
     settleMs: Long = PROMPT_CLOSED_AFTER_MS,
+    showsWithinMs: Long = PROMPT_SHOWS_WITHIN_MS,
 ) {
+    if (withTimeoutOrNull(showsWithinMs) { focused.first { !it } } == null) return
     while (true) {
-        focused.first { !it }
         focused.first { it }
-        // Each period the window keeps its focus, check again: the prompt's fragment goes a moment after it closes.
-        while (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) {
-            if (gone()) return
-        }
+        if (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) return
     }
 }
 
