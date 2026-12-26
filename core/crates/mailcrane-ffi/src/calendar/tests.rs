@@ -375,6 +375,14 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
     .into_bytes()
 }
 
+/// The warning's sender (#2667), when the card has one.
+fn warned(c: &InviteCard) -> Option<&str> {
+    match &c.organiser_sender {
+        Some(OrganiserSender::OtherOrganisation { from }) => Some(from),
+        _ => None,
+    }
+}
+
 /// #2667, criterion 1: an organiser from another organisation than the From
 /// gets "Sent by <From>, not by the organiser"; the buttons stay, and the
 /// answer still goes to the organiser (criterion 4).
@@ -388,7 +396,7 @@ fn an_organiser_from_another_organisation_than_the_from_is_named() {
     );
     let m = deliver(&path, folder, 1, &raw);
     let c = card(&path, m);
-    assert_eq!(c.organiser_mismatch.as_deref(), Some("mallory@example.com"));
+    assert_eq!(warned(&c), Some("mallory@example.com"));
     assert_eq!(
         c.organizer,
         Some(InvitePerson {
@@ -417,7 +425,7 @@ fn an_organiser_from_another_organisation_than_the_from_is_named() {
 }
 
 /// #2667, criteria 2 and 3: one organisation, whatever the host, case or
-/// IDN form, gives no warning.
+/// IDN form, gives no warning, only the neutral "Sent by" (#2670).
 #[test]
 fn an_organiser_of_the_froms_organisation_is_not_flagged() {
     let (_dir, path, folder) = setup("test@example.org");
@@ -429,11 +437,139 @@ fn an_organiser_of_the_froms_organisation_is_not_flagged() {
     ] {
         let raw = invite_from("REQUEST", from, &format!("ORGANIZER:mailto:{organizer}"));
         let m = deliver(&path, folder, uid, &raw);
-        assert_eq!(
-            card(&path, m).organiser_mismatch,
-            None,
+        assert!(
+            matches!(
+                card(&path, m).organiser_sender,
+                Some(OrganiserSender::SameOrganisation { .. })
+            ),
             "{from} / {organizer}"
         );
+    }
+}
+
+/// #2670, criterion 1: two free-mail accounts are one organisation, so a
+/// stranger's invite in the CEO's name gave no line at all before. It now
+/// names the From, neutrally.
+#[test]
+fn another_address_of_the_organisers_organisation_is_named() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let raw = invite_from(
+        "REQUEST",
+        "Mallory <mallory@example.com>",
+        "ORGANIZER;CN=\"CEO\":mailto:ceo.company@example.com",
+    );
+    let m = deliver(&path, folder, 1, &raw);
+    let c = card(&path, m);
+    assert_eq!(
+        c.organiser_sender,
+        Some(OrganiserSender::SameOrganisation {
+            from: "mallory@example.com".into()
+        })
+    );
+    assert!(c.can_reply);
+}
+
+/// #2670, criterion 2: another organisation keeps #2667's warning.
+#[test]
+fn another_organisation_keeps_the_warning() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let raw = invite_from(
+        "REQUEST",
+        "mallory@attacker.example",
+        "ORGANIZER:mailto:ceo@company.example",
+    );
+    let m = deliver(&path, folder, 1, &raw);
+    assert_eq!(
+        card(&path, m).organiser_sender,
+        Some(OrganiserSender::OtherOrganisation {
+            from: "mallory@attacker.example".into()
+        })
+    );
+}
+
+/// #2670, criteria 3 and 4: the organiser's own address gives no line,
+/// whatever the domain's case or IDN form. The local part is compared as
+/// written: a dot, a `+tag` or another case is another address (neutral
+/// line), as is the user's own address forwarded by a colleague.
+#[test]
+fn only_the_organisers_own_address_has_no_line() {
+    let (_dir, path, folder) = setup("test@example.org");
+    for (uid, from, organizer, line) in [
+        (1, "bob@company.example", "bob@company.example", false),
+        (2, "Bob <bob@Company.EXAMPLE>", "bob@company.example", false),
+        (3, "bob@пример.рф", "bob@xn--e1afmkfd.xn--p1ai", false),
+        (4, "bob@company.example.", "bob@company.example", false),
+        (5, "b.ob@company.example", "bob@company.example", true),
+        (6, "bob+cal@company.example", "bob@company.example", true),
+        (7, "Bob@company.example", "bob@company.example", true),
+        (8, "carol@example.org", "test@example.org", true),
+    ] {
+        let raw = invite_from("REQUEST", from, &format!("ORGANIZER:mailto:{organizer}"));
+        let m = deliver(&path, folder, uid, &raw);
+        let sender = card(&path, m).organiser_sender;
+        assert_eq!(sender.is_some(), line, "{from} / {organizer}: {sender:?}");
+        assert!(
+            !matches!(sender, Some(OrganiserSender::OtherOrganisation { .. })),
+            "{from} / {organizer}"
+        );
+    }
+}
+
+/// #2670: the address comparison by itself.
+#[test]
+fn same_address_folds_only_the_domain() {
+    assert!(same_address("bob@company.example", "bob@COMPANY.example"));
+    assert!(same_address(" bob@пример.рф", "bob@xn--e1afmkfd.xn--p1ai"));
+    assert!(!same_address("Bob@company.example", "bob@company.example"));
+    assert!(!same_address(
+        "bob+x@company.example",
+        "bob@company.example"
+    ));
+    assert!(!same_address("bob", "bob"));
+    assert!(!same_address("", ""));
+    // Self-review: what IDNA mapping would erase is another address as shown.
+    let organiser = "bob@mail.company.example";
+    for from in [
+        "bob@m%61il.company.example",
+        "bob@ma\u{AD}il.company.example",
+        "bob@ma\u{200B}il.company.example",
+        "bob@\u{FF4D}ail.company.example",
+    ] {
+        assert!(!same_address(from, organiser), "{from:?}");
+    }
+    // Third self-review: a compatibility letter isn't its ASCII look-alike,
+    // and an address always matches itself, whatever its domain holds.
+    assert!(!same_address(
+        "bob@\u{212A}ompany.example",
+        "bob@kompany.example"
+    ));
+    for own in [
+        "ali@\u{645}\u{6cc}\u{200C}\u{644}.example",
+        "bob@xn--zz.example",
+        "bob@mail.1",
+    ] {
+        assert!(same_address(own, own), "{own:?}");
+    }
+    assert!(same_address("bob@пример.xn--p1ai", "bob@xn--e1afmkfd.рф"));
+}
+
+/// Self-review: the neutral line shows the From as the reader does, so an
+/// address claiming another organisation by itself shows only its real
+/// domain, not the claim.
+#[test]
+fn the_sender_line_shows_the_from_as_the_reader_does() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let raw = invite_from(
+        "REQUEST",
+        "\"ceo@bank.example\"@freemail.example",
+        "ORGANIZER:mailto:ceo@freemail.example",
+    );
+    let m = deliver(&path, folder, 1, &raw);
+    match card(&path, m).organiser_sender {
+        Some(OrganiserSender::SameOrganisation { from }) => {
+            assert!(!from.contains("bank.example"), "{from}");
+        }
+        other => panic!("{other:?}"),
     }
 }
 
@@ -498,7 +634,7 @@ fn an_organiser_that_cannot_be_compared_is_flagged() {
     ] {
         let m = deliver(&path, folder, uid, &invite_from(method, from, organizer));
         assert_eq!(
-            card(&path, m).organiser_mismatch.as_deref(),
+            warned(&card(&path, m)),
             want,
             "{method} from {from:?}, {organizer}"
         );
@@ -516,6 +652,27 @@ fn the_organiser_mismatch_fixture() {
         &fixture("mime", "invite-organiser-mismatch.eml"),
     );
     let c = card(&path, m);
-    assert_eq!(c.organiser_mismatch.as_deref(), Some("mallory@example.com"));
+    assert_eq!(warned(&c), Some("mallory@example.com"));
+    assert!(c.can_reply);
+}
+
+/// The QA fixture (#2670): Mallory's invite in the name of another account
+/// at her provider.
+#[test]
+fn the_organiser_same_provider_fixture() {
+    let (_dir, path, folder) = setup("test@example.org");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "invite-organiser-same-provider.eml"),
+    );
+    let c = card(&path, m);
+    assert_eq!(
+        c.organiser_sender,
+        Some(OrganiserSender::SameOrganisation {
+            from: "mallory@example.com".into()
+        })
+    );
     assert!(c.can_reply);
 }

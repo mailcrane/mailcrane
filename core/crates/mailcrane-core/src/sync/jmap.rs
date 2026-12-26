@@ -484,6 +484,24 @@ impl<'a> JmapSyncer<'a> {
         &mut self,
         batch: &[super::prefetch::Candidate],
     ) -> Result<super::prefetch::BatchOutcome, SyncError> {
+        self.text_batch_between(batch, &mut async || true).await
+    }
+
+    /// [`Self::text_batch`] with a hook run before every `Email/get` after
+    /// the first (#2458): the caller may let others take what it holds
+    /// between two calls (the account's write lock, for the background
+    /// download), and answers `false` to end the batch there. What was read
+    /// before is written, the emails not asked for keep no state and aren't
+    /// counted as tried, and no error is reported. The batch's calls share
+    /// one kept connection ([`mailcrane_jmap::JmapConn`]), dropped when it
+    /// ends. The hook must hold again what it released when it returns,
+    /// whatever it answers, so the rows are written under it.
+    pub async fn text_batch_between(
+        &mut self,
+        batch: &[super::prefetch::Candidate],
+        between: &mut impl AsyncFnMut() -> bool,
+    ) -> Result<super::prefetch::BatchOutcome, SyncError> {
+        let conn = mailcrane_jmap::JmapConn::new();
         let mut outcome = super::prefetch::BatchOutcome {
             saved: 0,
             tried: batch.iter().map(|c| c.id).collect(),
@@ -501,9 +519,15 @@ impl<'a> JmapSyncer<'a> {
         let mut theirs: Vec<(MessageId, String)> = Vec::new();
         let mut in_a_row: Vec<(MessageId, String)> = Vec::new();
         let mut fault: Option<JmapError> = None;
-        for chunk in rows.chunks(self.text_get_batch()) {
+        let size = self.text_get_batch().max(1);
+        for (n, chunk) in rows.chunks(size).enumerate() {
+            if n > 0 && !between().await {
+                // Ended by the hook: the rest of the batch isn't asked for.
+                unasked.extend(rows.iter().skip(n.saturating_mul(size)).map(|(m, _)| *m));
+                break;
+            }
             let ids: Vec<String> = chunk.iter().map(|(_, e)| e.clone()).collect();
-            let reply = self.text_bodies(&ids).await?;
+            let reply = self.text_bodies(&conn, &ids, &mut *between).await?;
             if let Some(e) = reply.fault {
                 fault.get_or_insert(e);
             }
@@ -582,13 +606,20 @@ impl<'a> JmapSyncer<'a> {
         Ok(outcome)
     }
 
-    /// [`mailcrane_jmap::get_text_bodies`] for `ids`. See
-    /// [`text_bodies_with`].
-    async fn text_bodies(&self, ids: &[String]) -> Result<TextReply, JmapError> {
+    /// [`mailcrane_jmap::get_text_bodies_on`] for `ids`, over `conn`. See
+    /// [`text_bodies_between`].
+    async fn text_bodies(
+        &self,
+        conn: &mailcrane_jmap::JmapConn,
+        ids: &[String],
+        between: &mut impl AsyncFnMut() -> bool,
+    ) -> Result<TextReply, JmapError> {
         let (session, auth, config) = (&self.session, &self.auth, &self.config);
-        text_bodies_with(ids, |ids| {
-            mailcrane_jmap::get_text_bodies(session, auth, config, ids)
-        })
+        text_bodies_between(
+            ids,
+            |ids| mailcrane_jmap::get_text_bodies_on(conn, session, auth, config, ids),
+            between,
+        )
         .await
     }
 
@@ -2977,6 +3008,11 @@ mod outbox;
 #[path = "jmap_search.rs"]
 mod search;
 
+/// Whether `query` has something a JMAP server searches (#1573 review).
+pub(super) fn server_searches(query: &crate::search::SearchQuery) -> bool {
+    !search::jmap_search(query).is_empty()
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::{escape_segment, jmap_path_names, merged_by_a_slash, unescape_segment};
@@ -3205,7 +3241,24 @@ where
 /// [`TextReply::failed`]. A failure for now, or about the account, is
 /// returned when nothing was asked for yet; after that the call ends with
 /// what was read, and the failure in [`TextReply::stopped`].
+#[cfg(test)]
 async fn text_bodies_with<'a, F, Fut>(ids: &'a [String], get: F) -> Result<TextReply, JmapError>
+where
+    F: Fn(&'a [String]) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
+{
+    text_bodies_between(ids, get, &mut async || true).await
+}
+
+/// [`text_bodies_with`] with a hook run before each one-by-one call, each
+/// of which follows the first call (#2458): when it answers `false`, no
+/// more is asked for and what was read is returned (those not asked for
+/// are beyond [`TextReply::asked`]).
+async fn text_bodies_between<'a, F, Fut>(
+    ids: &'a [String],
+    get: F,
+    between: &mut impl AsyncFnMut() -> bool,
+) -> Result<TextReply, JmapError>
 where
     F: Fn(&'a [String]) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
@@ -3234,6 +3287,9 @@ where
         Err(e) => return Err(e),
     }
     for id in ids.iter().take(TEXT_ONE_BY_ONE) {
+        if !between().await {
+            break;
+        }
         // Whether the server answered about this email: with its text, or
         // with an answer over the cap. An email it no longer has (an empty
         // answer) isn't one (#2156 review).
@@ -3317,6 +3373,49 @@ mod text_tests {
             parts: Vec::new(),
             incomplete: false,
         }
+    }
+
+    /// #2458: the hook runs before each one-by-one call, none before the
+    /// first call; a `false` ends the retries there, with what was read
+    /// kept and the rest not asked for.
+    #[tokio::test]
+    async fn the_hook_runs_before_each_one_by_one_call_and_can_end_them() {
+        let ids: Vec<String> = (0..6).map(|i| format!("e{i}")).collect();
+        let calls = Cell::new(0);
+        let too_large_together = |batch: &[String]| {
+            calls.set(calls.get() + 1);
+            let r = if batch.len() > 1 {
+                Err(JmapError::TooLarge)
+            } else {
+                Ok(vec![text(&batch[0])])
+            };
+            async move { r }
+        };
+        // Always on: every call, the first included, and no hook before it.
+        let hooked = Cell::new(0);
+        let r = text_bodies_between(&ids, too_large_together, &mut async || {
+            hooked.set(hooked.get() + 1);
+            true
+        })
+        .await
+        .expect("ok");
+        assert_eq!((r.asked, r.texts.len()), (TEXT_ONE_BY_ONE, TEXT_ONE_BY_ONE));
+        assert_eq!(hooked.get(), TEXT_ONE_BY_ONE);
+        assert_eq!(calls.get(), 1 + TEXT_ONE_BY_ONE);
+        // Stopped at the third retry: two read, the rest not asked for, and
+        // the third call never made.
+        calls.set(0);
+        let left = Cell::new(2);
+        let r = text_bodies_between(&ids, too_large_together, &mut async || {
+            let go = left.get() > 0;
+            left.set(left.get() - 1);
+            go
+        })
+        .await
+        .expect("a stop is no error");
+        assert_eq!((r.asked, r.texts.len()), (2, 2));
+        assert!(r.stopped.is_none() && r.fault.is_none());
+        assert_eq!(calls.get(), 1 + 2);
     }
 
     /// #2139 self-review: an answer over the cap costs at most

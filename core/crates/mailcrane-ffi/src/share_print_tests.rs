@@ -172,6 +172,34 @@ fn share_text_counts_utf16_units() {
     assert_eq!(text.chars().count(), 1 + (MAX_SHARE_UTF16 - 1) / 2);
 }
 
+/// #1833: a hostile sender's huge subject is cut to the subject limit, in UTF-16 units and never mid-pair.
+#[test]
+fn share_subject_is_cut_to_its_limit() {
+    let (_dir, path, folder) = setup();
+    let mut row = header(folder, 1, 1_000);
+    // One unit, then emoji: the cut falls in the middle of one, which is left out.
+    row.subject = format!("a{}", "\u{1F4E7}".repeat(100_000));
+    let id = with_header_and_body(
+        &path,
+        &row,
+        b"From: ana@example.org\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+    );
+    let subject = share(&path, id).subject;
+    assert_eq!(subject.encode_utf16().count(), MAX_SHARE_SUBJECT_UTF16 - 1);
+    assert_eq!(
+        subject.chars().count(),
+        1 + (MAX_SHARE_SUBJECT_UTF16 - 1) / 2
+    );
+    // A short subject is untouched.
+    row.subject = "Hello".into();
+    let id = with_header_and_body(
+        &path,
+        &row,
+        b"From: ana@example.org\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+    );
+    assert_eq!(share(&path, id).subject, "Hello");
+}
+
 /// Nothing to share or print until the body is downloaded, or once the message is gone.
 #[test]
 fn nothing_for_a_body_not_downloaded_or_a_gone_message() {

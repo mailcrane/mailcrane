@@ -156,16 +156,28 @@ pub struct InviteCard {
     pub my_answer: Option<InviteAnswer>,
     /// `my_answer` has been sent (rather than waiting in the outbox).
     pub answer_sent: bool,
-    /// The message's From isn't the organiser's organisation (#2667): the
-    /// card says "Sent by <this>, not by the organiser" under the organiser,
-    /// and keeps its buttons (the answer still goes to the organiser, RFC
-    /// 6047 §2.3). This is the From address, or "" when the message has
-    /// none to compare ("an unknown sender"). Also set when the invite has
-    /// no organiser address (none, or not a `mailto:`). `None` when both
-    /// belong to one organisation, and on an answer (REPLY or COUNTER),
-    /// which an attendee sends.
+    /// Who sent the invite, when it isn't the organiser's own address
+    /// (#2667, #2670): the card names them under the organiser and keeps
+    /// its buttons (the answer still goes to the organiser, RFC 6047 §2.3).
+    /// `None` when the From is the organiser's address, and on an answer
+    /// (REPLY or COUNTER), which an attendee sends.
     #[uniffi(default = None)]
-    pub organiser_mismatch: Option<String>,
+    pub organiser_sender: Option<OrganiserSender>,
+}
+
+/// The sender of an invite that isn't its organiser's own address
+/// ([`InviteCard::organiser_sender`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum OrganiserSender {
+    /// Another address of the organiser's organisation (#2670), such as a
+    /// second account at one free-mail provider or a colleague sending for
+    /// the organiser: a neutral "Sent by <from>". `from` is the From address.
+    SameOrganisation { from: String },
+    /// Another organisation than the organiser's (#2667): "Sent by <from>,
+    /// not by the organiser". Also when the invite has no organiser address
+    /// (none, or not a `mailto:`). `from` is the From address, or "" when
+    /// the message has none to compare ("an unknown sender").
+    OtherOrganisation { from: String },
 }
 
 impl From<core::InviteState> for InviteCard {
@@ -204,7 +216,7 @@ impl From<core::InviteState> for InviteCard {
             answer_sent: s
                 .my_answer
                 .is_some_and(|r| r.state == InviteReplyState::Sent),
-            organiser_mismatch: None,
+            organiser_sender: None,
         }
     }
 }
@@ -274,21 +286,24 @@ pub(crate) fn card_for(
     invite: mime::Invite,
     from: Option<&str>,
 ) -> Result<Option<InviteCard>, mailcrane_store::StoreError> {
-    let mismatch = organiser_mismatch(&invite, from);
+    let sender = organiser_sender(&invite, from);
     Ok(
         core::invite_state_for(store, account, invite)?.map(|s| InviteCard {
-            organiser_mismatch: mismatch,
+            organiser_sender: sender,
             ..s.into()
         }),
     )
 }
 
-/// [`InviteCard::organiser_mismatch`]: anyone writes both the ORGANIZER and
+/// [`InviteCard::organiser_sender`]: anyone writes both the ORGANIZER and
 /// the From, but only the From is what the phishing checks show, so a card
-/// whose organiser is another organisation names the From too (#2667). The
-/// organisation rule is the From name check's
-/// ([`mailcrane_core::phishing::address_organisation`]).
-fn organiser_mismatch(invite: &mime::Invite, from: Option<&str>) -> Option<String> {
+/// whose organiser isn't the From's address names the From too: as a
+/// warning for another organisation (#2667), neutrally for the same one
+/// (#2670), where a shared provider puts every account in one organisation.
+/// The organisation rule is the From name check's
+/// ([`mailcrane_core::phishing::address_organisation`]); addresses compare
+/// by [`same_address`].
+fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<OrganiserSender> {
     use mailcrane_core::phishing::address_organisation;
     // RFC 5546 §1.4: an attendee sends a REPLY or a COUNTER, so its From is
     // never the organiser's.
@@ -297,14 +312,59 @@ fn organiser_mismatch(invite: &mime::Invite, from: Option<&str>) -> Option<Strin
     }
     let Some((from, from_org)) = from.and_then(|f| address_organisation(f).map(|org| (f, org)))
     else {
-        return Some(String::new());
+        return Some(OrganiserSender::OtherOrganisation {
+            from: String::new(),
+        });
     };
-    let organiser_org = invite
-        .organizer
-        .as_ref()
-        .and_then(|o| address_organisation(&o.address));
-    (organiser_org.as_deref() != Some(from_org.as_str()))
-        .then(|| crate::messages::address_line(from))
+    let organiser = invite.organizer.as_ref().map(|o| o.address.as_str());
+    // As the reader shows the sender (#2672): an address claiming another
+    // organisation by itself shows only its real domain (self-review).
+    let shown = crate::sender::reader_addr(from);
+    if organiser.and_then(address_organisation).as_deref() != Some(from_org.as_str()) {
+        return Some(OrganiserSender::OtherOrganisation { from: shown });
+    }
+    (!organiser.is_some_and(|o| same_address(o, from)))
+        .then_some(OrganiserSender::SameOrganisation { from: shown })
+}
+
+/// One address (#2670, criterion 4): the local part exactly as written (RFC
+/// 5321 §2.4: only its server may fold it), so dots and `+tags` are not
+/// folded, as no provider's aliasing is guessed; the domain label by label,
+/// in any ASCII case, a punycode label matching the Unicode label it
+/// decodes to. Nothing else is mapped (self-review): IDNA mapping would
+/// erase a hidden character, a `%` escape, a full-width or compatibility
+/// letter (`m%61il`, a soft hyphen, U+212A KELVIN SIGN), though the header
+/// shows another address. One string always matches itself. False for
+/// anything without an `@`.
+fn same_address(a: &str, b: &str) -> bool {
+    fn parts(s: &str) -> Option<(&str, &str)> {
+        let (local, domain) = s.trim().rsplit_once('@')?;
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        (!domain.is_empty()).then_some((local, domain))
+    }
+    /// The Unicode label a punycode (`xn--`) label decodes to.
+    fn decoded(label: &str) -> Option<String> {
+        let ascii = label.to_ascii_lowercase();
+        if !label.is_ascii() || !ascii.starts_with("xn--") {
+            return None;
+        }
+        let unicode = url::quirks::domain_to_unicode(&ascii);
+        (!unicode.is_empty() && unicode != ascii).then_some(unicode)
+    }
+    fn same_label(x: &str, y: &str) -> bool {
+        x.eq_ignore_ascii_case(y)
+            || decoded(x).is_some_and(|u| u == y)
+            || decoded(y).is_some_and(|u| u == x)
+    }
+    let (Some((local_a, domain_a)), Some((local_b, domain_b))) = (parts(a), parts(b)) else {
+        return false;
+    };
+    local_a == local_b
+        && domain_a.split('.').count() == domain_b.split('.').count()
+        && domain_a
+            .split('.')
+            .zip(domain_b.split('.'))
+            .all(|(x, y)| same_label(x, y))
 }
 
 /// Answers the invite in message `message_id`: queues the iMIP reply to

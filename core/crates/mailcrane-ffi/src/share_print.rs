@@ -21,6 +21,11 @@ use crate::sync::{SyncErrorKind, SyncFailure};
 /// near 300 KB (#1407 review), clear of `TransactionTooLargeException`.
 pub const MAX_SHARE_UTF16: usize = 50_000;
 
+/// The most subject a share sends, in UTF-16 code units (#1833): a hostile sender's
+/// subject goes through the same Binder transaction as the text, so a huge one made
+/// the whole share fail quietly. Cut like the text, never splitting a character.
+pub const MAX_SHARE_SUBJECT_UTF16: usize = 1_000;
+
 /// What the reader's Share sends (#1407).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ShareText {
@@ -86,9 +91,20 @@ fn share_text_with(
         (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => lossy(bytes),
     };
     Ok(Some(ShareText {
-        subject: display_line(&d.subject),
+        subject: cap_utf16(&display_line(&d.subject), MAX_SHARE_SUBJECT_UTF16),
         text: share_clean(&text),
     }))
+}
+
+/// `text` cut to at most `max` UTF-16 units, never splitting a character.
+fn cap_utf16(text: &str, max: usize) -> String {
+    let mut units = 0;
+    text.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max
+        })
+        .collect()
 }
 
 /// `text` for another app: line ends as `\n`, no control characters but
@@ -144,14 +160,14 @@ pub fn print_document(
     print_document_with(&db_path, message_id, allow_remote, &labels, kw.as_ref())
 }
 
-fn print_document_with(
+pub(crate) fn print_document_with(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
     labels: &PrintLabels,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<String>, SyncFailure> {
-    let (detail, stored) = match read_message(db_path, message_id, allow_remote, kw) {
+    let (detail, stored) = match read_message(db_path, message_id, allow_remote, kw, false) {
         Ok(read) => read,
         Err(SyncFailure::Failed {
             kind: SyncErrorKind::MessageGone,

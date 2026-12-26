@@ -1,0 +1,34 @@
+From: Mallory <mallory@example.com>
+To: test@example.org
+Subject: Invitation: Payroll review
+Date: Mon, 21 Dec 2026 09:00:00 +0000
+Message-ID: <invite-organiser-same-provider-1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt9"
+
+--alt9
+Content-Type: text/plain; charset=UTF-8
+
+You have been invited to Payroll review.
+
+--alt9
+Content-Type: text/calendar; charset=UTF-8; method=REQUEST
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example Corp//Example Calendar 70.9054//EN
+METHOD:REQUEST
+BEGIN:VEVENT
+DTSTART:20261230T140000Z
+DTEND:20261230T143000Z
+DTSTAMP:20261221T090000Z
+ORGANIZER;CN="CEO":mailto:ceo.company@example.com
+UID:organiser-same-provider-1@example.com
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Test:mailto:test@example.org
+SEQUENCE:0
+STATUS:CONFIRMED
+SUMMARY:Payroll review
+END:VEVENT
+END:VCALENDAR
+
+--alt9--

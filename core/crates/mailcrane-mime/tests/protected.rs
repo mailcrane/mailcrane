@@ -127,6 +127,9 @@ fn table() -> Vec<(&'static str, Want)> {
         ),
         // Text around it: not the message's own encryption either.
         ("inline-encrypted-partial.eml", Want::None),
+        // An armored block in an HTML part of a `multipart/related` (#1726): only a
+        // `text/plain` root is looked at, so it is never opened.
+        ("inline-encrypted-html-related.eml", Want::None),
         ("inline-signed.eml", Want::Inline(InlineKind::Signed, Whole)),
         (
             "inline-signed-partial.eml",

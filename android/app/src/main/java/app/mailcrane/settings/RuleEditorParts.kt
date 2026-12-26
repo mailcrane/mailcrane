@@ -62,7 +62,7 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.RuleField
 import app.mailcrane.core.RulePreviewRow
 import app.mailcrane.core.RuleValueSuggestion
-import app.mailcrane.ui.folders.roleName
+import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.formatListDate
 import app.mailcrane.ui.text.isolate
@@ -162,7 +162,7 @@ internal fun madeUpRuleName(
             ActionKind.MOVE ->
                 folders
                     .firstOrNull { it.id == action.folderId && it.takesMoves }
-                    ?.let { f -> f.role?.let { res.getString(roleName(it)) } ?: f.displayName }
+                    ?.let { folderName(it, res) }
                     ?: res.getString(R.string.rule_act_move)
             else -> res.getString(action.kind.label)
         }

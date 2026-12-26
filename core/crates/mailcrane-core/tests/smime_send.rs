@@ -667,7 +667,7 @@ fn draft(w: &World, to: &[&str], bcc: &[&str], security: ComposeSecurity) -> Com
         rich: None,
         priority: Default::default(),
         request_read_receipt: false,
-        security,
+        security: Some(security),
         identity: None,
     }
 }
@@ -709,7 +709,7 @@ fn the_outbox_maps_smime_refusals_to_send_errors_and_never_falls_back() {
     );
     // Confirmed unencrypted: signed only, with S/MIME, never OpenPGP.
     let mut allowed = d.clone();
-    allowed.security.allow_unencrypted = true;
+    allowed.security.as_mut().expect("chosen").allow_unencrypted = true;
     let id = enqueue_protected_with(&w.store, &kw, &w.keys, &allowed, None, NOW, NOW).unwrap();
     let raw = w.store.get_outbox(id).unwrap().unwrap().raw;
     assert!(headers(&raw).contains("application/pkcs7-signature"));

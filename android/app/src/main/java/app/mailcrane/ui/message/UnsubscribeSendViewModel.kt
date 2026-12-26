@@ -9,6 +9,7 @@ import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ComposeResult
+import app.mailcrane.ui.compose.toComposeResult
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
@@ -79,8 +80,7 @@ class UnsubscribeSendViewModel
                     val sentAt = clock.now()
                     ComposeResult.Undoable(core.enqueueWithDelay(draft, delay), delay, sentAt)
                 } else {
-                    val sent = core.send(draft)
-                    if (sent.queued) ComposeResult.Queued else ComposeResult.Sent(sent.rejected)
+                    core.send(draft).toComposeResult()
                 }
             } catch (e: CancellationException) {
                 throw e

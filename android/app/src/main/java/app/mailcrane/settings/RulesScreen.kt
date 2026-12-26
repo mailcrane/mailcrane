@@ -85,6 +85,7 @@ import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.folders.unnamedIfBlank
 import app.mailcrane.ui.text.hasVisibleCharacter
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
@@ -1085,7 +1086,11 @@ internal fun RulesList(
                             // Turned off because its folder was removed (#323).
                             rule.missingFolder?.let { folder ->
                                 Text(
-                                    text = stringResource(R.string.rules_missing_folder, isolate(folder)),
+                                    text =
+                                        stringResource(
+                                            R.string.rules_missing_folder,
+                                            isolate(unnamedIfBlank(folder) { stringResource(R.string.folder_unnamed) }),
+                                        ),
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.testTag("rule-missing-folder-${rule.id}"),
                                 )

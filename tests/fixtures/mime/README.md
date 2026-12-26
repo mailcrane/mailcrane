@@ -38,3 +38,8 @@ never listed, and that the enveloped one reads as S/MIME enveloped.
 whose ORGANIZER is `"CEO" <ceo@example.net>` (#2667), to the dev-mail user
 `test@example.org`: the invite card warns that it was sent by Mallory's
 address, not by the organiser, and still offers the buttons.
+
+`invite-organiser-same-provider.eml` is an invitation from
+`mallory@example.com` whose ORGANIZER is `"CEO" <ceo.company@example.com>`,
+another account at the same provider (#2670): the invite card names Mallory's
+address in a neutral "Sent by" line, without #2667's warning.

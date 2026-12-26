@@ -41,8 +41,8 @@ pub use address::{
     AddressProblem, InvalidAddress, SplitList, DOT_LOOKALIKES, IDNA_DOTS,
 };
 pub use bidi::{
-    is_bidi_control, is_bidi_override, is_right_to_left_letter, name_reorders, strip_bidi,
-    strip_name_reordering,
+    is_bidi_control, is_bidi_override, is_right_to_left_letter, name_is_blank, name_reorders,
+    shown_name, strip_bidi, strip_name_reordering,
 };
 pub use build::{
     build_message, build_parts, format_date, is_autocrypt_field, new_message_id,
@@ -60,7 +60,7 @@ pub use listed::{
 };
 pub use marks::is_non_spacing_mark;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
-pub use quote::{split_html_quote, split_plain_quote};
+pub use quote::{forward_marker_start, split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
 pub use text_chars::{
     draft_chars, line_chars, line_shows_nothing, own_chars, own_line_chars, shown_chars,

@@ -3,7 +3,7 @@
 //! left, and the outbox screen lists, retries, edits and deletes.
 
 use crate::actions::now;
-use crate::compose::{ComposeDraft, SendFailure, SendResult};
+use crate::compose::{ComposeDraft, QueuedReason, SendFailure, SendResult};
 use crate::messages::display_line;
 use crate::secrets;
 use crate::sync::{failed, SyncEngine, SyncFailure};
@@ -12,9 +12,7 @@ use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secret_at_rest::{KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
 use mailcrane_core::secrets::SecretStore;
-use mailcrane_store::{
-    AccountId, OutboxId, OutboxMessage, OutboxState, ScheduleMode, SentCopy, Store,
-};
+use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -39,52 +37,13 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A send the server accepted whose record failed on every try: what is
-/// needed to record it later.
-#[derive(Debug, Clone)]
-enum Unrecorded {
-    /// A hold (#1978), for [`outbox::record_held`].
-    Held {
-        /// As the hand-over read it, shared so a pass doesn't copy its raw
-        /// MIME (#1999 self-review).
-        message: std::sync::Arc<OutboxMessage>,
-        rejected: Vec<String>,
-        /// The hand-over time, kept from the first attempt.
-        at: i64,
-    },
-    /// A send from this device (#1996), for [`outbox::record_sent`].
-    Sent(outbox::AcceptedSend),
-}
-
-/// The sends this process couldn't record, holds (#1978) and the device's
-/// own (#1996), by database and id, as [`IN_FLIGHT`]. Left `sending` and
-/// undecided, they look like a send a stopped app cut off, which recovery
-/// queues again or gives to the device: it would send the message a second
-/// time. So they count as in flight for recovery, [`decide_scheduled`]
-/// tries to record them on every pass, and [`status`] counts them as held
-/// so the sender comes back for that within [`outbox::HOLD_RECHECK_SECS`].
-/// Lost with the process: a new one's recovery looks for them in Sent, and
-/// sends again those it doesn't find, at most one extra copy (#1940; the
-/// restart window in core's outbox docs).
-static UNRECORDED: Mutex<BTreeMap<(String, i64), Unrecorded>> = Mutex::new(BTreeMap::new());
-
-fn unrecorded_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), Unrecorded>> {
-    UNRECORDED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn is_unrecorded(scope: &str, id: OutboxId) -> bool {
-    unrecorded_set().contains_key(&(scope.to_owned(), id.0))
-}
-
 /// Whether this process is sending message `id` of the database `scope`
-/// right now, or holds a record of its hand-over it couldn't write yet
-/// (#1978): either way recovery leaves it alone.
+/// right now, or core keeps a record of its hand-over or send it couldn't
+/// write yet ([`outbox::is_unrecorded`], #1978, #2001): either way recovery
+/// leaves it alone. Core's recovery checks the second itself; this is for
+/// the app's own count of what recovery would check.
 fn is_in_flight(scope: &str, id: OutboxId) -> bool {
-    // Each set's guard is dropped before the other is taken (#1999 review).
-    let sending = in_flight_set().contains_key(&(scope.to_owned(), id.0));
-    sending || is_unrecorded(scope, id)
+    is_sending_now(scope, id) || outbox::is_unrecorded(scope, id)
 }
 
 /// Whether this process is sending message `id` right now (not counting
@@ -216,8 +175,8 @@ pub(crate) fn enqueue_core(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, core::SendError> {
-    if draft.security.any() {
-        let kw = send_key_wrap(draft.security.scheme)?;
+    if draft.protection().any() {
+        let kw = send_key_wrap(draft.protection().scheme)?;
         let keys = crate::smime_keys::installed();
         enqueue_protected_core(store, kw.as_ref(), &keys, draft, from, not_before, now)
     } else {
@@ -328,13 +287,13 @@ enum NotWritten {
     /// The store failed; nothing is known to have gone.
     Failed,
     /// The server accepted it, refusing `rejected`, but every try to record
-    /// it failed (#1996): kept in [`UNRECORDED`] for the next pass.
+    /// it failed (#1996): kept by core for the next pass.
     Accepted { rejected: Vec<String> },
 }
 
 /// Records a send, as core's [`outbox::record_attempt`] (tried again while
 /// the store fails); one the server accepted that couldn't be recorded is
-/// kept in [`UNRECORDED`].
+/// kept by core ([`outbox::keep_sent`]).
 async fn record_one(
     db_path: &str,
     id: OutboxId,
@@ -354,20 +313,18 @@ async fn record_one(
                     at: now(),
                 };
                 let rejected = sent.rejected.clone();
-                unrecorded_set().insert((scope, id.0), Unrecorded::Sent(sent));
+                outbox::keep_sent(&scope, sent);
                 NotWritten::Accepted { rejected }
             }
             Err(_) => NotWritten::Failed,
         });
     };
-    let kept = std::cell::RefCell::new(None);
-    let unrecorded = |sent: &outbox::AcceptedSend| {
-        unrecorded_set().insert((scope.clone(), sent.id.0), Unrecorded::Sent(sent.clone()));
-        *kept.borrow_mut() = Some(sent.rejected.clone());
-    };
-    match outbox::record_attempt(&store, id, attempt, now(), &unrecorded).await {
+    match outbox::record_attempt(&store, id, attempt, now()).await {
         Ok(outcome) => Ok(outcome),
-        Err(_) => Err(match kept.into_inner() {
+        // Kept by core when the server had accepted it (#1996).
+        // What the server refused comes with the error, not from the kept set,
+        // which a pass running meanwhile may have recorded and emptied.
+        Err(not_recorded) => Err(match not_recorded.accepted {
             Some(rejected) => NotWritten::Accepted { rejected },
             None => NotWritten::Failed,
         }),
@@ -409,7 +366,8 @@ fn mark_copy_done(db_path: &str, id: OutboxId, position: u32, delivered: bool) {
 /// then tries it once.
 ///
 /// - Accepted: `SendResult { rejected, queued: false }`.
-/// - Failed for now (offline, busy server): `SendResult { queued: true }`;
+/// - Failed for now (offline, busy server): `SendResult { queued: true }`,
+///   `queued_reason` is set when secure storage was locked (#2928);
 ///   it stays in the outbox and the background sender retries it.
 /// - Invalid or refused for good: the error, and the message is taken out
 ///   of the outbox again, so the compose screen keeps it to fix and resend.
@@ -468,6 +426,7 @@ pub(crate) async fn send_via_outbox_with(
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
+                queued_reason: None,
             })
         }
         // Failed before anything was sent (no password, no server): an
@@ -490,6 +449,7 @@ pub(crate) async fn send_via_outbox_with(
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
+                queued_reason: None,
             })
         }
         // Claimed and left `sending`, which take_outbox can't take:
@@ -501,6 +461,7 @@ pub(crate) async fn send_via_outbox_with(
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
+                queued_reason: None,
             })
         }
     };
@@ -509,16 +470,30 @@ pub(crate) async fn send_via_outbox_with(
             rejected,
             queued: false,
             partly_failed: false,
+            queued_reason: None,
         }),
         // Kept queued, but the user is told to sign in again (#867 review).
         SendOutcome::Queued {
             error: core::SendError::SignInAgain,
             ..
         } => Err(core::SendError::SignInAgain.into()),
+        // Secret store unreadable for now (#2928): not a network problem, so
+        // compose doesn't say "when back online". Checked before connecting,
+        // so an offline device with an unreadable store hears this too.
+        SendOutcome::Queued {
+            error: core::SendError::SecretsUnavailable,
+            ..
+        } => Ok(SendResult {
+            rejected: Vec::new(),
+            queued: true,
+            partly_failed: false,
+            queued_reason: Some(QueuedReason::SecretsUnavailable),
+        }),
         SendOutcome::Queued { .. } => Ok(SendResult {
             rejected: Vec::new(),
             queued: true,
             partly_failed: false,
+            queued_reason: None,
         }),
         SendOutcome::Failed { error } => {
             if delete_quietly(db_path, id) {
@@ -535,6 +510,7 @@ pub(crate) async fn send_via_outbox_with(
                     rejected,
                     queued: false,
                     partly_failed: true,
+                    queued_reason: None,
                 })
             }
         }
@@ -611,8 +587,8 @@ pub fn schedule_message(
 ) -> Result<i64, SendFailure> {
     let store = Store::open(&db_path).map_err(|_| SendFailure::Storage)?;
     let draft: core::ComposeDraft = draft.into();
-    let id = if draft.security.any() {
-        let kw = send_key_wrap(draft.security.scheme)?;
+    let id = if draft.protection().any() {
+        let kw = send_key_wrap(draft.protection().scheme)?;
         let keys = crate::smime_keys::installed();
         schedule_protected_core(&store, kw.as_ref(), &keys, &draft, send_at, now())?
     } else {
@@ -663,104 +639,6 @@ pub struct OutboxStatus {
     pub next_copy_at: Option<i64>,
 }
 
-/// Forgets deleted messages whose Undo hold has ended (#1364). A failure
-/// only keeps them a little longer; nothing sends them either way.
-fn purge_deleted(db_path: &str) {
-    if let Ok(store) = Store::open(db_path) {
-        let _ = outbox::purge_deleted(&store, now());
-    }
-}
-
-/// Decides who sends the account's scheduled messages whose sender isn't
-/// decided yet (M4-07, #1938), through core's
-/// [`outbox::decide_scheduled_marking`]: the server holds what it can (RFC
-/// 4865 `FUTURERELEASE`), the rest is marked for this device, and a
-/// scheduled message whose time has passed goes to the device and out in
-/// this same pass. Core leaves them undecided while the account is signed
-/// out for sending (#766) or the server can't be reached. Each hand-over is
-/// marked in flight (#1940), so recovery leaves it alone. A hold the server
-/// accepted but the store couldn't record (#1978) is kept in [`UNRECORDED`]
-/// and recorded first on a later pass. Its own function so the `Store` is
-/// dropped before the due loop opens one per message.
-async fn decide_scheduled(
-    db_path: &str,
-    secrets: &dyn SecretStore,
-    account: AccountId,
-    options: &core::SendOptions,
-) -> Result<(), mailcrane_store::StoreError> {
-    let store = Store::open(db_path)?;
-    let scope = Store::scope_of(db_path);
-    record_unrecorded(&store, &scope);
-    outbox::decide_scheduled_marking(
-        &store,
-        secrets,
-        account,
-        options,
-        now(),
-        &|id| InFlight::mark(&scope, id),
-        &|message, rejected, at| {
-            unrecorded_set().insert(
-                (scope.clone(), message.id.0),
-                Unrecorded::Held {
-                    message: std::sync::Arc::new(message.clone()),
-                    rejected: rejected.to_vec(),
-                    at,
-                },
-            );
-        },
-    )
-    .await
-}
-
-/// Tries again to record the sends this process couldn't record, holds
-/// (#1978) and the device's own (#1996), for every account in `scope`.
-/// Each is forgotten once recorded, or once its message has moved on
-/// (deleted, or changed meanwhile: nothing is written then, and that is
-/// logged). At the first that fails again, it and the rest are kept for the
-/// next pass. Not capped: forgetting one would let recovery send it a
-/// second time, so it is tried on each pass for the life of the process,
-/// and each failure is logged with its kind (#1999 review).
-fn record_unrecorded(store: &Store, scope: &str) {
-    let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
-        .iter()
-        // Every account's, not only the one being sent: a removed
-        // account's entries are then forgotten (its message is gone).
-        .filter(|((s, _), _)| s == scope)
-        .map(|((_, id), u)| (*id, u.clone()))
-        .collect();
-    for (id, waiting) in waiting {
-        let recorded = match &waiting {
-            Unrecorded::Held {
-                message,
-                rejected,
-                at,
-            } => outbox::record_held(store, message, rejected, *at),
-            Unrecorded::Sent(sent) => outbox::record_sent(store, sent),
-        };
-        match recorded {
-            Ok(recorded) => {
-                if !recorded {
-                    tracing::warn!(
-                        outbox = id,
-                        "a send the server accepted found its message moved on"
-                    );
-                }
-                unrecorded_set().remove(&(scope.to_owned(), id));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    outbox = id,
-                    kind = store_error_kind(&error),
-                    "still couldn't record a send the server accepted"
-                );
-                // The store is failing: the rest would wait out the same
-                // error (#1999 self-review). Tried on the next pass.
-                break;
-            }
-        }
-    }
-}
-
 /// The Sent copies this process appended but couldn't record saved
 /// (#1996), by database and id, as [`IN_FLIGHT`]: the next pass marks
 /// them saved rather than appending them again. Lost with the process; a
@@ -800,29 +678,6 @@ impl outbox::CopiesAppended for Appended<'_> {
     }
 }
 
-/// A fixed name for a store error's kind, for logs: never its text, which
-/// may quote stored values.
-fn store_error_kind(error: &mailcrane_store::StoreError) -> &'static str {
-    use mailcrane_store::StoreError;
-    match error {
-        StoreError::DiskFull => "disk full",
-        StoreError::Sqlite(_) => "sqlite",
-        StoreError::Corrupt { .. } => "corrupt",
-        StoreError::Invalid { .. } => "invalid",
-        _ => "other",
-    }
-}
-
-fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
-    let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
-    Ok(store
-        .due_outbox(account, now())
-        .map_err(|_| failed(events::SyncErrorKind::Storage))?
-        .into_iter()
-        .map(|m| m.id)
-        .collect())
-}
-
 /// Whether [`SyncEngine::recover_outbox`] checks the account's messages
 /// left `sending` (#1955): the one rule for [`status`] and
 /// [`outbox_accounts`], so the two never disagree. Recovery settles them
@@ -846,7 +701,8 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
     let checked = recovery_checks(&store, account);
     // A hold this process couldn't record (#1978) counts as held, whatever
     // the protocol: the next pass records it.
-    let in_flight = |id| !is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
+    let in_flight =
+        |id| !outbox::is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
     let pending = outbox::status(&store, account, now(), &in_flight)
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
@@ -883,46 +739,30 @@ pub(crate) async fn send_outbox_with(
     options: &core::SendOptions,
 ) -> Result<OutboxStatus, SyncFailure> {
     let storage = |_| failed(events::SyncErrorKind::Storage);
+    // First, so the SMTP sign-in sees a fresh token.
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
-    purge_deleted(db_path);
-    // The same order as core's `send_due`: after the OAuth refresh, so the
-    // SMTP sign-in sees a fresh token, and before the due loop. A database
-    // error here never stops the account's other mail, nor the status the
-    // app schedules its next pass by (#1938 review): the undecided ones are
-    // asked about again next pass, and one that comes due goes from here.
-    if decide_scheduled(db_path, secrets, account, options)
+    let store = Store::open(db_path).map_err(storage)?;
+    let scope = Store::scope_of(db_path);
+    // Core's pass, the one step order (#1943). Each message being sent is
+    // marked in flight, so recovery leaves it alone (#1932, #1940); a send
+    // the server accepted that couldn't be recorded is kept by core, which
+    // records it first on a later pass (#1978, #1996, #2001).
+    let hooks = outbox::PassHooks {
+        mark: &|id| InFlight::mark(&scope, id),
+    };
+    let pass = outbox::send_pass(&store, secrets, account, options, &now, &hooks)
         .await
-        .is_err()
-    {
+        .map_err(storage)?;
+    // A database error deciding who sends scheduled messages never stops
+    // the status the app schedules its next pass by (#1938 review): the
+    // undecided ones are asked about again next pass.
+    if pass.undecided.is_some() {
         tracing::warn!(
             account = account.0,
             "couldn't decide who sends scheduled messages"
         );
     }
-    let scope = Store::scope_of(db_path);
-    for id in due_ids(db_path, account)? {
-        // Before the claim, until this message is done with (#1932).
-        let _in_flight = InFlight::mark(&scope, id);
-        let prepared = match prepare_one(db_path, secrets, id, options) {
-            Ok(Some(p)) => p,
-            // Kept queued: signed out for sending (#766), or offline before
-            // an OAuth token could be had (#1493). The rest would wait the
-            // same way.
-            Err(NotPrepared::Recorded(SendOutcome::Queued { .. })) => break,
-            // Claimed, but the store couldn't record why (#1493 review).
-            Err(NotPrepared::Unrecorded(_)) => return Err(failed(events::SyncErrorKind::Storage)),
-            // Claimed elsewhere, or failed for good (recorded already).
-            Ok(None) | Err(_) => continue,
-        };
-        let result = core::send_prepared_attempt(prepared, |position, delivered| {
-            mark_copy_done(db_path, id, position, delivered)
-        })
-        .await;
-        let recorded = record_one(db_path, id, result).await;
-        if let SendOutcome::Queued { .. } = recorded.map_err(storage)? {
-            break;
-        }
-    }
+    drop(store);
     status(db_path, account)
 }
 

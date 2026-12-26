@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only shown in the system's app list on the emulator; QA's helper, never released (#3070). -->
+    <string name="app_name" translatable="false">Mailcrane QA sharer</string>
+</resources>

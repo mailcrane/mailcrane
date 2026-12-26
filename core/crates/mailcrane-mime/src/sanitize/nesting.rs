@@ -81,7 +81,8 @@ pub(super) struct Work {
     /// [`ATTR_PAIRS_PER_STEP`] pairs (#1533).
     pub(super) attr_pairs: usize,
     /// The tags the scan reads as markup, or may: what any tag costs, a
-    /// stack walk or not (#2162).
+    /// stack walk or not (#2162), in units of a `<br>`: a `<table>` start
+    /// tag and any tag in an open link count two (#2166).
     pub(super) tags: usize,
 }
 
@@ -1208,11 +1209,40 @@ impl Depth {
     /// #2162). Stops the scan once any class is over its cap, or the escape
     /// work is (#1534): what text added since the last tag cost.
     fn count_work(&mut self, name: &str, closing: bool) -> Flow {
-        self.work.tags = self.work.tags.saturating_add(1);
+        // A `<table>` start tag costs twice a `<br>` (610 ms for 400,000
+        // against 325), and so does any tag while a link is open (the link
+        // pass walks its frames), so each adds one unit; they add up for a
+        // table in a link. An `<a>` start tag opens its link, and its end tag
+        // closes it, so they are counted that way, and a link html5ever
+        // opens again is one (#2166).
+        let table = !closing && name == "table";
+        let in_link = if name == "a" {
+            !closing
+        } else {
+            self.in_open_link() || self.link_pending()
+        };
+        let units = 1 + usize::from(table) + usize::from(in_link);
+        self.work.tags = self.work.tags.saturating_add(units);
         if self.walks(name, closing) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
         }
         self.stop_if_over()
+    }
+
+    /// Whether a link is open in the model.
+    fn in_open_link(&self) -> bool {
+        self.at.get("a").is_some_and(|at| !at.is_empty())
+    }
+
+    /// Whether a link is pending in the current segment: popped while still
+    /// on the list, so html5ever opens it again at the next reconstruct
+    /// point (`<p><a href></p>`, `<b><a href></b>`), where the tags that
+    /// follow are in a link the model's `at` no longer has (#2166 review).
+    fn link_pending(&self) -> bool {
+        self.segments
+            .last()
+            .and_then(|s| s.pending.get("a"))
+            .is_some_and(|p| !p.is_empty())
     }
 
     /// Whether any class of the work, or the escape work, is over its cap.
