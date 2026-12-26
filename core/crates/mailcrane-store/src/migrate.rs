@@ -81,6 +81,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0073_snooze_kept_dots.sql"),
     include_str!("../migrations/0074_leftover_unread_spacing.sql"),
     include_str!("../migrations/0075_draft_upload_field_hashes.sql"),
+    include_str!("../migrations/0083_blocked_senders.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -707,14 +708,21 @@ mod tests {
         // pending_ops (0031 adds its keyword column, with its own oracle),
         // drafts (0053 adds retired_by_op, #1476), the search index with its
         // triggers (0054 adds attachment_names, with its own oracle),
-        // and outbox (0055 adds the identity columns, #1661). accounts is
+        // outbox (0055 adds the identity columns, #1661) and rule_conditions
+        // (0083 adds the from_address and from_domain kinds, #3017, its own
+        // test in tests/schema.rs). accounts is
         // compared without the jmap_bearer column 0057 appends (#1194
         // review).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
-            if kind == "table" && matches!(name.as_str(), "pending_ops" | "drafts" | "outbox") {
+            if kind == "table"
+                && matches!(
+                    name.as_str(),
+                    "pending_ops" | "drafts" | "outbox" | "rule_conditions"
+                )
+            {
                 continue;
             }
             if name.starts_with("messages_fts") {
@@ -1731,6 +1739,57 @@ mod tests {
                 .collect::<Result<_, _>>()?;
             assert_eq!(kept, want, "{table}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_block_list_rebuild_keeps_every_rule_condition() -> R {
+        // #3017: 0083 adds the from_address and from_domain kinds to
+        // rule_conditions. Every condition, in order, stays as it was, a
+        // rule's delete still takes its conditions, the new kinds can be
+        // stored and an unknown kind is still refused.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Blocked senders (#3017)")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO rules (id, account_id, name, position) VALUES \
+             (4, 1, 'r', 0), (5, NULL, 's', 1); \
+             INSERT INTO rule_conditions (rule_id, position, kind, value) VALUES \
+             (4, 0, 'from', 'ann'), (4, 1, 'to_cc', 'me'), (4, 2, 'subject', 'Hi'), \
+             (5, 0, 'has_attachment', ''), (5, 1, 'list_id', 'l.example'), \
+             (5, 2, 'older_than_days', '30');",
+        )?;
+        let rows = |c: &Connection| -> Result<Vec<(i64, i64, String, String)>, rusqlite::Error> {
+            c.prepare(
+                "SELECT rule_id, position, kind, value FROM rule_conditions \
+                 ORDER BY rule_id, position",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
+        };
+        let kept = rows(&conn)?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(rows(&conn)?, kept);
+        conn.execute_batch(
+            "INSERT INTO rule_conditions (rule_id, position, kind, value) VALUES \
+             (4, 3, 'from_address', 'ann@example.org'), (4, 4, 'from_domain', 'example.net');",
+        )?;
+        assert!(conn
+            .execute(
+                "INSERT INTO rule_conditions (rule_id, position, kind) VALUES (4, 5, 'nope')",
+                [],
+            )
+            .is_err());
+        conn.execute("DELETE FROM rules WHERE id = 4", [])?;
+        let left: i64 = conn.query_row(
+            "SELECT count(*) FROM rule_conditions WHERE rule_id = 4",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, 0, "the cascade still works");
         Ok(())
     }
 }

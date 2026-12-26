@@ -121,6 +121,12 @@ impl From<&RuleCondition> for RuleConditionInfo {
             RuleCondition::HasAttachment => Self::HasAttachment,
             RuleCondition::ListId(t) => Self::ListId { id: t.clone() },
             RuleCondition::OlderThanDays(d) => Self::OlderThanDays { days: *d },
+            // The block list's exact conditions (#3017) are built in memory
+            // from its own table, never saved as a user's rule, so the rule
+            // editor has no variant for them; a stored one shows as From.
+            RuleCondition::FromAddress(t) | RuleCondition::FromDomain(t) => {
+                Self::From { text: t.clone() }
+            }
         }
     }
 }
@@ -200,7 +206,9 @@ fn conditions_complete(conditions: &[RuleCondition]) -> bool {
         RuleCondition::From(t)
         | RuleCondition::ToCc(t)
         | RuleCondition::Subject(t)
-        | RuleCondition::ListId(t) => t.is_empty(),
+        | RuleCondition::ListId(t)
+        | RuleCondition::FromAddress(t)
+        | RuleCondition::FromDomain(t) => t.is_empty(),
         RuleCondition::HasAttachment | RuleCondition::OlderThanDays(_) => false,
     });
     !conditions.is_empty() && !empty_text

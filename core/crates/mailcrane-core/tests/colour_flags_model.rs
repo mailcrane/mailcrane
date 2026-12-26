@@ -562,6 +562,7 @@ impl Harness {
             let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
             db.execute_batch(
                 "DROP TABLE jmap_search_rows;
+             DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
                  DROP TRIGGER drafts_upload_leftover;
                  DROP TABLE draft_upload_leftovers;

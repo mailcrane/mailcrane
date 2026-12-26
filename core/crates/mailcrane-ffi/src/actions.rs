@@ -539,6 +539,9 @@ impl SyncEngine {
             Box::pin(async move {
                 let replayed = s.replay_actions(clock.now()).await?;
                 s.sync_moved_into().await?;
+                // Mail a sync stored here waits on the block list (#3017)
+                // before it can notify, as after a folder sync.
+                s.run_block_list(clock.now()).await;
                 Ok(replayed.remaining)
             })
         }) {

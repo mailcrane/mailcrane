@@ -3,6 +3,7 @@
 mod accounts;
 mod attachments;
 mod autocrypt;
+mod blocked;
 mod contacts;
 mod drafts;
 mod flags_owed;
@@ -31,6 +32,7 @@ pub use autocrypt::{
     AutocryptPeer, AutocryptPeerKey, AutocryptSeen, PeerKeySource, PeerUpdate,
     MAX_AUTOCRYPT_KEY_BYTES, MAX_PEER_KEYS_PAGE,
 };
+pub use blocked::{BlockInsert, BlockKind, BlockedSender, MAX_BLOCKED_SENDERS};
 pub use contacts::Correspondent;
 pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, DraftUploadFloor,

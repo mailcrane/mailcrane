@@ -1289,3 +1289,301 @@ fn a_script_name_keeps_a_needed_joiner() {
     let long = "x".repeat(10_000_000);
     assert_eq!(clean_name(&long), "x".repeat(64));
 }
+
+fn block(f: &Fixture, kind: BlockKind, value: &str) {
+    f.store
+        .block_sender(f.account, kind, value, NOW)
+        .expect("block");
+}
+
+/// #3017: the block list goes first in the script, in groups that file
+/// into the Trash and stop; the device leaves it to the server only while
+/// the active script is the one for the current list.
+#[tokio::test]
+async fn the_block_list_goes_first_and_the_server_runs_it() {
+    let f = fixture();
+    let id = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("Invoice".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    block(&f, BlockKind::Address, "ann@example.org");
+    block(&f, BlockKind::Domain, "xn--bcher-kva.example");
+    assert!(!blocked_on_server(&f.store, f.account).expect("before"));
+    let server = FakeSieve::builder().start().await.expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    let script = server.scripts()[SCRIPT_NAME].clone();
+    let block_at = script.find("if anyof(address :is \"from\" \"ann@example.org\"");
+    let rule_at = script.find("Invoice");
+    assert!(block_at.is_some() && block_at < rule_at, "{script}");
+    // Both forms of the IDN domain, the subdomain test, Trash and stop.
+    assert!(
+        script.contains(
+            "address :domain :is \"from\" [\"xn--bcher-kva.example\", \"bücher.example\"]"
+        ),
+        "{script}"
+    );
+    assert!(script.contains("\"*.xn--bcher-kva.example\""), "{script}");
+    assert!(
+        script.contains("  fileinto \"Trash\";\r\n  stop;\r\n}"),
+        "{script}"
+    );
+    assert!(blocked_on_server(&f.store, f.account).expect("on server"));
+    // The user's rule is on the server as before.
+    assert_eq!(
+        on_server(&f.store, f.account).expect("ids"),
+        HashSet::from([id])
+    );
+
+    // Unblock: the device runs the list until the new script is up, which
+    // no longer has the entry.
+    f.store
+        .unblock_sender(f.account, BlockKind::Address, "ann@example.org")
+        .expect("unblock");
+    assert!(!blocked_on_server(&f.store, f.account).expect("changed"));
+    let out = sync(
+        &f.store,
+        f.account,
+        &login(&server),
+        &NoDns,
+        NOW + RETRY_SECS,
+    )
+    .await
+    .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    assert!(!server.scripts()[SCRIPT_NAME].contains("ann@example.org"));
+    assert!(blocked_on_server(&f.store, f.account).expect("again"));
+
+    // The last entry gone: the script has no block group, and the rule stays.
+    f.store
+        .unblock_sender(f.account, BlockKind::Domain, "xn--bcher-kva.example")
+        .expect("unblock");
+    let out = sync(
+        &f.store,
+        f.account,
+        &login(&server),
+        &NoDns,
+        NOW + 2 * RETRY_SECS,
+    )
+    .await
+    .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    let script = server.scripts()[SCRIPT_NAME].clone();
+    assert!(
+        !script.contains("stop;") && script.contains("Invoice"),
+        "{script}"
+    );
+    assert!(!blocked_on_server(&f.store, f.account).expect("none"));
+}
+
+/// With only a block list, the script is still uploaded.
+#[tokio::test]
+async fn a_block_list_alone_makes_a_script() {
+    let f = fixture();
+    block(&f, BlockKind::Domain, "example.net");
+    let server = FakeSieve::builder().start().await.expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    assert_eq!(server.active().as_deref(), Some(SCRIPT_NAME));
+    assert!(server.scripts()[SCRIPT_NAME].contains("\"*.example.net\""));
+    assert!(blocked_on_server(&f.store, f.account).expect("on server"));
+
+    // One in the inbox got past the script (the script files a match into
+    // the Trash on delivery, so it came before the upload): the device bins
+    // it, so it never notifies.
+    let inbox = f
+        .store
+        .list_folders(f.account)
+        .expect("folders")
+        .into_iter()
+        .find(|x| x.details.role == Some(FolderRole::Inbox))
+        .map(|x| x.id)
+        .expect("inbox");
+    let h = mailcrane_store::NewMessageHeader {
+        folder_id: inbox,
+        uid: 1,
+        message_id_header: Some("<m1@example.net>".into()),
+        in_reply_to: None,
+        references_json: "[]".into(),
+        thread_id: None,
+        subject: "Hi".into(),
+        from_name: None,
+        from_addr: Some("a@mail.example.net".into()),
+        to_json: "[]".into(),
+        cc_json: "[]".into(),
+        date: NOW,
+        internal_date: NOW,
+        size: 1,
+        flags: Default::default(),
+        keywords_json: "[]".into(),
+        has_attachments: false,
+        snippet: String::new(),
+        attachment_names: None,
+    };
+    f.store
+        .store_header_batch(inbox, &[h], &[], &[])
+        .expect("stored");
+    let report = crate::rules::apply_new(&f.store, f.account, NOW, &crate::events::NoListener)
+        .expect("rules");
+    assert_eq!(report.blocked, 1);
+    assert_eq!(f.store.count_pending_ops(f.account).expect("ops"), 1);
+}
+
+#[tokio::test]
+async fn a_failed_upload_leaves_the_block_list_on_the_device() {
+    let f = fixture();
+    block(&f, BlockKind::Address, "ann@example.org");
+    let good = FakeSieve::builder().start().await.expect("server");
+    sync(&f.store, f.account, &login(&good), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert!(blocked_on_server(&f.store, f.account).expect("on server"));
+
+    block(&f, BlockKind::Address, "bob@example.org");
+    let refusing = FakeSieve::builder()
+        .script(SCRIPT_NAME, "old", true)
+        .fault(SieveFault::RejectScripts)
+        .start()
+        .await
+        .expect("server");
+    let out = sync(
+        &f.store,
+        f.account,
+        &login(&refusing),
+        &NoDns,
+        NOW + RETRY_SECS,
+    )
+    .await
+    .expect("sync");
+    assert_eq!(out, SyncOutcome::Failed(SieveError::ScriptRejected));
+    assert_eq!(refusing.scripts()[SCRIPT_NAME], "old");
+    // The device runs the whole list until the new one is up.
+    assert!(!blocked_on_server(&f.store, f.account).expect("local"));
+}
+
+#[tokio::test]
+async fn with_another_active_script_the_block_list_stays_local() {
+    let f = fixture();
+    block(&f, BlockKind::Address, "ann@example.org");
+    let server = FakeSieve::builder()
+        .script("vacation", "keep;", true)
+        .start()
+        .await
+        .expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::OtherActive);
+    assert!(server
+        .commands()
+        .iter()
+        .all(|c| !c.starts_with("PUTSCRIPT")));
+    assert!(!blocked_on_server(&f.store, f.account).expect("local"));
+}
+
+#[test]
+fn the_block_list_stays_local_without_fileinto_trash_or_room() {
+    let f = fixture();
+    let id = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("Invoice".into())],
+            vec![RuleAction::Flag],
+        ))
+        .expect("rule");
+    block(&f, BlockKind::Address, "ann@example.org");
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    assert_eq!(
+        p.blocked,
+        [script::Blocked::Address("ann@example.org".into())]
+    );
+    assert_eq!(p.trash, "Trash");
+
+    let no_fileinto = Extensions {
+        fileinto: false,
+        ..ALL
+    };
+    let p = plan(&f.store, f.account, &no_fileinto).expect("plan");
+    assert!(p.blocked.is_empty());
+    assert_eq!(p.server.len(), 1, "the flag rule still goes up");
+
+    // Too many long entries for the script: the list stays on the device,
+    // the rules still go up.
+    for i in 0..1_500 {
+        let local = "x".repeat(180);
+        block(&f, BlockKind::Address, &format!("{local}{i}@example.org"));
+    }
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    assert!(p.blocked.is_empty());
+    assert_eq!(
+        p.server.iter().map(|(r, _, _)| *r).collect::<Vec<_>>(),
+        [id]
+    );
+    assert!(p.script(&ALL).is_ok());
+}
+
+#[test]
+fn without_a_trash_the_block_list_stays_local() {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
+    store
+        .upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))
+        .expect("inbox");
+    store
+        .block_sender(account, BlockKind::Address, "ann@example.org", NOW)
+        .expect("block");
+    let p = plan(&store, account, &ALL).expect("plan");
+    assert!(p.blocked.is_empty());
+}
+
+/// An unblock reaches the server at the next sync, not after
+/// [`RETRY_SECS`]: until then its script would still bin their mail
+/// (#3017 self-review).
+#[tokio::test]
+async fn an_unblock_is_sent_at_the_next_sync() {
+    let f = fixture();
+    block(&f, BlockKind::Domain, "example.net");
+    let server = FakeSieve::builder().start().await.expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    assert!(
+        crate::blocked::unblock(&f.store, f.account, BlockKind::Domain, "example.net")
+            .expect("unblock")
+    );
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW + 60)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    let script = server
+        .scripts()
+        .get(SCRIPT_NAME)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!script.contains("example.net"), "{script}");
+    // Then the usual wait again.
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW + 120)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Skipped);
+}
