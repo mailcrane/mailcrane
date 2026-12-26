@@ -15,6 +15,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -28,6 +30,7 @@ import org.junit.Before
 import org.junit.Test
 
 private const val ACCOUNT = 3L
+private const val OTHER_ACCOUNT = 4L
 
 private fun folder(
     id: Long,
@@ -99,7 +102,18 @@ private class FakeFolders(
 
     var refreshCalls = 0
 
+    /** Another account's folders (#1856), as each read finds them; a read throws while [otherFailures] is above 0. */
+    var other: List<FolderSummary> = emptyList()
+    var otherFailures = 0
+
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
+        if (accountId == OTHER_ACCOUNT) {
+            if (otherFailures > 0) {
+                otherFailures--
+                throw SyncFailure.Failed(SyncErrorKind.NETWORK)
+            }
+            return other
+        }
         assertEquals(ACCOUNT, accountId)
         listFailure?.let { throw SyncFailure.Failed(it) }
         return stored
@@ -158,6 +172,37 @@ class FolderDrawerViewModelTest {
 
     @After
     fun tearDown() = Dispatchers.resetMain()
+
+    @Test
+    fun anotherAccountsFoldersAreReadAgainAfterAnEvent() =
+        runTest {
+            // #1856 item 3: B's message open in A's mailbox; a folder added to B appears in Move without reopening.
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.other = listOf(folder(20, "INBOX", FolderRole.INBOX))
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            val seen = mutableListOf<List<FolderSummary>>()
+            val job = launch(UnconfinedTestDispatcher(testScheduler)) { vm.foldersFlow(OTHER_ACCOUNT).toList(seen) }
+            assertEquals(listOf(listOf(folder(20, "INBOX", FolderRole.INBOX))), seen)
+            core.other = listOf(folder(20, "INBOX", FolderRole.INBOX), folder(21, "Lists"))
+            core.events.emit(CoreEvent.MessagesChanged(INBOX.id))
+            assertEquals(listOf(folder(20, "INBOX", FolderRole.INBOX), folder(21, "Lists")), seen.last())
+            job.cancel()
+        }
+
+    @Test
+    fun aFailedFirstReadOfAnotherAccountsFoldersIsTriedAgainOnTheNextEvent() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.other = listOf(folder(20, "INBOX", FolderRole.INBOX))
+            core.otherFailures = 1
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            val seen = mutableListOf<List<FolderSummary>>()
+            val job = launch(UnconfinedTestDispatcher(testScheduler)) { vm.foldersFlow(OTHER_ACCOUNT).toList(seen) }
+            assertTrue("a failed read shows nothing, not an empty list", seen.isEmpty())
+            core.events.emit(CoreEvent.MessagesChanged(INBOX.id))
+            assertEquals(listOf(listOf(folder(20, "INBOX", FolderRole.INBOX))), seen)
+            job.cancel()
+        }
 
     @Test
     fun showsStoredFoldersAtOnceWithTheInboxOpenWhileRefreshing() {

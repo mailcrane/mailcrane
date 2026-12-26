@@ -202,6 +202,21 @@ class AccountsViewModel
             viewModelScope.launch { settings.setLastAccountId(id) }
         }
 
+        /**
+         * Shows folder [folderId] of account [accountId] (#1856): "Go to" on a message of another account that was
+         * moved. The account is selected as [select] does, and the folder is opened once as a start folder is; if the
+         * account no longer has it, its inbox opens. An unknown account changes nothing: never the current account's
+         * folder by that number.
+         */
+        fun openFolder(
+            accountId: Long,
+            folderId: Long,
+        ) {
+            if (_state.value.accounts?.any { it.id == accountId } != true) return
+            _state.update { it.copy(currentId = accountId, startFolderId = folderId, startInUnified = false) }
+            viewModelScope.launch { settings.setLastAccountId(accountId) }
+        }
+
         /** The start view was shown: switching accounts later opens their inbox as usual. */
         fun startShown() {
             _state.update { it.copy(startInUnified = false, startFolderId = null) }

@@ -5,6 +5,7 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
+import app.mailcrane.core.RulePrefill
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -122,5 +123,45 @@ class RuleDraftTest {
         val kept =
             RuleDraft(actions = listOf(ActionDraft(ActionKind.MOVE, receipts.id), ActionDraft(ActionKind.MOVE, 99)))
         assertEquals(kept, kept.withoutVirtualTargets(listOf(starred, receipts)))
+    }
+
+    private val prefill =
+        RulePrefill(
+            accountId = 2,
+            folderId = 20,
+            fromAddress = "news@shop.example",
+            fromName = "Shop",
+            fromDomain = "@shop.example",
+            listId = "<deals.shop.example>",
+            subject = "Weekly deals",
+        )
+
+    @Test
+    fun aQuickRuleStartsWithTheChosenMatchAndAction() {
+        val action = ActionDraft(ActionKind.ARCHIVE)
+        val expected =
+            mapOf(
+                QuickMatch.SENDER to ConditionDraft(ConditionKind.FROM, "news@shop.example"),
+                QuickMatch.DOMAIN to ConditionDraft(ConditionKind.FROM, "@shop.example"),
+                QuickMatch.LIST to ConditionDraft(ConditionKind.LIST_ID, "<deals.shop.example>"),
+                QuickMatch.SUBJECT to ConditionDraft(ConditionKind.SUBJECT, "Weekly deals"),
+            )
+        for ((match, condition) in expected) {
+            val draft = RuleDraft.fromPrefill(prefill, match, action)
+            assertEquals(listOf(condition), draft.conditions)
+            assertEquals(listOf(action), draft.actions)
+            assertTrue(draft.thisAccountOnly)
+        }
+    }
+
+    @Test
+    fun aQuickRuleOffersOnlyWhatTheMessageHas() {
+        assertEquals(QuickMatch.entries, QuickMatch.offered(prefill))
+        assertEquals(QuickMatch.LIST, QuickMatch.default(prefill))
+        val plain = prefill.copy(listId = null, fromDomain = null)
+        assertEquals(listOf(QuickMatch.SENDER, QuickMatch.SUBJECT), QuickMatch.offered(plain))
+        assertEquals(QuickMatch.SENDER, QuickMatch.default(plain))
+        val nothing = plain.copy(fromAddress = null, subject = "  ")
+        assertNull(QuickMatch.default(nothing))
     }
 }

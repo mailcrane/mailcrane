@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.PermanentNavigationDrawer
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
@@ -26,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -36,6 +39,7 @@ import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AfterMoveAction
+import app.mailcrane.settings.CreateRuleFromMessage
 import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.RulesScreen
 import app.mailcrane.settings.SettingsScreen
@@ -73,6 +77,8 @@ fun MailboxScreen(
     accountId: Long,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onSwitchAccount: (Long) -> Unit = {},
+    /** Opens folder [Long] of account [Long] (#1856): "Go to" on a message of another account that was moved. */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onAddAccount: () -> Unit = {},
     onRemoveAccount: (Long) -> Unit = {},
     onAccountsChanged: () -> Unit = {},
@@ -140,11 +146,19 @@ fun MailboxScreen(
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from a message; Settings opens each account's from its page.
             var showRules by rememberSaveable { mutableStateOf(false) }
-            // The account the Rules screen belongs to, named on its top bar (#500).
-            val rulesAccount = accounts.firstOrNull { it.id == accountId }?.let(::accountName)
+            // The account the Rules screen belongs to (#1856): the open message's own, which isn't the screen's for
+            // one opened from a search of every account or All inboxes. Kept with the sender across a rotation.
+            var ruleAccount by rememberSaveable { mutableStateOf<Long?>(null) }
+            // Named on its top bar (#500).
+            val rulesAccount = accounts.firstOrNull { it.id == (ruleAccount ?: accountId) }?.let(::accountName)
             // All inboxes names each row's account by its address, found by the row's account id (#1420).
             val accountLabels = remember(accounts) { accountLabels(accounts) }
-            var ruleFrom by rememberSaveable { mutableStateOf<String?>(null) }
+            var ruleFrom by rememberSaveable { mutableStateOf<RuleDraft?>(null) }
+            // The message "Create rule" was tapped on: its quick sheet shows while this is set (#2334).
+            var ruleMessage by rememberSaveable { mutableStateOf<Long?>(null) }
+            val ruleSnackbar = remember { SnackbarHostState() }
+            val ruleScope = rememberCoroutineScope()
+            val resources = LocalResources.current
             var showDrafts by rememberSaveable { mutableStateOf(false) }
             var showOutbox by rememberSaveable { mutableStateOf(false) }
             var showManageFolders by rememberSaveable { mutableStateOf(false) }
@@ -179,6 +193,8 @@ fun MailboxScreen(
                 showSettings = false
                 showRules = false
                 ruleFrom = null
+                ruleAccount = null
+                ruleMessage = null
                 showDrafts = false
                 showOutbox = false
                 showManageFolders = false
@@ -293,12 +309,13 @@ fun MailboxScreen(
                 val close = {
                     showRules = false
                     ruleFrom = null
+                    ruleAccount = null
                 }
                 BackHandler { close() }
                 RulesScreen(
-                    accountId = accountId,
+                    accountId = ruleAccount ?: accountId,
                     onBack = close,
-                    startWith = ruleFrom?.let { RuleDraft.fromSender(it) },
+                    startWith = ruleFrom,
                     accountName = rulesAccount,
                 )
                 return
@@ -404,70 +421,106 @@ fun MailboxScreen(
                     val requested by rememberUpdatedState(openMessageId)
                     val opened by rememberUpdatedState(onMessageOpened)
                     LaunchedEffect(messageId, requested) { if (messageId == requested) opened() }
-                    MessageScreen(
-                        messageId = messageId,
-                        onBack = { openMessage = null },
-                        folders = state.folders,
-                        accountId = accountId,
-                        onShownId = { shownId = it },
-                        // The message moved to a folder it can't be opened from yet: show that folder (#979).
-                        onOpenFolder = { id ->
-                            // Out of search (the usual way to a stale hit) too, or it'd show the results again (#979
-                            // self-review).
-                            toTheList()
-                            // The old folder's order isn't the new one's: J/K wait for its list (#1107 review, as
-                            // #934's notification path does).
-                            listOrder = emptyList()
-                            threadOrder = emptyList()
-                            viewModel.select(id)
-                            openMessage = null
-                        },
-                        onLeft = { acted ->
-                            // One pane, the lists aren't shown while a message is open, so their orders aren't
-                            // refreshed: drop the message from them, or J/K could open it again (#372 review).
-                            // Both ids: the one acted on (the copy, after a followed move) and the opened one, a
-                            // stale row by then; J/K must never open the copy now in Trash (#1025, #566).
-                            listOrder = withoutLeft(listOrder, messageId, acted)
-                            threadOrder = withoutLeft(threadOrder, messageId, acted)
-                            // Closed at once, so a second tap can't act on it again while the list is read: a
-                            // second Delete would delete its copy in Trash for good (#566 review).
-                            openMessage = null
-                            leaveJob?.cancel()
-                            leaveJob =
-                                leaving.launch {
-                                    // The neighbour only if the list it came from still holds it now (#514).
-                                    // Read when it's needed, not a default from before the setting loaded (#654).
-                                    val action = afterMove.action()
-                                    val candidates = listOfNotNull(neighbours?.previous, neighbours?.next)
-                                    // Nothing to ask when no neighbour could open (#641 review).
-                                    val asks = candidates.isNotEmpty() && action != AfterMoveAction.LIST
-                                    val now =
-                                        if (asks) {
-                                            origin
-                                                ?.let {
-                                                    viewModel.idsNow(
-                                                        it,
-                                                        candidates,
-                                                    )
-                                                }.orEmpty()
-                                        } else {
-                                            emptyList()
+                    Box(Modifier.fillMaxSize()) {
+                        MessageScreen(
+                            messageId = messageId,
+                            onBack = { openMessage = null },
+                            folders = state.folders,
+                            accountId = accountId,
+                            onShownId = { shownId = it },
+                            onOpenAccountFolder = { account, id ->
+                                // Another account's folder (#1856): out of search and the list orders, as below, then
+                                // that account opens with the folder.
+                                toTheList()
+                                listOrder = emptyList()
+                                threadOrder = emptyList()
+                                openMessage = null
+                                onOpenAccountFolder(account, id)
+                            },
+                            // The message moved to a folder it can't be opened from yet: show that folder (#979).
+                            onOpenFolder = { id ->
+                                // Out of search (the usual way to a stale hit) too, or it'd show the results again (#979
+                                // self-review).
+                                toTheList()
+                                // The old folder's order isn't the new one's: J/K wait for its list (#1107 review, as
+                                // #934's notification path does).
+                                listOrder = emptyList()
+                                threadOrder = emptyList()
+                                viewModel.select(id)
+                                openMessage = null
+                            },
+                            onLeft = { acted ->
+                                // One pane, the lists aren't shown while a message is open, so their orders aren't
+                                // refreshed: drop the message from them, or J/K could open it again (#372 review).
+                                // Both ids: the one acted on (the copy, after a followed move) and the opened one, a
+                                // stale row by then; J/K must never open the copy now in Trash (#1025, #566).
+                                listOrder = withoutLeft(listOrder, messageId, acted)
+                                threadOrder = withoutLeft(threadOrder, messageId, acted)
+                                // Closed at once, so a second tap can't act on it again while the list is read: a
+                                // second Delete would delete its copy in Trash for good (#566 review).
+                                openMessage = null
+                                leaveJob?.cancel()
+                                leaveJob =
+                                    leaving.launch {
+                                        // The neighbour only if the list it came from still holds it now (#514).
+                                        // Read when it's needed, not a default from before the setting loaded (#654).
+                                        val action = afterMove.action()
+                                        val candidates = listOfNotNull(neighbours?.previous, neighbours?.next)
+                                        // Nothing to ask when no neighbour could open (#641 review).
+                                        val asks = candidates.isNotEmpty() && action != AfterMoveAction.LIST
+                                        val now =
+                                            if (asks) {
+                                                origin
+                                                    ?.let {
+                                                        viewModel.idsNow(
+                                                            it,
+                                                            candidates,
+                                                        )
+                                                    }.orEmpty()
+                                            } else {
+                                                emptyList()
+                                            }
+                                        val next = messageAfterLeaving(neighbours, action, now)
+                                        // Nothing opened meanwhile: opening any message cancels this job.
+                                        if (openMessage == null) openMessage = next
+                                    }
+                            },
+                            onReply = onReply,
+                            onComposeTo = onComposeTo,
+                            accounts = accounts,
+                            foldersOf = viewModel::foldersFlow,
+                            onCreateRule = { id -> ruleMessage = id },
+                        )
+                        ruleMessage?.let { forMessage ->
+                            CreateRuleFromMessage(
+                                messageId = forMessage,
+                                onClose = { note ->
+                                    ruleMessage = null
+                                    note?.let { (res, n) ->
+                                        ruleScope.launch {
+                                            ruleSnackbar.showSnackbar(
+                                                if (n >= 0) {
+                                                    resources.getQuantityString(res, n, n)
+                                                } else {
+                                                    resources.getString(res)
+                                                },
+                                            )
                                         }
-                                    val next = messageAfterLeaving(neighbours, action, now)
-                                    // Nothing opened meanwhile: opening any message cancels this job.
-                                    if (openMessage == null) openMessage = next
-                                }
-                        },
-                        onReply = onReply,
-                        onComposeTo = onComposeTo,
-                        accounts = accounts,
-                        foldersOf = viewModel::foldersOf,
-                        onCreateRule = {
-                            ruleFrom = it
-                            showRules = true
-                        },
-                    )
+                                    }
+                                },
+                                onMore = { account, draft ->
+                                    ruleAccount = account
+                                    ruleFrom = draft
+                                    ruleMessage = null
+                                    showRules = true
+                                },
+                            )
+                        }
+                        SnackbarHost(ruleSnackbar, Modifier.align(Alignment.BottomCenter))
+                    }
                 } else {
+                    // No message is open, so none can be asked about (#2334).
+                    LaunchedEffect(Unit) { ruleMessage = null }
                     NoMessageSelected()
                 }
             }

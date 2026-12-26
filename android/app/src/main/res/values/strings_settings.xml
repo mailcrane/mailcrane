@@ -231,6 +231,28 @@
     <string name="rules_preview_incomplete">Fill in the conditions to see what matches</string>
     <string name="rules_preview_checking">Checking…</string>
     <string name="rules_preview_unavailable">Couldn’t check which messages match</string>
+    <!-- #2334: the quick sheet "Create rule from this message" opens. -->
+    <string name="rules_quick_title">Create a rule</string>
+    <string name="rules_quick_match">Match</string>
+    <string name="rules_quick_match_sender">This sender, %1$s</string>
+    <string name="rules_quick_match_domain">Anyone at %1$s</string>
+    <string name="rules_quick_match_list">This mailing list, %1$s</string>
+    <string name="rules_quick_match_subject">This subject, “%1$s”</string>
+    <string name="rules_quick_do">Then</string>
+    <string name="rules_quick_pick_folder">Choose a folder</string>
+    <string name="rules_quick_apply">Also apply now to the messages in Inbox</string>
+    <string name="rules_quick_more">More options</string>
+    <string name="rules_quick_saved">Rule saved</string>
+    <string name="rules_quick_saved_none">Rule saved. No messages in Inbox matched it.</string>
+    <string name="rules_quick_saved_changed">Rule saved. It changed meanwhile, so nothing was run on the Inbox.</string>
+    <string name="rules_quick_saved_not_run">Rule saved, but it couldn’t be run on the Inbox now.</string>
+    <string name="rules_quick_gone">This message is no longer here</string>
+    <string name="rules_quick_nothing">This message has nothing a rule could match.</string>
+    <plurals name="rules_quick_delete_confirm">
+        <item quantity="one">Delete %d message now and every new one that matches?</item>
+        <item quantity="other">Delete %d messages now and every new one that matches?</item>
+    </plurals>
+    <string name="rules_quick_delete_confirm_unknown">Delete the messages that match now and every new one that matches?</string>
     <string name="rules_preview_show_all">Show all</string>
     <string name="rules_sender_hidden_chars">This sender’s address has hidden characters, so a rule can’t match it.</string>
     <!-- #3019: General › Writing. On by default: Send and Schedule ask "Forgot the attachment?" when the message mentions a file and none is attached. -->

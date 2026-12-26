@@ -256,6 +256,12 @@ sealed interface MessageState {
          * the folder it's in now, which the screen names and offers to open (#979).
          */
         val movedTo: Long? = null,
+        /**
+         * With [movedTo]: the account of the message whose follow failed (#1856), whose folder [movedTo] is. It may not
+         * be the screen's (a search of every account, All inboxes), so the notice looks the folder up there and "Go
+         * to" opens it there. Null where there is no [movedTo] to name, or the message has no account yet.
+         */
+        val account: Long? = null,
     ) : MessageState
 }
 
@@ -298,6 +304,7 @@ class MessageViewModel
         private val kindKey = "follow-$openedId-kind"
         private val movedToKey = "follow-$openedId-movedTo"
         private val atKey = "follow-$openedId-at"
+        private val accountKey = "follow-$openedId-account"
         private val quoteKey = "quote-shown-$openedId"
         private val plainShownKey = "plain-shown-$openedId"
 
@@ -305,15 +312,18 @@ class MessageViewModel
         private fun forgetWhereItWent() {
             saved.remove<String>(kindKey)
             saved.remove<Long>(movedToKey)
+            saved.remove<Long>(accountKey)
             saved.remove<Long>(atKey)
         }
 
         private fun keepWhereItWent(
             kind: SyncErrorKind,
             movedTo: Long,
+            account: Long?,
         ) {
             saved[kindKey] = kind.name
             saved[movedToKey] = movedTo
+            if (account != null) saved[accountKey] = account else saved.remove<Long>(accountKey)
             saved[atKey] = clock.now()
         }
 
@@ -326,7 +336,7 @@ class MessageViewModel
                 return null
             }
             val kind = saved.get<String>(kindKey)?.let { name -> SyncErrorKind.entries.firstOrNull { it.name == name } }
-            return kind?.let { MessageState.Failed(it, saved.get<Long>(movedToKey)) }
+            return kind?.let { MessageState.Failed(it, saved.get<Long>(movedToKey), saved.get<Long>(accountKey)) }
         }
 
         /**
@@ -714,6 +724,8 @@ class MessageViewModel
                 viewModelScope.launch {
                     try {
                         var message = core.getMessage(messageId, remoteAllowed)
+                        // The message's own account, kept with where it went (#1856): the screen's may be another.
+                        val account = message.accountId.takeIf { it > 0 }
                         if (message.body is MessageBody.NotDownloaded) {
                             // Moved on the server since it was indexed: the core opens the copy where it went,
                             // and this shows it (#748).
@@ -732,10 +744,14 @@ class MessageViewModel
                             // screen's return (#1120), or nothing found, or another failure, which forget it.
                             val movedTo = followed.movedTo
                             val kind = followed.failure
-                            if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
+                            if (kind != null && movedTo != null) {
+                                keepWhereItWent(kind, movedTo, account)
+                            } else {
+                                forgetWhereItWent()
+                            }
                             if (kind != null) {
                                 if (!stillShown || !keepPage(kind, keepShown)) {
-                                    showFailed(MessageState.Failed(kind, movedTo))
+                                    showFailed(MessageState.Failed(kind, movedTo, account.takeIf { movedTo != null }))
                                 }
                                 return@launch
                             }
