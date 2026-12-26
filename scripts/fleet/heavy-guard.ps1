@@ -223,7 +223,8 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         # Options and paths outside quotes: a quoted --body or --grep is text.
         $bare = @($unquoted.Trim() -split '\s+' | Where-Object { $_ })
         if (@($bare | Where-Object { $_ -match '^(-c|--exec|-x|-O|--open-files-in-pager|--upload-pack|--receive-pack|--config-env|--output|--output-directory|-o|-D|--dir|--clobber)(=|$)' -or $_ -match '^-[cDo].' }).Count -gt 0) { return $false }
-        if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/') -like "*$($Dir.TrimEnd('/'))*" }).Count -gt 0) { return $false }
+        # A substring test, not -like: a trusted folder holding '[' made -like throw on every git or gh command (#3075).
+        if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/').IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { return $false }
         if ($first -match '^git') { return ($words[1] -in $script:GitReads) }
         return ($words[1] -in $script:GhReads)
     }
@@ -474,17 +475,39 @@ function Get-UnattendedAskRefusal([string]$Part) {
     return $null
 }
 
+# What the hook does when it can't check a command (#3075): an exception anywhere in it, or a tool call that isn't
+# JSON. Exit 1 would be a non-blocking error to Claude Code, and the command would run unchecked. Review and QA seats
+# fail closed: the "ask" decision, or exit 2 when unattended. Other seats are let through, as the #602 refusal is
+# best effort, with the error on stderr.
+function Exit-Unchecked([string]$Why) {
+    if ($env:DEV_SYNC_SEAT -notin $script:BranchBuildSeats) {
+        [Console]::Error.WriteLine("heavy-guard: could not check this command ($Why); let through, as this isn't a review or QA seat.")
+        exit 0
+    }
+    if ($env:MAILCRANE_UNATTENDED -eq '1') {
+        [Console]::Error.WriteLine("Refused (#3075): heavy-guard could not check this command ($Why), and an unattended review or QA seat refuses a command it can't check. Try it again, written more simply; if it keeps failing, post in alerts.")
+        exit 2
+    }
+    $reason = "Asks (#3075): heavy-guard could not check this command ($Why), so on a review or QA seat it asks instead of letting it run unchecked."
+    $out = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'ask'; permissionDecisionReason = $reason } }
+    [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4))
+    exit 0
+}
+
 # Tests call the functions above directly (scripts/fleet/test-heavy.ps1).
 if ($env:MAILCRANE_HEAVY_GUARD_LIB -eq '1') { return }
 # Not a fleet seat: the fleet's rules don't bind anyone else.
 if (-not $env:DEV_SYNC_SEAT) { exit 0 }
 
+# Everything below runs inside one try: an exception fails closed on review and QA (Exit-Unchecked). `exit` inside
+# it is not an exception, so the decisions below stand as written.
+try {
 $raw = [Console]::In.ReadToEnd()
 if (-not $raw) { exit 0 }
 try {
     $call = $raw | ConvertFrom-Json
 } catch {
-    exit 0
+    Exit-Unchecked 'the tool call is not JSON'
 }
 $text = $call.tool_input.command
 if (-not $text) { exit 0 }
@@ -507,6 +530,9 @@ if (Test-HeavyCommand $text) {
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
 }
+# A test hook (heavy-guard-failclosed.test.ps1), honoured only on review and QA and only after the refusals above, so
+# it can't weaken them: from here an exception only turns a let-through or an ask into an ask or a refusal.
+if ($env:MAILCRANE_HEAVY_GUARD_THROW -eq '1' -and $env:DEV_SYNC_SEAT -in $script:BranchBuildSeats) { throw 'MAILCRANE_HEAVY_GUARD_THROW is set' }
 if ($env:MAILCRANE_UNATTENDED -eq '1') {
     foreach ($part in $parts) {
         $why = Get-UnattendedAskRefusal $part
@@ -535,3 +561,6 @@ if (Test-BranchBuildCommand $text $env:DEV_SYNC_SEAT) {
     exit 0
 }
 exit 0
+} catch {
+    Exit-Unchecked "an error in the hook: $($_.Exception.Message -replace '[\r\n]+', ' ')"
+}
