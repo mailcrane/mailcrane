@@ -153,4 +153,6 @@
          key still asked for it after unlocking. -->
     <string name="attachment_needs_unlock_open">Unlock your phone to open this attachment, then tap it again.</string>
     <string name="attachment_needs_unlock_save">Unlock your phone to save this attachment, then try again.</string>
+    <!-- A tap that asks for the screen lock while another message's unlock prompt is still up (#2777). -->
+    <string name="unlock_busy">Another unlock is still open. Finish it, then try again.</string>
 </resources>

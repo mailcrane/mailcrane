@@ -1545,7 +1545,7 @@ internal suspend fun cardEffect(
         MessageEffect.AttachmentCantOpen ->
             notify(resources.getString(R.string.attachment_cant_open))
         MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
-        MessageEffect.AttachmentSaved, is MessageEffect.AttachmentNotSaved,
+        MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved, is MessageEffect.AttachmentNotSaved,
         -> notify(resources.getString(attachmentNoticeText(effect)))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
         // actions are the full reader's: nothing here sends them.

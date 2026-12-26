@@ -55,7 +55,7 @@ object DeviceAuth {
         activity: FragmentActivity,
         title: String,
         onResult: (Boolean) -> Unit,
-    ): BiometricPrompt {
+    ): Prompt {
         val info =
             BiometricPrompt.PromptInfo
                 .Builder()
@@ -63,17 +63,18 @@ object DeviceAuth {
                 .setAllowedAuthenticators(authenticators)
                 .build()
         up = ShownPrompt(SystemClock.elapsedRealtime())
-        return listen(activity, onResult).also { it.authenticate(info) }
+        return listen(activity, onResult).also { it.library.authenticate(info) }
     }
 
     /**
      * Cancels [prompt], one that closed with no answer reaching the app (#2777 QA), so the library can close its own
      * state too. Its answer, the library's cancel or a success that crossed it, may still come: [showing] stays true
-     * for [PROMPT_CANCEL_GRACE_MS], so a new prompt doesn't take it.
+     * for [PROMPT_CANCEL_GRACE_MS], so a new prompt doesn't take it. Only [prompt] counts as cancelled, not one
+     * shown since (#2777 review).
      */
-    fun cancel(prompt: BiometricPrompt) {
-        up?.cancelledAt = SystemClock.elapsedRealtime()
-        prompt.cancelAuthentication()
+    fun cancel(prompt: Prompt) {
+        prompt.shown?.cancelledAt = SystemClock.elapsedRealtime()
+        prompt.library.cancelAuthentication()
     }
 
     /**
@@ -83,7 +84,7 @@ object DeviceAuth {
     fun listen(
         activity: FragmentActivity,
         onResult: (Boolean) -> Unit,
-    ): BiometricPrompt {
+    ): Prompt {
         val shown = up
         val answer = { ok: Boolean ->
             // This prompt's answer ends it; not a newer one's, shown since.
@@ -99,8 +100,14 @@ object DeviceAuth {
                     errString: CharSequence,
                 ) = answer(false)
             }
-        return BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
+        return Prompt(BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback), shown)
     }
+
+    /** A prompt [prompt] showed or [listen] listens to: the [library]'s, and the [shown] prompt it answers for. */
+    class Prompt internal constructor(
+        internal val library: BiometricPrompt,
+        internal val shown: ShownPrompt?,
+    )
 }
 
 /** A prompt [DeviceAuth] showed, at [since] (elapsed realtime); [cancelledAt] once the app cancelled it, else -1. */

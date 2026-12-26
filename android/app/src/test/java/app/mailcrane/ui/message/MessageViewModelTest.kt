@@ -3930,6 +3930,8 @@ class MessageViewModelTest {
             vm.unlockClosed(second)
             assertFalse(replaced.removed)
             vm.openAttachment(attachment(partId = "pgp/3"), cache)
+            assertFalse("not until the new prompt shows (#2777 review)", replaced.removed)
+            vm.promptShown(requireNotNull(vm.unlock.value).seq)
             assertTrue(replaced.removed)
             val savesBefore = saves.get()
             vm.unlockDone(second, ok = true)
@@ -3942,6 +3944,82 @@ class MessageViewModelTest {
             vm.unlockClosed(requireNotNull(vm.unlock.value).seq)
             vm.onHidden(leftForGood = true)
             assertTrue(left.removed)
+        }
+
+    @Test
+    fun aPromptHoldsTheAppLockOffUntilItsFirstAnswerOnly() =
+        withCache { cache ->
+            // #2777 review: a late answer after the stand-in cancel must not end the pause a second time.
+            val (core, _) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val seq = requireNotNull(vm.unlock.value).seq
+            assertEquals("not before it shows", 0L, vm.pauseHolder)
+            vm.promptShown(seq)
+            assertEquals(seq, vm.pauseHolder)
+            assertTrue(vm.unlockClosed(seq, seen = true))
+            assertEquals("a prompt seen closing ends it", 0L, vm.pauseHolder)
+            // The next prompt shows; the old one's late answer leaves its pause alone.
+            vm.unlockBody()
+            val next = requireNotNull(vm.unlock.value).seq
+            vm.promptShown(next)
+            vm.unlockDone(seq, ok = false)
+            assertEquals(next, vm.pauseHolder)
+            vm.unlockDone(next, ok = false)
+            assertEquals(0L, vm.pauseHolder)
+        }
+
+    @Test
+    fun aPromptThatNeverTookTheFocusKeepsTheAppLockOffUntilItsAnswer() =
+        withCache { cache ->
+            // #2777 review: it may still show late, so the lock must not come down behind it.
+            val (core, saves) = lockedCore(times = 1)
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val seq = requireNotNull(vm.unlock.value).seq
+            vm.promptShown(seq)
+            assertTrue(vm.unlockClosed(seq, seen = false))
+            assertNull("the tap is free again", vm.unlock.value)
+            assertEquals(seq, vm.pauseHolder)
+            vm.unlockDone(seq, ok = true)
+            assertEquals(0L, vm.pauseHolder)
+            assertEquals("its success still opens", 2, saves.get())
+            // The screen leaving ends a pause still held.
+            vm.unlockBody()
+            val body = requireNotNull(vm.unlock.value).seq
+            vm.promptShown(body)
+            vm.unlockClosed(body, seen = false)
+            vm.onHidden(leftForGood = true)
+            assertEquals(0L, vm.pauseHolder)
+        }
+
+    @Test
+    fun aRefusedPromptKeepsTheUnansweredSaveAsAndSaysAnotherUnlockIsOpen() =
+        withCache { cache ->
+            // #2777 review: the older prompt is still up, so the new one isn't shown, and the older one's success
+            // must still save into its document.
+            val (core, saves) = lockedCore(times = 2)
+            val vm = messageViewModel(core = core)
+            val waiting = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/2"), cache, waiting)
+            val first = requireNotNull(vm.unlock.value).seq
+            vm.promptShown(first)
+            vm.unlockClosed(first, seen = false)
+            val refused = FakeTarget()
+            vm.saveAttachment(attachment(partId = "pgp/3"), cache, refused)
+            vm.unlockRefused(requireNotNull(vm.unlock.value).seq)
+            assertNull(vm.unlock.value)
+            assertTrue(refused.removed)
+            assertFalse(waiting.removed)
+            assertEquals(first, vm.pauseHolder)
+            vm.unlockDone(first, ok = true)
+            assertEquals(1, waiting.copied.size)
+            assertEquals(3, saves.get())
+            // The body's Unlock refused the same way says so too.
+            vm.unlockBody()
+            vm.unlockRefused(requireNotNull(vm.unlock.value).seq)
+            assertEquals(MessageEffect.UnlockBusy, effectsOf(vm).last())
+            assertEquals(2, effectsOf(vm).count { it == MessageEffect.UnlockBusy })
         }
 
     @Test

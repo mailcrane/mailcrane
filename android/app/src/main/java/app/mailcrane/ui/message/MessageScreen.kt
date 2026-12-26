@@ -312,7 +312,7 @@ fun MessageScreen(
             MessageEffect.AttachmentCantOpen ->
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
             MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
-            MessageEffect.AttachmentSaved, is MessageEffect.AttachmentNotSaved,
+            MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved, is MessageEffect.AttachmentNotSaved,
             -> snackbar.showSnackbar(resources.getString(attachmentNoticeText(effect)))
             MessageEffect.TrustFailed ->
                 snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
@@ -1981,13 +1981,8 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
         val seq = request?.seq ?: return@LaunchedEffect
         val activity = context as? FragmentActivity
         // Every real answer goes to the view model, even one after the stand-in cancel below: it counts the first,
-        // and a late success still retries (#2777 review). The app lock hears only an answer that counted, so a stale
-        // one can't end another prompt's pause.
-        val answer: (Boolean) -> Unit = { ok ->
-            if (viewModel.unlockDone(seq, ok)) viewModel.appLock.endAuthentication(ok)
-        }
-        // The prompt closed with no answer reaching us: a cancel, unless an answer came first.
-        val closed = { viewModel.unlockClosed(seq).also { if (it) viewModel.appLock.endAuthentication(false) } }
+        // and a late success still retries (#2777 review). The view model ends the app lock's pause, once per prompt.
+        val answer: (Boolean) -> Unit = { ok -> viewModel.unlockDone(seq, ok) }
         val shown =
             when {
                 // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review). One gone
@@ -2005,13 +2000,13 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
                     null
                 }
                 // Another message's prompt is up (a conversation's other card, #2777 review): a second one would take
-                // its answer, so this one isn't shown and says to unlock, as a cancel does.
+                // its answer, so this one isn't shown, and the screen says to finish that one first.
                 DeviceAuth.showing(activity) -> {
-                    viewModel.unlockDone(seq, ok = false)
+                    viewModel.unlockRefused(seq)
                     null
                 }
                 else -> {
-                    viewModel.appLock.beginAuthentication()
+                    viewModel.promptShown(seq)
                     DeviceAuth.prompt(activity, title, answer)
                 }
             }
@@ -2020,8 +2015,9 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
         // that did come changes the request and ends this first.
         if (shown != null) {
             val tookFocus = awaitPromptClosed(snapshotFlow { window.isWindowFocused })
-            // One that never took the focus may still show late: it isn't cancelled, and its answer still counts.
-            if (closed() && tookFocus) DeviceAuth.cancel(shown)
+            // One that never took the focus may still show late: it isn't cancelled, its answer still counts, and the
+            // app lock stays held off until that answer (#2777 review).
+            if (viewModel.unlockClosed(seq, seen = tookFocus) && tookFocus) DeviceAuth.cancel(shown)
         }
     }
 }
@@ -2052,6 +2048,7 @@ internal suspend fun awaitPromptClosed(
 /**
  * What the reader and a conversation's cards say for Save as's and the screen lock's notices (#2764): one of
  * [MessageEffect.AttachmentNeedsUnlock], [MessageEffect.StillLocked], [MessageEffect.ScreenLockMissing],
+ * [MessageEffect.UnlockBusy],
  * [MessageEffect.AttachmentSaved] or [MessageEffect.AttachmentNotSaved].
  */
 internal fun attachmentNoticeText(effect: MessageEffect): Int =
@@ -2059,6 +2056,7 @@ internal fun attachmentNoticeText(effect: MessageEffect): Int =
         MessageEffect.AttachmentNeedsUnlock -> R.string.attachment_needs_unlock_open
         MessageEffect.StillLocked -> pgpRetryRefusedText()
         MessageEffect.ScreenLockMissing -> R.string.app_lock_no_credential
+        MessageEffect.UnlockBusy -> R.string.unlock_busy
         MessageEffect.AttachmentSaved -> R.string.attachment_saved
         is MessageEffect.AttachmentNotSaved ->
             when (effect.reason) {

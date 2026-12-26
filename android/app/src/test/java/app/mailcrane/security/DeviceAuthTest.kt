@@ -3,6 +3,7 @@ package app.mailcrane.security
 import android.app.Application
 import android.os.SystemClock
 import androidx.fragment.app.FragmentActivity
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -54,6 +55,18 @@ class DeviceAuthTest {
         // The next prompt is up again.
         DeviceAuth.prompt(activity, "Unlock") { }
         assertTrue(DeviceAuth.showing(activity))
+    }
+
+    @Test
+    fun cancellingAnOlderPromptLeavesTheOneShownSince() {
+        // #2777 review: two cards in split screen; the first card's stand-in cancel comes after the second showed.
+        val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        val older = DeviceAuth.prompt(activity, "Unlock") { }
+        val newer = DeviceAuth.prompt(activity, "Unlock") { }
+        DeviceAuth.cancel(older)
+        SystemClock.sleep(PROMPT_CANCEL_GRACE_MS)
+        assertTrue("the newer one is still up", promptUp(newer.shown, SystemClock.elapsedRealtime(), false))
+        assertEquals(-1L, newer.shown?.cancelledAt)
     }
 
     @Test

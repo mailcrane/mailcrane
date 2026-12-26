@@ -86,6 +86,7 @@ sealed interface MessageEffect {
                 this !is AttachmentNeedsUnlock &&
                 this !is StillLocked &&
                 this !is ScreenLockMissing &&
+                this !is UnlockBusy &&
                 this !is AttachmentSaved &&
                 this !is AttachmentNotSaved
 
@@ -149,6 +150,12 @@ sealed interface MessageEffect {
 
     /** The screen lock was needed, but the device has none set up (#2764): the screen says to set one up. */
     data object ScreenLockMissing : MessageEffect
+
+    /**
+     * A tap asked for the screen lock while another message's prompt was up (#2777 review): it isn't shown, and the
+     * screen says to finish the other one first.
+     */
+    data object UnlockBusy : MessageEffect
 
     /** Save as copied the attachment into the document the user picked (#2764). */
     data object AttachmentSaved : MessageEffect
@@ -537,6 +544,13 @@ class MessageViewModel
         // A prompt the screen counted as closed with no answer ([unlockClosed]): its real answer may still come, and
         // until it does, or can't any more, a Save as's document stays (#2777 review).
         private val unanswered = AtomicReference<UnlockRequest?>(null)
+
+        // The prompt that holds the app lock off ([promptShown]), until its first answer, its close, a newer prompt or
+        // the screen leaving ends it once (#2777 review); 0 for none. A late answer can't end the pause twice.
+        private val pausedFor = AtomicLong()
+
+        /** The prompt holding the app lock off, or 0: for tests. */
+        internal val pauseHolder: Long get() = pausedFor.get()
 
         // The body's Unlock succeeded and its read is under way: a body still locked after it says so (#2764 review).
         private val bodyUnlocked =
@@ -1618,9 +1632,28 @@ class MessageViewModel
          */
         private fun dropUnlock() {
             forgetUnanswered()
+            endPause(pausedFor.get(), ok = false)
             val unlock = _unlock.getAndUpdate { null } ?: return
             (unlock.purpose as? UnlockPurpose.Save)?.let { removeLater(it.target) }
-            if (unlockShown.get() == unlock.seq) appLock.endAuthentication(false)
+        }
+
+        /**
+         * The screen shows the prompt [seq] now (#2777 review): the app lock is held off until it ends, and an older
+         * prompt's answer can't come any more (the library hands one prompt's answer at a time), so a Save as left
+         * waiting for it loses its document. Not before: a prompt refused because another is up leaves that one's.
+         */
+        fun promptShown(seq: Long) {
+            forgetUnanswered()
+            pausedFor.set(seq)
+            appLock.beginAuthentication()
+        }
+
+        /** Ends the app-lock pause if the prompt [seq] still holds it: once per prompt. */
+        private fun endPause(
+            seq: Long,
+            ok: Boolean,
+        ) {
+            if (seq != 0L && pausedFor.compareAndSet(seq, 0L)) appLock.endAuthentication(ok)
         }
 
         /** No answer can come for the [unanswered] prompt any more: a Save as's document goes. */
@@ -1646,10 +1679,7 @@ class MessageViewModel
         /** Asks the screen for the screen lock for [purpose], unless a prompt is up already: then false. */
         private fun askUnlock(purpose: UnlockPurpose): Boolean {
             val request = UnlockRequest(unlockSeq.incrementAndGet(), purpose)
-            if (!_unlock.compareAndSet(null, request)) return false
-            // The library hands one prompt's answer at a time: once this one shows, an older one's can't come.
-            forgetUnanswered()
-            return true
+            return _unlock.compareAndSet(null, request)
         }
 
         /** Takes the prompt [seq] if it's still the one waiting: a late answer for one dropped since does nothing. */
@@ -1663,12 +1693,14 @@ class MessageViewModel
          * The prompt [seq] was answered (#2764): [ok] retries what asked for it once; a cancel says the attachment
          * needs the screen lock (the body's banner keeps its Unlock). An answer for a prompt the screen already
          * counted as closed ([unlockClosed]) still counts (#2777 review): a success retries, a cancel removes a Save
-         * as's document, and either says nothing more. True if the answer counted: false for a stale one.
+         * as's document, and either says nothing more. The app lock's pause ends with the first answer that ends it
+         * ([endPause]). True if the answer counted: false for a stale one.
          */
         fun unlockDone(
             seq: Long,
             ok: Boolean,
         ): Boolean {
+            endPause(seq, ok)
             val request = takeUnlock(seq) ?: return lateAnswer(seq, ok)
             when (val purpose = request.purpose) {
                 is UnlockPurpose.Open ->
@@ -1698,10 +1730,15 @@ class MessageViewModel
          * The prompt [seq] closed with no answer reaching the screen (#2777 QA: Back on the system PIN screen): it
          * says what a cancel says and frees the next tap, but keeps a Save as's document until the real answer comes
          * ([unlockDone]) or can't any more (another prompt, the screen left). False if [seq] was answered already, or
-         * isn't the prompt waiting.
+         * isn't the prompt waiting. The app lock's pause ends here only for a prompt [seen] up and closed: one that
+         * never took the focus may still show, and its answer ends it (#2777 review).
          */
-        fun unlockClosed(seq: Long): Boolean {
+        fun unlockClosed(
+            seq: Long,
+            seen: Boolean = true,
+        ): Boolean {
             val request = takeUnlock(seq) ?: return false
+            if (seen) endPause(seq, ok = false)
             unanswered.set(request)
             when (val purpose = request.purpose) {
                 is UnlockPurpose.Open -> {
@@ -1740,6 +1777,20 @@ class MessageViewModel
                     }
             }
             return true
+        }
+
+        /**
+         * The prompt [seq] wasn't shown because another message's prompt is up (#2777 review): the tap is undone, and
+         * the screen says to finish that one first, the body's Unlock included.
+         */
+        fun unlockRefused(seq: Long) {
+            val request = takeUnlock(seq) ?: return
+            when (val purpose = request.purpose) {
+                is UnlockPurpose.Open -> openingAttachment.set(false)
+                is UnlockPurpose.Save -> removeLater(purpose.target)
+                UnlockPurpose.Body -> Unit
+            }
+            effects.post(MessageEffect.UnlockBusy)
         }
 
         /** The prompt [seq] couldn't be shown: the device has no screen lock (#2764). */
