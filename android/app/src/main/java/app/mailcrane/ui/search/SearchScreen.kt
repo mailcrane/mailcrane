@@ -752,13 +752,14 @@ class SearchViewModel
         }
 
         /**
-         * How many messages a search for [query] looked at without their text (#2052), and whether the background
-         * download is indexing it now: this account's, or every account's from the Unified Inbox.
+         * How many messages a search for [query] looked at without their text (#2052), and whether a background
+         * download is indexing it now (one running for a folder that holds some of those messages, #2144): this
+         * account's, or every account's from the Unified Inbox.
          */
         private suspend fun unsearchedHint(query: String): Pair<Int, Boolean> {
             val account = if (everyAccount) null else accountId
             val count = core.unsearchedTextCount(account, query)
-            return count to (count > 0 && core.indexingText(account))
+            return count to (count > 0 && core.indexingText(account, query))
         }
 
         /** The line under the results said again for the query they are for (#2052). */
