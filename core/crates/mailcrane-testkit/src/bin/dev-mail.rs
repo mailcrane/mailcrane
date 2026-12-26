@@ -49,6 +49,10 @@ const JMAP_WILDCARD_ID: &str = "id-any";
 const CA_FILE: &str = "mailcrane-dev-ca.crt";
 const LEAF_FILE: &str = "server.der";
 const LEAF_KEY_FILE: &str = "server.key.der";
+/// The IMAP users signed out on the server's side (#3047), one per line,
+/// as `scripts/fleet/qa/account-signout.ps1` writes it. Read every second;
+/// removed at start, so a new server starts with everyone signed in.
+const SIGNED_OUT_FILE: &str = "signed-out";
 
 /// The environment variable that sets `--fetch-body-delay-ms` (#3002), for a
 /// launcher that passes no flags through (QA's `emu.ps1 dev-mail start`).
@@ -725,6 +729,13 @@ async fn run(args: Args) -> Result<(), String> {
     println!("  Mail sent to {USER} or {USER2} arrives in that user's Inbox. Ctrl+C stops.");
 
     let mut delivered = 0usize;
+    // A sign-out left by an earlier server doesn't carry over (#3047).
+    match std::fs::remove_file(args.state.join(SIGNED_OUT_FILE)) {
+        Ok(()) => println!("dev-mail: an earlier server's sign-out list was cleared."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("dev-mail: could not clear {SIGNED_OUT_FILE}: {error}"),
+    }
+    let mut signed_out: Vec<String> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut drip = args.new_mail_every.map(tokio::time::interval);
     if let Some(drip) = drip.as_mut() {
@@ -744,6 +755,20 @@ async fn run(args: Args) -> Result<(), String> {
                     }
                 }
                 delivered = sent.len();
+                if let Some(now) = read_signed_out(&args.state).filter(|now| *now != signed_out) {
+                    imap.set_signed_out(now.clone());
+                    // Clients log in again, so a signed-out user's session ends now.
+                    imap.drop_connections();
+                    if now.is_empty() {
+                        println!("dev-mail: every user can sign in again (IMAP sessions dropped).");
+                    } else {
+                        println!(
+                            "dev-mail: signed out on the server: {} (IMAP sessions dropped).",
+                            now.join(", ")
+                        );
+                    }
+                    signed_out = now;
+                }
             }
             _ = async {
                 match drip.as_mut() {
@@ -765,6 +790,27 @@ async fn run(args: Args) -> Result<(), String> {
                 }
             }
         }
+    }
+}
+
+/// The users the signed-out file's text names: dev-mail's IMAP users only,
+/// each once, in [`USERS`]' order. A line is a user name exactly, spaces
+/// around it aside; anything else is ignored.
+fn signed_out_users(text: &str) -> Vec<String> {
+    USERS
+        .iter()
+        .filter(|user| text.lines().any(|line| line.trim() == **user))
+        .map(|user| (*user).to_owned())
+        .collect()
+}
+
+/// The signed-out users now: none when the file isn't there, `None` when it
+/// couldn't be read (the last list stays).
+fn read_signed_out(state: &Path) -> Option<Vec<String>> {
+    match std::fs::read(state.join(SIGNED_OUT_FILE)) {
+        Ok(bytes) => Some(signed_out_users(&String::from_utf8_lossy(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
     }
 }
 
@@ -799,6 +845,32 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use mailcrane_jmap::{Auth, ClientConfig, Outgoing};
+
+    /// #3047: the signed-out file names IMAP users, one per line; other
+    /// lines, the JMAP user and near misses are ignored.
+    #[test]
+    fn the_signed_out_file_names_only_dev_mail_users() {
+        assert!(signed_out_users("").is_empty());
+        assert_eq!(
+            signed_out_users("test2@example.org\r\n"),
+            vec![USER2.to_owned()]
+        );
+        assert_eq!(
+            signed_out_users(" test2@example.org \ntest@example.org\ntest2@example.org\n"),
+            vec![USER.to_owned(), USER2.to_owned()],
+            "in USERS' order, each once"
+        );
+        assert!(
+            signed_out_users("TEST@example.org\njmap@example.org\nx test@example.org\n").is_empty()
+        );
+
+        let dir = std::env::temp_dir().join(format!("dev-mail-signed-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(read_signed_out(&dir), Some(Vec::new()), "no file: nobody");
+        std::fs::write(dir.join(SIGNED_OUT_FILE), "test@example.org\n").expect("write");
+        assert_eq!(read_signed_out(&dir), Some(vec![USER.to_owned()]));
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     /// The Inbox fixtures, as `cargo xtask dev-mail` reads them (all of
     /// `tests/fixtures`).
