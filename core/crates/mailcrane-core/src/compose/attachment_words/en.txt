@@ -1,0 +1,15 @@
+# English words and phrases that say a message carries a file (#3019).
+# One per line, matched as whole words in any case; `#` starts a comment.
+# A word inside another ("unattached", "detachment") never matches, and
+# "attach" alone isn't here: "I'll attach it tomorrow" names no file yet.
+attached
+attachment
+attachments
+attaching
+enclosed
+enclosing
+see the file
+see the files
+the file is
+i have attached
+find attached

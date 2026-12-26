@@ -50,7 +50,7 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
-import app.mailcrane.ui.compose.shareTextCutNote
+import app.mailcrane.ui.compose.shareNotes
 import app.mailcrane.ui.compose.shareToOpen
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.InviteOutcome
@@ -162,7 +162,7 @@ fun MailHome(
         val share = shareToOpen(shareRequest, composing) ?: return@LaunchedEffect
         openCompose(newPrefill = share)
         // Said on the snackbar that shows over Compose, like Undo's notes.
-        if (share.textCut) undoNotes.value += shareTextCutNote(resources)
+        undoNotes.value += shareNotes(share, resources)
         opened()
     }
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
@@ -264,7 +264,7 @@ fun MailHome(
                     },
                     onComposeTo = {
                         // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
-                        if (openCompose(newPrefill = it) && it.textCut) undoNotes.value += shareTextCutNote(resources)
+                        if (openCompose(newPrefill = it)) undoNotes.value += shareNotes(it, resources)
                     },
                     composeFabModifier = shared,
                     notice = notice,

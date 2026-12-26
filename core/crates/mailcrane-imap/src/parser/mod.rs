@@ -825,22 +825,25 @@ impl Cursor<'_> {
     }
 
     /// `literal = "{" number ["+"] "}" CRLF *CHAR8` (RFC 9051 §4.3).
+    ///
+    /// A size too big for `usize` is [`ParseError::TooLarge`] only once the
+    /// `}` and CRLF show it really is a literal. Before that, the line is
+    /// just malformed ([`ParseError::Invalid`]), so a FETCH with an
+    /// overflowing `{…}` in the middle of a line skips that one message,
+    /// like any other broken literal there, and the batch goes on (#2991).
     fn literal(&mut self) -> Result<Vec<u8>, ParseError> {
         self.expect(b'{')?;
         let digits = self.take_while(|b| b.is_ascii_digit());
-        let mut n: usize = 0;
-        for &d in digits {
-            n = n
-                .checked_mul(10)
-                .and_then(|n| n.checked_add(usize::from(d - b'0')))
-                .ok_or(ParseError::TooLarge)?;
-        }
         if digits.is_empty() {
             return Err(self.err());
         }
+        let n = digits.iter().try_fold(0usize, |n, &d| {
+            n.checked_mul(10)?.checked_add(usize::from(d - b'0'))
+        });
         self.eat(b'+');
         self.expect(b'}')?;
         self.crlf()?;
+        let n = n.ok_or(ParseError::TooLarge)?;
         let end = self.pos.checked_add(n).ok_or(ParseError::TooLarge)?;
         let bytes = self.buf.get(self.pos..end).ok_or(ParseError::Incomplete)?;
         self.pos = end;

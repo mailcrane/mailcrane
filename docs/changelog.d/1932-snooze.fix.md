@@ -1,0 +1,1 @@
+A snooze or wake step whose Message-ID search gets no answer, or that the server refuses as temporary (such as UNAVAILABLE), now waits on its own and is given up after five tries over a day, as a refused wake is. The other rows in the same run carry on.

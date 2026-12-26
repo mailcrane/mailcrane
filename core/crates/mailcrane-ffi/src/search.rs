@@ -13,7 +13,7 @@ use mailcrane_core::search::{
     format_day, label_key, local_search_all_from, local_search_from, parse_query, unsearched_count,
     with_filter, Filter,
 };
-use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
+use mailcrane_core::sync::{drop_other_copies, server_match_keeps, server_search_would_ask};
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
 
 /// Most results returned at once: the cap on one page, not on a search
@@ -112,6 +112,7 @@ impl SyncEngine {
                 asked: false,
                 stored: 0,
                 matches: Vec::new(),
+                incomplete: false,
                 refreshed_partly: false,
             });
         }
@@ -134,6 +135,7 @@ impl SyncEngine {
             asked: found.asked,
             stored: u32::try_from(found.stored).unwrap_or(u32::MAX),
             matches: matches.into_iter().map(MessageSummary::from).collect(),
+            incomplete: found.incomplete,
             refreshed_partly: found.refreshed_partly,
         })
     }
@@ -198,6 +200,12 @@ pub struct ServerSearchResult {
     pub stored: u32,
     /// The folder's messages the server matched, newest first.
     pub matches: Vec<MessageSummary>,
+    /// Whether only the folder's newer messages were searched (#2699): the
+    /// search stopped at its cap on round trips, or at a part the server
+    /// didn't answer. `matches` are real, but the app mustn't say the
+    /// server has no (more) matches.
+    #[uniffi(default = false)]
+    pub incomplete: bool,
     /// Whether a query with a flag term (`is:unread`, `is:flagged`, `label:`) read the flags of
     /// only the newest 1,000 stored messages again first (#1124): a folder without CONDSTORE
     /// with more candidates than that. An older message changed elsewhere may still show its
@@ -282,6 +290,71 @@ pub fn search_matches_now(
         .into_iter()
         .map(MessageSummary::from)
         .collect())
+}
+
+/// Whether `search_server` asks `folder_id`'s server about `query` once it
+/// can (#1573 review): the query's `in:` and `account:` keep the folder, and
+/// it has something that server searches. Search from All inboxes counts an
+/// Inbox it didn't ask (`asked` false) as searched only when this is false;
+/// otherwise the Inbox wasn't searched (a JMAP account or folder not synced
+/// yet). True when it can't tell, so a search is never said to be complete
+/// when it may not be. Reads only the database.
+#[uniffi::export]
+pub fn search_server_would_ask(db_path: String, query: String, folder_id: i64) -> bool {
+    let Ok(store) = Store::open(&db_path) else {
+        return true;
+    };
+    server_search_would_ask(&store, FolderId(folder_id), &parse_query(&query)).unwrap_or(true)
+}
+
+/// [`search_matches_now`] for the server matches of every account's Inbox,
+/// as search from All inboxes asks them (#1573): each account's
+/// `message_ids` as stored now, without the ones `query`'s filters no longer
+/// keep, nor another copy of a message in `shown_ids` of the same account.
+/// The same message in two accounts is two messages, so both stay. Each row
+/// names its account and marker colour, as [`search_all_accounts`]' rows
+/// do. Newest first, the higher id first on the same date, as the app
+/// merges them. At most 500 matches. Reads only the database.
+#[uniffi::export]
+pub fn search_matches_now_every_account(
+    db_path: String,
+    query: String,
+    message_ids: Vec<i64>,
+    shown_ids: Vec<i64>,
+) -> Result<Vec<MessageSummary>, SyncFailure> {
+    let query = parse_query(&query);
+    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let store = Store::open(&db_path).map_err(storage)?;
+    let cap = usize::try_from(MAX_RESULTS).unwrap_or(usize::MAX);
+    let ids = |raw: Vec<i64>, cap: usize| -> Vec<MessageId> {
+        raw.into_iter().take(cap).map(MessageId).collect()
+    };
+    let wanted = ids(message_ids, cap);
+    let shown_ids = ids(shown_ids, MAX_SHOWN_IDS);
+    let colors = marker_colors(&store).map_err(storage)?;
+    let mut rows = Vec::new();
+    for account in store.list_accounts().map_err(storage)? {
+        let found: Vec<_> = store
+            .headers_by_ids(account.id, &wanted)
+            .map_err(storage)?
+            .into_iter()
+            .filter(|h| server_match_keeps(&query, h))
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        let shown = store
+            .headers_by_ids(account.id, &shown_ids)
+            .map_err(storage)?;
+        rows.extend(drop_other_copies(found, &shown).into_iter().map(|h| {
+            let mut summary = MessageSummary::from(h);
+            summary.account_id = account.id.0;
+            summary.account_color = marker_color(&colors, account.id.0);
+            summary
+        }));
+    }
+    rows.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
+    Ok(rows)
 }
 
 /// Searches the stored mail of every account (M4-21) for `query`, which
@@ -1180,5 +1253,192 @@ mod tests {
         assert!(can_search_server(path.clone(), jmap.0));
         assert!(!can_search_server(path.clone(), local.0));
         assert!(!can_search_server(path, i64::MAX), "no such folder");
+    }
+
+    /// #1573: the server matches of every account's Inbox as stored now.
+    /// Each row names its account and marker colour; the same Message-ID in
+    /// two accounts is two messages, both listed; a match that is another
+    /// copy of a row shown in the same account is left out; newest first.
+    /// The oracle is the rows inserted here, sorted by hand.
+    #[test]
+    fn server_matches_of_every_account_name_their_account() {
+        use mailcrane_store::{
+            Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, Security,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = |email: &str| {
+            store
+                .insert_account(&NewAccount {
+                    display_name: "Ana".into(),
+                    email: email.into(),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 465,
+                    smtp_security: Security::Tls,
+                    username: email.into(),
+                })
+                .expect("account")
+        };
+        let folder = |account_id, name: &str, role| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id,
+                    remote_name: name.into(),
+                    display_name: name.into(),
+                    delimiter: Some("/".into()),
+                    role,
+                    uidvalidity: Some(1),
+                    uidnext: Some(10),
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let message = |folder_id, uid: u32, message_id: &str, date: i64| {
+            store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id,
+                    uid,
+                    message_id_header: Some(message_id.into()),
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: "Lunch".into(),
+                    from_name: None,
+                    from_addr: Some("bob@example.net".into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date,
+                    internal_date: date,
+                    size: 10,
+                    flags: Flags::default(),
+                    keywords_json: "[]".into(),
+                    has_attachments: false,
+                    snippet: String::new(),
+                    attachment_names: None,
+                })
+                .expect("message")
+                .0
+        };
+        let ann = account("ann@example.org");
+        let ben = account("ben@example.com");
+        let ann_inbox = folder(ann, "INBOX", Some(FolderRole::Inbox));
+        let ann_archive = folder(ann, "Archive", Some(FolderRole::Archive));
+        let ben_inbox = folder(ben, "INBOX", Some(FolderRole::Inbox));
+        // The same message sent to both accounts, and one only Ben has.
+        let ann_shared = message(ann_inbox, 1, "<shared@example.net>", 1_700_000_100);
+        let ben_shared = message(ben_inbox, 1, "<shared@example.net>", 1_700_000_100);
+        let ben_own = message(ben_inbox, 2, "<ben@example.net>", 1_700_000_300);
+        // Ann's Archive copy of a message her local results already list.
+        let ann_listed = message(ann_inbox, 2, "<listed@example.net>", 1_700_000_200);
+        let ann_copy = message(ann_archive, 1, "<listed@example.net>", 1_700_000_200);
+
+        let found = search_matches_now_every_account(
+            path.clone(),
+            "lunch".into(),
+            vec![ann_shared, ben_shared, ben_own, ann_copy, i64::MAX],
+            vec![ann_listed],
+        )
+        .expect("matches");
+        let got: Vec<(i64, i64)> = found.iter().map(|m| (m.id, m.account_id)).collect();
+        // Newest first; on the same date the higher id first.
+        let (first, second) = if ben_shared > ann_shared {
+            ((ben_shared, ben.0), (ann_shared, ann.0))
+        } else {
+            ((ann_shared, ann.0), (ben_shared, ben.0))
+        };
+        assert_eq!(got, vec![(ben_own, ben.0), first, second]);
+        let colors = marker_colors(&store).expect("colors");
+        for m in &found {
+            assert_eq!(m.account_color, marker_color(&colors, m.account_id));
+        }
+        // Not shown, Ann's copy is a match of its own.
+        let found = search_matches_now_every_account(path, "lunch".into(), vec![ann_copy], vec![])
+            .expect("matches");
+        assert_eq!(
+            found.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![ann_copy]
+        );
+    }
+
+    /// #1573 review: `account:` and `in:` leave an Inbox out or keep it, as
+    /// the server search decides; no filter keeps every one; a query its
+    /// account's server can't search leaves it out; a missing folder isn't
+    /// kept; a database that can't be opened says kept.
+    #[test]
+    fn the_server_search_would_ask_the_folders_a_query_keeps() {
+        use mailcrane_store::{FolderRole, NewAccount, NewFolder, Security};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("k.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let inbox = |email: &str, kind: &str| {
+            let new = NewAccount {
+                display_name: "Ana".into(),
+                email: email.into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: email.into(),
+            };
+            let account = match kind {
+                "jmap" => store.insert_jmap_account(&new, "https://jmap.example.com/session"),
+                "local" => store.insert_local_account(&new),
+                _ => store.insert_account(&new),
+            }
+            .expect("account");
+            store
+                .upsert_folder(&NewFolder {
+                    account_id: account,
+                    remote_name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    delimiter: Some("/".into()),
+                    role: Some(FolderRole::Inbox),
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+                .0
+        };
+        let ann = inbox("ann@example.org", "imap");
+        // Ben's JMAP account has had no sync: no Email state, its Inbox no
+        // UIDVALIDITY, so `can_search_server` says no, yet it would be asked.
+        let ben = inbox("ben@example.com", "jmap");
+        let cy = inbox("cy@example.net", "local");
+        assert!(!can_search_server(path.clone(), ben));
+        let keeps = |q: &str, f: i64| search_server_would_ask(path.clone(), q.into(), f);
+        assert!(keeps("lunch", ann) && keeps("lunch", ben));
+        assert!(keeps("lunch account:ann", ann));
+        assert!(!keeps("lunch account:ann", ben));
+        assert!(keeps("lunch in:inbox", ben));
+        assert!(!keeps("lunch in:archive", ben));
+        assert!(!keeps("lunch", i64::MAX), "no such folder");
+        assert!(!keeps("lunch", cy), "a local account has no server");
+        // Filters only checked here ask neither server; with a word, both.
+        for only_here in ["has:attachment", "before:2024-01-01"] {
+            assert!(
+                !keeps(only_here, ann) && !keeps(only_here, ben),
+                "{only_here}"
+            );
+        }
+        assert!(keeps("lunch has:attachment", ann) && keeps("lunch has:attachment", ben));
+        let missing = dir
+            .path()
+            .join("no/such/dir/x.db")
+            .to_string_lossy()
+            .into_owned();
+        assert!(search_server_would_ask(missing, "lunch".into(), ann));
     }
 }

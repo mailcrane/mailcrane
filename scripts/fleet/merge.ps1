@@ -14,7 +14,7 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
 2. review hasn't cleared the head: no `mailbot-review/cleared` commit
    status set to success on it by the fleet's account (#690); or a
    "Depends on #N" in its body isn't merged or closed yet (#647); or its
-   body has no "Self-review: done (<n> findings, <m> fixed)" line (#981,
+   body has no "Self-review: done (medium, <n> findings, <m> fixed)" line (#981,
    rule 117; docs-only PRs, every file under docs/, website/ or
    .claude/agents/ or a top-level *.md, and Renovate's are exempt); or
    the merge would close an issue (GitHub's closingIssuesReferences, or

@@ -5,7 +5,8 @@
 
 use mailcrane_imap::SearchKey;
 use mailcrane_store::{
-    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, SearchFilter, Store,
+    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, Protocol, SearchFilter,
+    Store,
 };
 
 use super::initial::{FolderSyncer, SyncError};
@@ -40,6 +41,13 @@ pub struct ServerSearch {
     /// query's filters the server can't do (dates, attachments) keep.
     /// Newest first, as the local search orders them.
     pub matches: Vec<MessageId>,
+    /// Whether the server's answer covers only the folder's newer messages
+    /// (#2699): the search stopped at its cap on round trips (a folder far
+    /// larger than this phone holds, or a hostile message count), or at a
+    /// window the server didn't answer below what it found. `matches` are
+    /// real, but older messages weren't searched, so an app mustn't say the
+    /// server has nothing more.
+    pub incomplete: bool,
     /// Whether the flags of only the newest [`MAX_REFRESHED`] stored messages were read again
     /// before a query with a flag term (`is:unread`, `is:flagged`, `label:`) was answered
     /// (#1124): a folder without CONDSTORE with more candidates than that. The regular flag
@@ -59,6 +67,35 @@ impl ServerSearch {
     }
 }
 
+/// The IMAP SEARCH keys for `query` (RFC 3501 §6.4.4): empty when it has
+/// nothing the server can search (dates and attachments are checked here).
+fn imap_keys(query: &SearchQuery) -> Vec<SearchKey> {
+    let mut keys: Vec<SearchKey> = Vec::new();
+    // The server matches words anywhere, so phrases are sent word by word.
+    for word in query
+        .words
+        .iter()
+        .chain(&query.phrases)
+        .flat_map(|t| t.split_whitespace())
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+    {
+        keys.push(SearchKey::Text(word.to_owned()));
+    }
+    keys.extend(query.from.iter().map(|v| SearchKey::From(v.clone())));
+    keys.extend(query.to.iter().map(|v| SearchKey::To(v.clone())));
+    keys.extend(query.subject.iter().map(|v| SearchKey::Subject(v.clone())));
+    if query.unread {
+        keys.push(SearchKey::Unseen);
+    }
+    if query.flagged {
+        keys.push(SearchKey::Flagged);
+    }
+    // Colour flags the server stores (#262); ones kept on this device only
+    // are found by the local search.
+    keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
+    keys
+}
+
 impl FolderSyncer<'_> {
     /// Asks the server for messages in `folder` matching `query`, stores
     /// the headers of the ones not stored yet (newest first, at most 200),
@@ -70,29 +107,7 @@ impl FolderSyncer<'_> {
         folder: FolderId,
         query: &SearchQuery,
     ) -> Result<ServerSearch, SyncError> {
-        let mut keys: Vec<SearchKey> = Vec::new();
-        // The server matches words anywhere, so phrases are sent word by word.
-        for word in query
-            .words
-            .iter()
-            .chain(&query.phrases)
-            .flat_map(|t| t.split_whitespace())
-            .filter(|w| w.chars().any(char::is_alphanumeric))
-        {
-            keys.push(SearchKey::Text(word.to_owned()));
-        }
-        keys.extend(query.from.iter().map(|v| SearchKey::From(v.clone())));
-        keys.extend(query.to.iter().map(|v| SearchKey::To(v.clone())));
-        keys.extend(query.subject.iter().map(|v| SearchKey::Subject(v.clone())));
-        if query.unread {
-            keys.push(SearchKey::Unseen);
-        }
-        if query.flagged {
-            keys.push(SearchKey::Flagged);
-        }
-        // Colour flags the server stores (#262); ones kept on this device only
-        // are found by the local search.
-        keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
+        let keys = imap_keys(query);
         if keys.is_empty() {
             return Ok(ServerSearch::default());
         }
@@ -134,8 +149,9 @@ impl FolderSyncer<'_> {
             }
         }
         let (_, info, _) = self.select(folder).await?;
-        let known: std::collections::HashSet<u32> =
-            self.store.list_uids(folder)?.into_iter().collect();
+        let stored_uids = self.store.list_uids(folder)?;
+        let span = super::initial::uid_span(&stored_uids);
+        let known: std::collections::HashSet<u32> = stored_uids.into_iter().collect();
         // Among the newest MAX_NEW + known matches there are MAX_NEW not
         // stored yet, if there are that many at all.
         let want = MAX_NEW.saturating_add(known.len());
@@ -155,22 +171,25 @@ impl FolderSyncer<'_> {
         if high == 0 {
             return Ok(ServerSearch::asked_nothing_found());
         }
-        // A keyed search reads every window, past the cap on a scan with no
-        // keys (#2694 self-review).
+        // At most the cap's round trips, plus a window per SEARCH_WINDOW
+        // UIDs the stored mail spans, so a folder this phone holds is
+        // searched to its end and a hostile `EXISTS` costs no million round
+        // trips (#2699). Past it the answer covers newer messages only.
         let scan = self
             .session
-            .uid_search_newest_scan(info.exists, 1, high, keys, want)
+            .uid_search_newest_scan_held(info.exists, 1, high, keys, want, span)
             .await?;
         // A window with no answer and nothing found: the server may have
         // matches, so this is an error, never "asked, nothing found"
-        // (#1923). What was found above such a window is still shown. A
-        // scan stopped at its round cap was answered: nothing found. One
-        // with no keys stopped at the sequence window cap wasn't (#2694
-        // review).
+        // (#1923). What was found above such a window is still shown, as
+        // incomplete. A scan stopped at its round or window cap was
+        // answered: nothing found among the newer messages, also incomplete
+        // (#2699).
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             tracing::warn!("server search got no answer");
             return Err(SyncError::SearchUnanswered);
         }
+        let incomplete = scan.unanswered;
         let mut found = scan.uids;
         // Newest first: higher UIDs are newer.
         found.sort_unstable_by(|a, b| b.cmp(a));
@@ -215,6 +234,7 @@ impl FolderSyncer<'_> {
             asked: true,
             stored,
             matches,
+            incomplete,
             refreshed_partly,
         })
     }
@@ -323,6 +343,32 @@ impl FolderSyncer<'_> {
     fn in_scope(&self, folder: FolderId, query: &SearchQuery) -> Result<bool, SyncError> {
         in_scope(self.store, self.account, folder, query)
     }
+}
+
+/// Whether the server search would ask `folder` about `query` once it can
+/// (#1573 review): its account has a server (not a local account), its
+/// `in:` and `account:` keep the folder ([`in_scope`]), and the query has
+/// something that server searches (`has:attachment` and dates only narrow,
+/// for IMAP and JMAP alike). A folder the search didn't ask although this is
+/// true wasn't searched: its account is signed out, or it or its JMAP
+/// account isn't synced yet. False for a folder that doesn't exist.
+pub fn server_search_would_ask(
+    store: &Store,
+    folder: FolderId,
+    query: &SearchQuery,
+) -> Result<bool, SyncError> {
+    let Some(found) = store.get_folder(folder)? else {
+        return Ok(false);
+    };
+    let account = found.details.account_id;
+    if store.is_local_account(account)? {
+        return Ok(false);
+    }
+    let searchable = match store.account_protocol(account)? {
+        Some(Protocol::Jmap { .. }) => super::jmap::server_searches(query),
+        _ => !imap_keys(query).is_empty(),
+    };
+    Ok(searchable && in_scope(store, account, folder, query)?)
 }
 
 /// Whether `folder` of `account` is one `query`'s `in:` and `account:`

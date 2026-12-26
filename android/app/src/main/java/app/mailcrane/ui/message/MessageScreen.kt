@@ -153,6 +153,7 @@ import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.subjectDirection
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
@@ -840,7 +841,11 @@ internal fun Headers(
         SelectionContainer {
             Text(
                 text = message.subject.ifBlank { stringResource(R.string.message_no_subject) },
-                style = MaterialTheme.typography.headlineSmall,
+                // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
+                style =
+                    MaterialTheme.typography.headlineSmall.let { style ->
+                        subjectDirection(message.subject)?.let { style.copy(textDirection = it) } ?: style
+                    },
                 maxLines = if (expanded) Int.MAX_VALUE else COLLAPSED_SUBJECT_LINES,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.semantics { heading() },
