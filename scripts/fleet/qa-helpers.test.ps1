@@ -146,6 +146,8 @@ echo gradlew %*>>"%FAKE_LOG%"
 exit /b 0
 "@
 $env:QA_ADB = Join-Path $dir 'adb.cmd'
+# teardown.ps1 restores a navigation mode navmode.ps1 saved (#3070): point it at an empty folder, never the real one.
+$env:QA_NAVMODE_STATE_DIR = Join-Path $dir 'navstate'
 $env:QA_GH = Join-Path $dir 'gh.cmd'
 $env:QA_SETTLE_MS = '0'
 
@@ -182,7 +184,9 @@ $helpers = @(
     @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
     @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') },
     @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') },
-    @{ File = 'share.ps1'; Args = @('-Serial', $S, '-Text', 'hi') }
+    @{ File = 'share.ps1'; Args = @('-Serial', $S, '-Text', 'hi') },
+    @{ File = 'mailto.ps1'; Args = @('-Serial', $S, '-Length', '65537') },
+    @{ File = 'navmode.ps1'; Args = @('-Serial', $S, '-Mode', 'threebutton') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
@@ -334,6 +338,16 @@ foreach ($c in @(@{ FAKE_ART_EXPIRED = '1' }, @{ FAKE_ART_SHA = $other }, @{ FAK
     $r = IpRun 'cr8' @('-Crypto') $c
     CheckRun $r (Refused $r) "-Crypto (listed) is refused like the default build when $k is $($c[$k])"
 }
+# #3070: -Sharer takes android-qa-sharer-apk the same way, saved as <sha>-qa-sharer.apk; never with -Crypto.
+$three = 'android-debug-apk,android-debug-apk-crypto-ui,android-qa-sharer-apk'
+$r = IpRun 'sh1' @('-Sharer') @{ FAKE_ART_NAMES = $three }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed PR #5 at $sha \(run 777, pull_request, QA sharer\)" -and @($r.Log | Where-Object { $_ -match '^gh run download 777 .*-n android-qa-sharer-apk -D ' }).Count -eq 1 -and $r.Log -contains "adb -s $S install -r $(Join-Path (Join-Path $dir 'ip-sh1') "$sha-qa-sharer.apk")") 'install-pr.ps1 -Sharer downloads android-qa-sharer-apk and installs it as <sha>-qa-sharer.apk'
+$r = IpRun 'sh2' @('-Sharer') @{}
+CheckRun $r ((Refused $r) -and $r.Out -match 'has an android-qa-sharer-apk' -and -not ($r.Log -match 'run download')) '-Sharer refuses a run without the sharer APK, and names it'
+$r = IpRun 'sh3' @('-Sharer', '-Run', '9') @{ FAKE_ART_NAMES = $three; FAKE_RUN_CONCL = 'failure' }
+CheckRun $r (Refused $r) '-Sharer -Run is refused like the default build for a failed run'
+$r = IpRun 'sh4' @('-Sharer', '-Crypto') @{ FAKE_ART_NAMES = $three }
+CheckRun $r ((Refused $r) -and $r.Out -match 'not both' -and $r.Log.Count -eq 0) '-Sharer with -Crypto is refused before anything runs'
 
 # ---- install-main.ps1 (#2884)
 $apkM = Join-Path $dir 'apkm1'
@@ -574,9 +588,18 @@ try {
 
 # ---- no helper names another package
 $names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -CaseSensitive -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
-Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.debug$' }).Count -eq 0)) "no helper names a package but app.mailcrane.debug (found: $($names -join ', '))"
+# navmode.ps1 (#3070) names the two system navigation-bar overlays it switches between; they are overlays, not apps.
+# The QA sharer (#3070, a separate debug-only app) is the only other app named. Nothing else may be named.
+$overlays = '^com\.android\.internal\.systemui\.navbar\.(threebutton|gestural)$'
+Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.(debug|qasharer)$' -and $_ -notmatch $overlays }).Count -eq 0)) "no helper names a package but app.mailcrane.debug, the QA sharer and navmode's two overlays (found: $($names -join ', '))"
+# The QA sharer is started by share.ps1 -Links alone.
+$sharerNamers = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -cmatch 'app\.mailcrane\.qasharer' } | ForEach-Object { $_.Name })
+Check (($sharerNamers -join ',') -ceq 'share.ps1') "only share.ps1 names app.mailcrane.qasharer (found in: $($sharerNamers -join ', '))"
+$navOnly = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | Where-Object { $_.Name -ne 'navmode.ps1' -and (Get-Content -Raw -LiteralPath $_.FullName) -match 'systemui\.navbar' })
+Check ($navOnly.Count -eq 0) "only navmode.ps1 names the navigation-bar overlays (found in: $($navOnly.Name -join ', '))"
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item Env:QA_NAVMODE_STATE_DIR -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'ok'
 exit 0

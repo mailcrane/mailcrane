@@ -193,6 +193,8 @@
 
     <!-- The device unlock, before a key that needs the screen lock is used. -->
     <string name="pgp_unlock_title">Unlock to use your key</string>
+    <!-- The crypto banner's button when the message's key opens only after the screen lock (#2764). -->
+    <string name="pgp_unlock_action">Unlock</string>
     <string name="pgp_unlock_unavailable">This phone has no screen lock set, so keys that need one can\'t be used.</string>
     <string name="pgp_unlock_use_credential">Your key still needs your PIN, pattern or password. Try again and choose one of those instead of your face or fingerprint.</string>
 

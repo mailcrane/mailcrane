@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 # The one `line_shows_nothing` test for the snooze notice's kept sender (#2649).
 mailcrane-mime = { path = "../mailcrane-mime" }
+# The one rule for a credential in a saved JMAP session URL (#2577).
+mailcrane-jmap = { path = "../mailcrane-jmap" }
 rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 thiserror = "2.0.21"
 

@@ -265,3 +265,121 @@ async fn a_delete_queued_during_the_append_keeps_the_old_copy_for_the_op() {
     replay_and_upload(&imap, &store, account, NOW + 10).await;
     assert!(copies_in(&imap, "Trash").await.len() == 1, "the op ran");
 }
+
+/// A server that stores the body decoded and loses the APPEND OK: the copy is
+/// there, rewritten, and the draft's floor holds its digest (#2515).
+async fn rewritten_and_lost(imap: &FakeImap, store: &Store, account: AccountId, body: &str) {
+    let lost = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Drafts", "\\Drafts")
+        .quirk(Quirk::RewriteBodyOnAppend)
+        .fault(Fault::DropAfterCommandOnce("APPEND".into()))
+        .start()
+        .await
+        .expect("starts");
+    let report = upload(&lost, store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (0, 1), "{body}");
+    let live = live_drafts(imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("8bit"), "rewritten: {live:?}");
+}
+
+/// #2823: an undone send's restored draft keeps the digest of the copy the
+/// server rewrote, so its upload replaces that copy and keeps no conflict.
+#[tokio::test]
+async fn an_undone_send_keeps_the_digest_of_its_rewritten_copy() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let fields = typed("Café one");
+    let id = save_draft(&store, account, None, &fields, NOW).expect("saved");
+    rewritten_and_lost(&imap, &store, account, "one").await;
+    let compose = compose_of_fields(account, fields);
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW + 2)
+        .expect("queued");
+    delete_draft(&store, id, NOW + 2).expect("deleted");
+    let left = store.draft_upload_leftovers(account).expect("read");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].field_hashes.len(), 1, "the digest is kept");
+    crate::outbox::undo_send(&store, queued, NOW + 3)
+        .expect("undo")
+        .expect("in time");
+
+    let retry = fake_sharing(&imap, &[Quirk::RewriteBodyOnAppend]).await;
+    let report = replay_and_upload(&retry, &store, account, LATER).await;
+    assert_eq!((report.uploaded, report.conflicts), (1, 0));
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "the rewritten copy was replaced: {live:?}");
+    assert_eq!(store.list_drafts(account).expect("list").len(), 1);
+}
+
+/// #2823: a draft deleted after a lost OK whose copy the server rewrote has
+/// that copy deleted with its leftover; another client's copy with the same
+/// Message-ID and other content stays.
+#[tokio::test]
+async fn a_deleted_drafts_rewritten_copy_goes_with_its_leftover() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &typed("Café one"), NOW).expect("saved");
+    rewritten_and_lost(&imap, &store, account, "one").await;
+    append_copy(&imap, &store, id, "Theirs").await;
+    delete_draft(&store, id, NOW + 1).expect("deleted");
+
+    let retry = fake_sharing(&imap, &[Quirk::RewriteBodyOnAppend]).await;
+    replay_and_upload(&retry, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].1.contains("Theirs"), "only ours went: {live:?}");
+    assert!(store
+        .draft_upload_leftovers(account)
+        .expect("read")
+        .is_empty());
+}
+
+/// #2881 review: a leftover of a draft whose copy a queued delete holds
+/// takes no rewritten copy as its own, as `upload_one` doesn't (#2799
+/// review): the copy is the delete's, so it stays for the op.
+#[tokio::test]
+async fn a_held_drafts_leftover_keeps_the_rewritten_copy_for_the_op() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &typed("Café one"), NOW).expect("saved");
+    let lost = rewriting_and_silent(&imap).await;
+    let report = upload(&lost, &store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (1, 0));
+    let drafts_id = drafts_folder(&store, account)
+        .expect("read")
+        .expect("has drafts");
+    let mut session = connect(&imap).await;
+    {
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &listener,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(drafts_id).await.expect("sync");
+    }
+    session.logout().await;
+    let message = store.list_messages(drafts_id, 10, 0).expect("list")[0].id;
+    act(&store, message, crate::actions::Action::Delete);
+    assert_eq!(store.held_drafts(account).expect("held"), vec![id]);
+    // The held path left the draft's floor, digests and all, as a leftover.
+    store.leave_draft_upload_leftovers(id).expect("left");
+    let left = store.draft_upload_leftovers(account).expect("read");
+    assert_eq!(left.len(), 1);
+    assert!(!left[0].field_hashes.is_empty(), "the digest is kept");
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    upload(&retry, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert!(
+        live.iter().any(|(_, text)| text.contains("8bit")),
+        "the copy the delete holds is still there: {live:?}"
+    );
+}

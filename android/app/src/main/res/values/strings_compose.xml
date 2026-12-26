@@ -45,6 +45,11 @@
         <item quantity="one">%d file wasn’t attached</item>
         <item quantity="other">%d files weren’t attached</item>
     </plurals>
+    <!-- Last line of that notice: links a share held past the 51 it keeps, or too long to read, left out before Compose opened; %d is how many (#1956). -->
+    <plurals name="compose_attach_dropped">
+        <item quantity="one">and %d more file wasn’t attached</item>
+        <item quantity="other">and %d more files weren’t attached</item>
+    </plurals>
     <!-- Shown with a progress indicator while files shared from another app or picked with Attach are still read in; Send waits for them (#1959). -->
     <plurals name="compose_reading_files">
         <item quantity="one">Adding %d file…</item>
@@ -71,8 +76,11 @@
     <string name="compose_attach_refused_too_many">%1$s: not attached. One share can add %2$s files at most.</string>
     <!-- Toast: another app shared something, or a mail link was opened, before any account was added (#1341). -->
     <string name="share_needs_account">Add an account first, then share again.</string>
-    <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341). -->
-    <string name="share_link_refused">Mailcrane can’t open this: it’s too long or has too many recipients.</string>
+    <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341).
+         At most 40 characters: a toast shows two lines at most (#1982, ToastLengthTest). -->
+    <string name="share_link_refused">Too long or too many recipients to open</string>
+    <!-- Notice over Compose: another app shared again before the earlier share had opened Compose, so the earlier share (its text and files) was replaced by this one (#1957). -->
+    <string name="share_replaced">An earlier share hadn’t opened yet, so this one replaced it.</string>
     <!-- Notice: the text shared from another app was cut to the limit: %1$s is the limit, a number formatted for the locale (#1341). -->
     <string name="share_text_cut">The shared text was too long. Only the first %1$s characters were added.</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
