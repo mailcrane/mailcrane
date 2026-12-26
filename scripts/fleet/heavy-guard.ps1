@@ -172,7 +172,7 @@ $script:ScriptFile = '\.(ps1|psm1|psd1|sh|bash|zsh|py|pyw|pyz|bat|cmd|js|mjs|cjs
 # git and gh subcommands that read or post text and run no command of the checkout's (hooks come only from .git/config,
 # which the branch can't set: branch-no-prompt.test.ps1). Not rebase (-x), bisect run, submodule foreach, difftool,
 # mergetool or filter-branch; and an option that runs a program or a config override (-c, --exec, -x, -O,
-# --open-files-in-pager, --upload-pack) or writes a file (--output, -o, -D, --dir) voids the exception.
+# --open-files-in-pager, --upload-pack) or writes a file (--output, -o, -D, --dir), or an abbreviation of such a long option (#3088), voids the exception.
 $script:GitReads = @('status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree', 'grep', 'blame',
     'branch', 'merge-base', 'cat-file', 'describe', 'shortlog', 'name-rev', 'commit', 'switch', 'checkout', 'remote')
 $script:GhReads = @('pr', 'issue', 'run', 'api', 'search', 'label', 'release', 'repo')
@@ -211,6 +211,17 @@ function Test-DynamicCommand([string]$Text) {
     if (@($Text -split '\s+' | Where-Object { $_ -eq '.' }).Count -gt 0) { return $true }
     return $false
 }
+# git's parse-options takes any unambiguous abbreviation of a long option, so `--upload-p=x`, `--open-files-in=x` and
+# `--outp=x` are --upload-pack, --open-files-in-pager and --output (#3088). A `--` word is risky when it is a prefix of
+# one of these names, matched case-sensitively as git does. `--o` or `--d` asks although git might read it as another
+# option: over-asking is accepted. gh (pflag) takes no abbreviations, so there it only asks more.
+$script:RiskyLongOptions = @('--exec', '--open-files-in-pager', '--upload-pack', '--receive-pack', '--config-env', '--output',
+    '--output-directory', '--dir', '--clobber')
+function Test-RiskyLongOption([string]$Word) {
+    if ($Word -notmatch '^(--[A-Za-z][A-Za-z0-9-]*)(=|$)') { return $false }
+    $name = $Matches[1]
+    return @($script:RiskyLongOptions | Where-Object { $_.StartsWith($name, [StringComparison]::Ordinal) }).Count -gt 0
+}
 function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
     if (@($Parts | Where-Object { $_.Trim() }).Count -ne 1) { return $false }
     if ($Text -match '\$|`') { return $false }
@@ -222,7 +233,6 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         if ($words.Count -lt 2) { return $true }
         # Options and paths outside quotes: a quoted --body or --grep is text.
         $bare = @($unquoted.Trim() -split '\s+' | Where-Object { $_ })
-        if (@($bare | Where-Object { $_ -match '^(-c|--exec|-x|-O|--open-files-in-pager|--upload-pack|--receive-pack|--config-env|--output|--output-directory|-o|-D|--dir|--clobber)(=|$)' -or $_ -match '^-[cDo].' }).Count -gt 0) { return $false }
         # A substring test, not -like: a trusted folder holding '[' made -like throw on every git or gh command (#3075).
         if ($Dir -and @($bare | Where-Object { ($_ -replace '\\', '/').IndexOf($Dir.TrimEnd('/'), [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { return $false }
         # The trusted copy named another way, quoted or not (#3084): a word holding its folder's name, a short name
@@ -239,6 +249,13 @@ function Test-PlainCommand([string]$Text, [string[]]$Parts, [string]$Dir) {
         # checked too and asks: a false ask, accepted, since the guard can't tell a pattern from a path.
         $prose = if ($first -match '^gh' -and $words[1] -eq 'repo') { $Text } else {
             [regex]::Replace($Text, "(?<=(^|\s)(--body|--title|--message|--grep|--jq|--notes|--search$short)(\s+|=))(`"[^`"]*`"|'[^']*')", '""') }
+        # Options as git gets them (#3088 self-review): the shell strips quotes and backslashes, so "--upload-p=x",
+        # --"upload-pack"=x and \--upload-p=x are options; only a quoted value after a text option is text. A
+        # short-option group asks when any letter in it is c, o, O or D (-nOcalc is -n -O calc), not only its first.
+        foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
+            $o = $w -replace "['`"\\]", ''
+            if ($o -match '^(-c|-x|-O|-o|-D)(=|$)' -or $o -match '^-[cDo].' -or $o -cmatch '^-[A-Za-z]*[cDoO]' -or (Test-RiskyLongOption $o)) { return $false }
+        }
         $leafName = if ($Dir) { (($Dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
         foreach ($w in @($prose.Trim() -split '\s+' | Where-Object { $_ })) {
             $p = ($w -replace "['`"]", '') -replace '\\', '/'
