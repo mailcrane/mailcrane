@@ -11,6 +11,10 @@ other adb call, as in teardown.ps1), runs `adb -s <serial> shell pm clear app.ma
 fixed ($QaPackage, the debug app) and no parameter names another, so the release app is never touched. A remote
 emulator over a tunnel (127.0.0.1:PORT) is allowed, as in the other qa/ helpers.
 
+This is on purpose the one way QA clears app data without a prompt: raw `adb shell pm` stays denied on the seats,
+and QA's allow lines name only the trusted copy of this script (seat-permissions.json), whose package and emulator
+check a branch can't change. The lead's spec on #3062 decided that.
+
 `pm clear` prints `Success` or `Failed` and adb shell may exit 0 either way, so its output is read: exit 0 only when
 adb exited 0 and printed a line that is exactly `Success`. Then it prints one line: the data was cleared, and the
 account must be added again from the first-run screen (qa/account.ps1).
