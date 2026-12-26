@@ -584,7 +584,10 @@ try {
 
 # ---- no helper names another package
 $names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -CaseSensitive -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)
-Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.debug$' }).Count -eq 0)) "no helper names a package but app.mailcrane.debug (found: $($names -join ', '))"
+Check ((@($names | Where-Object { $_ -notmatch '^app\.mailcrane\.(debug|qasharer)$' }).Count -eq 0)) "no helper names a package but app.mailcrane.debug and the QA sharer (found: $($names -join ', '))"
+# The QA sharer (#3070, a separate debug-only app) is started by share.ps1 -Links alone.
+$sharerNamers = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -cmatch 'app\.mailcrane\.qasharer' } | ForEach-Object { $_.Name })
+Check (($sharerNamers -join ',') -ceq 'share.ps1') "only share.ps1 names app.mailcrane.qasharer (found in: $($sharerNamers -join ', '))"
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
