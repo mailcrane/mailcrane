@@ -112,6 +112,13 @@ foreach ($case in @(
         @{ Cmd = 'gh api repos/o/r/issues/5 -X PATCH -f state=closed'; Throw = $true; Want = 'refuse' },
         @{ Cmd = 'gh api graphql -f query=x'; Throw = $true; Want = 'refuse' },
         @{ Cmd = 'git status'; Throw = $true; Want = 'none' },
+        # A newline or tab before gh is written \n or \t in the JSON: no word boundary before gh in the raw text (#3085 review).
+        @{ Cmd = "cd x`ngh issue close 5"; Throw = $true; Want = 'refuse' },
+        @{ Cmd = "cd x`r`ngh api graphql -f query=x"; Throw = $true; Want = 'refuse' },
+        @{ Cmd = "cd x`tgh issue close 5"; Throw = $true; Want = 'refuse' },
+        @{ Cmd = "cd x`ngit status"; Throw = $true; Want = 'none' },
+        @{ Raw = '{"tool_input":{"command":"cd x\ngh issue close 5"'; Want = 'refuse' },
+        @{ Raw = '{"tool_input":{"command":"cd x; \u0067h issue close 5"'; Want = 'refuse' },
         @{ Raw = '{"tool_input":{"command":"gh issue close 5"'; Want = 'refuse' },
         @{ Raw = '{not json: git status'; Want = 'none' })) {
     $raw = if ($case.ContainsKey('Raw')) { $case.Raw } else { '' }
