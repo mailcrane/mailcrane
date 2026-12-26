@@ -110,6 +110,12 @@ pub struct MessageSummary {
     /// Its colour flags (#262), in Thunderbird's order.
     #[uniffi(default = [])]
     pub colour_flags: Vec<crate::actions::ColourFlag>,
+    /// When it arrived, unix seconds UTC: the server's arrival time when
+    /// known, else the header date. The order a conversation read picks its
+    /// newest by (#2905), so the app can tell a message that arrived from
+    /// one the read took in from the older end.
+    #[uniffi(default = 0)]
+    pub arrival: i64,
 }
 
 /// Colours for account markers.
@@ -293,9 +299,11 @@ fn display_filename(name: &str) -> String {
 
 impl From<MessageHeader> for MessageSummary {
     fn from(m: MessageHeader) -> Self {
+        let arrival = m.arrival();
         let d = m.details;
         Self {
             priority: m.priority.into(),
+            arrival,
             id: m.id.0,
             from_name: crate::sender::shown_sender_name(
                 d.from_name.as_deref().unwrap_or_default(),
@@ -3600,6 +3608,49 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         }
         assert_eq!(checked, files.len());
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1726: an inline encrypted block in the HTML part of a `multipart/related`, beside a
+    /// `cid:` image that HTML shows. Only a `text/plain` root's block is the message's own
+    /// (#526, the decryption-oracle rule), so it's never decrypted: with alice's key or
+    /// without, the reader shows the outer HTML, which shows the image, and lists nothing.
+    /// The paperclip stored through sync's own path (`save_body`, via `import_fixtures`)
+    /// agrees.
+    #[cfg(feature = "debug-fixtures")]
+    #[test]
+    fn inline_pgp_in_html_lists_what_the_stored_paperclip_says() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let kw = with_alice_key(&path, true);
+        let store = Store::open(&path).expect("store");
+        let name = "pgp/inline-encrypted-html-related.eml";
+        let files = [mailcrane_core::fixtures::FixtureFile {
+            path: name.into(),
+            bytes: fixture("pgp", "inline-encrypted-html-related.eml"),
+        }];
+        let report =
+            mailcrane_core::fixtures::import_fixtures(&store, &files, 1_000_000).expect("import");
+        let rows = store.list_messages(report.inbox, 10, 0).expect("list");
+        let [row] = rows.as_slice() else {
+            panic!("one message: {rows:?}");
+        };
+        assert!(!row.details.has_attachments, "the HTML shows the image");
+        for key in [Some(&kw), None] {
+            let m = get_message_with(&path, row.id.0, false, key).expect("message");
+            assert_eq!(m.crypto, None, "not opened, key: {}", key.is_some());
+            let MessageBody::Html { html, .. } = &m.body else {
+                panic!("the outer HTML: {:?}", m.body);
+            };
+            assert!(html.contains(&cid_url("logo@example.org")), "{html}");
+            assert!(!html.contains("canary-"), "never decrypted: {html}");
+            assert_eq!(
+                row.details.has_attachments,
+                !m.attachments.is_empty(),
+                "key: {}, {:?}",
+                key.is_some(),
+                m.attachments
+            );
+        }
     }
 
     /// Before #1427 a body was stored with rows for PGP/MIME's own parts (the control part and

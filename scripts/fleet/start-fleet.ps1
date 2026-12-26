@@ -382,6 +382,9 @@ function Remove-RelativeFleetAllow($Settings, [string] $Seat, [string] $TrustedD
             $norm = $line -replace '\\', '/'
             if ($own) { $norm = [regex]::Replace($norm, $own, '<T>', 'IgnoreCase') }
             if (Test-UnsafeAllowLine $norm) { $dropped++; $script:droppedFleetLines.Add($line); continue }
+            # The checker's stricter test too (#2778): `Bash(./build.sh)`, `Bash(cargo build)`, `Bash(dotnet *)`, `PowerShell(Start-Process *)`
+            # run the branch's files with no prompt. Only when the trusted checker is loaded (it is, for a review or QA seat).
+            if ((Get-Command Get-UnsafeAllowReason -ErrorAction SilentlyContinue) -and (Get-UnsafeAllowReason $line $TrustedDir)) { $dropped++; $script:droppedFleetLines.Add($line); continue }
         }
         $kept.Add($line)
     }
@@ -1855,6 +1858,12 @@ if ($checkSeat) {
     $checkFile = if ($checkFolder) { Join-Path ($checkFolder -replace '/', '\') 'branch-settings-check.ps1' } else { '' }
     if ($checkFile) { . $checkFile }
     $userProblems = if ($checkFile) { @(Get-UserSettingsProblems (Get-UserSettingsPath)) } else { @() }
+    # Each review or QA seat's own checker reads the user file too (#2778): a seat whose folder holds a different copy is not
+    # judged by the first seat's. A child scope, so the functions it defines don't replace the ones loaded above.
+    foreach ($cs in @($Seats | Where-Object { $_ -in 'review', 'qa' } | Select-Object -Skip 1)) {
+        $cf = Join-Path ((Get-BranchCheckFolder $cs) -replace '/', '\') 'branch-settings-check.ps1'
+        if ($cf -ne $checkFile) { $userProblems += @(& { . $cf; Get-UserSettingsProblems (Get-UserSettingsPath) } | Where-Object { $userProblems -notcontains $_ }) }
+    }
     if ($userProblems.Count -gt 0) {
         Stop-Fleet ("the user settings let a branch's scripts run without a person, which mailbot.review and mailbot.qa would load (#2771). Remove or narrow:`n  " + ($userProblems -join "`n  "))
     }
@@ -1943,6 +1952,9 @@ function Initialize-Worktree([string] $Seat) {
     # The worktree sits on the last PR checked out, and Claude Code reads its .claude/settings.json at session start (#2771):
     # main's copy goes back before the window opens, so a branch's hooks never load. Only when the checker was read.
     if ($Seat -in 'review', 'qa' -and $script:checkFile) {
+        # This seat's own checker (#2778), not the first review or QA seat's: dot-sourced here, so it applies to this call only.
+        $seatCheck = Join-Path ((Get-BranchCheckFolder $Seat) -replace '/', '\') 'branch-settings-check.ps1'
+        if ($seatCheck -ne $script:checkFile -and (Test-Path -LiteralPath $seatCheck)) { . $seatCheck }
         # The filtered settings.local.json is kept outside every worktree too (#2776): a branch that tracks the file replaces
         # the one just written, and the hook (and this check) write this copy back over it. Same text, same bytes.
         $localSource = Get-SeatLocalCopyPath (Get-TrustedFleetRoot) $Seat

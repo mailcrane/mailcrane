@@ -9,7 +9,8 @@ spends one turn on it, not one per tap and per sleep.
 The flow file has one step per line; blank lines and lines starting with # are ignored:
   tap <x> <y>                  adb input tap
   swipe <x1> <y1> <x2> <y2> [ms]
-  text <words>                 adb input text; only letters, digits, space and @ . _ - are allowed
+  text <words>                 adb input text; only letters, digits, space and @ . _ - : are allowed (a colon, as in
+                               in:Archive, has no meaning to the device shell, so it goes through unquoted, #3001)
   key <name>                   BACK, HOME, ENTER, TAB or DEL (or a KEYCODE_ name, or a number such as 111, ESCAPE,
                                which hides the keyboard)
   sleep <seconds>              at most 60
@@ -102,7 +103,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     switch ($name) {
         'tap' { if ($rest -notmatch '^\d+ \d+$') { $bad = 'tap needs <x> <y>' } else { $arg = $rest -split ' ' } }
         'swipe' { if ($rest -notmatch '^\d+ \d+ \d+ \d+( \d+)?$') { $bad = 'swipe needs <x1> <y1> <x2> <y2> [ms]' } else { $arg = $rest -split ' ' } }
-        'text' { if ($rest -notmatch '^[A-Za-z0-9 @._-]+$') { $bad = 'text takes only letters, digits, space and @ . _ -' } else { $arg = $rest } }
+        'text' { if ($rest -notmatch '^[A-Za-z0-9 @._:-]+$') { $bad = 'text takes only letters, digits, space and @ . _ - :' } else { $arg = $rest } }
         'key' { if ($rest -notmatch '^[A-Za-z0-9_]+$') { $bad = 'key needs a name such as BACK' } else { $arg = $rest } }
         'sleep' { if ($rest -notmatch '^\d{1,2}(\.\d+)?$' -or [double]$rest -gt 60) { $bad = 'sleep needs seconds, at most 60' } else { $arg = [double]$rest } }
         'wait-text' {
@@ -356,7 +357,7 @@ try {
                 }
                 'text-env' {
                     $v = [Environment]::GetEnvironmentVariable($s.Arg)
-                    if (-not $v -or $v -notmatch '^[A-Za-z0-9@._-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }
+                    if (-not $v -or $v -notmatch '^[A-Za-z0-9@._:-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }
                     Invoke-Step @('shell', 'input', 'text', $v)
                 }
                 'rotate' {
