@@ -90,14 +90,28 @@ pub fn normalize(kind: BlockKind, value: &str) -> Option<String> {
 /// already (the stored entries are): this runs for every entry on every new
 /// message, so it never normalises again.
 pub fn address_in_domain(address: &str, domain: &str) -> bool {
-    let Some((_, from)) = address.rsplit_once('@') else {
-        return false;
-    };
+    address
+        .rsplit_once('@')
+        .is_some_and(|(_, from)| domain_in(from, domain))
+}
+
+/// Whether the domain `from` is `domain` or a subdomain of it, label by
+/// label; both normalised.
+pub fn domain_in(from: &str, domain: &str) -> bool {
     !domain.is_empty()
         && (from == domain
             || from
                 .strip_suffix(domain)
                 .is_some_and(|rest| rest.ends_with('.')))
+}
+
+/// The normalised domain of a From address, whatever its local part: a
+/// quoted one (`"a b"@example.org`, RFC 5322 §3.4.1) that [`normalize`]
+/// refuses as an address still has a domain a domain entry blocks, as the
+/// server's `address :domain` test sees it.
+pub fn address_domain(address: &str) -> Option<String> {
+    let (_, domain) = address.trim().rsplit_once('@')?;
+    normalize(BlockKind::Domain, domain.trim_end_matches('>'))
 }
 
 /// The user's own addresses, on every account: each account's address
@@ -180,21 +194,28 @@ pub fn block(
             return Err(BlockError::OtherAccount);
         }
     }
+    // Everything that can fail before the move is done before the entry is
+    // stored, so a refusal leaves nothing behind.
+    let action = match trash(store, account)? {
+        Some(to) => Action::Move { to },
+        None => Action::MarkRead,
+    };
     let added = match store.block_sender(account, kind, &value, now)? {
         BlockInsert::Added => true,
         BlockInsert::AlreadyThere => false,
         BlockInsert::Full => return Err(BlockError::TooMany),
     };
-    let action = match trash(store, account)? {
-        Some(to) => Action::Move { to },
-        None => Action::MarkRead,
-    };
     match apply_undoable_action(store, messages, action, now, due, listener) {
-        Ok(applied) => Ok(BlockOutcome {
-            value,
-            added,
-            applied,
-        }),
+        Ok(applied) => {
+            if added {
+                server_check_soon(store, account);
+            }
+            Ok(BlockOutcome {
+                value,
+                added,
+                applied,
+            })
+        }
         Err(e) => {
             // Taken back; the move's error is the answer either way.
             if added {
@@ -207,6 +228,14 @@ pub fn block(
     }
 }
 
+/// Asks the next sync to send the changed list to the server at once. The
+/// change itself is made: a failure here only means the usual wait.
+fn server_check_soon(store: &Store, account: AccountId) {
+    if let Err(error) = crate::rules::server::block_list_changed(store, account) {
+        tracing::warn!(%error, "the block list's server check was not brought forward");
+    }
+}
+
 /// Unblocks `value` on `account`. Mail already in the Trash stays there.
 /// Returns whether it was blocked.
 pub fn unblock(
@@ -216,7 +245,12 @@ pub fn unblock(
     value: &str,
 ) -> Result<bool, BlockError> {
     let value = normalize(kind, value).ok_or(BlockError::Invalid)?;
-    Ok(store.unblock_sender(account, kind, &value)?)
+    let removed = store.unblock_sender(account, kind, &value)?;
+    if removed {
+        // The server's script still bins their mail until it is replaced.
+        server_check_soon(store, account);
+    }
+    Ok(removed)
 }
 
 /// The account's blocked senders, oldest first.
@@ -227,12 +261,11 @@ pub fn list(store: &Store, account: AccountId) -> Result<Vec<BlockedSender>, Sto
 /// Whether mail from `address` is blocked on `account`, by an address
 /// entry or a domain entry for its domain or a parent of it.
 pub fn is_blocked(store: &Store, account: AccountId, address: &str) -> Result<bool, StoreError> {
-    let Some(address) = normalize(BlockKind::Address, address) else {
-        return Ok(false);
-    };
+    let exact = normalize(BlockKind::Address, address);
+    let domain = address_domain(address);
     Ok(conditions(store, account)?.iter().any(|(c, _)| match c {
-        RuleCondition::FromAddress(v) => *v == address,
-        RuleCondition::FromDomain(d) => address_in_domain(&address, d),
+        RuleCondition::FromAddress(v) => exact.as_ref() == Some(v),
+        RuleCondition::FromDomain(d) => domain.as_deref().is_some_and(|f| domain_in(f, d)),
         _ => false,
     }))
 }

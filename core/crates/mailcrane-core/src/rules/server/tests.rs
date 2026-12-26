@@ -1554,3 +1554,36 @@ fn without_a_trash_the_block_list_stays_local() {
     let p = plan(&store, account, &ALL).expect("plan");
     assert!(p.blocked.is_empty());
 }
+
+/// An unblock reaches the server at the next sync, not after
+/// [`RETRY_SECS`]: until then its script would still bin their mail
+/// (#3017 self-review).
+#[tokio::test]
+async fn an_unblock_is_sent_at_the_next_sync() {
+    let f = fixture();
+    block(&f, BlockKind::Domain, "example.net");
+    let server = FakeSieve::builder().start().await.expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    assert!(
+        crate::blocked::unblock(&f.store, f.account, BlockKind::Domain, "example.net")
+            .expect("unblock")
+    );
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW + 60)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    let script = server
+        .scripts()
+        .get(SCRIPT_NAME)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!script.contains("example.net"), "{script}");
+    // Then the usual wait again.
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW + 120)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Skipped);
+}

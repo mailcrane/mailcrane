@@ -17,6 +17,9 @@ pub struct MessageFacts {
     /// A-label domain, for the exact conditions (#3017); `None` when the
     /// message has none or it isn't a usable address.
     from_addr: Option<String>,
+    /// The From address's domain, normalised, also when its local part
+    /// isn't one `from_addr` takes (a quoted one with a space, #3017).
+    from_domain: Option<String>,
 }
 
 impl MessageFacts {
@@ -43,6 +46,10 @@ impl MessageFacts {
                 .from_addr
                 .as_deref()
                 .and_then(|a| crate::blocked::normalize(crate::blocked::BlockKind::Address, a)),
+            from_domain: d
+                .from_addr
+                .as_deref()
+                .and_then(crate::blocked::address_domain),
         }
     }
 }
@@ -64,9 +71,9 @@ fn one(c: &RuleCondition, f: &MessageFacts) -> bool {
         // The block list's values are stored normalised (#3017).
         RuleCondition::FromAddress(v) => f.from_addr.as_deref() == Some(v.as_str()),
         RuleCondition::FromDomain(v) => f
-            .from_addr
+            .from_domain
             .as_deref()
-            .is_some_and(|from| crate::blocked::address_in_domain(from, v)),
+            .is_some_and(|from| crate::blocked::domain_in(from, v)),
     }
 }
 
@@ -250,8 +257,9 @@ mod tests {
         let address = |a: &str| {
             RuleCondition::FromAddress(normalize(BlockKind::Address, a).unwrap_or_default())
         };
-        let domain =
-            |d: &str| RuleCondition::FromDomain(normalize(BlockKind::Domain, d).unwrap_or_default());
+        let domain = |d: &str| {
+            RuleCondition::FromDomain(normalize(BlockKind::Domain, d).unwrap_or_default())
+        };
         let table: &[(Option<&str>, &str, RuleCondition, bool)] = &[
             (
                 Some("ann@example.org"),
@@ -320,6 +328,26 @@ mod tests {
             (Some("a@org"), "", domain("example.org"), false),
             (Some("a@example.org"), "", domain("mail.example.org"), false),
             (Some("a@example.org"), "", domain(""), false),
+            // A quoted local part (RFC 5322 §3.4.1) is no exact address, but
+            // its domain is blocked all the same, as on the server.
+            (
+                Some("\"a b\"@spam.example"),
+                "",
+                domain("spam.example"),
+                true,
+            ),
+            (
+                Some("\"x,y\"@mail.spam.example"),
+                "",
+                domain("spam.example"),
+                true,
+            ),
+            (
+                Some("\"a b\"@spam.example"),
+                "",
+                address("a b@spam.example"),
+                false,
+            ),
             // An IDN domain in Unicode and punycode is the same entry.
             (
                 Some("a@bücher.example"),

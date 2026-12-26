@@ -331,6 +331,19 @@ pub fn blocked_on_server(store: &Store, account: AccountId) -> Result<bool, Stor
     Ok(hash.is_some() && state.script_hash == hash)
 }
 
+/// The block list changed (#3017): the next sync checks the server at once
+/// instead of after [`RETRY_SECS`], so an unblocked sender's mail stops
+/// going to the Trash there. A failed attempt still backs off as before.
+pub fn block_list_changed(store: &Store, account: AccountId) -> Result<(), StoreError> {
+    if let Some(mut s) = store.server_rules(account)? {
+        if s.state == ServerRulesState::Active {
+            s.checked_at = 0;
+            store.save_server_rules(&s)?;
+        }
+    }
+    Ok(())
+}
+
 /// The rules the server runs for `account` right now, so the device
 /// doesn't run them again: the ones in the active script whose settings
 /// haven't changed since it was uploaded.
