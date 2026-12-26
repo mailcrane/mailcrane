@@ -2006,6 +2006,101 @@ class SearchViewModelTest {
         assertEquals(all.filter { it.id != 5L }.map { it.id }, vm.shownIds())
     }
 
+    /** A search for "lun" paged to [pages] pages of [all], the list reporting [onScreen] as its last visible row. */
+    private fun deepPaged(
+        core: FakeSearch,
+        pages: Int,
+        onScreen: Int,
+    ): SearchViewModel {
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.searched("lun")
+        repeat(pages - 1) {
+            vm.loadMore()
+            scheduler.runCurrent()
+        }
+        assertEquals(pages * 200, vm.state.value.localRead)
+        vm.onShown(onScreen)
+        return vm
+    }
+
+    @Test
+    fun aRefreshAfterDeepPagingReadsOnlyWhatIsOnScreenAndOnePageMore() {
+        // #2176: ten pages were read again, one after the other, on every event.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        core.local = mapOf("lun" to all.filter { it.id != 5L })
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        // ceil(51 / 200) + 1 pages, as literals.
+        assertEquals(listOf(0, 200), core.pagesRead)
+        assertEquals(all.filter { it.id != 5L }.take(400).map { it.id }, vm.shownIds())
+        assertEquals(400, vm.state.value.localRead)
+        assertTrue(vm.state.value.moreResults)
+        // Scrolling on reads the rest again.
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(600, vm.state.value.localRead)
+    }
+
+    @Test
+    fun aRefreshWithTheRowsDeepOnScreenStillReadsThemAll() {
+        // #2176: the list stays where the user is: what is on screen is read, with a page past it.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 1_650)
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals((0..1_800 step 200).toList(), core.pagesRead)
+        assertEquals(all.take(2_000).map { it.id }, vm.shownIds())
+    }
+
+    @Test
+    fun aBurstOfEventsAfterDeepPagingEndsWithTheCoresFinalList() {
+        // #2176: a row deleted and one newly matching during a burst of events.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 30)
+        core.pagesRead.clear()
+        var final = all
+        repeat(20) { n ->
+            if (n == 5) final = final.filter { it.id != 7L }
+            if (n == 10) final = listOf(summary(9_000L, date = 2_000_000L)) + final
+            core.local = mapOf("lun" to final)
+            assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+            scheduler.advanceTimeBy(100)
+            scheduler.runCurrent()
+        }
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals(final.take(400).map { it.id }, vm.shownIds())
+        assertTrue(9_000L in vm.shownIds().orEmpty())
+        assertFalse(7L in vm.shownIds().orEmpty())
+        // The events came faster than the half second: one refresh read two pages.
+        assertEquals(listOf(0, 200), core.pagesRead)
+    }
+
+    @Test
+    fun aRefreshThatEndsOnAFullPageWithNothingAfterEndsTheResults() {
+        // #2176 tricky input: 400 rows, exactly two pages; after the refresh the next page is empty.
+        val all = matches(400)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 2, onScreen = 10)
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals(400, vm.state.value.localRead)
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.moreResults)
+        assertEquals(all.map { it.id }, vm.shownIds())
+    }
+
     @Test
     fun aPageShiftedByASyncListsEachMessageOnce() {
         // #2135: a message arriving between two pages pushes the last row of one into the next.
