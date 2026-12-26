@@ -206,6 +206,14 @@ data class MissingKeysPrompt(
 )
 
 /**
+ * The text mentions a file and none is attached (#3019): the screen asks "Forgot the attachment?". [sendAt] is the
+ * time a scheduled send was for (Unix seconds), null for a send now. Screen state only.
+ */
+data class ForgotAttachmentPrompt(
+    val sendAt: Long? = null,
+)
+
+/**
  * What the Autocrypt recommendation is read for (#529): a new one is read whenever this changes. [round] goes up when
  * a new message starts, so its advice is read again even for the same recipients.
  */
@@ -425,6 +433,8 @@ data class ComposeUiState(
     val adviceRound: Int = 0,
     /** Send or Schedule waits for the recipients' encryption advice (#529): neither can be tapped meanwhile. */
     val checkingKeys: Boolean = false,
+    /** Send or Schedule waits for the core's "Forgot the attachment?" check (#3019): neither can be tapped meanwhile. */
+    val checkingAttachment: Boolean = false,
     /** A reply to an encrypted message (#529): starts encrypted, and turning that off asks first. */
     val replyToEncrypted: Boolean = false,
     /**
@@ -439,6 +449,8 @@ data class ComposeUiState(
     val encryptChosen: Boolean = false,
     /** A send stopped for recipients with no key (#529): the screen asks whether to send it unencrypted. */
     val missingKeys: MissingKeysPrompt? = null,
+    /** A send stopped because the text mentions a file and none is attached (#3019): the screen asks about it. */
+    val forgotAttachment: ForgotAttachmentPrompt? = null,
     /** Asking whether to turn encryption off on a reply to encrypted mail (#529, amendment 6). */
     val confirmingPlainReply: Boolean = false,
 ) {
@@ -461,6 +473,7 @@ data class ComposeUiState(
         get() =
             !sending &&
                 !checkingKeys &&
+                !checkingAttachment &&
                 !loadingContent &&
                 !readsPending &&
                 fromAccountId != null &&
@@ -699,6 +712,7 @@ class ComposeViewModel
             if (prefill != null && _state.value.prefilledWith != prefill) {
                 // A save of an earlier message still running must not give it its draftId back (#1989).
                 endSaves().forEach(core::uploadDraftsSoon)
+                dropAttachmentCheck()
                 _state.update {
                     it
                         .withOutsideBody(prefill.body)
@@ -731,6 +745,7 @@ class ComposeViewModel
                             // Its advice follows its recipients, read again as they change; the questions of the
                             // last message go (#529 review): a "Send unencrypted" left open would send this one.
                             missingKeys = null,
+                            forgotAttachment = null,
                             confirmingPlainReply = false,
                             // Nor the last message's advice (#529 review): this one's is read again, same recipients
                             // or not.
@@ -740,6 +755,7 @@ class ComposeViewModel
                             adviceFailedFor = null,
                             adviceRound = it.adviceRound + 1,
                             checkingKeys = false,
+                            checkingAttachment = false,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
@@ -932,6 +948,7 @@ class ComposeViewModel
 
         /** Fills the screen from a saved draft (opening a Drafts folder message first if needed). */
         private fun openDraft(request: DraftRequest) {
+            dropAttachmentCheck()
             _state.update { it.copy(openedDraft = request, signatureAdded = true) }
             startLoad(ComposeError.DRAFT_UNAVAILABLE) { loadDraft(request) }
         }
@@ -1308,6 +1325,7 @@ class ComposeViewModel
                 originalEncrypted = security?.encrypt == true && !opened,
                 encryptChosen = chosen || replyToEncrypted,
                 missingKeys = null,
+                forgotAttachment = null,
                 confirmingPlainReply = false,
                 // Its advice is read again, for this message's recipients and scheme (#529 review).
                 encryptionAdvice = null,
@@ -1316,6 +1334,7 @@ class ComposeViewModel
                 adviceFailedFor = null,
                 adviceRound = adviceRound + 1,
                 checkingKeys = false,
+                checkingAttachment = false,
             )
         }
 
@@ -1447,6 +1466,7 @@ class ComposeViewModel
             // A reply is a message of its own (#1989): it never saves into another message's draft, nor does a save of
             // one still running give it its draftId back. Its In-Reply-To and References come with the load.
             endSaves().forEach(core::uploadDraftsSoon)
+            dropAttachmentCheck()
             _state.update {
                 it.copy(
                     prefilledFor = reply,
@@ -1968,6 +1988,84 @@ class ComposeViewModel
         fun cancelMissingKeys() = _state.update { it.copy(missingKeys = null) }
 
         /**
+         * "Send anyway" after "Forgot the attachment?" (#3019): sends it, or schedules it, as it was going to, and
+         * doesn't ask again for this text.
+         */
+        fun sendWithoutAttachment() {
+            val prompt = _state.value.forgotAttachment ?: return
+            if (!_state.value.canSend) return
+            _state.update { it.copy(forgotAttachment = null) }
+            attachmentWaivedFor = _state.value.subject to _state.value.body
+            val sendAt = prompt.sendAt
+            if (sendAt != null) schedule(sendAt) else send()
+        }
+
+        /** "Add attachment", or the question dismissed (#3019): sends nothing; the message stays as it is. */
+        fun cancelForgotAttachment() = _state.update { it.copy(forgotAttachment = null) }
+
+        /**
+         * Whether [s] may need "Forgot the attachment?" (#3019): it carries none of its own and its text isn't one the
+         * user already chose to send without. A forward's files are the core's to count.
+         */
+        private fun mayForgetAttachment(s: ComposeUiState) =
+            s.attachments.isEmpty() && attachmentWaivedFor != (s.subject to s.body)
+
+        /**
+         * Ends the "Forgot the attachment?" check of the message being replaced (#3019 review): a share or mail link, a
+         * draft or a reply opened in its place. Done as the new one starts, not when its load ends, so a load that
+         * fails can't leave the old check to send the old message with no Send tap.
+         */
+        private fun dropAttachmentCheck() {
+            attachmentCheck?.cancel()
+            attachmentCheck = null
+            attachmentWaivedFor = null
+            _state.update { if (it.checkingAttachment) it.copy(checkingAttachment = false) else it }
+        }
+
+        /**
+         * Asks the core whether [committed] mentions a file and carries none (#3019), with the setting on. If so, the
+         * screen asks "Forgot the attachment?" (for the scheduled [sendAt], if any); if not, runs [then]. Nothing runs
+         * when the message was closed or sent meanwhile, or replaced by another (a share or mail link, a draft or
+         * reply loaded, which bump [ComposeUiState.adviceRound]: #3019 review). A check that fails counts as no: it
+         * never stops a send.
+         */
+        private fun checkAttachment(
+            committed: ComposeUiState,
+            accountId: Long,
+            sendAt: Long?,
+            then: () -> Unit,
+        ) {
+            // A second tap while this message's check runs isn't taken; one left from a replaced message is dropped.
+            if (attachmentCheck?.isActive == true && _state.value.checkingAttachment) return
+            attachmentCheck?.cancel()
+            _state.value = committed.copy(checkingAttachment = true)
+            val opening = messageGeneration
+            val round = committed.adviceRound
+            val draft = committed.toDraft(accountId, allowUnencrypted = false)
+            attachmentCheck =
+                viewModelScope.launch {
+                    val forgot =
+                        settings.attachmentReminder.first() &&
+                            try {
+                                core.forgotAttachment(draft)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                false
+                            }
+                    if (opening != messageGeneration || _state.value.adviceRound != round) return@launch
+                    _state.update { it.copy(checkingAttachment = false) }
+                    val now = _state.value
+                    if (now.sending || now.result != null || now.confirmingDiscard) return@launch
+                    if (forgot) {
+                        _state.update { it.copy(forgotAttachment = ForgotAttachmentPrompt(sendAt)) }
+                    } else {
+                        then()
+                    }
+                }
+        }
+
+        /**
          * Asks the core for the recommendation for [query]'s recipients (#529), and while encryption isn't chosen, turns
          * it on for [AutocryptRecommendation.ENCRYPT]. Set this way, it is no edit of the user's. It never turns it off
          * (#529 review): once on, a recipient with no key is asked about at Send, in the missing-keys dialog. It is
@@ -2063,6 +2161,9 @@ class ComposeViewModel
          * save still runs. A new round also reads the advice again, as for a new message.
          */
         private fun stopAdviceWait() {
+            // The attachment check too (#3019 review): a Send waiting on it never goes out after Close or Discard.
+            attachmentCheck?.cancel()
+            _state.update { if (it.checkingAttachment) it.copy(checkingAttachment = false) else it }
             _state.update {
                 if (it.checkingKeys) it.copy(checkingKeys = false, adviceRound = it.adviceRound + 1) else it
             }
@@ -2098,13 +2199,29 @@ class ComposeViewModel
          */
         private var bannerHadMarks = false
 
+        /**
+         * The subject and body the user chose "Send anyway" for (#3019): not asked about again until either changes.
+         * Cleared by [reset], so the next message is asked about afresh.
+         */
+        private var attachmentWaivedFor: Pair<String, String>? = null
+
+        /**
+         * The "Forgot the attachment?" check running for a Send or Schedule tap (#3019): both are off meanwhile
+         * ([ComposeUiState.checkingAttachment]), and Close or Discard cancels it.
+         */
+        private var attachmentCheck: Job? = null
+
         fun send() = send(allowUnencrypted = false)
 
         /**
          * Sends it; with [allowUnencrypted], the user confirmed it may go unencrypted to recipients with no key (#529).
-         * It first waits for the recommendation of the recipients being sent to, those added meanwhile too.
+         * It first asks about a forgotten attachment, unless [attachmentChecked] (#3019), then waits for the
+         * recommendation of the recipients being sent to, those added meanwhile too.
          */
-        private fun send(allowUnencrypted: Boolean) {
+        private fun send(
+            allowUnencrypted: Boolean,
+            attachmentChecked: Boolean = false,
+        ) {
             val current = _state.value
             if (!current.canSend) return
             bannerHadMarks = false
@@ -2127,31 +2244,21 @@ class ComposeViewModel
                     )
                 return
             }
+            if (!attachmentChecked && mayForgetAttachment(committed)) {
+                checkAttachment(
+                    committed,
+                    accountId,
+                    sendAt = null,
+                ) { send(allowUnencrypted, attachmentChecked = true) }
+                return
+            }
             if (awaitsAdvice(committed)) {
-                waitForAdvice(committed) { send(allowUnencrypted) }
+                waitForAdvice(committed) { send(allowUnencrypted, attachmentChecked = true) }
                 return
             }
             val moved = endSaves()
             _state.value = committed.copy(sending = true)
-            val draft =
-                ComposeDraft(
-                    priority = committed.priority,
-                    requestReadReceipt = committed.requestReadReceipt,
-                    accountId = accountId,
-                    to = committed.to.chips.map { it.text },
-                    cc = committed.cc.chips.map { it.text },
-                    bcc = committed.bcc.chips.map { it.text },
-                    subject = committed.subject,
-                    bodyText = committed.body,
-                    inReplyTo = committed.inReplyTo,
-                    references = committed.references,
-                    attachments = committed.attachments,
-                    forwardAttachmentsOf = committed.forwardAttachmentsOf,
-                    forwardExcluded = committed.forwardExcluded,
-                    rich = committed.richDoc(),
-                    identity = committed.identity,
-                    security = committed.security(allowUnencrypted),
-                )
+            val draft = committed.toDraft(accountId, allowUnencrypted)
             val opening = messageGeneration
             viewModelScope.launch {
                 val delay = settings.undoSendSeconds.first()
@@ -2203,6 +2310,7 @@ class ComposeViewModel
         private fun schedule(
             sendAt: Long,
             allowUnencrypted: Boolean,
+            attachmentChecked: Boolean = false,
         ) {
             val current = _state.value
             if (!current.canSend) return
@@ -2213,31 +2321,21 @@ class ComposeViewModel
                 _state.value = committed.copy(error = ComposeError.INVALID_RECIPIENTS)
                 return
             }
+            if (!attachmentChecked && mayForgetAttachment(committed)) {
+                checkAttachment(
+                    committed,
+                    accountId,
+                    sendAt,
+                ) { schedule(sendAt, allowUnencrypted, attachmentChecked = true) }
+                return
+            }
             if (awaitsAdvice(committed)) {
-                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted) }
+                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted, attachmentChecked = true) }
                 return
             }
             val moved = endSaves()
             _state.value = committed.copy(sending = true, error = null)
-            val draft =
-                ComposeDraft(
-                    priority = committed.priority,
-                    requestReadReceipt = committed.requestReadReceipt,
-                    accountId = accountId,
-                    to = committed.to.chips.map { it.text },
-                    cc = committed.cc.chips.map { it.text },
-                    bcc = committed.bcc.chips.map { it.text },
-                    subject = committed.subject,
-                    bodyText = committed.body,
-                    inReplyTo = committed.inReplyTo,
-                    references = committed.references,
-                    attachments = committed.attachments,
-                    forwardAttachmentsOf = committed.forwardAttachmentsOf,
-                    forwardExcluded = committed.forwardExcluded,
-                    rich = committed.richDoc(),
-                    identity = committed.identity,
-                    security = committed.security(allowUnencrypted),
-                )
+            val draft = committed.toDraft(accountId, allowUnencrypted)
             val opening = messageGeneration
             viewModelScope.launch {
                 try {
@@ -2256,6 +2354,29 @@ class ComposeViewModel
                 }
             }
         }
+
+        /** The message as sent from [accountId], its typed recipients as chips; see [send] for [allowUnencrypted]. */
+        private fun ComposeUiState.toDraft(
+            accountId: Long,
+            allowUnencrypted: Boolean,
+        ) = ComposeDraft(
+            priority = priority,
+            requestReadReceipt = requestReadReceipt,
+            accountId = accountId,
+            to = to.chips.map { it.text },
+            cc = cc.chips.map { it.text },
+            bcc = bcc.chips.map { it.text },
+            subject = subject,
+            bodyText = body,
+            inReplyTo = inReplyTo,
+            references = references,
+            attachments = attachments,
+            forwardAttachmentsOf = forwardAttachmentsOf,
+            forwardExcluded = forwardExcluded,
+            rich = richDoc(),
+            identity = identity,
+            security = security(allowUnencrypted),
+        )
 
         /** Undo send: queues the message for [delay] seconds and closes; the screen offers Undo meanwhile. */
         private suspend fun sendLater(
@@ -2402,6 +2523,9 @@ class ComposeViewModel
             // Nor may a signature lookup for it land on the next one (#449).
             signatureGeneration++
             signatureToAdd = false
+            // Nor its "Send anyway" (#3019).
+            attachmentWaivedFor = null
+            attachmentCheck?.cancel()
             readsOverlapped = false
             dropCloseNotices()
             _state.update {
