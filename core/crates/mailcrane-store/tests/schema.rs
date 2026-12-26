@@ -70,6 +70,8 @@ fn every_table_and_index_exists() -> R {
             // New-mail notifications (M4-05).
             "notified",
             "notify_accounts",
+            // Once-only clean-ups that have run (#2577).
+            "one_time_fixups",
             "outbox",
             // A Bcc recipient's own encrypted copy (#527).
             "outbox_bcc_copies",

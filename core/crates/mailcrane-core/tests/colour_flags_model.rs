@@ -571,6 +571,7 @@ impl Harness {
                  ALTER TABLE drafts DROP COLUMN upload_uidnext;
                  ALTER TABLE drafts DROP COLUMN upload_version;
                  ALTER TABLE drafts DROP COLUMN upload_hashes;
+            DROP TABLE one_time_fixups;
             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
             ALTER TABLE drafts DROP COLUMN keep_photo_details;
             ALTER TABLE outbox DROP COLUMN keep_photo_details;
@@ -634,7 +635,13 @@ impl Harness {
                  ALTER TABLE folders DROP COLUMN synced_at;
                  ALTER TABLE local_colour_hidden RENAME TO hidden_kept_aside;
                  ALTER TABLE drafts DROP COLUMN security_scheme;
+                 ALTER TABLE drafts DROP COLUMN security_chosen;
                  ALTER TABLE outbox DROP COLUMN security_scheme;
+                 ALTER TABLE outbox DROP COLUMN security_chosen;
+                 ALTER TABLE outbox DROP COLUMN give_up_from;
+                 DROP INDEX idx_messages_text_bytes;
+                 ALTER TABLE messages DROP COLUMN text_dropped;
+                 ALTER TABLE messages DROP COLUMN text_bytes;
                  DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
                  PRAGMA user_version = 37;",
             )

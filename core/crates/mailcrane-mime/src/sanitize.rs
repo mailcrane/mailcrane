@@ -1835,6 +1835,38 @@ pub(crate) fn size_context(name: &str, attrs: &[(&str, &str)], parent: SizeConte
     })
 }
 
+/// How the sanitiser hides an element, for the quote split (#2961).
+pub(crate) use hidden::Hiding;
+
+/// Whether the sanitiser removes an element named `name` with everything in
+/// it (`policy::CLEAN_CONTENT_TAGS`), for the quote split (#2961).
+pub(crate) fn cleans_content(name: &str) -> bool {
+    policy::CLEAN_CONTENT_TAGS.contains(&name)
+}
+
+/// How the inline style of element `name`, with these raw attributes, hides
+/// it with all its content, as the sanitiser reads it (#1188), for the quote
+/// split (#2961). Only an element the sanitiser keeps keeps its style, and
+/// only the first `style` counts, as html5ever keeps only that one. A value
+/// with a character reference isn't read (`No`, fail safe): the attribute
+/// filter sees it decoded.
+pub(crate) fn hiding(name: &str, attrs: &[(&str, &str)]) -> Hiding {
+    if !policy::TAGS.contains(&name) {
+        return Hiding::No;
+    }
+    match attrs.iter().find(|(attr, _)| *attr == "style") {
+        Some((_, value)) if !value.contains('&') => hidden::hides_element(name, value),
+        _ => Hiding::No,
+    }
+}
+
+/// Whether a `style` attribute with this raw value could undo a
+/// `visibility:hidden` above it, as the sanitiser reads it (#1188), for the
+/// quote split (#2961). One with a character reference may (fail safe).
+pub(crate) fn may_unhide(style: &str) -> bool {
+    style.contains('&') || hidden::may_unhide(style)
+}
+
 /// Whether an image with these raw attributes inside `parent` is
 /// tracker-sized or hidden, as the tracker pass reads it: the quote split
 /// doesn't count it as content (#1376, #2939).

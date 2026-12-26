@@ -253,10 +253,32 @@ private val SUBJECT_PREFIX =
  */
 internal fun subjectDirection(subject: String): TextDirection? {
     val prefix = SUBJECT_PREFIX.find(subject) ?: return null
+    return firstStrongDirection(subject, prefix.range.last + 1)
+}
+
+/**
+ * The direction a list row lays its subject out in (#3000): as [subjectDirection] after a reply or forward prefix,
+ * and without one, from the subject's own first strong character, so an Arabic or Hebrew subject is right to left
+ * in an English layout. Null with nothing strong in it ("2026", or "Re: 2026"): the row keeps the layout's
+ * direction. Read from the subject alone, never from a preview drawn after it on the same line.
+ */
+internal fun rowSubjectDirection(subject: String): TextDirection? {
+    val prefix = SUBJECT_PREFIX.find(subject)
+    return firstStrongDirection(subject, prefix?.let { it.range.last + 1 } ?: 0)
+}
+
+/**
+ * The direction of [text]'s first strong character from [start] on (UAX #9, P2), by code point (so a letter outside
+ * the BMP counts) and not counting what is inside an isolate. Null with none.
+ */
+private fun firstStrongDirection(
+    text: String,
+    start: Int,
+): TextDirection? {
     var isolates = 0
-    var i = prefix.range.last + 1
-    while (i < subject.length) {
-        val cp = subject.codePointAt(i)
+    var i = start
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
         i += Character.charCount(cp)
         when (cp) {
             // LRI, RLI, FSI open an isolate; PDI closes one (an unmatched PDI is ignored, as in UAX #9).

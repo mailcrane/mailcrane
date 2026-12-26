@@ -126,7 +126,7 @@ impl World {
             priority: Default::default(),
             request_read_receipt: false,
             keep_photo_details: false,
-            security,
+            security: Some(security),
             identity: None,
         }
     }
@@ -270,10 +270,10 @@ async fn a_missing_recipient_key_refuses_the_send_unless_the_user_confirms() {
     );
 
     let confirmed = ComposeDraft {
-        security: ComposeSecurity {
+        security: Some(ComposeSecurity {
             allow_unencrypted: true,
             ..BOTH
-        },
+        }),
         ..draft
     };
     let id = w.enqueue(&confirmed, 0).unwrap();
@@ -326,13 +326,14 @@ async fn undo_and_edit_decrypt_the_message_and_need_the_key() {
     assert_eq!(
         saved.fields.security,
         mailcrane_store::DraftSecurity {
+            chosen: true,
             sign: true,
             encrypt: true,
             scheme: mailcrane_store::SecurityScheme::OpenPgp,
         }
     );
     let again = mailcrane_core::drafts::compose_of_fields(w.account, saved.fields.clone());
-    assert!(again.security.sign && again.security.encrypt);
+    assert!(again.protection().sign && again.protection().encrypt);
     assert!(w.store.get_outbox(id).unwrap().is_none());
     assert!(
         w.store.outbox_bcc_copies(id).unwrap().is_empty(),

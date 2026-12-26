@@ -164,7 +164,7 @@ impl World {
             priority: Default::default(),
             request_read_receipt: false,
             keep_photo_details: false,
-            security,
+            security: Some(security),
             identity: None,
         }
     }
@@ -435,8 +435,8 @@ fn a_reply_to_an_smime_message_quotes_its_decrypted_text_and_stays_smime() {
         reply.body_text
     );
     assert!(reply.subject.contains("Plans"));
-    assert!(reply.security.encrypt);
-    assert_eq!(reply.security.scheme, Scheme::Smime);
+    assert!(reply.protection().encrypt);
+    assert_eq!(reply.protection().scheme, Scheme::Smime);
     assert!(reply.attachments.is_empty());
     assert_eq!(reply.forward_attachments_of, None);
 }
@@ -513,8 +513,8 @@ fn a_forward_of_an_smime_message_carries_its_decrypted_files() {
     )
     .unwrap();
     assert!(forward.body_text.contains(CANARY));
-    assert!(forward.security.encrypt);
-    assert_eq!(forward.security.scheme, Scheme::Smime);
+    assert!(forward.protection().encrypt);
+    assert_eq!(forward.protection().scheme, Scheme::Smime);
     let files: Vec<_> = forward
         .attachments
         .iter()
@@ -537,8 +537,8 @@ fn a_reply_to_an_smime_message_that_cant_be_decrypted_quotes_nothing() {
             prepare_reply_with_keys(&w.store, w.own_keys(), message, kind, "x", NOW).unwrap();
         assert!(!draft.body_text.contains(CANARY));
         assert!(!draft.body_text.contains("MII"), "no ciphertext quoted");
-        assert!(draft.security.encrypt);
-        assert_eq!(draft.security.scheme, Scheme::Smime);
+        assert!(draft.protection().encrypt);
+        assert_eq!(draft.protection().scheme, Scheme::Smime);
         assert!(draft.attachments.is_empty());
         assert_eq!(draft.forward_attachments_of, None, "never smime.p7m");
     }
@@ -555,7 +555,7 @@ fn a_reply_to_an_opaque_signed_smime_message_quotes_what_was_signed() {
         prepare_reply_with_keys(&w.store, w.own_keys(), message, ReplyKind::Reply, "x", NOW)
             .unwrap();
     assert!(reply.body_text.contains(OPAQUE_TEXT), "{}", reply.body_text);
-    assert!(!reply.security.encrypt);
+    assert!(!reply.protection().encrypt);
     assert_eq!(reply.forward_attachments_of, None);
 }
 
@@ -652,7 +652,7 @@ fn a_forward_of_a_clear_signed_smime_message_forwards_its_stored_files() {
     )
     .unwrap();
     assert!(forward.body_text.contains(CANARY), "{}", forward.body_text);
-    assert!(!forward.security.encrypt);
+    assert!(!forward.protection().encrypt);
     assert!(
         forward.attachments.is_empty(),
         "no bytes copied into the draft"
@@ -698,7 +698,7 @@ fn a_reply_to_an_unencrypted_pkcs7_mime_is_not_encrypted() {
             let reply =
                 prepare_reply_with_keys(&w.store, keys, message, ReplyKind::Reply, "x", NOW)
                     .unwrap();
-            assert!(!reply.security.encrypt, "uid {uid}");
+            assert!(!reply.protection().encrypt, "uid {uid}");
         }
     }
 }

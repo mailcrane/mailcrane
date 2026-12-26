@@ -71,6 +71,41 @@ class ComposeContentTest {
         actions: ComposeActions = ComposeActions(),
     ) = compose.setContent { MailcraneTheme { ComposeContent(state, actions) } }
 
+    /**
+     * #3019: "Forgot the attachment?" shows its question with its title as a heading; "Add attachment" and "Send
+     * anyway" each do their own thing, and each has a 48 dp touch target.
+     */
+    @Test
+    fun forgotAttachmentAsksAndEachButtonDoesItsThing() {
+        val done = mutableListOf<String>()
+        show(
+            ComposeUiState(accounts = one, fromAccountId = 1, forgotAttachment = ForgotAttachmentPrompt()),
+            ComposeActions(
+                onSendWithoutAttachment = { done += "send" },
+                onAddForgottenAttachment = { done += "add" },
+                onCancelForgotAttachment = { done += "cancel" },
+            ),
+        )
+        compose.onNodeWithTag("compose-forgot-attachment").assertIsDisplayed()
+        compose
+            .onNodeWithText("Forgot the attachment?")
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        for (label in listOf("Add attachment", "Send anyway")) {
+            val touch = compose.onNodeWithText(label).fetchSemanticsNode().touchBoundsInRoot
+            val minPx = with(compose.density) { 48.dp.toPx() }
+            assertTrue("$label touch target ${touch.height} px", touch.height >= minPx - 0.5f)
+        }
+        compose.onNodeWithText("Add attachment").performClick()
+        compose.onNodeWithText("Send anyway").performClick()
+        assertEquals(listOf("add", "send"), done)
+    }
+
+    @Test
+    fun noForgotAttachmentQuestionWithoutAPrompt() {
+        show(ComposeUiState(accounts = one, fromAccountId = 1))
+        compose.onNodeWithTag("compose-forgot-attachment").assertDoesNotExist()
+    }
+
     @Test
     fun sendIsDisabledWithoutAValidRecipient() {
         val invalid = RecipientChip("nope", "", "", RecipientProblem.MISSING_AT)
