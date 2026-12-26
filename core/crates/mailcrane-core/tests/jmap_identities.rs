@@ -153,6 +153,7 @@ fn draft(s: &Setup, identity: Option<ComposeIdentity>) -> ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -357,6 +358,9 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_last_at;
              DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
              DROP TABLE jmap_paging;
              ALTER TABLE drafts DROP COLUMN security_chosen;

@@ -97,6 +97,7 @@ fn draft(s: &Setup, subject: &str) -> ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],

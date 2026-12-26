@@ -16,6 +16,7 @@ pub mod calendar;
 mod dots;
 pub mod filename;
 mod headers;
+pub mod image_meta;
 mod invisible;
 pub mod joiner;
 pub mod limits;
@@ -52,6 +53,7 @@ pub use build::{
 };
 pub use dots::{digit_full_stop, holds_a_dot, map_dots, map_dots_as, reorders_text};
 pub use filename::safe_filename;
+pub use image_meta::{photo_details_status, strip_photo_details, PhotoDetails, Stripped};
 pub use invisible::{is_default_ignorable, is_invisible};
 pub use joiner::{is_kept_joiner, is_kept_variation_selector, joiner_in_word};
 pub use listed::{

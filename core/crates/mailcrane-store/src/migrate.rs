@@ -86,6 +86,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0078_leftover_field_hashes.sql"),
     include_str!("../migrations/0079_text_budget.sql"),
     include_str!("../migrations/0080_one_time_fixups.sql"),
+    include_str!("../migrations/0081_keep_photo_details.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -414,7 +415,7 @@ mod tests {
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
         // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668), 0076's (#2492),
-        // 0077's (#2804), 0079's (#2124).
+        // 0077's (#2804), 0079's (#2124), 0081's (#3013).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
@@ -446,6 +447,11 @@ mod tests {
             .replace(
                 ", receipt INTEGER NOT NULL DEFAULT 0
     CHECK (receipt IN (0, 1))",
+                "",
+            )
+            .replace(
+                ", keep_photo_details INTEGER NOT NULL DEFAULT 0
+    CHECK (keep_photo_details IN (0, 1))",
                 "",
             )
             .replace(

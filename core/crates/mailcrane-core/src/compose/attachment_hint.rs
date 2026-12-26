@@ -184,6 +184,7 @@ mod tests {
             rich: None,
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             security: Default::default(),
             identity: None,
         }
