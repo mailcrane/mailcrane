@@ -94,6 +94,7 @@ if ($hasLength) {
     # `yes a` writes "a\n": 2k bytes cut and the newlines dropped leave exactly k a's. Only the digits reach the shell.
     $parts += $(if ($bodyLength -gt 0) { "b=`$(yes a|head -c $(2 * $bodyLength)|tr -d '\n')" } else { 'b=' })
     $parts += 'u=$p$b'
+    $want = $n
     $what = "a link of $n characters"
 }
 else {
@@ -106,8 +107,14 @@ else {
     # The addresses qa1@example.com ... qa<made>@example.com, comma-separated, after -To when there is one.
     $parts += "r=;i=1;while [ `$i -le $made ];do r=`$r`${r:+,}qa`$i@example.com;i=`$((i+1));done"
     $parts += $(if ($hasTo) { 'u=$p${r:+,}$r$q' } else { 'u=$p$r$q' })
+    $made_list = (@(1..$made | Where-Object { $made -gt 0 } | ForEach-Object { "qa$_@example.com" }) -join ',')
+    $want = ("mailto:$first" + $(if ($hasTo -and $made -gt 0) { ',' } else { '' }) + $made_list + $tail).Length
     $what = "a link with $n recipient(s)"
 }
+# The link the device built must be exactly the one asked for (#3080 review): if `yes`, `head`, `tr` or `base64` is
+# missing or fails on the image, the link comes out short and the app would see a different case. Then it stops before
+# `am`, and the Error line below makes it exit 1.
+$parts += "[ `${#u} -eq $want ]||{ echo `"Error: the device built `${#u} characters, not $want`";exit 1;}"
 $deviceCommand = (($parts + "am start -a android.intent.action.VIEW -d `$u -p $QaPackage") -join ';')
 
 $dev = Resolve-QaDevice $Serial $Config

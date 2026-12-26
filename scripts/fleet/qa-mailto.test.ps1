@@ -75,12 +75,13 @@ foreach ($c in 'bash', 'C:\Program Files\Git\bin\bash.exe') {
     if ($g) { $t = & $g.Source -c 'printf %s eA== | base64 -d' 2>$null; if ($t -eq 'x') { $bash = $g.Source; break } }
 }
 $amOut = Join-Path $dir 'am-args.bin'
-function Invoke-DeviceCommand([string] $Cmd) {
+function Invoke-DeviceCommand([string] $Cmd, [string] $Prelude = '') {
     Remove-Item -LiteralPath $amOut -ErrorAction SilentlyContinue
     $script = Join-Path $dir 'devcmd.sh'
     $outPath = ($amOut -replace '\\', '/')
-    [IO.File]::WriteAllText($script, ("am(){ printf '%s\0' `"`$@`" > '$outPath'; }`n$Cmd`n"), (New-Object Text.UTF8Encoding $false))
-    $null = & $bash ($script -replace '\\', '/') 2>&1
+    [IO.File]::WriteAllText($script, ("am(){ printf '%s\0' `"`$@`" > '$outPath'; }`n$Prelude`n$Cmd`n"), (New-Object Text.UTF8Encoding $false))
+    $script:shOut = @(& $bash ($script -replace '\\', '/') 2>&1) -join "`n"
+    $script:shCode = $LASTEXITCODE
     if (-not (Test-Path -LiteralPath $amOut)) { return @() }
     $s = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($amOut))
     if ($s.Length -eq 0) { return @() }
@@ -135,7 +136,7 @@ CheckRun $r ($r.Code -eq 2 -and $r.Cmds.Count -eq 0) 'an offline device is refus
 # 'mailto:qa@example.com?body=' is 27 characters: -Length 65537 leaves 65510 a's, made from 131020 bytes of `yes a`.
 $r = Run @('-Length', '65537', '-Serial', $S)
 $fixed = B64 'mailto:qa@example.com?body='
-CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 131020|tr -d '\n');u=`$p`$b;am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link of 65537 characters') '-Length 65537 sends the fixed generator command and says the length'
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 1 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 131020|tr -d '\n');u=`$p`$b;[ `${#u} -eq 65537 ]||{ echo `"Error: the device built `${#u} characters, not 65537`";exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link of 65537 characters') '-Length 65537 sends the fixed generator command and says the length'
 Check ($r.Cmds[0].Length -lt 2000 -and $r.Cmds[0] -notmatch 'aaaa') 'the -Length command is short and holds no run of the body'
 Check (-not ($r.Log -match 'BAD')) 'the device command is one adb argument'
 $pkgs = @([regex]::Matches(($r.Log -join ' '), '\b[a-z]+(?:\.[a-z0-9_]+){2,}\b') | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '^android\.|^ro\.' } | Sort-Object -Unique)
@@ -144,11 +145,11 @@ Check (-not (@($r.Log | Where-Object { $_ -match 'input|keyevent|wakeup|power|lo
 
 $r = Run @('-Length', '200', '-To', 'me+tag@mail.example.org', '-Subject', 'Hi there', '-Serial', $S)
 $fixed = B64 'mailto:me+tag@mail.example.org?subject=Hi%20there&body='
-CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 290|tr -d '\n');u=`$p`$b;am start -a android.intent.action.VIEW -d `$u -p $pkg") '-To and -Subject go in the base64 fixed part, the body makes up the rest'
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $fixed|base64 -d;echo x);p=`${p%x};b=`$(yes a|head -c 290|tr -d '\n');u=`$p`$b;[ `${#u} -eq 200 ]||{ echo `"Error: the device built `${#u} characters, not 200`";exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg") '-To and -Subject go in the base64 fixed part, the body makes up the rest'
 
 $r = Run @('-Recipients', '101', '-Serial', $S)
 $p = B64 'mailto:'
-CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $p|base64 -d;echo x);p=`${p%x};q=;r=;i=1;while [ `$i -le 101 ];do r=`$r`${r:+,}qa`$i@example.com;i=`$((i+1));done;u=`$p`$r`$q;am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link with 101 recipient') '-Recipients 101 sends the fixed loop command and says the count'
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds[0] -ceq "set -f;IFS=;p=`$(printf %s $p|base64 -d;echo x);p=`${p%x};q=;r=;i=1;while [ `$i -le 101 ];do r=`$r`${r:+,}qa`$i@example.com;i=`$((i+1));done;u=`$p`$r`$q;[ `${#u} -eq $(('mailto:' + ((1..101 | ForEach-Object { "qa$_@example.com" }) -join ',')).Length) ]||{ echo `"Error: the device built `${#u} characters, not $(('mailto:' + ((1..101 | ForEach-Object { "qa$_@example.com" }) -join ',')).Length)`";exit 1;};am start -a android.intent.action.VIEW -d `$u -p $pkg" -and $r.Out -match 'sent a link with 101 recipient') '-Recipients 101 sends the fixed loop command and says the count'
 
 # ---- exit codes
 $r = Run @('-Length', '200', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }
@@ -192,6 +193,17 @@ else {
     $r = Run @('-Recipients', '1', '-To', 'me@example.org', '-Serial', $S)
     $u = Get-Link @(Invoke-DeviceCommand $r.Cmds[0])
     CheckRun $r ($r.Code -eq 0 -and $u -ceq 'mailto:me@example.org') '-Recipients 1 with -To sends just that address, with no stray comma'
+
+    # #3080 review: a device whose tools fail builds a short link. It must stop before am, with an Error line.
+    foreach ($case in @(
+            @{ A = @('-Length', '500', '-Serial', $S); P = 'yes(){ return 127; }'; W = 'no working yes' },
+            @{ A = @('-Length', '500', '-Serial', $S); P = 'base64(){ return 1; }'; W = 'a failing base64' },
+            @{ A = @('-Recipients', '50', '-To', 'me@example.org', '-Serial', $S); P = 'base64(){ return 1; }'; W = 'a failing base64, with -Recipients' }
+        )) {
+        $r = Run $case.A
+        $a = @(Invoke-DeviceCommand $r.Cmds[0] $case.P)
+        Check ($a.Count -eq 0 -and $shCode -eq 1 -and $shOut -match 'Error: the device built \d+ characters, not \d+') "a short link stops before am with an Error line: $($case.W)"
+    }
 }
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
