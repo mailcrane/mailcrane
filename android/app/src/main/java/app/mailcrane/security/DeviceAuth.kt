@@ -2,6 +2,7 @@ package app.mailcrane.security
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
@@ -31,20 +32,19 @@ object DeviceAuth {
     /** The tag androidx.biometric adds its prompt's fragment under (1.1.0's `BiometricPrompt.BIOMETRIC_FRAGMENT_TAG`). */
     private const val PROMPT_TAG = "androidx.biometric.BiometricFragment"
 
-    // The prompt shown last, until its answer comes or [cancel] ends it (#2777 review). The library's fragment alone
-    // can't say: it keeps it after a prompt that ended while it confirmed the device credential, so a stale one would
-    // turn every later Unlock into a cancel. Here, not in the activity: a rotation keeps the prompt and this with it.
+    // The prompt shown last, until its answer comes (#2777 review). The library's fragment alone can't say: it keeps
+    // it after a prompt that ended while it confirmed the device credential. Here, not in the activity: a rotation
+    // keeps the prompt and this with it.
     @Volatile
-    private var up: Any? = null
+    private var up: ShownPrompt? = null
 
     /**
      * Whether a prompt is up in [activity] (#2777 review). The library keeps one answer callback per activity, so a
-     * second prompt would take the first one's answer: a screen asks this before it shows its own. True from [prompt]
-     * until its answer or [cancel], and only while the library's fragment is there: it adds it before [prompt] returns
-     * and removes it once the prompt closes.
+     * second prompt would take the first one's answer: a screen asks this before it shows its own. See [promptUp]; and
+     * only while the library's fragment is there: it adds it before [prompt] returns and removes it once it closes.
      */
     fun showing(activity: FragmentActivity): Boolean =
-        up != null &&
+        promptUp(up, SystemClock.elapsedRealtime(), activity.hasWindowFocus()) &&
             activity.supportFragmentManager.findFragmentByTag(PROMPT_TAG)?.let { it.isAdded && !it.isRemoving } == true
 
     /**
@@ -62,16 +62,17 @@ object DeviceAuth {
                 .setTitle(title)
                 .setAllowedAuthenticators(authenticators)
                 .build()
-        up = Any()
+        up = ShownPrompt(SystemClock.elapsedRealtime())
         return listen(activity, onResult).also { it.authenticate(info) }
     }
 
     /**
-     * Ends [prompt], one that closed with no answer reaching the app (#2777 QA): [showing] is false from now on, and
-     * the library is told to cancel it, so it can close its own state too. Its answer may still come after this.
+     * Cancels [prompt], one that closed with no answer reaching the app (#2777 QA), so the library can close its own
+     * state too. Its answer, the library's cancel or a success that crossed it, may still come: [showing] stays true
+     * for [PROMPT_CANCEL_GRACE_MS], so a new prompt doesn't take it.
      */
     fun cancel(prompt: BiometricPrompt) {
-        up = null
+        up?.cancelledAt = SystemClock.elapsedRealtime()
         prompt.cancelAuthentication()
     }
 
@@ -100,4 +101,36 @@ object DeviceAuth {
             }
         return BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
     }
+}
+
+/** A prompt [DeviceAuth] showed, at [since] (elapsed realtime); [cancelledAt] once the app cancelled it, else -1. */
+internal class ShownPrompt(
+    val since: Long,
+) {
+    @Volatile
+    var cancelledAt: Long = -1
+}
+
+/** How long a prompt may take to show, as [promptUp] counts it (#2777 review). */
+internal const val PROMPT_SHOWS_WITHIN_MS = 5_000L
+
+/** How long a cancelled prompt's own answer may take to come back (#2777 review). */
+internal const val PROMPT_CANCEL_GRACE_MS = 1_000L
+
+/**
+ * Whether [shown] is still up at [now] (#2777 review), for a window that has the focus ([windowFocused]) or not.
+ * Until its answer comes [DeviceAuth] keeps it, but a prompt that ended with no answer must not count for good, or
+ * every later Unlock would say a prompt is up. So it counts while it may still be showing up (the first
+ * [PROMPT_SHOWS_WITHIN_MS]) and then only while the window has lost its focus to it; once cancelled, for
+ * [PROMPT_CANCEL_GRACE_MS], so its late answer can't land on a new prompt's callback.
+ */
+internal fun promptUp(
+    shown: ShownPrompt?,
+    now: Long,
+    windowFocused: Boolean,
+): Boolean {
+    if (shown == null) return false
+    val cancelledAt = shown.cancelledAt
+    if (cancelledAt >= 0) return now - cancelledAt < PROMPT_CANCEL_GRACE_MS
+    return now - shown.since < PROMPT_SHOWS_WITHIN_MS || !windowFocused
 }

@@ -1,6 +1,7 @@
 package app.mailcrane.security
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.fragment.app.FragmentActivity
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -35,20 +36,40 @@ class DeviceAuthTest {
     }
 
     @Test
-    fun aCancelledPromptIsNotShowingEvenWhileTheLibraryKeepsItsFragment() {
+    fun aCancelledPromptStaysShowingOnlyUntilItsOwnAnswerHadTimeToCome() {
         // #2777 review: the library may keep its fragment after a prompt that ended with no answer (it does while it
-        // confirms the device credential), and that must not turn every later Unlock into a cancel.
+        // confirms the device credential), and that must not turn every later Unlock into a cancel; but the cancel's
+        // own answer must not land on the next prompt's callback either.
         val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
         val prompt = DeviceAuth.prompt(activity, "Unlock") { }
 
         DeviceAuth.cancel(prompt)
 
+        // Its answer hasn't come yet (no looper turn).
         assertNotNull(activity.supportFragmentManager.findFragmentByTag("androidx.biometric.BiometricFragment"))
-        assertFalse(DeviceAuth.showing(activity))
+        assertTrue(DeviceAuth.showing(activity))
         ShadowLooper.idleMainLooper()
+        SystemClock.sleep(PROMPT_CANCEL_GRACE_MS)
         assertFalse(DeviceAuth.showing(activity))
         // The next prompt is up again.
         DeviceAuth.prompt(activity, "Unlock") { }
         assertTrue(DeviceAuth.showing(activity))
+    }
+
+    @Test
+    fun aPromptCountsAsUpWhileItMayStillShowAndThenOnlyWhileItHasTheFocus() {
+        // #2777 review: one that ended with no answer, or one another screen never cancels, isn't up for good.
+        val shown = ShownPrompt(since = 1_000)
+        assertFalse(promptUp(null, 1_000, windowFocused = false))
+        assertTrue(promptUp(shown, 1_000 + PROMPT_SHOWS_WITHIN_MS - 1, windowFocused = true))
+        assertFalse(promptUp(shown, 1_000 + PROMPT_SHOWS_WITHIN_MS, windowFocused = true))
+        assertTrue(promptUp(shown, 1_000 + PROMPT_SHOWS_WITHIN_MS * 10, windowFocused = false))
+    }
+
+    @Test
+    fun aCancelledPromptCountsAsUpOnlyForTheGrace() {
+        val shown = ShownPrompt(since = 1_000).apply { cancelledAt = 2_000 }
+        assertTrue(promptUp(shown, 2_000 + PROMPT_CANCEL_GRACE_MS - 1, windowFocused = false))
+        assertFalse(promptUp(shown, 2_000 + PROMPT_CANCEL_GRACE_MS, windowFocused = false))
     }
 }

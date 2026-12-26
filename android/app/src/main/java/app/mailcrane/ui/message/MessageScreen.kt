@@ -141,6 +141,7 @@ import app.mailcrane.core.TrustKind
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.security.CryptoUi
 import app.mailcrane.security.DeviceAuth
+import app.mailcrane.security.PROMPT_SHOWS_WITHIN_MS
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.pgpRetryRefusedText
@@ -1980,10 +1981,10 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
         val seq = request?.seq ?: return@LaunchedEffect
         val activity = context as? FragmentActivity
         // Every real answer goes to the view model, even one after the stand-in cancel below: it counts the first,
-        // and a late success still retries (#2777 review).
+        // and a late success still retries (#2777 review). The app lock hears only an answer that counted, so a stale
+        // one can't end another prompt's pause.
         val answer: (Boolean) -> Unit = { ok ->
-            viewModel.appLock.endAuthentication(ok)
-            viewModel.unlockDone(seq, ok)
+            if (viewModel.unlockDone(seq, ok)) viewModel.appLock.endAuthentication(ok)
         }
         // The prompt closed with no answer reaching us: a cancel, unless an answer came first.
         val closed = { viewModel.unlockClosed(seq).also { if (it) viewModel.appLock.endAuthentication(false) } }
@@ -1995,7 +1996,8 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
                     if (activity != null && DeviceAuth.showing(activity)) {
                         DeviceAuth.listen(activity, answer)
                     } else {
-                        closed()
+                        // No answer can come for it any more: a cancel, which removes a Save as's document at once.
+                        answer(false)
                         null
                     }
                 activity == null || !DeviceAuth.available(context) -> {
@@ -2014,12 +2016,12 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
                 }
             }
         // A prompt closed with no answer reaching us (Back on the system PIN screen, #2777 QA) counts as a cancel, so
-        // the notice shows and the tap works again; the library is told to cancel it too, so [DeviceAuth.showing]
-        // turns false even if it keeps its fragment (#2777 review). An answer that did come changes the request and
-        // ends this first.
+        // the notice shows and the tap works again; the library is told to cancel it too (#2777 review). An answer
+        // that did come changes the request and ends this first.
         if (shown != null) {
-            awaitPromptClosed(snapshotFlow { window.isWindowFocused })
-            if (closed()) DeviceAuth.cancel(shown)
+            val tookFocus = awaitPromptClosed(snapshotFlow { window.isWindowFocused })
+            // One that never took the focus may still show late: it isn't cancelled, and its answer still counts.
+            if (closed() && tookFocus) DeviceAuth.cancel(shown)
         }
     }
 }
@@ -2028,27 +2030,22 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
 internal const val PROMPT_CLOSED_AFTER_MS = 1_500L
 
 /**
- * How long a prompt may take to take the screen's focus (#2777 review): one that doesn't by then never showed (the
- * library refused it, or an overlay that takes no focus) and counts as closed, so the tap doesn't wait for good.
- */
-internal const val PROMPT_SHOWS_WITHIN_MS = 3_000L
-
-/**
- * Returns once the system prompt has closed (#2777 QA): the window lost its focus to it, got it back and kept it for
- * [settleMs]. A focus back only for a moment, as when the fingerprint dialog hands over to the PIN screen, doesn't
- * count. A focus back for good while the prompt is still up (the app's half of a split screen) does: the screen then
- * cancels the prompt, so what it shows and the prompt agree. A window still focused after [showsWithinMs] never lost
- * it to a prompt, and returns then (#2777 review); one without focus when the prompt was asked for waits for it.
+ * Returns once the system prompt has closed (#2777 QA): true once the window lost its focus to it, got it back and
+ * kept it for [settleMs]. A focus back only for a moment, as when the fingerprint dialog hands over to the PIN screen,
+ * doesn't count. A focus back for good while the prompt is still up (the app's half of a split screen) does: the
+ * screen then cancels the prompt, and an answer that still comes counts. False when the window is still focused after
+ * [showsWithinMs]: the prompt never took it (#2777 review). A window without focus when the prompt was asked for waits
+ * for it.
  */
 internal suspend fun awaitPromptClosed(
     focused: Flow<Boolean>,
     settleMs: Long = PROMPT_CLOSED_AFTER_MS,
     showsWithinMs: Long = PROMPT_SHOWS_WITHIN_MS,
-) {
-    if (withTimeoutOrNull(showsWithinMs) { focused.first { !it } } == null) return
+): Boolean {
+    if (withTimeoutOrNull(showsWithinMs) { focused.first { !it } } == null) return false
     while (true) {
         focused.first { it }
-        if (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) return
+        if (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) return true
     }
 }
 

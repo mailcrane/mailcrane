@@ -1663,12 +1663,12 @@ class MessageViewModel
          * The prompt [seq] was answered (#2764): [ok] retries what asked for it once; a cancel says the attachment
          * needs the screen lock (the body's banner keeps its Unlock). An answer for a prompt the screen already
          * counted as closed ([unlockClosed]) still counts (#2777 review): a success retries, a cancel removes a Save
-         * as's document, and either says nothing more.
+         * as's document, and either says nothing more. True if the answer counted: false for a stale one.
          */
         fun unlockDone(
             seq: Long,
             ok: Boolean,
-        ) {
+        ): Boolean {
             val request = takeUnlock(seq) ?: return lateAnswer(seq, ok)
             when (val purpose = request.purpose) {
                 is UnlockPurpose.Open ->
@@ -1691,6 +1691,7 @@ class MessageViewModel
                         reload()
                     }
             }
+            return true
         }
 
         /**
@@ -1717,9 +1718,9 @@ class MessageViewModel
         private fun lateAnswer(
             seq: Long,
             ok: Boolean,
-        ) {
-            val request = unanswered.get()?.takeIf { it.seq == seq } ?: return
-            if (!unanswered.compareAndSet(request, null)) return
+        ): Boolean {
+            val request = unanswered.get()?.takeIf { it.seq == seq } ?: return false
+            if (!unanswered.compareAndSet(request, null)) return false
             when (val purpose = request.purpose) {
                 // Not while another tap's save runs: that one reads the key unlocked now.
                 is UnlockPurpose.Open ->
@@ -1738,6 +1739,7 @@ class MessageViewModel
                         reload()
                     }
             }
+            return true
         }
 
         /** The prompt [seq] couldn't be shown: the device has no screen lock (#2764). */
