@@ -80,13 +80,20 @@ if (-not (Test-Path -LiteralPath $state -PathType Container)) { Exit-Refused "de
 $file = Join-Path $state 'signed-out'
 
 # ---- the change: the file's users, with this one added or removed (written whole, then swapped into place)
-# One run at a time edits the list (a named mutex per state folder): two runs at once, say test and test2 together,
-# would otherwise each read the old list and the second write would drop the first one's user (#3069 review).
+# One run at a time edits the list: two runs at once, say test and test2 together, would otherwise each read the old
+# list and the second write would drop the first one's user (#3069 review). The lock is an exclusive open of a file in
+# the state folder, so it holds across Windows sessions too (a mutex is per session); the file may stay, the open is the lock.
 $full = [IO.Path]::GetFullPath($file)
-$lockName = 'Local\mailcrane-qa-account-signout-' + ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant()))) -replace '-', '').Substring(0, 16)
-$lock = New-Object Threading.Mutex($false, $lockName)
-try { $held = $lock.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $held = $true }
-if (-not $held) { $lock.Dispose(); Say "another account-signout run held the list for 30 s; nothing changed."; exit 1 }
+$lockPath = [IO.Path]::GetFullPath("$file.lock")
+$lock = $null
+$lockDeadline = (Get-Date).AddSeconds(30)
+while (-not $lock) {
+    try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    catch [IO.IOException] {
+        if ((Get-Date) -ge $lockDeadline) { Say "another account-signout run held the list for 30 s; nothing changed."; exit 1 }
+        Start-Sleep -Milliseconds 100
+    }
+}
 try {
     $before = @()
     if (Test-Path -LiteralPath $file -PathType Leaf) { $before = @(Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
@@ -94,20 +101,33 @@ try {
     if (-not $Restore) { $after += $user }
     if ($after.Count -eq 0) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
     else {
-        $tmp = "$file.tmp-$PID"
-        [IO.File]::WriteAllText($tmp, (($after -join "`n") + "`n"), [Text.Encoding]::ASCII)
+        $tmpFull = [IO.Path]::GetFullPath("$file.tmp-$PID")
+        [IO.File]::WriteAllText($tmpFull, (($after -join "`n") + "`n"), [Text.Encoding]::ASCII)
         # Never a moment without the file: dev-mail reads a missing file as nobody signed out (#3069 review). Move-Item -Force
         # on PS 5.1 deletes the target first; File.Replace swaps it in one step, and a plain move is atomic when none exists.
         # [NullString]::Value, not $null: PowerShell passes $null to a string parameter as '', which Replace refuses.
-        $tmpFull = [IO.Path]::GetFullPath($tmp)
-        try {
-            if ([IO.File]::Exists($full)) { [IO.File]::Replace($tmpFull, $full, [NullString]::Value) } else { [IO.File]::Move($tmpFull, $full) }
-        } catch {
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            Say "could not write $file`: $($_.Exception.Message)"; exit 1
+        # A reader that has the file open without delete sharing makes the swap fail for a moment: retry for up to 5 s.
+        $swapDeadline = (Get-Date).AddSeconds(5)
+        while ($true) {
+            try {
+                if ([IO.File]::Exists($full)) { [IO.File]::Replace($tmpFull, $full, [NullString]::Value) } else { [IO.File]::Move($tmpFull, $full) }
+                break
+            } catch {
+                $why = $_.Exception.Message
+                # Replace can fail after moving the old file away (ERROR_UNABLE_TO_MOVE_REPLACEMENT): put the new list in place
+                # rather than leave no file, which dev-mail would read as everyone signed in again.
+                if (-not [IO.File]::Exists($full) -and [IO.File]::Exists($tmpFull)) {
+                    try { [IO.File]::Move($tmpFull, $full); break } catch { $why = $_.Exception.Message }
+                }
+                if ((Get-Date) -ge $swapDeadline) {
+                    if ([IO.File]::Exists($full)) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue }
+                    Say "could not write $file`: $why"; exit 1
+                }
+                Start-Sleep -Milliseconds 100
+            }
         }
     }
-} finally { $lock.ReleaseMutex(); $lock.Dispose() }
+} finally { $lock.Dispose() }
 
 # ---- confirm with a login: refused after a sign-out, accepted after -Restore
 function Read-ImapLine($Stream) {

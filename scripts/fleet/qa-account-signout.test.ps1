@@ -182,7 +182,9 @@ try {
 
     # ---- runs at once edit the list one at a time (#3069 review): each run's user is kept
     $procs = foreach ($acct in @('test', 'test2', 'test', 'test2')) {
-        Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Account', $acct)
+        $p = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Account', $acct)
+        $null = $p.Handle   # cache the handle now: on PS 5.1 a process that exits first can report a null ExitCode
+        $p
     }
     $procs | ForEach-Object { $_.WaitForExit(60000) | Out-Null }
     $codes = @($procs | ForEach-Object { $_.ExitCode })
