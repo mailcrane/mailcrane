@@ -6,7 +6,9 @@ Tests qa/account.ps1 and qa-flow.ps1's tap-text against a fake adb whose uiautom
 Checks that account.ps1 refuses a non-emulator before any other adb call, takes the details from
 docs/dev-mail.md, taps the centre of each label's bounds (first or last for the doubled IMAP and SMTP fields),
 types the account and the password, never prints the password, and fails with qa-flow's clear line when a
-label never shows. qa-flow.test.ps1 covers the step parsing.
+label never shows. On SDK 33 and up it grants POST_NOTIFICATIONS to the debug package once, before monkey (#3092);
+below 33, on an unreadable SDK and on a refused device it grants nothing; a failed grant prints one line and the
+flow goes on. qa-flow.test.ps1 covers the step parsing.
 
 .EXAMPLE
 scripts/fleet/qa-account.test.ps1
@@ -34,6 +36,10 @@ $j = @($args | Select-Object -Skip 2) -join ' '
 if ($j -eq 'get-state') { 'device' }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
+elseif ($j -eq 'shell getprop ro.build.version.sdk') { if ($env:FAKE_SDK -eq 'empty') { '' } elseif ($env:FAKE_SDK) { $env:FAKE_SDK } else { '34' } }
+elseif ($j -like 'shell pm grant *') {
+    if ($env:FAKE_GRANT_FAIL) { [Console]::Error.WriteLine("Exception occurred while executing 'grant':"); [Console]::Error.WriteLine('java.lang.IllegalArgumentException: Unknown package: app.mailcrane.debug'); exit 255 }
+}
 elseif ($j -eq 'shell dumpsys input_method') { if (-not $env:FAKE_NO_IME) { '  mInputShown=true' } else { '  mInputShown=false' } }
 elseif ($j -eq 'shell dumpsys window') { "  mCurrentFocus=Window{1a u0 $(if ($env:FAKE_BACKGROUND) { 'com.other/Main' } else { 'app.mailcrane.debug/app.mailcrane.MainActivity' })}" }
 elseif ($j -eq 'exec-out uiautomator dump /dev/tty') { Get-Content -Raw -LiteralPath $(if ($env:FAKE_DUMP_FILE) { $env:FAKE_DUMP_FILE } else { Join-Path $env:FAKE_DIR 'dump.xml' }) }
@@ -50,7 +56,7 @@ function Run([string[]] $A, [hashtable] $EnvVars = @{}) {
     $script:n++
     $env:FAKE_LOG = Join-Path $dir "log$($script:n).txt"
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_BACKGROUND', 'FAKE_DUMP_FILE', 'FAKE_NO_IME') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_BACKGROUND', 'FAKE_DUMP_FILE', 'FAKE_NO_IME', 'FAKE_SDK', 'FAKE_GRANT_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qa/account.ps1') @A 2>&1
     $code = $LASTEXITCODE
@@ -90,6 +96,31 @@ $ix = @(0..($r.Log.Count - 1) | Where-Object { $r.Log[$_] -match 'keyevent KEYCO
 Check ($r.Log[$ix[0] - 2] -match 'input text test@example.org' -and $r.Log[$ix[0] - 1] -match 'dumpsys input_method' -and $r.Log[$ix[0] + 1] -match 'exec-out uiautomator') 'BACK comes after typing and the keyboard check, before the next tap-text'
 $r = Run @('-Serial', $S) @{ FAKE_NO_IME = '1' }
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -join "`n") -notmatch 'KEYCODE_BACK') 'with no keyboard showing, BACK is never sent'
+
+# POST_NOTIFICATIONS (#3092): granted on SDK 33 and up, once, with exactly this package and permission, before monkey.
+$grant = "adb -s $S shell pm grant app.mailcrane.debug android.permission.POST_NOTIFICATIONS"
+function Get-Grants($Run) { @($Run.Log | Where-Object { $_ -match 'pm grant' }) }
+$r = Run @('-Serial', $S)
+$g = @(Get-Grants $r)
+CheckRun $r ($r.Code -eq 0 -and $g.Count -eq 1 -and $g[0] -ceq $grant -and $r.Out -notmatch 'POST_NOTIFICATIONS') 'SDK 34: POST_NOTIFICATIONS is granted once to the debug package, silently, with the app already up'
+$r = Run @('-Serial', $S, '-LaunchSeconds', '1') @{ FAKE_BACKGROUND = '1'; FAKE_SDK = '33' }
+$gi = [array]::IndexOf($r.Log, $grant)
+$mi = @(0..($r.Log.Count - 1) | Where-Object { $r.Log[$_] -match 'monkey -p' }) | Select-Object -First 1
+CheckRun $r ($gi -ge 0 -and $null -ne $mi -and $gi -lt $mi -and @(Get-Grants $r).Count -eq 1) "SDK 33: the grant comes before monkey (grant at $gi, monkey at $mi)"
+$r = Run @('-Serial', $S) @{ FAKE_SDK = '32' }
+CheckRun $r ($r.Code -eq 0 -and @(Get-Grants $r).Count -eq 0 -and $r.Out -notmatch 'POST_NOTIFICATIONS|SDK') 'SDK 32: nothing is granted and nothing printed'
+$r = Run @('-Serial', $S) @{ FAKE_SDK = '30' }
+CheckRun $r ($r.Code -eq 0 -and @(Get-Grants $r).Count -eq 0) 'SDK 30: nothing is granted'
+$r = Run @('-Serial', $S) @{ FAKE_SDK = 'empty' }
+CheckRun $r ($r.Code -eq 0 -and @(Get-Grants $r).Count -eq 0 -and @($r.Out -split "`n" | Where-Object { $_ -match 'could not read the SDK' }).Count -eq 1) 'an empty SDK prop skips the grant with one line'
+$r = Run @('-Serial', $S) @{ FAKE_SDK = 'x34' }
+CheckRun $r ($r.Code -eq 0 -and @(Get-Grants $r).Count -eq 0 -and $r.Out -match 'could not read the SDK') 'an SDK prop that is not a number skips the grant'
+$r = Run @('-Serial', $S) @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and @(Get-Grants $r).Count -eq 0 -and ($r.Log -join "`n") -notmatch 'ro\.build\.version\.sdk') 'a non-emulator is refused before the SDK read and the grant'
+$r = Run @('-Serial', $S) @{ FAKE_GRANT_FAIL = '1' }
+$lines = @($r.Out -split "`n" | Where-Object { $_ -match 'POST_NOTIFICATIONS' })
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'test@example.org added' -and $lines.Count -eq 1 -and $lines[0] -match '^qa/account: could not grant POST_NOTIFICATIONS: .*Unknown package') 'a failed grant prints one line with its output and the flow goes on'
+Check ($r.Out -cnotmatch 'password') 'the password is still not printed when the grant fails'
 
 $noInbox = (Get-Content -Raw (Join-Path $dir 'dump.xml')) -replace '<node text="Sign in"[^>]*/>', ''
 Set-Content -LiteralPath (Join-Path $dir 'nosignin.xml') -Value $noInbox
