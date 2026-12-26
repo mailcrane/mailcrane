@@ -39,8 +39,8 @@ elseif ($j -eq 'shell dumpsys window') { "  mCurrentFocus=Window{1a u0 $(if ($en
 elseif ($j -eq 'exec-out uiautomator dump /dev/tty') { Get-Content -Raw -LiteralPath $(if ($env:FAKE_DUMP_FILE) { $env:FAKE_DUMP_FILE } else { Join-Path $env:FAKE_DIR 'dump.xml' }) }
 exit 0
 '@
-Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value "@echo off`r`npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"%~dp0adb.ps1`" %*`r`nexit /b %ERRORLEVEL%"
-$env:QA_ADB = Join-Path $dir 'adb.cmd'
+# The fake is the .ps1 itself (#2970): a .cmd shim started a powershell for every adb call, about 1 s each, and the helper runs `& $adb`, which runs a script in process (a helper that starts adb through ProcessStartInfo, like phone-sync's Get-AdbBounded, would need a real .cmd).
+$env:QA_ADB = Join-Path $dir 'adb.ps1'
 $env:QA_SETTLE_MS = '0'
 $env:QA_FLOW_POLL_MS = '20'
 $env:QA_FLOW_CLEAR_MS = '20'
