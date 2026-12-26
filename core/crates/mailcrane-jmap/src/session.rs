@@ -59,14 +59,103 @@ pub fn url_has_userinfo(url: &url::Url) -> bool {
 /// The URL [`discover`] fetches for a stored session URL: as
 /// [`session_url`], but a user name or password is dropped rather than
 /// refused (#2560 self-review), so an account saved before that check
-/// keeps working. The account's own credentials sign in, never these.
+/// keeps working. The account's own credentials sign in, never these. A
+/// query parameter that names a credential, and a fragment, are dropped as
+/// well ([`without_credential_params`], #2577), so a token saved before
+/// setup refused one is never sent.
 pub fn stored_session_url(input: &str) -> Result<url::Url, JmapError> {
     let mut url = any_session_url(input)?;
     // Only fails for a URL that cannot have a user name (no host), which
     // `any_session_url` never returns.
     let _ = url.set_username("");
     let _ = url.set_password(None);
+    let mut url = without_credential_params(&url);
+    // What setup stores for a bare host, once a query that only held
+    // credentials is gone.
+    if url.path() == "/" && url.query().is_none() {
+        url.set_path("/.well-known/jmap");
+    }
     Ok(url)
+}
+
+/// The text of a saved session URL once [`stored_session_url`] has dropped a
+/// credential from its query or its fragment, or `None` when there was
+/// nothing to drop (or it doesn't parse). The one copy of the rule for the
+/// store's once-only clean-up of the saved text (#2577); a user name or
+/// password is left to migration 0072, so a URL changes only for these.
+pub fn session_url_without_credentials(input: &str) -> Option<String> {
+    let url = any_session_url(input).ok()?;
+    if without_credential_params(&url) == url {
+        return None;
+    }
+    stored_session_url(input).ok().map(|u| u.to_string())
+}
+
+/// Whether a query parameter called `name` (as written, percent-encoded)
+/// carries a credential (#2577): one of the names below, or any name that
+/// contains `token`, `secret` or `password`, compared case-insensitively
+/// after percent-decoding.
+fn is_credential_param(name: &str) -> bool {
+    const NAMES: [&str; 19] = [
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth",
+        "authorization",
+        "bearer",
+        "password",
+        "passwd",
+        "pass",
+        "pwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "key",
+        "sig",
+        "signature",
+        "session",
+        "sid",
+    ];
+    // `+` is read as a space like the rest of a query, which no listed name
+    // contains either way.
+    let decoded = url::form_urlencoded::parse(name.as_bytes())
+        .next()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .unwrap_or_default();
+    NAMES.contains(&decoded.as_str())
+        || ["token", "secret", "password"]
+            .iter()
+            .any(|word| decoded.contains(word))
+}
+
+/// `url` without a query parameter that carries a credential, and without a
+/// fragment (a token there is the same leak, #2577). The other parameters
+/// stay as written, in order, and the `?` goes with the last one. The path
+/// is not looked at: `/jmap/token/session` is a path.
+pub fn without_credential_params(url: &url::Url) -> url::Url {
+    let mut out = url.clone();
+    if out.fragment().is_some_and(|f| !f.is_empty()) {
+        out.set_fragment(None);
+    }
+    let Some(query) = url.query() else {
+        return out;
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(n, _)| n);
+            !is_credential_param(name)
+        })
+        .collect();
+    if kept.len() != query.split('&').count() {
+        if kept.iter().all(|p| p.is_empty()) {
+            out.set_query(None);
+        } else {
+            out.set_query(Some(&kept.join("&")));
+        }
+    }
+    out
 }
 
 fn any_session_url(input: &str) -> Result<url::Url, JmapError> {
@@ -238,8 +327,8 @@ mod tests {
 
     /// #2570 review: a URL with a query or a fragment is refused, since a
     /// token in it would be stored in plain text with the account, as a
-    /// password in the userinfo would. A stored one is left as it is, so
-    /// an account that works keeps working.
+    /// password in the userinfo would. A stored one is read without the
+    /// credential (#2577) and keeps its other parameters.
     #[test]
     fn a_url_with_a_query_or_a_fragment_is_refused() {
         for bad in [
@@ -253,10 +342,144 @@ mod tests {
             assert_eq!(session_url(bad), Err(JmapError::InvalidUrl), "{bad}");
         }
         assert_eq!(
-            stored_session_url("https://jmap.example.org/session?access_token=tok-123")
+            stored_session_url("https://jmap.example.org/session?access_token=tok-123&x=1")
                 .map(|u| u.to_string()),
-            Ok("https://jmap.example.org/session?access_token=tok-123".to_owned())
+            Ok("https://jmap.example.org/session?x=1".to_owned())
         );
+    }
+
+    fn cleaned(input: &str) -> String {
+        stored_session_url(input).expect("a URL").to_string()
+    }
+
+    /// #2577: credential-named parameters go, whatever the case or the
+    /// encoding of their name; the others stay as written, in order.
+    #[test]
+    fn credential_named_query_parameters_are_dropped() {
+        for (stored, want) in [
+            (
+                "https://h/jmap/session?access_token=t&x=1",
+                "https://h/jmap/session?x=1",
+            ),
+            (
+                "https://h/jmap/session?access_token=t",
+                "https://h/jmap/session",
+            ),
+            (
+                "https://h/jmap/session?Token=t&TOKEN=u",
+                "https://h/jmap/session",
+            ),
+            (
+                "https://h/jmap/session?%74oken=t&x=1",
+                "https://h/jmap/session?x=1",
+            ),
+            (
+                "https://h/jmap/session?token=&x=1",
+                "https://h/jmap/session?x=1",
+            ),
+            ("https://h/jmap/session?token", "https://h/jmap/session"),
+            (
+                "https://h/jmap/session?x=1&token",
+                "https://h/jmap/session?x=1",
+            ),
+            (
+                "https://h/jmap/session?a=1&MyApiToken=t&b=a+b%20c&secret_x=1&c=2",
+                "https://h/jmap/session?a=1&b=a+b%20c&c=2",
+            ),
+            (
+                "https://h/jmap/session?password=p&sig=s&key=k&sid=1&session=2&pwd=3&auth=4",
+                "https://h/jmap/session",
+            ),
+            // A fragment token is the same leak.
+            (
+                "https://h/jmap/session#access_token=x",
+                "https://h/jmap/session",
+            ),
+            (
+                "https://h/jmap/session?account=1#access_token=x",
+                "https://h/jmap/session?account=1",
+            ),
+            // Only credentials on the root path: the well-known path, as
+            // setup stores a bare host.
+            ("https://h/?token=t", "https://h/.well-known/jmap"),
+            // Not credentials: kept exactly.
+            (
+                "https://h/jmap/session?account=1",
+                "https://h/jmap/session?account=1",
+            ),
+            (
+                "https://h/jmap/session?format=json&a=%C3%A9&b=x+y",
+                "https://h/jmap/session?format=json&a=%C3%A9&b=x+y",
+            ),
+            // A path is not a parameter.
+            (
+                "https://h/jmap/token/session",
+                "https://h/jmap/token/session",
+            ),
+        ] {
+            assert_eq!(cleaned(stored), want, "{stored}");
+        }
+    }
+
+    /// #2577: the once-only clean-up of the saved text changes a URL only
+    /// when a credential was dropped.
+    #[test]
+    fn the_saved_text_changes_only_when_a_credential_was_dropped() {
+        assert_eq!(
+            session_url_without_credentials("https://h/session?access_token=old"),
+            Some("https://h/session".to_owned())
+        );
+        assert_eq!(
+            session_url_without_credentials("https://h/session?x=1&token=t#f"),
+            Some("https://h/session?x=1".to_owned())
+        );
+        for same in [
+            "https://h/session",
+            "https://h/session?account=1",
+            "https://h/",
+            "https://h/session#",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(session_url_without_credentials(same), None, "{same}");
+        }
+    }
+
+    proptest::proptest! {
+        /// #2577: whatever mix of credential and other parameters a query
+        /// holds, no credential-named one is left and the others stay in
+        /// order.
+        #[test]
+        fn no_credential_parameter_survives(
+            pairs in proptest::collection::vec(
+                (
+                    proptest::sample::select(&[
+                        "token", "TOKEN", "Access_Token", "password", "x", "account",
+                        "format", "apikey", "my_secret", "page", "%74oken",
+                    ][..]),
+                    proptest::sample::select(&["", "=", "=1", "=a%20b", "=a+b"][..]),
+                ),
+                0..8,
+            )
+        ) {
+            let query: Vec<String> = pairs.iter().map(|(n, v)| format!("{n}{v}")).collect();
+            let url = url::Url::parse(&format!("https://h/jmap/session?{}", query.join("&")))
+                .expect("a URL");
+            let clean = without_credential_params(&url);
+            let want: Vec<&String> = pairs
+                .iter()
+                .zip(&query)
+                .filter(|((n, _), _)| {
+                    !["token", "TOKEN", "Access_Token", "password", "apikey", "my_secret", "%74oken"]
+                        .contains(n)
+                })
+                .map(|(_, q)| q)
+                .collect();
+            let got: Vec<&str> = clean
+                .query()
+                .map_or(Vec::new(), |q| q.split('&').filter(|p| !p.is_empty()).collect());
+            proptest::prop_assert_eq!(got, want);
+        }
     }
 
     /// #1519 review: a session listing two thousand shared accounts, each
