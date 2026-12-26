@@ -1306,6 +1306,38 @@ mod suite {
         server.shutdown().await;
     }
 
+    /// #3047: a user signed out on the server's side gets
+    /// `[AUTHENTICATIONFAILED]` for the right password, by LOGIN and by
+    /// AUTHENTICATE PLAIN; the other user still logs in; an empty list lets
+    /// them back in.
+    #[tokio::test]
+    async fn a_signed_out_user_is_refused_until_restored() {
+        let (server, _) = two_user_server().await;
+        server.set_signed_out(vec!["b@example.org".to_owned()]);
+        let (_, reply) = imap_login(&server, "b@example.org", "q").await;
+        assert!(reply.starts_with("l1 NO [AUTHENTICATIONFAILED]"), "{reply}");
+        let (_, wrong) = imap_login(&server, "b@example.org", "x").await;
+        assert!(wrong.starts_with("l1 NO authentication failed"), "{wrong}");
+        let (_, other) = imap_login(&server, "a@example.org", "p").await;
+        assert!(other.starts_with("l1 OK"), "{other}");
+
+        let mut stream = open_tls(server.addr(), server.root_cert_der()).await;
+        let _ = imap_read_line(&mut stream).await;
+        stream
+            .write_all(b"a1 AUTHENTICATE PLAIN\r\n")
+            .await
+            .expect("authenticate");
+        assert!(imap_read_line(&mut stream).await.starts_with('+'));
+        // "\0b@example.org\0q"
+        let plain = imap_exchange(&mut stream, "a1", b"AGJAZXhhbXBsZS5vcmcAcQ==\r\n").await;
+        assert!(plain.starts_with("a1 NO [AUTHENTICATIONFAILED]"), "{plain}");
+
+        server.set_signed_out(Vec::new());
+        let (_, back) = imap_login(&server, "b@example.org", "q").await;
+        assert!(back.starts_with("l1 OK"), "{back}");
+        server.shutdown().await;
+    }
+
     /// #1403: mail delivered to the second user wakes only their IDLE, and
     /// a session dropped mid-IDLE ends on their mailbox.
     #[tokio::test]

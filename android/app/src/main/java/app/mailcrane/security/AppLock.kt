@@ -98,11 +98,44 @@ class AppLock
             publish()
         }
 
+        // The prompts holding the pause through [holdFor] (#2777 review): a conversation's cards each show their own,
+        // and one card's answer mustn't end the pause another card's prompt still needs. A plain begin or end (another
+        // screen's prompt) takes the pause over, so a late release can't end that one's.
+        private val owners = mutableSetOf<Any>()
+
+        /** How many prompts hold the pause through [holdFor]: for tests. */
+        internal val pauseOwners: Int get() = owners.size
+
         /** The system prompt is opening. */
-        fun beginAuthentication() = state.beginAuthentication()
+        fun beginAuthentication() {
+            owners.clear()
+            state.beginAuthentication()
+        }
 
         /** The system prompt closed. */
         fun endAuthentication(success: Boolean) {
+            owners.clear()
+            state.endAuthentication(success)
+            publish()
+        }
+
+        /** [owner]'s prompt is opening: the app lock is held off until every owner [releaseFor]s it. Main thread. */
+        fun holdFor(owner: Any) {
+            state.beginAuthentication()
+            owners += owner
+        }
+
+        /** [owner]'s prompt closed: the pause ends once no other owner holds it, and not if [owner] lost it. */
+        fun releaseFor(
+            owner: Any,
+            success: Boolean,
+        ) {
+            if (!owners.remove(owner)) return
+            if (owners.isNotEmpty()) {
+                // A success while another prompt holds the pause still proves the owner is here.
+                if (success) state.forgetAway()
+                return
+            }
             state.endAuthentication(success)
             publish()
         }
