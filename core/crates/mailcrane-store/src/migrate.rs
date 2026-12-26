@@ -83,6 +83,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0075_draft_upload_field_hashes.sql"),
     include_str!("../migrations/0076_security_chosen.sql"),
     include_str!("../migrations/0077_outbox_give_up_from.sql"),
+    include_str!("../migrations/0078_leftover_field_hashes.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference

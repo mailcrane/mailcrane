@@ -192,6 +192,8 @@ pub struct DraftUploadLeftover {
     pub message_id_header: String,
     /// As [`DraftUploadFloor::hashes`].
     pub hashes: Vec<[u8; 32]>,
+    /// As [`DraftUploadFloor::field_hashes`] (#2823).
+    pub field_hashes: Vec<[u8; 32]>,
     /// Upload passes whose copies came back unread (#2478): the
     /// server answered without the body, or refused it. Starts at 0.
     pub unread_passes: u32,
@@ -1103,9 +1105,11 @@ impl Store {
     ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO draft_upload_leftovers \
-             (account_id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes) \
+             (account_id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
+             field_hashes) \
              SELECT account_id, upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
-             message_id_header, coalesce(upload_hashes, x'') FROM drafts \
+             message_id_header, coalesce(upload_hashes, x''), \
+             coalesce(upload_field_hashes, x'') FROM drafts \
              WHERE id = ?1 AND upload_folder_id IS NOT NULL \
              AND upload_uidvalidity IS NOT NULL AND upload_first_uidnext IS NOT NULL",
             params![id.0],
@@ -1167,7 +1171,8 @@ impl Store {
     ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
-             unread_passes FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
+             unread_passes, field_hashes FROM draft_upload_leftovers \
+             WHERE account_id = ?1 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account.0])?;
         let mut out = Vec::new();
@@ -1180,6 +1185,7 @@ impl Store {
                 message_id_header: r.get(4)?,
                 hashes: hashes_from(&r.get::<_, Vec<u8>>(5)?),
                 unread_passes: narrow(r.get(6)?, "unread_passes")?,
+                field_hashes: hashes_from(&r.get::<_, Vec<u8>>(7)?),
             });
         }
         Ok(out)

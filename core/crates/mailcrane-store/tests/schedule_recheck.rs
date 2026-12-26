@@ -165,7 +165,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 77);
+    assert_eq!(store.schema_version()?, 78);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -394,7 +394,9 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
         (held, waiting, later, other)
     };
     Connection::open(&path)?.execute_batch(
-        "ALTER TABLE outbox DROP COLUMN give_up_from;
+        "DROP TRIGGER IF EXISTS drafts_upload_leftover;
+         ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
          ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
          PRAGMA user_version = 76;",
     )?;
