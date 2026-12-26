@@ -317,7 +317,9 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE outbox DROP COLUMN rich_json;
              DROP TABLE trusted_image_senders;
              ALTER TABLE drafts DROP COLUMN security_scheme;
+             ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_scheme;
+             ALTER TABLE outbox DROP COLUMN security_chosen;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 15;",
         )

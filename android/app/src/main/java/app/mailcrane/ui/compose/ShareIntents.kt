@@ -394,8 +394,31 @@ internal fun percentDecode(s: String): String {
     return String(out.toByteArray(), Charsets.UTF_8)
 }
 
+/**
+ * The share to hold when [next] arrives while [waiting] hasn't opened Compose yet (#1957): [next], marked as having
+ * replaced one so the user is told, not silently losing the first share's text and files. With nothing waiting it is
+ * [next] as it is. A third share in a row is one note, not two: the flag stays set.
+ */
+internal fun replaceWaiting(
+    waiting: ComposePrefill?,
+    next: ComposePrefill,
+): ComposePrefill = if (waiting == null) next else next.copy(replacedShare = true)
+
+/** The notes Compose shows over a [share] that has just opened it (#1341, #1957), in the order they are said. */
+internal fun shareNotes(
+    share: ComposePrefill,
+    resources: Resources,
+): List<String> =
+    listOfNotNull(
+        shareTextCutNote(resources).takeIf { share.textCut },
+        shareReplacedNote(resources).takeIf { share.replacedShare },
+    )
+
 /** The saved-state key of a share not shown yet (#1341). */
 private const val STATE_SHARE_REQUEST = "app.mailcrane.state.SHARE_REQUEST"
+
+/** The notice for a share that replaced an earlier one not opened yet (#1957). */
+internal fun shareReplacedNote(resources: Resources): String = resources.getString(R.string.share_replaced)
 
 /** The notice for a share's text cut to [MAX_SHARED_BODY] characters (#1341), the limit formatted for the locale. */
 internal fun shareTextCutNote(resources: Resources): String =

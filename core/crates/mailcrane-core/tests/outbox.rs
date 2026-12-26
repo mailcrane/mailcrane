@@ -989,6 +989,34 @@ async fn undo_within_the_delay_returns_the_whole_draft_and_sends_nothing() {
     assert!(s.smtp.sent().await.is_empty());
 }
 
+/// #2492: a deliberate "off" and no choice stay apart through Undo send and Edit, and both send plain.
+#[tokio::test]
+async fn undo_send_and_edit_keep_no_choice_and_a_chosen_off_apart() {
+    use mailcrane_core::compose::ComposeSecurity;
+    let s = setup(&[]).await;
+    for (security, label) in [
+        (None, "no choice"),
+        (Some(ComposeSecurity::default()), "chosen off"),
+        (
+            Some(ComposeSecurity {
+                scheme: mailcrane_store::SecurityScheme::Smime,
+                ..Default::default()
+            }),
+            "chosen off, S/MIME",
+        ),
+    ] {
+        let mut d = draft(&s, label);
+        d.security = security;
+        let id = enqueue(&s.store, &d, NOW + 10, NOW).expect("sends plain, queued");
+        assert_eq!(undo(&s, id).expect("in time").security, security, "{label}");
+        let id = enqueue(&s.store, &d, NOW + 10, NOW).expect("queued again");
+        let edited = edit(&s.store, id, NOW).expect("edited");
+        let saved = s.store.get_draft(edited).expect("read").expect("saved");
+        let back = mailcrane_core::drafts::compose_of_fields(saved.account_id, saved.fields);
+        assert_eq!(back.security, security, "{label}, edited");
+    }
+}
+
 #[tokio::test]
 async fn undo_after_sending_started_is_too_late() {
     let s = setup(&[]).await;
