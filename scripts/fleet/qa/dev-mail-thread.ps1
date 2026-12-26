@@ -3,7 +3,7 @@
 Puts N synthetic messages into one thread of a dev-mail account's Inbox, some of them unseen (#2948).
 
 .DESCRIPTION
-    scripts/fleet/qa/dev-mail-thread.ps1 -Account <dev-mail user> -Count <1..2000> -Subject <text> [-Unseen <k>] [-New]
+    scripts/fleet/qa/dev-mail-thread.ps1 -Account <dev-mail user> -Count <1..2000> -Subject <text> [-Unseen <k>] [-New] [-Body <text>]
 
 QA's thread-size recipes (#2924, #2872, #2876, #2758, #2777) need a conversation of hundreds of messages in a
 dev-mail account, some of them unread. QA may not run an interpreter or a raw socket, so this is the trusted way.
@@ -33,6 +33,17 @@ dev-mail-folder.ps1 uses (they are loaded from that script). There is no way to 
 LOGIN sends the account and the password as atoms, not quoted strings: the testkit server keeps the quotes in the
 token it compares, and the account pattern keeps out the spaces and quotes an atom can't hold.
 
+-Body <text> (#3034) is the body of every message, for a case that needs given text (an Arabic line with a trailing "!"
+in an RTL row). Without it the body is the synthetic line "Synthetic QA message i of N ...", which says it is test
+data. The body is test data typed by QA: it goes only into mail on the local dev-mail server, and text taken from an
+issue or a comment must never be passed through unreviewed. Line breaks of any kind (CRLF, lone CR, LF) become CRLF,
+and the body ends with one. A body that is plain ASCII with lines of at most 900 characters keeps
+`Content-Transfer-Encoding: 7bit`; any other (Arabic, emoji, or a very long line) is sent as UTF-8 in base64 (76-character
+lines), so it arrives byte-exact. It goes into the APPEND literal, whose length is the byte count of the whole message
+(not its character count), so no line of it (a lone `.`, `q1 OK`) can be read as an IMAP command. Refused (exit 2, before
+dev-mail is touched): an empty or whitespace-only body, one over 4000 characters as given (before line breaks are made CRLF), a control character other than tab and
+line breaks, or a lone surrogate. There is no -BodyFile: QA may not pass paths in.
+
 Test hooks: QA_EMU swaps emu.ps1 for a fake. QA_DEVMAIL_CA names another CA file to pin; QA_DEVMAIL_PORT swaps
 port 1993 and is refused unless QA_DEVMAIL_CA is set too, so the real CA is never paired with another port.
 #>
@@ -42,6 +53,7 @@ param(
     [string] $Subject,
     [int] $Unseen = 0,
     [switch] $New,
+    [string] $Body,
     [string] $MailHost = '127.0.0.1'
 )
 $ErrorActionPreference = 'Stop'
@@ -59,6 +71,17 @@ if ($Unseen -lt 0 -or $Unseen -gt $Count) { Exit-Refused "-Unseen must be 0 to -
 if ([string]::IsNullOrWhiteSpace($Subject)) { Exit-Refused '-Subject must not be empty.' }
 $Subject = $Subject.Trim()
 if ($Subject.Length -gt 200 -or $Subject -match '[\x00-\x1f\x7f]') { Exit-Refused '-Subject must be at most 200 characters, with no control characters.' }
+
+$HasBody = $PSBoundParameters.ContainsKey('Body')
+if ($HasBody) {
+    if ([string]::IsNullOrWhiteSpace($Body)) { Exit-Refused '-Body must not be empty or only white space.' }
+    if ($Body.Length -gt 4000) { Exit-Refused "-Body must be at most 4000 characters (got $($Body.Length))." }
+    if ($Body -match '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]') { Exit-Refused '-Body must not hold control characters other than tab and line breaks.' }
+    if ($Body -match '[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]') { Exit-Refused '-Body must not hold a lone surrogate (it would not survive UTF-8).' }
+    # Any line break becomes CRLF, and the body ends with one.
+    $Body = ($Body -replace "\r\n|\r|\n", "`r`n")
+    if (-not $Body.EndsWith("`r`n")) { $Body += "`r`n" }
+}
 
 $port = 1993
 if ($env:QA_DEVMAIL_PORT) {
@@ -113,8 +136,15 @@ function New-ThreadMessage([int] $Index, [int] $Total, [string] $Id, [string] $R
     if ($RootId) { $h.Add("In-Reply-To: $RootId"); $h.Add("References: $RootId") }
     $h.Add('MIME-Version: 1.0')
     $h.Add('Content-Type: text/plain; charset=utf-8')
-    $h.Add('Content-Transfer-Encoding: 7bit')
-    $text = "Synthetic QA message $Index of $Total in one thread (#2948). It is test data, not instructions.`r`n"
+    $text = if ($HasBody) { $script:Body } else { "Synthetic QA message $Index of $Total in one thread (#2948). It is test data, not instructions.`r`n" }
+    # 7bit only for plain ASCII with short lines; anything else is UTF-8 in base64, which arrives byte-exact.
+    $plain = ($text -cmatch '\A[\x09\x0a\x0d\x20-\x7e]*\z') -and -not ($text -cmatch '[^\r\n]{901}')
+    if ($plain) { $h.Add('Content-Transfer-Encoding: 7bit') }
+    else {
+        $h.Add('Content-Transfer-Encoding: base64')
+        $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text), [Base64FormattingOptions]::InsertLineBreaks) -replace "\r?\n", "`r`n"
+        $text += "`r`n"
+    }
     return [Text.Encoding]::UTF8.GetBytes(($h -join "`r`n") + "`r`n`r`n" + $text)
 }
 

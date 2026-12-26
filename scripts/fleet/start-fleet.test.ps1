@@ -1033,7 +1033,27 @@ foreach ($refusal in 'Get-UnattendedRefusal $Restart', 'Get-UnresponsiveRefusal 
 $iNarrow = $src.LastIndexOf('$Seats = @($Restart)', $iFetch)
 $iRefuse = $src.IndexOf('Get-TrustedSeatRefusal $Seats')
 Check ($iNarrow -gt 0 -and $iRefuse -gt $iFetch -and $iRefuse -gt $iNarrow) 'the review/QA refusal runs after -Restart narrows $Seats'
-Check ($src -match '(?s)Sync-FleetMain \$root.*Update-TrustedFleet \$root \$trustedRoot \$mainSha.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy after the fetch, before Initialize-Worktree'
+Check ($src -match '(?s)Sync-FleetMain \$root.*Update-TrustedFleet \$root \$trustedRoot \$mainSha.*function Initialize-Worktree') 'start-fleet refreshes the trusted copy from the fetched SHA after the fetch, before Initialize-Worktree (#2791)'
+Check ($src -match 'Update-TrustedSource \$root \$trustedSrc \$mainSha' -and $src -match 'worktree add --detach \$wt \$mainSha' -and $src -match 'Invoke-BranchSettingsCheck \$wt \$mainSha') 'the source tree, the seats'' worktrees and the settings check use the same resolved commit (#2791)'
+Check (-not ($src -match 'Update-TrustedFleet \$root \$trustedRoot ''origin/main''|Update-TrustedSource \$root \$trustedSrc ''origin/main''|worktree add --detach \$wt origin/main|Invoke-BranchSettingsCheck \$wt ''origin/main''')) 'no start path looks up the bare name origin/main (#2791)'
+# #2791: a local branch called origin/main wins a plain lookup of that name; the remote-tracking SHA does not.
+$shRepo = Join-Path $tmp 'shadow-repo'
+Copy-Item -LiteralPath $trRepo -Destination $shRepo -Recurse
+[IO.File]::WriteAllText((Join-Path $shRepo 'scripts\fleet\ready.ps1'), "'PLANTED'`n", $utf8)
+& git -C $shRepo -c user.name=t -c user.email=t@t add -A
+& git -C $shRepo -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m planted --no-verify
+$evilSha = "$(& git -C $shRepo rev-parse HEAD)".Trim()
+& git -C $shRepo branch origin/main $evilSha 2>$null
+& git -C $shRepo update-ref refs/remotes/origin/main $mainSha
+$eapKept = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # git warns "refname 'origin/main' is ambiguous" on stderr
+$plain = "$(& git -C $shRepo rev-parse --verify 'origin/main^{commit}' 2>$null)".Trim()
+$ErrorActionPreference = $eapKept
+Check ($plain -ceq $evilSha) 'the planted local branch origin/main shadows the plain name (the premise of #2791)'
+Check ((Get-RemoteMainSha $shRepo) -ceq $mainSha) 'Get-RemoteMainSha returns the remote-tracking commit, not the planted branch (#2791)'
+$shDest = Join-Path $tmp 'shadow-dest'
+$null = Update-TrustedFleet $shRepo $shDest (Get-RemoteMainSha $shRepo)
+Check ((Get-Content -Raw (Join-Path $shDest 'scripts\fleet\ready.ps1')).Trim() -eq "'main version'") 'the trusted copy holds the remote-tracking commit''s files, not the planted branch''s (#2791)'
+Check ((Get-RemoteMainSha (Join-Path $tmp 'no-such-repo')) -ceq '') 'no repository or no remote-tracking ref gives an empty SHA (#2791)'
 Check ($src -match "Add-SeatPermissions \`$settings \(\(Join-Path \`$listFolder 'seat-permissions\.json'\).*\`$Seat \(Get-TrustedFleetScripts\)") 'the generated settings name the trusted copy''s folder'
 $envKept = $env:MAILCRANE_TRUSTED_DIR
 Remove-Item Env:MAILCRANE_TRUSTED_DIR
@@ -2310,7 +2330,7 @@ function Invoke-RestoreHook([string] $Stdin) {
     try { $null = $Stdin | & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'branch-settings-check.ps1') -Worktree $bw2 -Ref 'refs/remotes/origin/no-such' -LocalSource $lsSrc 2>&1; return $LASTEXITCODE }
     finally { $ErrorActionPreference = 'Stop' }
 }
-foreach ($case in @(@('Synapse tool', '{"tool_name":"mcp__synapse__dev_msg_send","tool_input":{}}'), @('git fetch repair', '{"tool_name":"Bash","tool_input":{"command":"git fetch origin"}}'))) {
+foreach ($case in @(,@('git fetch repair', '{"tool_name":"Bash","tool_input":{"command":"git fetch origin"}}'))) {
     [IO.File]::WriteAllText($lsDest, '{"hooks":{}}', $utf8)
     Check ((Invoke-RestoreHook $case[1]) -eq 2) "hook, ref unreadable and the call restored the file: the $($case[0]) is refused"
     Check ((Invoke-RestoreHook $case[1]) -eq 0) "hook, ref unreadable and nothing left to restore: the $($case[0]) goes through"
@@ -2337,6 +2357,22 @@ Check ($r.Restored -and (Test-Path (Join-Path $bw5 '.claude\agents\a.md'))) 'a d
 [IO.File]::WriteAllText((Join-Path $bw5 ('.claude\agents\' + [char]0xe9 + '.md')), "x`n", $utf8)
 $r = Invoke-BranchSettingsCheck $bw5 'origin/main'
 Check ($r.Restored -and -not $r.Failed -and -not (Test-Path (Join-Path $bw5 ('.claude\agents\' + [char]0xe9 + '.md')))) 'a non-ASCII agent file name is removed too (unquoted paths)'
+# #2898: a tool that can't run branch code takes the fast path: no git, no restore, exit 0; the next other call restores and is refused.
+$agA = Join-Path $bw5 '.claude\agents\a.md'
+[IO.File]::WriteAllText($agA, "---`nname: a`nhooks:`n  SessionStart: x`n---`n", $utf8)
+foreach ($t2 in 'Read', 'Grep', 'Glob', 'mcp__synapse__dev_msg_send') {
+    $hk = Invoke-SettingsHook $bw5 (@{ tool_name = $t2; tool_input = @{} } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 0 -and $hk.Out -eq '' -and ([IO.File]::ReadAllText($agA) -match 'SessionStart')) "hook fast path: $t2 exits 0 and leaves a changed agent file for the next call (#2898)"
+}
+foreach ($t2 in 'Bash', 'PowerShell', 'Edit', 'Write', 'mcp__other__x', 'mcp__synapse__', 'mcp__synapse__a-b', 'read', 'NotebookEdit') {
+    [IO.File]::WriteAllText($agA, "---`nname: a`nhooks:`n  SessionStart: x`n---`n", $utf8)
+    $hk = Invoke-SettingsHook $bw5 (@{ tool_name = $t2; tool_input = @{ command = 'ls' } } | ConvertTo-Json -Compress)
+    Check ($hk.Code -eq 2 -and (([IO.File]::ReadAllText($agA) -replace "`r`n", "`n") -ceq $agMain)) "hook fast path: $t2 takes the full check, restores and is refused (#2898)"
+}
+foreach ($stdin in '', 'not json', '{}', '{"tool_input":{}}') {
+    [IO.File]::WriteAllText($agA, "---`nname: a`nhooks:`n  SessionStart: x`n---`n", $utf8)
+    Check ((Invoke-SettingsHook $bw5 $stdin).Code -eq 2) "hook fast path: stdin '$stdin' names no tool and takes the full check (#2898)"
+}
 # Round 3: a renamed agent file is restored, skills and commands are held to main's copy, and a failed start-time restore stops the start.
 & git -C $bw5 -c core.autocrlf=false checkout -q -- .claude 2>$null
 New-Item -ItemType Directory -Force -Path (Join-Path $bw5 '.claude\skills\x') | Out-Null
@@ -2410,7 +2446,7 @@ foreach ($t in 'Read', 'Grep', 'mcp__x', 'Edit') {
 }
 Check (Test-RepairCommand (@{ tool_name = 'PowerShell'; tool_input = @{ command = 'git fetch origin' } } | ConvertTo-Json -Compress)) 'a failed restore lets the PowerShell tool''s plain git fetch through'
 Check (-not (Test-RepairCommand (@{ tool_input = @{ command = 'git fetch origin' } } | ConvertTo-Json -Compress))) 'a call with no tool name is no repair'
-Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'branch-settings-check.ps1')) -match '(?s)\$stdin = \[Console\]::In\.ReadToEnd\(\)\.TrimStart\(\[char\]0xFEFF\).{0,400}Test-RepairCommand \$stdin') 'the repair path strips a BOM from stdin before it reads it (#2893 review)'
+Check ((Get-Content -Raw (Join-Path $PSScriptRoot 'branch-settings-check.ps1')) -match '(?s)\$hookRaw = \[Console\]::In\.ReadToEnd\(\)\.TrimStart\(\[char\]0xFEFF\).{0,8000}\$stdin = \$hookRaw.{0,400}Test-RepairCommand \$stdin') 'the repair path strips a BOM from stdin before it reads it (#2893 review)'
 # An unreadable ref: only the fetch repairs it (a checkout, restore or switch can't, and the ref they name is the missing one).
 foreach ($c in 'git fetch', 'git fetch origin', 'git fetch origin main') { Check (Test-RepairCommand (ConvertTo-RepairJson $c) -FetchOnly) "ref unreadable: $c is the repair (#2893 review)" }
 foreach ($c in 'git checkout -- .claude', 'git restore .claude/settings.json', 'git switch --detach origin/main', 'git fetch --upload-pack=x origin', 'git fetch C:/other', 'git -C C:/wt fetch origin') { Check (-not (Test-RepairCommand (ConvertTo-RepairJson $c) -FetchOnly)) "ref unreadable: $c is refused (#2893 review)" }

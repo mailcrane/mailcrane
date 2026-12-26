@@ -147,15 +147,17 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -282,6 +284,11 @@ class ConversationViewModel
         // Whether a read has set the messages expanded at open (#1383).
         private var expandedAtOpen = false
 
+        // Main thread only: the list shown when the conversation closed, kept while a reopen reads again. A reread
+        // that fails with a passing failure puts it back, so a reopen never shows only the error where the user had a
+        // list (#2005, #781); a read that succeeds drops it.
+        private var lastRead: List<MessageSummary>? = null
+
         // The last read's oldest message by arrival among the newest it kept (#2905 review); null when that read
         // was under the cap.
         private var arrivalFloor: MessageSummary? = null
@@ -350,6 +357,9 @@ class ConversationViewModel
                 expandedAtOpen = false
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
+                // Only a non-empty list is put back after a failed reread: an empty one would show a blank
+                // screen with no error and no Try again.
+                lastRead = _messages.value?.takeIf { it.isNotEmpty() }
                 _messages.value = null
                 _loadFailed.value = false
                 reload()
@@ -789,6 +799,7 @@ class ConversationViewModel
                 follows.keys.retainAll(listed)
                 unlistedCopies.removeAll(listed)
                 _messages.value = read
+                lastRead = null
                 // After the messages, so a frame never sees this visit's flag with the last visit's list.
                 if (at == closes && !closed) _readThisVisit.value = true
                 _loadFailed.value = false
@@ -799,6 +810,17 @@ class ConversationViewModel
                     notices.post(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
                 }
                 _loadFailed.value = true
+                // A reopen whose reread failed: the list from before the close, expanded as a first open would,
+                // never an error screen over messages the user had (#2005). Not this visit's read (#1846).
+                val before = lastRead
+                if (_messages.value == null && before != null) {
+                    expandedAtOpen = true
+                    _expanded.value = initialExpanded(before)
+                    // Rows acted on before the close may show again until the next read: it is the list the
+                    // user last saw, and the next change reads again.
+                    _messages.value = before
+                    lastRead = null
+                }
             }
         }
 
@@ -1054,8 +1076,13 @@ fun ConversationContent(
         val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
         val currentHeldKeys by rememberUpdatedState(heldKeys)
         val currentRows by rememberUpdatedState(rows)
-        val heldAnchor = remember(listState) { HeldAnchor() }
+        // Saved, so a rotation while a card is held keeps the place taken before it (#2914).
+        val heldAnchor = rememberSaveable(saver = HeldAnchor.saver) { HeldAnchor() }
         LaunchedEffect(listState) {
+            // The list's own scroll back to a held card's place, which is no user scroll (#2914). Main thread only.
+            var restoring = false
+            // Holds that ended while no screen watched them leave no place behind (self-review of #2914).
+            heldAnchor.forgetAllBut(currentHeldKeys)
             launch {
                 snapshotFlow {
                     listState.layoutInfo.visibleItemsInfo
@@ -1069,20 +1096,45 @@ fun ConversationContent(
             }
             launch {
                 snapshotFlow { listState.isScrollInProgress }.collect {
-                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                    if (it && !restoring) heldAnchor.userScrolled(currentHeldKeys)
                 }
             }
-            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
-                if (none) {
-                    // After the card has its height again, so the first visible item is the one that settled. A new
-                    // hold in that frame cancels this (review of #2909).
+            // Each hold gives its place back as it ends, not once every hold has (#2914). The ended holds come from
+            // the anchor's own record, and it is asked again after each restore: this waits a frame or more, and
+            // snapshotFlow drops a held set equal to the last one, so a hold that starts and ends meanwhile sends
+            // nothing new (review of #2926).
+            snapshotFlow { currentHeldKeys }.collect {
+                while (heldAnchor.ended(currentHeldKeys).isNotEmpty()) {
+                    // After the card has its height again, so the first visible item is the one that settled. A card
+                    // held again in that frame keeps its hold (review of #2909).
                     withFrameNanos {}
                     val first =
                         listState.layoutInfo.visibleItemsInfo
                             .firstOrNull()
                             ?.let { it.key to listState.firstVisibleItemScrollOffset }
-                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
-                    if (at != null) listState.scrollToItem(at.first, at.second)
+                    val stillHeld = currentHeldKeys
+                    val left = heldAnchor.ended(stillHeld)
+                    if (left.isEmpty()) break
+                    val at = heldAnchor.release(left, stillHeld, currentRows.map { it.key }, first)
+                    if (at != null) {
+                        restoring = true
+                        try {
+                            listState.scrollToItem(at.first, at.second)
+                            // The offset is in pixels of the layout it was taken in: after a rotation or a font change
+                            // the card may be shorter, which would leave it above the screen; then its top goes to the
+                            // top (#2914).
+                            if (listState.firstVisibleItemIndex != at.first) listState.scrollToItem(at.first, 0)
+                            withFrameNanos {}
+                        } catch (e: CancellationException) {
+                            // The user's own scroll took the list over: the effect goes on, and that scroll is theirs.
+                            currentCoroutineContext().ensureActive()
+                        } finally {
+                            restoring = false
+                        }
+                        // A scroll the user started while the list was being put back was skipped above: count it now
+                        // (self-review of #2914).
+                        if (listState.isScrollInProgress) heldAnchor.userScrolled(currentHeldKeys)
+                    }
                 }
             }
         }

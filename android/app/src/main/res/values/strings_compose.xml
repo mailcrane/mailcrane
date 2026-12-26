@@ -111,4 +111,11 @@
     <string name="compose_bcc_invalid">Fix or remove “%1$s”: it isn’t a valid address.</string>
     <!-- #2928: the notice after Send when the message was kept in the Outbox because the phone's secure storage couldn't be read just then (any Keystore failure; the app runs only after the first unlock, so not a locked phone), so the account's sign-in couldn't be read. The Outbox tries again by itself, so this doesn't say "back online" as compose_queued does. -->
     <string name="compose_queued_locked">Saved to your Outbox. Your sign-in couldn’t be read just now; it will be sent automatically.</string>
+    <!-- #3019: the question at Send or Schedule when the subject or the user's own text mentions a file (attached, enclosed…) and nothing is attached. Quotes, the signature and a forwarded message don't count. -->
+    <string name="compose_forgot_attachment_title">Forgot the attachment?</string>
+    <string name="compose_forgot_attachment_text">Your message mentions an attachment, but no file is attached.</string>
+    <!-- #3019: sends (or schedules) the message as it is; not asked again until the text changes. -->
+    <string name="compose_forgot_attachment_send">Send anyway</string>
+    <!-- #3019: closes the question without sending and opens the file picker. -->
+    <string name="compose_forgot_attachment_add">Add attachment</string>
 </resources>

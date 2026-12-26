@@ -855,15 +855,17 @@ impl FolderSyncer<'_> {
                     super::initial::uid_span(&[start, top]),
                 )
                 .await?;
-            // A window with no answer: what it holds is unknown. The UIDs
-            // found are above it, and storing them would move the next
-            // sync's start past it for good, so nothing is fetched and the
-            // stored `UIDNEXT` stays: the next sync asks again (#1923).
-            if scan.unanswered {
-                tracing::warn!(folder = folder.0, "new-mail search got no answer");
-                return Err(SyncError::SearchUnanswered);
-            }
-            let mut uids = self.unstored(folder, scan.uids)?;
+            // A window with no answer: what it holds is unknown, and the UIDs
+            // found are above it; storing them alone would move the next
+            // sync's start past it for good (#1923). The range is read with
+            // `UID FETCH` instead (#1932), whose reply is reliable; if that
+            // fails too, the sync fails and the stored `UIDNEXT` stays.
+            let found = if scan.unanswered {
+                self.fetched_uids(folder, start, top).await?
+            } else {
+                scan.uids
+            };
+            let mut uids = self.unstored(folder, found)?;
             // Oldest first, so an interrupted fetch leaves the rest above
             // what was stored.
             uids.reverse();
@@ -874,14 +876,52 @@ impl FolderSyncer<'_> {
         // One stopped at a window with no answer resumes at that window's
         // bottom the same way (windows below it answered empty are
         // progress too); stopped at the first window, no progress was made,
-        // so the sync fails and is tried again (#1923).
+        // so the range is read with `UID FETCH` instead (#1932; one that
+        // fails too fails the sync, which is tried again, #1923).
         let scan = self.session.uid_scan_up(start, top).await?;
         if scan.unanswered && scan.next.is_none_or(|next| next <= start) {
-            tracing::warn!(folder = folder.0, "new-mail search got no answer");
-            return Err(SyncError::SearchUnanswered);
+            let found = self.fetched_uids(folder, start, top).await?;
+            let uids = self.unstored(folder, found)?;
+            return Ok((self.fetch_batches(folder, &uids).await?, None));
         }
         let uids = self.unstored(folder, scan.uids)?;
         Ok((self.fetch_batches(folder, &uids).await?, scan.next))
+    }
+
+    /// The UIDs in `start..=top`, newest first, read with `UID FETCH`
+    /// (RFC 9051 §6.4.5) after a search of them got no answer (#1932). An OK
+    /// `UID FETCH` reply is authoritative (RFC 9051 §6.4.9): a UID it does not
+    /// list is not on the server, where a search with no answer says
+    /// nothing. So the stored `UIDNEXT` then moves to the server's, as after
+    /// an answered search. A response that could not be read (#2709) still
+    /// names a message: one with its UID is fetched like the others, and one
+    /// without a UID fails the sync, as a FETCH that fails does, so the
+    /// stored `UIDNEXT` stays and the sync is tried again.
+    async fn fetched_uids(
+        &mut self,
+        folder: FolderId,
+        start: u32,
+        top: u32,
+    ) -> Result<Vec<u32>, SyncError> {
+        tracing::warn!(
+            folder = folder.0,
+            "new-mail search got no answer; reading the UIDs with FETCH"
+        );
+        let fetched = self.session.uid_fetch_flags(start, top, None).await?;
+        log_skipped(&fetched);
+        if fetched.skipped.contains(&None) {
+            return Err(SyncError::SearchUnanswered);
+        }
+        let mut uids: Vec<u32> = fetched
+            .updates
+            .iter()
+            .map(|u| u.uid)
+            .chain(fetched.skipped.iter().flatten().copied())
+            .filter(|uid| (start..=top).contains(uid))
+            .collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.dedup();
+        Ok(uids)
     }
 
     /// `uids` without those already stored in the folder, in the same order:

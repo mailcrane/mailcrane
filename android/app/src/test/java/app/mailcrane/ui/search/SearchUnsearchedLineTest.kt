@@ -86,6 +86,25 @@ class SearchUnsearchedLineTest {
     private fun lineNode() = compose.onNodeWithTag("search-unsearched", useUnmergedTree = true)
 
     @Test
+    fun underTheResultsItSaysTheServerSearchedOnlyTheNewerMessages() {
+        // #2699: the server stopped at its cap; its matches are shown, and that older messages weren't searched is said.
+        show(found.copy(unsearched = 0, serverSearched = true, serverIncomplete = true))
+        lineNode().assertIsDisplayed()
+        compose
+            .onNodeWithText(
+                string(R.string.search_server_older_unsearched),
+                useUnmergedTree = true,
+            ).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
+    fun aWholeServerAnswerSaysNothingOfOlderMessages() {
+        show(found.copy(unsearched = 0, serverSearched = true))
+        compose.onNodeWithText(string(R.string.search_server_older_unsearched)).assertDoesNotExist()
+    }
+
+    @Test
     fun underTheResultsItSaysHowManyWereNotSearchedAndOffersTheServer() {
         var serverSearches = 0
         show(found, onSearchServer = { serverSearches++ })

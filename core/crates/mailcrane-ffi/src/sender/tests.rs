@@ -974,10 +974,14 @@ fn a_reply_keeps_the_warning_free_quote_line() {
     }
     let forward =
         prepare_reply(path, id, ReplyKind::Forward, "Forwarded message".into()).expect("forward");
+    // #2864: a forward's quoted From writes the bare address for a name that claims another organisation.
     assert!(
-        forward
-            .body_text
-            .contains(&format!("From: \"{LOOK_ALIKE}\" <{REAL}>")),
+        forward.body_text.contains(&format!("\nFrom: {REAL}\n")),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        !forward.body_text.contains("yourbank"),
         "{}",
         forward.body_text
     );
