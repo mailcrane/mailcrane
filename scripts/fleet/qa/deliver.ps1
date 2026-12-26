@@ -3,7 +3,7 @@
 Delivers a PR's .eml fixtures, read from the PR's head commit, into dev-mail's mailbox for a QA check (#2962).
 
 .DESCRIPTION
-    scripts/fleet/qa/deliver.ps1 -Pr <n> -Path <repo-relative .eml file or folder> [-Folder INBOX] [-User test@example.org]
+    scripts/fleet/qa/deliver.ps1 -Pr <n> -Path <repo-relative .eml file or folder> [-Folder <name>] [-User test@example.org]
 
 QA can't check a PR whose test needs its own .eml in the emulator's mailbox: dev-mail runs from the trusted source tree
 at main, which has no copy of the PR's fixtures, and a seat's own sender is refused. This is the trusted way.
@@ -16,15 +16,18 @@ What it does, in this order:
   4. Connects to dev-mail on 127.0.0.1 only (the host is no parameter), checks its certificate against dev-mail's own
      CA (AGENTS.md rule 5; the checks are dev-mail-folder.ps1's, which this dot-sources), logs in with dev-mail's
      published password and sends one APPEND per file, unseen. Bare LF line ends are sent as CRLF (RFC 3501 §4.3).
+     Without -Folder, a file named *.sent.eml goes to Sent and the rest to INBOX, as dev-mail serves tests/fixtures
+     (docs/dev-mail.md). -Folder puts every file in that folder, and a mix of *.sent.eml and other files is refused.
 
 What it accepts: a path made of letters, digits and . _ - / (no `..`), under `tests/fixtures/` or
-`core/crates/<crate>/tests/fixtures/`, ending in .eml; at most 20 files, 256 KiB each and 2 MiB in all. The folder is
-INBOX or a modified UTF-7 name as for dev-mail-folder.ps1 (create it first with that script). -User is a
+`core/crates/<crate>/tests/fixtures/`, ending in .eml, not empty; at most 20 files, 256 KiB each and 2 MiB in all. The
+folder is INBOX or a modified UTF-7 name as for dev-mail-folder.ps1 (create it first with that script). -User is a
 `<name>@example.org` dev account.
 
 Exit 0: delivered. 1: the delivery failed (dev-mail not running or refusing, a bad certificate); files may have been
 delivered before the failure, and the output says how many. 2: refused (a bad argument or path, a PR that isn't open or
-is from a fork, a file over a cap, gh failing); nothing was delivered. QA_GH swaps gh for a fake in the tests.
+is from a fork (or gh doesn't say it isn't), an empty file or one over a cap, gh failing); nothing was delivered. QA_GH
+swaps gh for a fake in the tests.
 #>
 param(
     [Parameter(Mandatory)] [int] $Pr,
@@ -84,7 +87,8 @@ function Get-PrHead {
     if ($null -eq $raw) { Exit-Refused "can't read PR #$($opt.Pr) (gh failed)." }
     try { $o = $raw | ConvertFrom-Json } catch { Exit-Refused "can't read PR #$($opt.Pr)." }
     if ("$($o.state)" -ne 'OPEN') { Exit-Refused "PR #$($opt.Pr) is not open." }
-    if ($o.isCrossRepository -eq $true) { Exit-Refused "PR #$($opt.Pr) comes from a fork." }
+    # Fail closed (#2964): a missing or null field is refused like a fork.
+    if ($o.isCrossRepository -ne $false) { Exit-Refused "PR #$($opt.Pr) comes from a fork (or gh didn't say it doesn't)." }
     if ("$($o.headRefOid)" -notmatch '\A[0-9a-f]{40}\z') { Exit-Refused "PR #$($opt.Pr) has no readable head SHA." }
     return "$($o.headRefOid)"
 }
@@ -104,10 +108,12 @@ function Get-EmlFile([string] $FilePath, [string] $Sha, $Answer) {
     if ($c.IsFolder -or "$($c.Data.type)" -ne 'file') { Exit-Refused "$FilePath is not a plain file." }
     if ("$($c.Data.encoding)" -ne 'base64') { Exit-Refused "$FilePath came back without its content (too large for the API)." }
     $size = [long] $c.Data.size
+    if ($size -lt 1) { Exit-Refused "$FilePath is empty." }
     if ($size -gt $MaxFileBytes) { Exit-Refused "$FilePath is $size bytes; the limit is $MaxFileBytes." }
     try { $bytes = [Convert]::FromBase64String(("$($c.Data.content)" -replace '\s', '')) } catch { Exit-Refused "$FilePath has unreadable content." }
-    if ($bytes.Length -ne $size -or $bytes.Length -gt $MaxFileBytes) { Exit-Refused "$FilePath's content is not the size the API reported." }
-    return $bytes
+    if ($bytes.Length -ne $size -or $bytes.Length -lt 1 -or $bytes.Length -gt $MaxFileBytes) { Exit-Refused "$FilePath's content is not the size the API reported." }
+    # The comma keeps the array whole: an unrolled empty one would reach the caller as $null (#2964).
+    return ,$bytes
 }
 
 # LF alone becomes CRLF (RFC 3501 §4.3), byte for byte otherwise: Latin-1 maps every byte to one char and back.
@@ -131,6 +137,18 @@ else {
 $total = 0L
 foreach ($f in $files) { $total += $f.Bytes.Length }
 if ($total -gt $MaxTotalBytes) { Exit-Refused "the files are $total bytes in all; the limit is $MaxTotalBytes." }
+# Each file's mailbox (#2964): with no -Folder, *.sent.eml goes to Sent and the rest to INBOX, as dev-mail serves
+# tests/fixtures (dev-mail.rs, docs/dev-mail.md; the name compared case-insensitively, as there). An explicit -Folder
+# takes every file, so a mix of the two kinds is refused rather than putting the account's own replies in one folder.
+$sentNames = @($files | Where-Object { $_.Name.ToLowerInvariant().EndsWith('.sent.eml') } | ForEach-Object { $_.Name })
+$folderGiven = $PSBoundParameters.ContainsKey('Folder')
+if ($folderGiven -and $sentNames.Count -gt 0 -and $sentNames.Count -lt $files.Count) {
+    Exit-Refused "$rel mixes *.sent.eml files ($($sentNames -join ', ')) with others, and -Folder would put both in $mailbox. Leave -Folder out (Sent and INBOX, as dev-mail serves them) or name one file."
+}
+foreach ($f in $files) {
+    $box = if ($folderGiven) { $mailbox } elseif ($sentNames -contains $f.Name) { 'Sent' } else { 'INBOX' }
+    $f | Add-Member -NotePropertyName Mailbox -NotePropertyValue $box
+}
 if ((Get-PrHead) -ne $sha) { Exit-Refused "PR #$($opt.Pr) was pushed to while its files were read; run this again." }
 
 # ---- dev-mail: TLS against its own CA, LOGIN with atoms, one APPEND per file
@@ -184,8 +202,8 @@ try {
         # Atoms, not quoted strings (#2824): dev-mail compares the account name's bytes.
         $login = Invoke-Imap "LOGIN $($opt.User) password"
         if ($login -notmatch '^d\d+ OK') { throw "login refused: $login" }
-        $quoted = if ($mailbox -ceq 'INBOX') { 'INBOX' } else { "`"$mailbox`"" }
         foreach ($f in $files) {
+            $quoted = if ($f.Mailbox -ceq 'INBOX') { 'INBOX' } else { "`"$($f.Mailbox)`"" }
             $body = ConvertTo-CrLf $f.Bytes
             $answer = Invoke-Imap "APPEND $quoted {$($body.Length)}" $body
             if ($answer -notmatch '^d\d+ OK') { throw "dev-mail refused $($f.Name) ($delivered of $($files.Count) delivered): $answer" }
@@ -193,7 +211,7 @@ try {
         }
         try { $null = Invoke-Imap 'LOGOUT' } catch { }
     } finally { $client.Close() }
-    Say "delivered $delivered file(s) from PR #$($opt.Pr) at $($sha.Substring(0, 7)) to $($opt.User) $mailbox`: $(($files | ForEach-Object { $_.Name }) -join ', ')."
+    Say "delivered $delivered file(s) from PR #$($opt.Pr) at $($sha.Substring(0, 7)) to $($opt.User) $(@($files | ForEach-Object { $_.Mailbox } | Select-Object -Unique) -join ' and ')`: $(($files | ForEach-Object { $_.Name }) -join ', ')$(if (-not $folderGiven -and $sentNames.Count) { " ($($sentNames -join ', ') in Sent)" })."
     exit 0
 } catch {
     [Console]::Error.WriteLine("${QaName}: $($_.Exception.Message)")

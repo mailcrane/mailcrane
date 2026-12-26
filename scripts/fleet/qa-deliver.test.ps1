@@ -38,6 +38,15 @@ New-Item -ItemType Directory -Force (Join-Path $repo 'other') | Out-Null
 [IO.File]::WriteAllBytes((Join-Path $repo 'tests/fixtures/big.eml'), [byte[]]::new(300KB))
 for ($i = 1; $i -le 21; $i++) { [IO.File]::WriteAllText((Join-Path $repo ('tests/fixtures/many/m{0:00}.eml' -f $i)), "Subject: $i`r`n`r`nx`r`n") }
 New-Item -ItemType Directory -Force (Join-Path $repo 'tests/fixtures/sixteen') | Out-Null
+# An empty .eml after a good one (#2964 review), and a conversation with the account's own reply (*.sent.eml).
+New-Item -ItemType Directory -Force (Join-Path $repo 'tests/fixtures/withempty') | Out-Null
+[IO.File]::WriteAllText((Join-Path $repo 'tests/fixtures/withempty/a.eml'), "Subject: a`r`n`r`nx`r`n")
+[IO.File]::WriteAllBytes((Join-Path $repo 'tests/fixtures/withempty/b.eml'), [byte[]]::new(0))
+New-Item -ItemType Directory -Force (Join-Path $repo 'tests/fixtures/conv') | Out-Null
+[IO.File]::WriteAllText((Join-Path $repo 'tests/fixtures/conv/1-ask.eml'), "Subject: ask`r`n`r`nx`r`n")
+[IO.File]::WriteAllText((Join-Path $repo 'tests/fixtures/conv/2-reply.Sent.eml'), "Subject: Re: ask`r`n`r`ny`r`n")
+New-Item -ItemType Directory -Force (Join-Path $repo 'tests/fixtures/sentonly') | Out-Null
+[IO.File]::WriteAllText((Join-Path $repo 'tests/fixtures/sentonly/r.sent.eml'), "Subject: mine`r`n`r`nz`r`n")
 for ($i = 1; $i -le 10; $i++) { [IO.File]::WriteAllBytes((Join-Path $repo ('tests/fixtures/sixteen/s{0:00}.eml' -f $i)), [byte[]]::new(250KB)) }
 
 # Fake gh: `pr view` answers from FAKE_PR (json), the second and later calls from FAKE_PR2 when set; `api .../contents/<p>?ref=<sha>`
@@ -214,6 +223,13 @@ try {
         $r = Invoke-Deliver (@('-Pr', '5', '-Path', "$rootDir/shared.eml") + (Common))
         CheckRun $r ($r.Code -eq 2 -and $r.Out -match $case[2] -and (Get-Msgs $goodDir).Count -eq 0 -and @(Get-GhLog | Where-Object { $_ -match 'contents' }).Count -eq 0) "a $($case[0]) PR is refused, no file is read"
     }
+    # The fork check fails closed (#2964 review): a missing or null isCrossRepository is refused too.
+    foreach ($case in @(@('missing', @{ headRefOid = $head; state = 'OPEN' }), @('null', @{ headRefOid = $head; isCrossRepository = $null; state = 'OPEN' }))) {
+        $env:FAKE_PR = ($case[1] | ConvertTo-Json -Compress)
+        Reset-Server $goodDir
+        $r = Invoke-Deliver (@('-Pr', '5', '-Path', "$rootDir/shared.eml") + (Common))
+        CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'fork' -and (Get-Msgs $goodDir).Count -eq 0 -and @(Get-GhLog | Where-Object { $_ -match 'contents' }).Count -eq 0) "isCrossRepository $($case[0]): refused as a possible fork, no file is read"
+    }
     $env:FAKE_PR = $prOpen
     $env:FAKE_PR2 = (@{ headRefOid = $moved; isCrossRepository = $false; state = 'OPEN' } | ConvertTo-Json -Compress)
     Reset-Server $goodDir
@@ -259,10 +275,33 @@ try {
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'no \.eml') 'a folder with no .eml is refused'
     $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/invites/missing.eml') + (Common))
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match "isn't there") 'a file the PR does not have is refused'
+    # An empty .eml (#2964 review): refused before dev-mail is touched, so the good file before it isn't delivered either.
+    Reset-Server $goodDir
+    $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/withempty') + (Common))
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'b\.eml is empty' -and (Get-Msgs $goodDir).Count -eq 0 -and -not (Test-Path (Join-Path $goodDir 'imap.log'))) 'a folder with an empty .eml is refused (exit 2) and nothing is delivered'
+    $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/withempty/b.eml') + (Common))
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'is empty' -and (Get-Msgs $goodDir).Count -eq 0) 'one empty .eml is refused (exit 2)'
     $env:FAKE_NO_CONTENT = '1'
     $r = Invoke-Deliver (@('-Pr', '5', '-Path', "$rootDir/shared.eml") + (Common))
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'without its content') 'an answer with no content is refused'
     Remove-Item Env:FAKE_NO_CONTENT
+
+    # ---- *.sent.eml goes to Sent, as dev-mail serves it (#2964 review); case-insensitive, as dev-mail.rs compares
+    Reset-Server $goodDir
+    $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/conv') + (Common))
+    $fl = @(Get-Content (Join-Path $goodDir 'msgs\folders.txt') -ErrorAction SilentlyContinue)
+    CheckRun $r ($r.Code -eq 0 -and (Get-Msgs $goodDir).Count -eq 2 -and ($fl -join ',') -ceq 'INBOX,"Sent"' -and $r.Out -match 'Sent') 'with no -Folder, a conversation goes to INBOX and its .Sent.eml to Sent'
+    Reset-Server $goodDir
+    $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/sentonly/r.sent.eml') + (Common))
+    CheckRun $r ($r.Code -eq 0 -and (Get-Content (Join-Path $goodDir 'msgs\folders.txt')) -ceq '"Sent"') 'one *.sent.eml goes to Sent'
+    foreach ($f in 'INBOX', 'Zeta') {
+        Reset-Server $goodDir
+        $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/conv', '-Folder', $f) + (Common))
+        CheckRun $r ($r.Code -eq 2 -and $r.Out -match '\.sent\.eml' -and (Get-Msgs $goodDir).Count -eq 0) "-Folder $f with a mix of *.sent.eml and other files is refused"
+    }
+    Reset-Server $goodDir
+    $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/sentonly', '-Folder', 'Zeta') + (Common))
+    CheckRun $r ($r.Code -eq 0 -and (Get-Content (Join-Path $goodDir 'msgs\folders.txt')) -ceq '"Zeta"') 'an explicit -Folder with only *.sent.eml files is honoured'
 
     # ---- dev-mail's side
     Reset-Server $badDir
