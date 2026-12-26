@@ -84,4 +84,17 @@ class ConversationRotationTest {
         tearDown(changingConfigurations = false)
         assertTrue(vm.revealedFolds.value.isEmpty())
     }
+
+    /** #1869: a card on before a rotation but not composed after it is back when it comes on later. */
+    @Test
+    fun aCardNotComposedAfterARotationReadsAgainWhenBack() {
+        compose.activityRule.scenario.onActivity(::show)
+        compose.waitForIdle()
+        // Card 99 is not in the conversation, so it is never composed again: it stands for one scrolled off.
+        compose.runOnIdle { assertTrue(vm.cardOn(99L)) }
+        tearDown(changingConfigurations = true)
+        compose.runOnIdle {
+            assertTrue("not composed after the rotation: back", vm.cardOn(99L))
+        }
+    }
 }

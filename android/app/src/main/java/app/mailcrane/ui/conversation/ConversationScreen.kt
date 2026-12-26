@@ -333,6 +333,11 @@ class ConversationViewModel
         // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
         private val cardsOn = HashSet<Long>()
 
+        // Main thread only: the cards that were on when the screen was torn down for a rotation, until the new
+        // composition has had its first frame. A card composed in that frame is the same card (no read again); one
+        // that wasn't composed in it left the screen, so it reads again when it comes back (#1869).
+        private val keptOver = HashSet<Long>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -375,6 +380,8 @@ class ConversationViewModel
         fun close() {
             closed = true
             closes++
+            cardsOn.clear()
+            keptOver.clear()
             _readThisVisit.value = false
             // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
             cancelDeleteForGood()
@@ -474,11 +481,29 @@ class ConversationViewModel
         }
 
         /** [id]'s card is composed: true when it wasn't already, so a card back after leaving reads again. */
-        fun cardOn(id: Long): Boolean = cardsOn.add(id)
+        fun cardOn(id: Long): Boolean {
+            val kept = keptOver.remove(id)
+            return cardsOn.add(id) && !kept
+        }
+
+        /**
+         * The screen was torn down for a rotation or theme change: the cards on stay on while the new composition
+         * puts its own up, but a card it doesn't put up this time is off, so it counts as back later (#1869).
+         */
+        fun cardsRotated() {
+            keptOver += cardsOn
+            cardsOn.clear()
+        }
+
+        /** The new composition's first frame is done: the cards it didn't compose are off for good (#1869). */
+        fun rotationSettled() {
+            keptOver.clear()
+        }
 
         /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
         fun cardOff(id: Long) {
             cardsOn -= id
+            keptOver -= id
         }
 
         /** Holds [id]'s rows away; returns this hold's number, for [letGo]. */
@@ -930,7 +955,24 @@ fun ConversationScreen(
     DisposableEffect(viewModel) {
         viewModel.shown()
         // A rotation or theme change is no close: the expanded cards, folds and scroll stay (#1383 QA).
-        onDispose { if (isClosing() && screenActivity?.isChangingConfigurations != true) viewModel.close() }
+        onDispose {
+            if (screenActivity?.isChangingConfigurations == true) {
+                viewModel.cardsRotated()
+            } else if (isClosing()) {
+                viewModel.close()
+            }
+        }
+    }
+    // The cards of the new composition are up after its first frame; the ones left over from before a rotation are
+    // not on screen, so they read again when they come back (#1869).
+    LaunchedEffect(viewModel, list != null) {
+        // Not before the messages are there: cards composed after the first frame of a screen still loading are the
+        // same cards (#1869 self-review). Two frames, for the lazy list that lays its cards out in the first.
+        if (list != null) {
+            withFrameNanos { }
+            withFrameNanos { }
+            viewModel.rotationSettled()
+        }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->
