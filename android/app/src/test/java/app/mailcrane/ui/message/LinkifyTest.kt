@@ -129,4 +129,68 @@ class LinkifyTest {
         assertEquals("", formatFullDate(Long.MAX_VALUE, ZoneOffset.UTC, Locale.UK))
         assertEquals("", formatFullDate(Long.MIN_VALUE, ZoneOffset.UTC, Locale.UK))
     }
+
+    // #1964: a plain-text link ends at a bidi control or zero-width character, so what it shows is what it opens.
+    private val controls =
+        listOf('\u061C') + ('\u200B'..'\u200F') + ('\u202A'..'\u202E') + ('\u2066'..'\u2069') + '\uFEFF'
+
+    @Test
+    fun an_override_inside_a_link_ends_it() {
+        val body = "see https://evil.example/\u202Emoc.lapyap.www//:sptth now"
+        assertEquals(listOf("https://evil.example/" to "https://evil.example/"), links(body))
+        assertEquals(body, linkify(body) {}.text)
+    }
+
+    @Test
+    fun every_bidi_and_zero_width_character_ends_a_link() {
+        for (c in controls) {
+            assertEquals(
+                "U+%04X".format(c.code),
+                listOf(
+                    "https://example.org/a" to "https://example.org/a",
+                    "www.example.org/x" to "https://www.example.org/x",
+                ),
+                links("https://example.org/a${c}b www.example.org/x${c}y"),
+            )
+        }
+    }
+
+    @Test
+    fun a_link_without_them_is_unchanged() {
+        assertEquals(
+            listOf(
+                "https://example.org/a?b=c#d" to "https://example.org/a?b=c#d",
+                "www.example.org/x" to "https://www.example.org/x",
+            ),
+            links("https://example.org/a?b=c#d, www.example.org/x."),
+        )
+    }
+
+    @Test
+    fun a_control_before_the_scheme_still_links_the_url() {
+        assertEquals(
+            listOf("https://example.org" to "https://example.org"),
+            links("\u202Ahttps://example.org"),
+        )
+    }
+
+    @Test
+    fun a_control_right_after_the_scheme_links_nothing() {
+        assertTrue(links("https://\u202Eexample.org").isEmpty())
+        assertTrue(links("\u202E\u200B\u2066").isEmpty())
+    }
+
+    @Test
+    fun punctuation_before_a_control_is_still_trimmed() {
+        assertEquals(listOf("https://example.org" to "https://example.org"), links("https://example.org.\u202E"))
+    }
+
+    @Test
+    fun the_preview_dialog_shows_no_control() {
+        assertEquals(
+            "https://evil.example/moc.lapyap.www//:sptth",
+            shownLinkUrl("https://evil.example/\u202Emoc.lapyap.www//:sptth"),
+        )
+        assertEquals("https://example.org/a", shownLinkUrl("https://example.org/a"))
+    }
 }

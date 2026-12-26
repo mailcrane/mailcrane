@@ -23,6 +23,9 @@ import app.mailcrane.R
 import app.mailcrane.core.LinkWarning
 import app.mailcrane.ui.text.ltrIsolate
 
+/** [url] as the dialog shows it: no bidi control or zero-width character reorders or hides part of it (#1964). */
+internal fun shownLinkUrl(url: String): String = url.replace(BIDI_CONTROLS, "")
+
 /**
  * Shows where a link goes before it opens (M5-07). Everything shown, the host and each warning,
  * comes from the core's `check_link`; this only draws it. A hint, never a block: Open is always
@@ -36,6 +39,7 @@ fun LinkPreviewDialog(
 ) {
     val context = LocalContext.current
     val host = preview.check.displayHost
+    val shownUrl = shownLinkUrl(preview.url)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.link_preview_title)) },
@@ -44,11 +48,11 @@ fun LinkPreviewDialog(
                 Text(stringResource(R.string.link_preview_host_label), style = MaterialTheme.typography.labelMedium)
                 // A host and a URL are always LTR, whatever the layout (#1449).
                 Text(
-                    host.ifEmpty { preview.url },
+                    host.ifEmpty { shownUrl },
                     style = MaterialTheme.typography.headlineSmall.copy(textDirection = TextDirection.Ltr),
                 )
                 Text(
-                    preview.url,
+                    shownUrl,
                     style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     modifier = Modifier.padding(top = 8.dp),
                 )
@@ -70,7 +74,7 @@ fun LinkPreviewDialog(
         dismissButton = {
             Column {
                 TextButton(onClick = {
-                    copyLink(context, preview.url)
+                    copyLink(context, shownUrl)
                     onDismiss()
                 }) { Text(stringResource(R.string.link_preview_copy)) }
                 TextButton(onClick = onDismiss) { Text(stringResource(R.string.link_preview_cancel)) }
