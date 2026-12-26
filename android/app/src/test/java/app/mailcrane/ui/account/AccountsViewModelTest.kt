@@ -366,6 +366,32 @@ class AccountsViewModelTest {
         }
 
     @Test
+    fun openingAnotherAccountsFolderSelectsTheAccountWithThatStartFolder() =
+        runTest {
+            // #1856 item 2: "Go to" on account 2's moved message, shown in account 1's mailbox.
+            val settings = FakeAppSettings().apply { lastAccount.value = 1 }
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            assertEquals(1L, vm.state.value.currentId)
+            vm.openFolder(2, 21)
+            assertEquals(2L, vm.state.value.currentId)
+            assertEquals(21L, vm.state.value.startFolderId)
+            assertEquals(2L, settings.lastAccountId.value)
+            // Shown once: the next switch opens an inbox as usual.
+            vm.startShown()
+            assertEquals(null, vm.state.value.startFolderId)
+        }
+
+    @Test
+    fun openingAFolderOfAnUnknownAccountChangesNothing() =
+        runTest {
+            val settings = FakeAppSettings().apply { lastAccount.value = 1 }
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            vm.openFolder(9, 21)
+            assertEquals(1L, vm.state.value.currentId)
+            assertEquals(null, vm.state.value.startFolderId)
+        }
+
+    @Test
     fun aColdStartAfterTheLastAccountWentOpensAllInboxes() =
         runTest {
             val settings =
