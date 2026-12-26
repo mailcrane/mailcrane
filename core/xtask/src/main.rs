@@ -1245,7 +1245,11 @@ fn android_lint(ctx: &Ctx) -> Result<Outcome, Error> {
 fn android_lint_steps() -> Vec<Vec<&'static str>> {
     // The warm tasks last: the home entry this job saves must serve the other jobs too (#2784), and must keep ktlint's
     // own jars even when ktlintCheck came from the build cache and read none of them (#3089).
-    vec![vec!["ktlintCheck"], vec!["lintDebug"], GRADLE_WARM_TASKS.to_vec()]
+    vec![
+        vec!["ktlintCheck"],
+        vec!["lintDebug"],
+        GRADLE_WARM_TASKS.to_vec(),
+    ]
 }
 
 /// `android`'s unit tests (#604), with the screenshot tests compared against
