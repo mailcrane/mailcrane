@@ -92,7 +92,13 @@ function Test-CloseCommand([string]$Text) {
 # raw tool call could close an issue (it names gh and issue, api or graphql: every form Test-CloseCommand refuses
 # does), and lets anything else through, so a fault can't stop a seat's other work. A fixed -match can't throw.
 function Exit-Unchecked([string]$Raw, [string]$Why) {
-    if ($Raw -match '(?i)\bgh(\.exe)?\b' -and $Raw -match '(?i)issue|graphql|\bapi\b') {
+    # The raw text is JSON (or meant to be): a newline in the command is written `\n`, so "cd x\ngh issue close 5"
+    # has no word boundary before gh (#3085 review). Match on the text with JSON escapes decoded as well; the raw
+    # text is kept too, in case it isn't JSON at all.
+    $decoded = [regex]::Replace($Raw, '\\u([0-9a-fA-F]{4})', { param($m) [string][char][Convert]::ToInt32($m.Groups[1].Value, 16) })
+    $decoded = [regex]::Replace($decoded, '\\([nrtbf])', ' ') -replace '\\(["\\/])', '$1'
+    $scan = $Raw + "`n" + $decoded
+    if ($scan -match '(?i)\bgh(\.exe)?\b' -and $scan -match '(?i)issue|graphql|\bapi\b') {
         [Console]::Error.WriteLine("Refused (#3075): close-guard could not check this command ($Why), and it may close an issue. Close issues only through scripts/fleet/close-issue.ps1; if this command doesn't close one, write it more simply, and if it keeps failing, post in alerts.")
         exit 2
     }
