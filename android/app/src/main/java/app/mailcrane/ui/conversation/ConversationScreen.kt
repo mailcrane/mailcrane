@@ -119,11 +119,16 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
+import app.mailcrane.ui.message.SaveAsWriter
 import app.mailcrane.ui.message.actionRefusalText
+import app.mailcrane.ui.message.attachmentCacheDir
+import app.mailcrane.ui.message.copyToDocument
 import app.mailcrane.ui.message.followLink
+import app.mailcrane.ui.message.isProtectedPart
 import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
+import app.mailcrane.ui.message.rememberSaveAs
 import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
@@ -275,6 +280,32 @@ class ConversationViewModel
          * a message archived while expanded comes back expanded after an Undo.
          */
         val expanded: StateFlow<Set<Long>> = _expanded.asStateFlow()
+
+        /**
+         * The expanded cards' files and the save-as writes (#1871 review): here, not in the screen, so a write a
+         * recreate didn't stop still finds the cards composed again.
+         */
+        internal val cardFiles = CardFiles()
+        val saveAs = SaveAsWriter(viewModelScope)
+
+        /**
+         * A plain (not decrypted) attachment's file, written into [dir] with no card (#1871 review): a save-as
+         * result after a restore whose card isn't composed. Null if it couldn't be written; a decrypted part
+         * needs its card's keys, so it is never written here.
+         */
+        suspend fun attachmentFile(
+            messageId: Long,
+            partId: String,
+            dir: java.io.File,
+        ): java.io.File? {
+            if (isProtectedPart(partId)) return null
+            return try {
+                dir.mkdirs()
+                java.io.File(core.saveAttachment(messageId, partId, dir.path))
+            } catch (_: app.mailcrane.core.AttachmentFailure) {
+                null
+            }
+        }
 
         private val _revealedFolds = MutableStateFlow<Set<Long>>(emptySet())
 
@@ -901,6 +932,25 @@ fun ConversationScreen(
     LaunchedEffect(list, current) { if (current) list?.let { messages -> shown(messages.map { it.id }) } }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // One save-as picker for every card, so a result after a process death that left its card collapsed still
+    // ends in a message (#1871 review).
+    val cardFiles = viewModel.cardFiles
+    // The application's context: the write may outlast this activity.
+    val saveContext = LocalContext.current.applicationContext
+    val saveAs =
+        rememberSaveAs(
+            writer = viewModel.saveAs,
+            file = { target ->
+                cardFiles.file(
+                    target,
+                    plain = { id, part ->
+                        viewModel.attachmentFile(id, part, attachmentCacheDir(saveContext))
+                    },
+                )
+            },
+            copy = { file, uri -> copyToDocument(saveContext, file, uri) },
+            snackbar = snackbar,
+        )
     // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
     CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
     // The newest offer only, for what is left of its own window: one left over from an earlier visit past
@@ -967,6 +1017,8 @@ fun ConversationScreen(
                 onOpenMessage = onOpenMessage,
                 conversation = viewModel,
                 store = cards ?: checkNotNull(LocalViewModelStoreOwner.current),
+                cardFiles = cardFiles,
+                saveAs = saveAs,
             )
         }
     ConversationContent(
@@ -1441,6 +1493,9 @@ private fun ExpandedMessageBody(
     conversation: ConversationViewModel,
     /** The conversation's own view model store, cleared with it (#1383 review). */
     store: ViewModelStoreOwner,
+    /** Where this card offers its attachments' files to the conversation's save-as picker (#1871 review). */
+    cardFiles: CardFiles,
+    saveAs: (target: String, AttachmentInfo) -> Unit,
 ) {
     LoadWhenVisible(shown = shown, visible = visible, onLaidOut = onLaidOut) { loadingHeight ->
         LoadedMessageBody(
@@ -1455,6 +1510,8 @@ private fun ExpandedMessageBody(
             onOpenMessage,
             conversation,
             store,
+            cardFiles,
+            saveAs,
         )
     }
 }
@@ -1506,6 +1563,8 @@ private fun LoadedMessageBody(
     onOpenMessage: (Long) -> Unit,
     conversation: ConversationViewModel,
     store: ViewModelStoreOwner,
+    cardFiles: CardFiles,
+    saveAs: (target: String, AttachmentInfo) -> Unit,
 ) {
     val viewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -1568,7 +1627,18 @@ private fun LoadedMessageBody(
             composeTo = composeTo,
         )
     }
-    val attachments = rememberAttachmentHandlers(viewModel, snackbar)
+    // The application's context: a save-as write may run on after this activity (#1871 review).
+    val app = context.applicationContext
+    val cardFile: suspend (String) -> java.io.File? =
+        remember(viewModel) {
+            { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app), afterLoad = true) }
+        }
+    DisposableEffect(cardFiles, message.id, cardFile) {
+        cardFiles.register(message.id, cardFile)
+        onDispose { cardFiles.unregister(message.id, cardFile) }
+    }
+    val attachments =
+        rememberAttachmentHandlers(viewModel, snackbar, save = { a -> saveAs(saveTarget(message.id, a.partId), a) })
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     linkPreview?.let { preview ->
         LinkPreviewDialog(

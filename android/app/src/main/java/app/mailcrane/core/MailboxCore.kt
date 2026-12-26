@@ -68,6 +68,16 @@ interface MailboxCore {
     suspend fun canManageFolders(accountId: Long): Boolean = false
 
     /**
+     * Writes attachment [partId] of the downloaded message into [destDir], as [MessageCore.saveAttachment]: a
+     * conversation's save-as result whose card isn't composed (#1871 review). @throws AttachmentFailure
+     */
+    suspend fun saveAttachment(
+        messageId: Long,
+        partId: String,
+        destDir: String,
+    ): String = throw AttachmentFailure.NotFound()
+
+    /**
      * A swipe action: applied at once and queued like [MessageCore.applyAction]. With [undoable], the core
      * holds the server copy for [UNDO_HOLD_MS], whatever replays meanwhile, so [undoAction] can still take it
      * back (#640).

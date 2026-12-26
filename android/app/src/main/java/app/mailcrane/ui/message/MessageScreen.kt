@@ -1883,34 +1883,28 @@ internal class AttachmentHandlers(
 
 /**
  * The attachment handling of [viewModel]'s message, shared by the reader and a conversation's expanded messages
- * (#1383): the save-as picker, and the "Open this file?" dialog for risky types, which this composes.
+ * (#1383): the save-as picker, and the "Open this file?" dialog for risky types, which this composes. A
+ * conversation passes its own [save], whose picker outlives the card (#1871 review).
  */
 @Composable
 internal fun rememberAttachmentHandlers(
     viewModel: MessageViewModel,
     snackbar: SnackbarHostState,
+    save: ((AttachmentInfo) -> Unit)? = null,
 ): AttachmentHandlers {
     val context = LocalContext.current
-    val resources = LocalResources.current
-    val scope = rememberCoroutineScope()
-    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
     val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
-    val createDocument =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val a = saving
-            saving = null
-            if (uri != null && a != null) {
-                scope.launch {
-                    val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
-                    val ok = file != null && copyToDocument(context, file, uri)
-                    snackbar.showSnackbar(
-                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
-                    )
-                }
-            }
-        }
+    // The application's context: the write may outlast this activity (#1871 review).
+    val app = context.applicationContext
+    val saveHere =
+        save ?: rememberSaveAs(
+            writer = viewModel.saveAs,
+            file = { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app), afterLoad = true) },
+            copy = { file, uri -> copyToDocument(app, file, uri) },
+            snackbar = snackbar,
+        ).let { saveAs -> { a: AttachmentInfo -> saveAs(a.partId, a) } }
     // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
     val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
     pendingOpen?.let { pending ->
@@ -1943,11 +1937,51 @@ internal fun rememberAttachmentHandlers(
     }
     return AttachmentHandlers(
         open = openChecked,
-        save = { a ->
-            saving = a
-            createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
-        },
+        save = saveHere,
     )
+}
+
+/**
+ * The save-as picker: [file] writes the file of the target a save names, [copy] copies it to the picked document,
+ * and the snackbar says which. The target (the reader's part id, or a conversation's message and part) is kept
+ * in saved state, so a recreate while the picker is open (rotation, theme, process death) still writes it when
+ * the result comes back (#1871). Only that string is kept: an `AttachmentInfo` isn't Parcelable, and its name is
+ * only needed at launch. The write runs in [writer], so a recreate during it doesn't cut it short; [file] and
+ * [copy] may outlast this composition, so they hold no activity.
+ */
+@Composable
+internal fun rememberSaveAs(
+    writer: SaveAsWriter,
+    file: suspend (target: String) -> java.io.File?,
+    copy: suspend (java.io.File, android.net.Uri) -> Boolean,
+    snackbar: SnackbarHostState,
+    // The name the picker suggests, cleaned by the core as before (a parameter so a JVM test needs no core).
+    suggestedName: (AttachmentInfo) -> String = { sanitizeFilename(it.name.ifBlank { "attachment" }) },
+): (target: String, AttachmentInfo) -> Unit {
+    val resources = LocalResources.current
+    // Saveable: a plain remember is gone after a recreate, so the result wrote nothing (#1871).
+    var saving by rememberSaveable { mutableStateOf<String?>(null) }
+    val currentFile by rememberUpdatedState(file)
+    val currentCopy by rememberUpdatedState(copy)
+    val createDocument =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            val target = saving
+            saving = null
+            if (uri != null && target != null) {
+                val write = currentFile
+                val copyTo = currentCopy
+                writer.write { write(target)?.let { copyTo(it, uri) } ?: false }
+            }
+        }
+    CollectPending(writer.done) { ok ->
+        snackbar.showSnackbar(
+            resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
+        )
+    }
+    return { target, a ->
+        saving = target
+        createDocument.launch(suggestedName(a))
+    }
 }
 
 /** What a refused action says (#1383: the reader and a conversation's expanded messages). */
