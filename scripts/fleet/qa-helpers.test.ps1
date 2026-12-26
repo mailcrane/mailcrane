@@ -182,7 +182,8 @@ $helpers = @(
     @{ File = 'teardown.ps1'; Args = @('-Serial', $S) },
     @{ File = 'lock.ps1'; Args = @('-Serial', $S, '-Set') },
     @{ File = 'language.ps1'; Args = @('-Serial', $S, '-Set', 'ar') },
-    @{ File = 'share.ps1'; Args = @('-Serial', $S, '-Text', 'hi') }
+    @{ File = 'share.ps1'; Args = @('-Serial', $S, '-Text', 'hi') },
+    @{ File = 'mailto.ps1'; Args = @('-Serial', $S, '-Length', '65537') }
 )
 foreach ($h in $helpers) {
     $r = Run $h.File $h.Args @{ FAKE_PHONE = '1'; FAKE_HEAD = $sha; FAKE_RUN_SHA = $sha }
