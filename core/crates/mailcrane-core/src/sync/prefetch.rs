@@ -100,6 +100,9 @@ pub struct PrefetchLimits {
     /// Messages per batch (one `UID FETCH`, or as many JMAP downloads).
     /// Opening a message waits for at most one batch. Default 20.
     pub batch: usize,
+    /// The bytes of body text kept for search per account (#2124). Default
+    /// [`super::text_index::BODY_TEXT_BUDGET_BYTES`]; tests use a small one.
+    pub text_budget: u64,
 }
 
 impl Default for PrefetchLimits {
@@ -109,6 +112,7 @@ impl Default for PrefetchLimits {
             newest: 200,
             max_size: PREFETCH_MAX_OCTETS,
             batch: 20,
+            text_budget: super::text_index::BODY_TEXT_BUDGET_BYTES,
         }
     }
 }

@@ -635,6 +635,9 @@ impl Harness {
                  ALTER TABLE outbox DROP COLUMN security_scheme;
                  ALTER TABLE outbox DROP COLUMN security_chosen;
                  ALTER TABLE outbox DROP COLUMN give_up_from;
+                 DROP INDEX idx_messages_text_bytes;
+                 ALTER TABLE messages DROP COLUMN text_dropped;
+                 ALTER TABLE messages DROP COLUMN text_bytes;
                  DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
                  PRAGMA user_version = 37;",
             )

@@ -1920,6 +1920,7 @@ dependencies = [
  "mailcrane-core",
  "mailcrane-jmap",
  "mailcrane-mime",
+ "mailcrane-store",
  "rcgen",
  "rustls",
  "serde_json",

@@ -14,6 +14,7 @@ pub mod oauth;
 pub mod secrets;
 pub mod sieve;
 pub mod smtp;
+pub mod text_budget;
 mod tls;
 
 pub use closed_port::ClosedPort;
