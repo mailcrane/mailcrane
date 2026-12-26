@@ -157,6 +157,8 @@ import app.mailcrane.ui.text.subjectDirection
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import java.time.DateTimeException
 import java.time.Instant
@@ -187,6 +189,11 @@ fun MessageScreen(
     onShownId: (Long) -> Unit = {},
     /** Opens folder [Long], where the message was found to have moved (#979). */
     onOpenFolder: (Long) -> Unit = {},
+    /**
+     * Opens folder [Long] of account [Long] (#1856), where a message of another account than the screen's was found
+     * to have moved.
+     */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     /**
@@ -194,9 +201,13 @@ fun MessageScreen(
      * from and name in the confirm.
      */
     accounts: List<AccountSummary> = emptyList(),
-    /** Reads another account's folders (#1786), for Move on a message of that account. */
-    foldersOf: suspend (Long) -> List<FolderSummary> = { emptyList() },
-    onCreateRule: ((String) -> Unit)? = null,
+    /**
+     * Another account's folders (#1786), for Move and the Moved-to notice of a message of that account: read, then
+     * again as they change (#1856).
+     */
+    foldersOf: (Long) -> Flow<List<FolderSummary>> = { emptyFlow() },
+    /** Create rule, from the message's sender, for the account [Long] (the message's own, #1856). */
+    onCreateRule: ((Long, String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             key = "message-$messageId",
@@ -250,13 +261,24 @@ fun MessageScreen(
     // Move offers the message's own account's folders (#1786), read for a message of another account. The list is
     // kept with its account and used only for that account's message, so another account's never shows, not even
     // for the frame before the next read starts.
-    val messageAccount = open?.message?.accountId ?: 0L
+    // The same for the Moved-to notice of a message that moved (#1856): its folder is in the message's account.
+    val failed = state as? MessageState.Failed
+    val messageAccount = open?.message?.accountId ?: failed?.account ?: 0L
     val readFolders by produceState<Pair<Long, List<FolderSummary>>?>(null, messageAccount, accountId) {
         value = null
-        if (messageAccount > 0 && messageAccount != accountId) value = messageAccount to foldersOf(messageAccount)
+        if (messageAccount > 0 && messageAccount != accountId) {
+            foldersOf(messageAccount).collect { value = messageAccount to it }
+        }
     }
     val ownFolders = foldersReadFor(messageAccount, readFolders)
-    val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
+    val messageFolders =
+        when {
+            open != null -> moveFoldersFor(open.message, accountId, folders, ownFolders)
+            failed != null -> listOfNotNull(movedToFolder(failed, accountId, folders, ownFolders))
+            else -> folders
+        }
+    // Create rule files under the message's own account (#1856).
+    val ruleAccount = open?.let { ruleAccountFor(it.message, accountId, folders, accounts) }
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
     val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
@@ -429,7 +451,9 @@ fun MessageScreen(
         onSaveAttachment = attachments.save,
         snackbar = snackbar,
         folders = messageFolders,
-        onOpenFolder = onOpenFolder,
+        onOpenFolder = { account, folder ->
+            if (account == null || account == accountId) onOpenFolder(folder) else onOpenAccountFolder(account, folder)
+        },
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
             onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
@@ -452,14 +476,14 @@ fun MessageScreen(
                         { viewModel.print(printLabels(resources, ready.message.date)) }
                     },
                 onCreateRule =
-                    onCreateRule?.let { create ->
+                    onCreateRule?.takeIf { ruleAccount != null }?.let { create ->
                         {
                             // The stored address, also where the header hides it for claiming another
                             // organisation by itself (#2672 review), so such mail can still be filed.
                             (state as? MessageState.Ready)?.message?.ruleSender?.let { sender ->
                                 // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
                                 if (RuleDraft.canMatchSender(sender)) {
-                                    create(sender)
+                                    ruleAccount?.let { create(it, sender) }
                                 } else {
                                     snackbarScope.launch {
                                         snackbar.showSnackbar(resources.getString(R.string.rules_sender_hidden_chars))
@@ -501,8 +525,11 @@ fun MessageContent(
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
-    /** Opens the folder the message was found to have moved to (#979). */
-    onOpenFolder: (Long) -> Unit = {},
+    /**
+     * Opens the folder the message was found to have moved to (#979): the message's account when it isn't the
+     * screen's (#1856, null when it is), and the folder.
+     */
+    onOpenFolder: (Long?, Long) -> Unit = { _, _ -> },
     /**
      * The message whose quoted text is shown, and its toggle (#1376). The screen passes its view model's, which
      * outlives the move into or out of the two-pane layout (#1603 QA). Without a toggle, it's held here.
@@ -596,7 +623,7 @@ fun MessageContent(
                                     }
                                 Text(stringResource(text, isolate(name)))
                                 // Opens that folder's list, never the message there (#979, #980).
-                                TextButton(onClick = { onOpenFolder(movedTo.id) }) {
+                                TextButton(onClick = { onOpenFolder(state.account, movedTo.id) }) {
                                     Text(stringResource(R.string.message_go_to_folder, isolate(name)))
                                 }
                             } else {

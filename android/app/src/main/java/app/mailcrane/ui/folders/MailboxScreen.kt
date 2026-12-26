@@ -73,6 +73,8 @@ fun MailboxScreen(
     accountId: Long,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onSwitchAccount: (Long) -> Unit = {},
+    /** Opens folder [Long] of account [Long] (#1856): "Go to" on a message of another account that was moved. */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onAddAccount: () -> Unit = {},
     onRemoveAccount: (Long) -> Unit = {},
     onAccountsChanged: () -> Unit = {},
@@ -140,8 +142,11 @@ fun MailboxScreen(
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from a message; Settings opens each account's from its page.
             var showRules by rememberSaveable { mutableStateOf(false) }
-            // The account the Rules screen belongs to, named on its top bar (#500).
-            val rulesAccount = accounts.firstOrNull { it.id == accountId }?.let(::accountName)
+            // The account the Rules screen belongs to (#1856): the open message's own, which isn't the screen's for
+            // one opened from a search of every account or All inboxes. Kept with the sender across a rotation.
+            var ruleAccount by rememberSaveable { mutableStateOf<Long?>(null) }
+            // Named on its top bar (#500).
+            val rulesAccount = accounts.firstOrNull { it.id == (ruleAccount ?: accountId) }?.let(::accountName)
             // All inboxes names each row's account by its address, found by the row's account id (#1420).
             val accountLabels = remember(accounts) { accountLabels(accounts) }
             var ruleFrom by rememberSaveable { mutableStateOf<String?>(null) }
@@ -179,6 +184,7 @@ fun MailboxScreen(
                 showSettings = false
                 showRules = false
                 ruleFrom = null
+                ruleAccount = null
                 showDrafts = false
                 showOutbox = false
                 showManageFolders = false
@@ -293,10 +299,11 @@ fun MailboxScreen(
                 val close = {
                     showRules = false
                     ruleFrom = null
+                    ruleAccount = null
                 }
                 BackHandler { close() }
                 RulesScreen(
-                    accountId = accountId,
+                    accountId = ruleAccount ?: accountId,
                     onBack = close,
                     startWith = ruleFrom?.let { RuleDraft.fromSender(it) },
                     accountName = rulesAccount,
@@ -410,6 +417,15 @@ fun MailboxScreen(
                         folders = state.folders,
                         accountId = accountId,
                         onShownId = { shownId = it },
+                        onOpenAccountFolder = { account, id ->
+                            // Another account's folder (#1856): out of search and the list orders, as below, then
+                            // that account opens with the folder.
+                            toTheList()
+                            listOrder = emptyList()
+                            threadOrder = emptyList()
+                            openMessage = null
+                            onOpenAccountFolder(account, id)
+                        },
                         // The message moved to a folder it can't be opened from yet: show that folder (#979).
                         onOpenFolder = { id ->
                             // Out of search (the usual way to a stale hit) too, or it'd show the results again (#979
@@ -461,9 +477,10 @@ fun MailboxScreen(
                         onReply = onReply,
                         onComposeTo = onComposeTo,
                         accounts = accounts,
-                        foldersOf = viewModel::foldersOf,
-                        onCreateRule = {
-                            ruleFrom = it
+                        foldersOf = viewModel::foldersFlow,
+                        onCreateRule = { account, sender ->
+                            ruleAccount = account
+                            ruleFrom = sender
                             showRules = true
                         },
                     )

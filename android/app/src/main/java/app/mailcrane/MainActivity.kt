@@ -331,6 +331,7 @@ class MainActivity : FragmentActivity() {
                         accountId = id,
                         accounts = accounts.accounts.orEmpty(),
                         onSwitchAccount = accountsModel::select,
+                        onOpenAccountFolder = accountsModel::openFolder,
                         onAddAccount = { addingAccount = true },
                         onRemoveAccount = accountsModel::remove,
                         onAccountsChanged = accountsModel::refresh,

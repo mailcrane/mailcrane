@@ -15,11 +15,16 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -194,17 +199,30 @@ class FolderDrawerViewModel
         }
 
         /**
-         * Another account's stored folders (#1786): Move for its message, opened from a search of every account or
-         * All inboxes, offers only those. None if they can't be read, so Move is hidden rather than offering the
-         * wrong account's.
+         * Another account's stored folders (#1786, #1856): Move for its message, opened from a search of every account
+         * or All inboxes, offers only those. Read once, then again after each burst of core events, as [reload] is, so
+         * a folder added meanwhile shows without reopening the message. A read that fails emits nothing and is tried
+         * again on the next event: nothing is cached for good, and Move stays hidden rather than offering the wrong
+         * account's folders.
          */
-        suspend fun foldersOf(accountId: Long): List<FolderSummary> =
+        fun foldersFlow(accountId: Long): Flow<List<FolderSummary>> =
+            // Subscribed before the first read (review of #2844): an event sent while that read runs is kept, and
+            // starts one more read, rather than being lost until the next unrelated event.
+            core.events
+                .filter { it !is CoreEvent.SyncError }
+                .map { }
+                .onStart { emit(Unit) }
+                .conflate()
+                .mapNotNull { readFolders(accountId) }
+                .distinctUntilChanged()
+
+        private suspend fun readFolders(accountId: Long): List<FolderSummary>? =
             try {
                 core.listFolders(accountId)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                emptyList()
+                null
             }
 
         /** Shows [kind] if there are no folders to show instead. */

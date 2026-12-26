@@ -922,6 +922,44 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun a_moved_message_of_another_account_keeps_its_account() =
+        runTest {
+            // #1856: the folder it moved to is in the message's own account, which the screen may not be showing.
+            val core = foundIn(SyncErrorKind.MESSAGE_MOVED, 12).apply { accountId = 2L }
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(core, saved = saved, clock = clock)
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, 12, 2), vm.state.value)
+            assertEquals(2L, saved.get<Long>("follow-$ID-account"))
+        }
+
+    @Test
+    fun a_recreated_view_model_keeps_the_account_of_where_it_went() =
+        runTest {
+            // The saved failure comes back through the screen's return (#1120) and through the gone branch, where
+            // the row was dropped and the core can only say MESSAGE_GONE.
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12).apply { accountId = 2L }
+            val saved = SavedStateHandle()
+            messageViewModel(core, saved = saved, clock = clock)
+            core.rowDropped = true
+            val again = messageViewModel(core, saved = saved, clock = clock)
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12, 2), again.state.value)
+            // Where it went is forgotten, and the account with it.
+            core.locatedIn = null
+            core.rowDropped = false
+            again.load()
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE, null, null), again.state.value)
+            assertNull(saved.get<Long>("follow-$ID-account"))
+        }
+
+    @Test
+    fun a_failure_with_no_folder_to_name_has_no_account() =
+        runTest {
+            val core = FakeMessageCore(downloaded = false).apply { accountId = 2L }
+            core.fetchFailure = SyncErrorKind.NETWORK
+            assertEquals(MessageState.Failed(SyncErrorKind.NETWORK, null, null), messageViewModel(core).state.value)
+        }
+
+    @Test
     fun a_failed_download_shows_the_error_and_retry_recovers() =
         runTest {
             val core = FakeMessageCore(downloaded = false)
