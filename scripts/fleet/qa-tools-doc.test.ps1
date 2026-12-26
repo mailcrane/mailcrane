@@ -10,7 +10,7 @@ $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $doc = [IO.File]::ReadAllText((Join-Path $root 'docs\qa-tools.md'), [Text.Encoding]::UTF8) -replace "`r", ''
 
 $helpers = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'qa') -Filter '*.ps1' | Where-Object { $_.Name -notlike '*.test.ps1' })
-Check ($helpers.Count -ge 18) "the qa helpers are found (got $($helpers.Count))"
+Check ($helpers.Count -ge 19) "the qa helpers are found (got $($helpers.Count))"
 foreach ($h in $helpers) { Check ($doc.Contains('`' + $h.Name + '`')) "docs/qa-tools.md names $($h.Name)" }
 
 # The steps are the lines of qa-flow.ps1's header that start with two spaces and a step name.
