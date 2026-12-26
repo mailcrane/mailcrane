@@ -136,8 +136,9 @@ Commands:
             then lintDebug; verifyRoborazziDebug; assembleDebug, assembleDebugAndroidTest,
             checkFreeDependencies and the debug APK's core check; and the release build with
             both APKs' core checks (CI runs it only in the merge queue, on main and by hand, #1542). The first three
-            also run resolve-only tasks (resolveUnitTestClasspath, loadKtlintReporters, the two lint models and
-            resolveLintTool, #2720, #2784, #2790) so each job's Gradle home serves the others. Only with
+            also run resolve-only tasks (resolveUnitTestClasspath, loadKtlintReporters, the two lint models,
+            resolveLintTool and resolveKtlintRuntime, #2720, #2784, #2790, #3089) so each job's Gradle home
+            serves the others. Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
@@ -1233,17 +1234,23 @@ fn android_lint(ctx: &Ctx) -> Result<Outcome, Error> {
         Ok(found) => found,
         Err(skipped) => return Ok(skipped),
     };
-    // resolveUnitTestClasspath last: the home entry this job saves must serve android-test too (GRADLE_WARM_TASKS, #2784).
-    for tasks in [
-        &["ktlintCheck"][..],
-        &["lintDebug"][..],
-        &["resolveUnitTestClasspath"][..],
-    ] {
-        if let Some(failed) = gradle_run(&dir, &wrapper, tasks)? {
+    for tasks in android_lint_steps() {
+        if let Some(failed) = gradle_run(&dir, &wrapper, &tasks)? {
             return Ok(failed);
         }
     }
     Ok(Outcome::Passed)
+}
+
+/// [`android_lint`]'s Gradle calls, in order.
+fn android_lint_steps() -> Vec<Vec<&'static str>> {
+    // The warm tasks last: the home entry this job saves must serve the other jobs too (#2784), and must keep ktlint's
+    // own jars even when ktlintCheck came from the build cache and read none of them (#3089).
+    vec![
+        vec!["ktlintCheck"],
+        vec!["lintDebug"],
+        GRADLE_WARM_TASKS.to_vec(),
+    ]
 }
 
 /// `android`'s unit tests (#604), with the screenshot tests compared against
@@ -1266,20 +1273,24 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
 const QA_SHARER_TESTS: &str = ":qa-sharer:testDebugUnitTest";
 
 /// Gradle tasks that fetch jars and write models but run no check: the unit-test classpath (#2720), ktlint's
-/// reporters and the two lint models' dependencies (#2784). android-apk and android-test run all of them; android-lint
-/// runs lintDebug and ktlintCheck, which cover the lint and ktlint ones, plus resolveUnitTestClasspath. Each job that
+/// reporters and the two lint models' dependencies (#2784). All three Android jobs run all of them, android-lint after
+/// its ktlintCheck and lintDebug (#3089). Each job that
 /// saves a Gradle home on main (in ci.yml and cache-warm.yml) therefore holds what android-test and android-lint need,
 /// because a job without a home entry of its own restores the NEWEST one any job saved, and which job that is depends
 /// on which finished last (android-test, at about 10 minutes, usually after android-apk, at about 7). android-apk's
 /// own androidTest packaging is the one thing the others' entries lack; its build compiles the same app. android-lint's
 /// own runtime (`lint-gradle` and its jars) is resolved by `lintDebug`, which only that job runs, so
-/// `resolveLintTool` fetches it for the other two (#2790).
-const GRADLE_WARM_TASKS: [&str; 5] = [
+/// `resolveLintTool` fetches it for the other two (#2790). ktlint's engine and rule sets are resolved only by a
+/// runKtlintCheck task that really runs, never by one taken from the build cache, so `resolveKtlintRuntime` fetches
+/// them for every job, android-lint included (#3089). Every `resolve…` task in build.gradle.kts belongs here; a test
+/// checks it.
+const GRADLE_WARM_TASKS: [&str; 6] = [
     "resolveUnitTestClasspath",
     "loadKtlintReporters",
     "generateDebugLintModel",
     "generateDebugUnitTestLintModel",
     "resolveLintTool",
+    "resolveKtlintRuntime",
 ];
 
 /// `android`'s debug build (#604): the debug APK, the device-test APK (#1494), the free-dependencies
@@ -1659,6 +1670,49 @@ mod tests {
              debug-fixtures = [\"mailcrane-core/fixtures\"]\n"
                 .to_string(),
         )
+    }
+
+    /// The `resolve…` tasks registered in `android/app/build.gradle.kts`.
+    fn gradle_resolve_tasks() -> Vec<String> {
+        let gradle = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/app/build.gradle.kts"),
+        )
+        .unwrap();
+        gradle
+            .lines()
+            .filter_map(|line| line.strip_prefix("val resolve"))
+            .filter_map(|rest| rest.split_once(" by tasks.registering"))
+            .map(|(name, _)| format!("resolve{name}"))
+            .collect()
+    }
+
+    /// #3089: every resolve-only task the app registers is a warm task, so each Android job's saved Gradle home
+    /// holds its files; ktlint's engine and rule sets (resolveKtlintRuntime) were the gap a 429 fell into.
+    #[test]
+    fn every_resolve_task_is_a_warm_task() {
+        let tasks = gradle_resolve_tasks();
+        assert!(
+            tasks.iter().any(|t| t == "resolveKtlintRuntime"),
+            "build.gradle.kts registers resolveKtlintRuntime: {tasks:?}"
+        );
+        for task in &tasks {
+            assert!(
+                GRADLE_WARM_TASKS.contains(&task.as_str()),
+                "{task} is registered in build.gradle.kts but missing from GRADLE_WARM_TASKS"
+            );
+        }
+    }
+
+    /// #3089: android-lint runs every warm task too. Its own ktlint task can come FROM-CACHE on main, which
+    /// resolves no ktlint jar, and setup-gradle's cleanup then drops what the run didn't read.
+    #[test]
+    fn android_lint_runs_every_warm_task() {
+        let steps = android_lint_steps();
+        assert_eq!(steps[0], ["ktlintCheck"], "ktlint first, on its own");
+        let run: Vec<&str> = steps.iter().flatten().copied().collect();
+        for task in GRADLE_WARM_TASKS {
+            assert!(run.contains(&task), "android-lint doesn't run {task}");
+        }
     }
 
     /// #2289: the Python tests of `scripts/` and `scripts/ci/` are found by glob.
