@@ -1689,6 +1689,12 @@ pub(crate) fn decrypted_entity(
         {
             EntityRead::NeedsAuthentication
         }
+        Some(o)
+            if o.status.encryption
+                == pgp::Encryption::CannotDecrypt(pgp::CannotDecrypt::KeysUnavailable) =>
+        {
+            EntityRead::KeysUnavailable
+        }
         _ => EntityRead::Absent,
     })
 }
@@ -1700,8 +1706,11 @@ pub(crate) enum EntityRead {
     /// Not decrypted now because the keys need the user's screen lock first
     /// (#2222): unlocking and reading again decrypts it.
     NeedsAuthentication,
-    /// Not stored, not decrypted (the keys are gone, or it's encrypted to
-    /// others, say), or not encrypted at all.
+    /// Not decrypted because the secret keys can't be unlocked on this device
+    /// any more (#2777): their platform key is gone or invalidated.
+    KeysUnavailable,
+    /// Not stored, not decrypted (encrypted to others, say), or not encrypted
+    /// at all.
     Absent,
 }
 
@@ -4489,6 +4498,34 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
     /// #2222: a protected part saved while the key needs the screen lock asks for it, every
     /// time (nothing is kept as "not found"), and a part the entity can't hold stays not found.
     #[test]
+    fn a_protected_part_whose_keys_were_invalidated_says_so() {
+        // #2777 QA row 9: the screen lock was removed, so the key that wrapped the secret keys
+        // is invalidated for good. The save says so, not "not found" and not "unlock first".
+        use crate::attachments::{save_attachment_with, AttachmentFailure};
+        let (_dir, path, folder) = setup();
+        let (_counting, kw) = with_alice_key_wrap(&path, 0, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-cid.eml"),
+        );
+        let inner = parse_message(&fixture("pgp", "encrypted-html-cid.inner.eml")).expect("parse");
+        let image = inner
+            .attachments
+            .iter()
+            .find(|a| a.content_id.is_some())
+            .expect("image");
+        let part_id = format!("{PROTECTED_PART_PREFIX}{}", image.part_id);
+        let dest = tempfile::tempdir().expect("dest");
+        let dest = dest.path().to_string_lossy().into_owned();
+        assert_eq!(
+            save_attachment_with(&path, id, &part_id, &dest, Some(&kw)),
+            Err(AttachmentFailure::KeysUnavailable)
+        );
+        assert_eq!(std::fs::read_dir(&dest).expect("dest").count(), 0);
+    }
+
+    #[test]
     fn a_protected_part_saved_while_the_screen_lock_is_needed_asks_for_it() {
         use crate::attachments::{save_attachment_with, AttachmentFailure};
         let (_dir, path, folder) = setup();
@@ -4794,6 +4831,8 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         inner: mailcrane_testkit::MemoryKeyWrap,
         unwraps: std::sync::atomic::AtomicUsize,
         works: usize,
+        /// Past `works`, the key is invalidated for good (#2777) instead of asking for the lock.
+        invalidated: bool,
     }
 
     impl CountingKeyWrap {
@@ -4850,6 +4889,9 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
             let n = self
                 .unwraps
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= self.works && self.invalidated {
+                return Err(mailcrane_core::secret_at_rest::WrapError::Invalidated);
+            }
             if n >= self.works {
                 return Err(mailcrane_core::secret_at_rest::WrapError::AuthenticationRequired);
             }
@@ -4863,11 +4905,21 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         path: &str,
         works: usize,
     ) -> (Arc<CountingKeyWrap>, Arc<dyn KeyWrap>) {
+        with_alice_key_wrap(path, works, false)
+    }
+
+    /// As [`with_counted_alice_key`], with the key invalidated past `works` when `invalidated`.
+    fn with_alice_key_wrap(
+        path: &str,
+        works: usize,
+        invalidated: bool,
+    ) -> (Arc<CountingKeyWrap>, Arc<dyn KeyWrap>) {
         let store = Store::open(path).expect("store");
         let counting = Arc::new(CountingKeyWrap {
             inner: mailcrane_testkit::MemoryKeyWrap::new(),
             unwraps: std::sync::atomic::AtomicUsize::new(0),
             works,
+            invalidated,
         });
         mailcrane_core::pgp::import(
             &store,

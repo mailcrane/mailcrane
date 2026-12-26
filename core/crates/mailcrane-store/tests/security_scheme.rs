@@ -30,6 +30,7 @@ fn fields(scheme: SecurityScheme) -> DraftFields {
         subject: "Plans".into(),
         to: vec!["bob@example.org".into()],
         security: DraftSecurity {
+            chosen: true,
             sign: true,
             encrypt: false,
             scheme,

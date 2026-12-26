@@ -61,8 +61,12 @@ pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
 
 /// The OpenPGP choices kept with a draft (#527). `allow_unencrypted` isn't kept: it's the
 /// user's answer for one send, asked again on the next.
-pub(crate) fn security_of_compose(s: crate::compose::ComposeSecurity) -> DraftSecurity {
+pub(crate) fn security_of_compose(s: Option<crate::compose::ComposeSecurity>) -> DraftSecurity {
+    let Some(s) = s else {
+        return DraftSecurity::default();
+    };
     DraftSecurity {
+        chosen: true,
         sign: s.sign,
         encrypt: s.encrypt,
         scheme: s.scheme,
@@ -72,12 +76,15 @@ pub(crate) fn security_of_compose(s: crate::compose::ComposeSecurity) -> DraftSe
 /// The compose draft for stored `fields` of `account`.
 pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraft {
     ComposeDraft {
-        security: crate::compose::ComposeSecurity {
-            sign: fields.security.sign,
-            encrypt: fields.security.encrypt,
-            allow_unencrypted: false,
-            scheme: fields.security.scheme,
-        },
+        security: fields
+            .security
+            .chosen
+            .then_some(crate::compose::ComposeSecurity {
+                sign: fields.security.sign,
+                encrypt: fields.security.encrypt,
+                allow_unencrypted: false,
+                scheme: fields.security.scheme,
+            }),
         account_id: account,
         identity: identity_of_fields(&fields),
         priority: crate::mime_priority(fields.priority),
@@ -244,6 +251,36 @@ mod tests {
             r#"{"blocks":[{}]}"#,
         ] {
             assert_eq!(rich_from_json(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_choice_and_a_chosen_off_stay_apart_through_the_stored_fields() {
+        // #2492
+        use crate::compose::ComposeSecurity;
+        for scheme in [
+            mailcrane_store::SecurityScheme::OpenPgp,
+            mailcrane_store::SecurityScheme::Smime,
+        ] {
+            let off = ComposeSecurity {
+                scheme,
+                ..Default::default()
+            };
+            let signed = ComposeSecurity {
+                sign: true,
+                scheme,
+                ..Default::default()
+            };
+            for security in [None, Some(off), Some(signed)] {
+                let draft = ComposeDraft {
+                    security,
+                    ..compose_of_fields(AccountId(1), DraftFields::default())
+                };
+                let fields = text_fields_of_compose(&draft);
+                assert_eq!(fields.security.chosen, security.is_some());
+                let back = compose_of_fields(AccountId(1), fields);
+                assert_eq!(back.security, security, "{scheme:?}");
+            }
         }
     }
 

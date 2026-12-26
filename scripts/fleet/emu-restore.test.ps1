@@ -191,14 +191,44 @@ $r = Run @('restore', '-NewMailEvery', '5')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is already running' -and $r.Out -match 'tunnel: already open') 'a second restore leaves dev-mail running'
 CheckRun $r ($r.Out -match '-NewMailEvery 5 was not applied') 'restore says a running dev-mail keeps its interval'
 
+# A navigation mode navmode.ps1 switched (#3070): restore warns while its saved original is there, and shutdown puts
+# it back through navmode.ps1 before anything disconnects adb (dev-mail's stop does too), then deletes the file.
+$navDir = Join-Path $state 'qa-artifacts'
+New-Item -ItemType Directory -Force -Path $navDir | Out-Null
+$navFile = Join-Path $navDir "navmode-was-127.0.0.1_$tunnelPort.txt"
+[IO.File]::WriteAllText($navFile, 'threebutton')
+$env:QA_SETTLE_MS = '10'
+$r = Run @('restore')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: navmode\.ps1 saved an original navigation mode for 127\.0\.0\.1:\d+ that was never put back') 'restore warns while a switched navigation mode is pending'
+[IO.File]::Delete($navFile)
+$r = Run @('restore', '-NoDevMail')
+CheckRun $r ($r.Code -eq 0 -and -not ($r.Out -match 'navigation mode')) 'restore with no saved navigation mode says nothing of it'
+[IO.File]::WriteAllText($navFile, 'threebutton')
+
 # shutdown: dev-mail stopped, disconnect, tunnel closed, VM stopped; again: still exit 0.
 $r = Run @('shutdown')
+$navLines = @(Get-LogLines $r)
+$overlayAt = [array]::IndexOf($navLines, "adb -s 127.0.0.1:$tunnelPort shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton")
+$disconnectAt = [array]::IndexOf($navLines, "adb disconnect 127.0.0.1:$tunnelPort")
+CheckRun $r ($overlayAt -ge 0 -and $overlayAt -lt $disconnectAt -and $r.Out -match 'restored threebutton navigation' -and -not (Test-Path -LiteralPath $navFile)) 'shutdown puts the saved navigation mode back before any adb disconnect, and the file goes'
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'shut down' -and $r.Out -match 'dev-mail stopped' -and (Get-SshCalls $r) -contains 'stop' -and (Get-LogLines $r) -ccontains "adb disconnect 127.0.0.1:$tunnelPort") 'shutdown: exit 0, dev-mail stopped, adb disconnected, VM stopped'
 for ($i = 0; $i -lt 240 -and ((Test-PortAt $tunnelPort) -or (Test-TestPort)); $i++) { Start-Sleep -Milliseconds 250 }
 Check (-not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'after shutdown: tunnel closed, no record, VM stopped'
 Check (-not (Test-TestPort) -and @(Get-Keepers).Count -eq 0) 'after shutdown: no dev-mail keeper or server left'
+# A saved mode that doesn't come back is only a warning: the exit stays 0 and the file stays for the next restore.
+[IO.File]::WriteAllText($navFile, 'gesture')
 $r = Run @('shutdown')
 CheckRun $r ($r.Code -eq 0 -and -not ((Get-SshCalls $r) -contains 'stop')) 'a second shutdown: exit 0, no stop sent'
+CheckRun $r ($r.Out -match 'WARNING: the navigation mode was not put back \(navmode\.ps1 exit 1\)' -and (Test-Path -LiteralPath $navFile)) 'a navigation mode that does not come back: a warning, the saved file kept'
+# A device whose adb call hangs doesn't hold the shutdown: navmode.ps1 is stopped at the deadline, a warning.
+$env:FAKE_NAVMODE_HANG = '1'
+$env:EMU_NAVMODE_SECONDS = '3'
+$navStarted = Get-Date
+$r = Run @('shutdown')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'not put back \(navmode\.ps1 exit none: stopped after 3 s\)' -and ((Get-Date) - $navStarted).TotalSeconds -lt 45 -and (Test-Path -LiteralPath $navFile)) 'a navmode restore that hangs is stopped at its deadline: a warning, shutdown goes on'
+Remove-Item Env:\FAKE_NAVMODE_HANG, Env:\EMU_NAVMODE_SECONDS -ErrorAction SilentlyContinue
+[IO.File]::Delete($navFile)
+Remove-Item Env:\QA_SETTLE_MS -ErrorAction SilentlyContinue
 
 # A tunnel opened by hand (no record): shutdown stops the VM but says the port still listens, exit 1.
 Set-Content -LiteralPath $vmFile -Value 'running'

@@ -3,7 +3,7 @@
 Puts a throwaway PGP key on the emulator and an encrypted message with an attachment in dev-mail, for QA's checks that need a key (#2975, #2777).
 
 .DESCRIPTION
-    scripts/fleet/qa/pgp-fixture.ps1 [-Only key|mail] [-Ref main] [-User test@example.org] [-Serial <adb serial>] [-Config <emulators.json>]
+    scripts/fleet/qa/pgp-fixture.ps1 [-Only key|mail] [-Thread] [-Ref main] [-User test@example.org] [-Serial <adb serial>] [-Config <emulators.json>]
     scripts/fleet/qa/pgp-fixture.ps1 -Clear [-Serial <adb serial>] [-Config <emulators.json>]
 
 QA can't check what needs a PGP key (the Unlock on the crypto banner, #2777: a key that needs the screen lock) without a
@@ -15,13 +15,20 @@ What it does, in this order:
   1. The key (unless -Only mail): the device is chosen and checked as in push-files.ps1 (an emulator, never a phone). The
      fixture files are read from -Ref (default main) through the GitHub contents API, never from a working tree, and
      /sdcard/Download/qa-pgp/ is emptied and refilled with qa-pgp.sec.asc (the secret key, locked with the passphrase
-     below) and qa-pgp.pub.asc. A media scan follows so the picker lists them. QA imports the secret key through the
-     app's own UI (Settings > Encryption).
+     below), qa-pgp.pub.asc and qa-attachment.txt (a placeholder with the attachment's name, see Replace below). A media
+     scan follows so the picker lists them. QA imports the secret key through the app's own UI (Settings > Encryption).
   2. The message (unless -Only key): qa-pgp-encrypted.eml, a PGP/MIME message to test@example.org encrypted to that key
      alone, with the text of the mail and a file named qa-attachment.txt inside the ciphertext, is appended to the
      INBOX of dev-mail on 127.0.0.1 (the host is no parameter), unseen. dev-mail's certificate is checked against its own
      CA (AGENTS.md rule 5; the checks are dev-mail-folder.ps1's, which this dot-sources) and the login uses atoms (#2824).
      A second run adds the message again; delete the older one in the app.
+     With -Thread, a second encrypted message follows in the same conversation (#3087): the same fixture with new
+     outer headers only (its own Message-ID, In-Reply-To and References naming the first, a `Re:` subject), so the
+     ciphertext, and the key it needs, are the first one's. For "two locked encrypted messages, one PIN prompt".
+
+Replace (#3087): Android's Save picker asks "Overwrite qa-attachment.txt?" only when an existing file is tapped in its
+list, not when its name is typed (a typed name that exists is saved as "qa-attachment (1).txt"). So: Save the
+attachment, open Download > qa-pgp, tap qa-attachment.txt in the list, leave the name as it is, and tap Save.
 
 The key's passphrase is `qa-pgp-test-passphrase` (a test value, public on purpose). The screen-lock PIN part is lock.ps1
 -Set/-Clear. -Ref is `main`, another branch of this repository (to check the fixtures of an open PR) or a 40-digit commit.
@@ -37,6 +44,7 @@ in the tests.
 #>
 param(
     [ValidateSet('key', 'mail')] [string] $Only,
+    [switch] $Thread,
     [string] $Ref = 'main',
     [switch] $Clear,
     [string] $User = 'test@example.org',
@@ -52,13 +60,17 @@ $QaName = 'qa/pgp-fixture'
 
 # dev-mail-folder.ps1 declares parameters of its own (Name, User, Port, CaFile), which dot-sourcing binds in this scope:
 # keep ours first.
-$opt = @{ Only = $Only; Ref = $Ref; Clear = [bool] $Clear; User = $User; Port = $Port; CaFile = $CaFile; Serial = $Serial; Config = $Config; RefGiven = $PSBoundParameters.ContainsKey('Ref'); UserGiven = $PSBoundParameters.ContainsKey('User') }
+$opt = @{ Only = $Only; Thread = [bool] $Thread; Ref = $Ref; Clear = [bool] $Clear; User = $User; Port = $Port; CaFile = $CaFile; Serial = $Serial; Config = $Config; RefGiven = $PSBoundParameters.ContainsKey('Ref'); UserGiven = $PSBoundParameters.ContainsKey('User') }
 . (Join-Path $PSScriptRoot '..\dev-mail-folder.ps1')
 
 $RemoteRoot = '/sdcard/Download/qa-pgp'
 $FixtureDir = 'core/crates/mailcrane-pgp/tests/fixtures/qa'
 $KeyFiles = @('qa-pgp.sec.asc', 'qa-pgp.pub.asc')
 $MailFile = 'qa-pgp-encrypted.eml'
+# Written by this script, not fetched: a file the Save picker can offer to overwrite (#3087).
+$PlaceholderName = 'qa-attachment.txt'
+$PlaceholderText = "QA placeholder (#3087): save the encrypted message's attachment over this file to reach the Replace dialog.`n"
+$PushNames = @($KeyFiles) + $PlaceholderName
 $MaxBytes = 64KB
 
 # A remote path this helper may name: the folder itself, or one name directly under it.
@@ -76,7 +88,8 @@ if ($ref.Length -gt 100 -or $ref -cnotmatch '\A[A-Za-z0-9._/-]+\z' -or $ref -cma
 }
 if ($opt.User -cnotmatch '\A[a-z0-9._-]{1,40}@example\.org\z') { Exit-Refused '-User must be a dev-mail account like test@example.org.' }
 if ($opt.Port -lt 1 -or $opt.Port -gt 65535) { Exit-Refused '-Port must be 1..65535.' }
-if ($opt.Clear -and ($opt.Only -or $opt.RefGiven -or $opt.UserGiven)) { Exit-Refused '-Clear takes no -Only, -Ref or -User.' }
+if ($opt.Clear -and ($opt.Only -or $opt.RefGiven -or $opt.UserGiven -or $opt.Thread)) { Exit-Refused '-Clear takes no -Only, -Ref, -User or -Thread.' }
+if ($opt.Thread -and $opt.Only -eq 'key') { Exit-Refused '-Thread delivers mail; it takes no -Only key.' }
 $doKey = $opt.Clear -or $opt.Only -ne 'mail'
 $doMail = -not $opt.Clear -and $opt.Only -ne 'key'
 
@@ -145,6 +158,33 @@ if ($doMail) {
     if (-not (Get-Head $mailBytes).StartsWith('From: ')) { Exit-Refused "$MailFile is not a message. Nothing was done." }
 }
 
+# The reply for -Thread (#3087): the fixture's outer header block with a new Message-ID, a `Re:` subject, and
+# In-Reply-To and References naming the fixture's Message-ID. The body, the PGP/MIME parts, is the fixture's, byte for
+# byte. $null when the header block hasn't exactly one Message-ID and one Subject to work from.
+function New-QaReply([byte[]] $Bytes) {
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString($Bytes)
+    $m = [regex]::Match($text, '\r?\n\r?\n')
+    if (-not $m.Success) { return $null }
+    $head = $text.Substring(0, $m.Index)
+    $rest = $text.Substring($m.Index)
+    $nl = if ($m.Value.StartsWith("`r")) { "`r`n" } else { "`n" }
+    $ids = [regex]::Matches($head, '(?im)^Message-ID:[ \t]*(<[^<>\s]+>)[ \t]*\r?$')
+    $subjects = [regex]::Matches($head, '(?im)^Subject:[ \t]*(.*?)\r?$')
+    if ($ids.Count -ne 1 -or $subjects.Count -ne 1 -or $head -match '(?im)^(In-Reply-To|References):') { return $null }
+    $first = $ids[0].Groups[1].Value
+    $reply = $first -replace '@', '-reply@'
+    $head = $head.Remove($ids[0].Index, $ids[0].Length).Insert($ids[0].Index, "Message-ID: $reply${nl}In-Reply-To: $first${nl}References: $first")
+    $s = [regex]::Match($head, '(?im)^Subject:[ \t]*(.*?)\r?$')
+    $head = $head.Remove($s.Index, $s.Length).Insert($s.Index, "Subject: Re: $($s.Groups[1].Value)")
+    return $latin1.GetBytes($head + $rest)
+}
+$replyBytes = $null
+if ($doMail -and $opt.Thread) {
+    $replyBytes = New-QaReply $mailBytes
+    if ($null -eq $replyBytes) { Exit-Refused "$MailFile has no single Message-ID and Subject to reply to (or already has In-Reply-To or References). Nothing was done." }
+}
+
 # ---- 1. the key onto the emulator
 if ($doKey) {
     $work = Join-Path ([IO.Path]::GetTempPath()) "qa-pgp-fixture-$([guid]::NewGuid().ToString('N'))"
@@ -152,17 +192,18 @@ if ($doKey) {
     try {
         New-Item -ItemType Directory -Force $local | Out-Null
         foreach ($n in $KeyFiles) { [IO.File]::WriteAllBytes((Join-Path $local $n), $keyBytes[$n]) }
+        [IO.File]::WriteAllBytes((Join-Path $local $PlaceholderName), [Text.Encoding]::ASCII.GetBytes($PlaceholderText))
         $r = Invoke-Adb $dev @('shell', 'rm', '-rf', (Assert-QaRemotePath $RemoteRoot)) -KeepErr
         if ($r.Code -ne 0) { Say "could not empty ${RemoteRoot}: $($r.Out)"; exit 1 }
         $r = Invoke-Adb $dev @('push', $local, '/sdcard/Download/') -KeepErr
         if ($r.Code -ne 0) { Say "adb push failed on ${dev}: $($r.Out)"; exit 1 }
         Invoke-QaScan $dev
         $names = Get-QaRemoteNames $dev
-        if ($null -eq $names -or $names.Count -ne $KeyFiles.Count) {
-            Say "expected $($KeyFiles.Count) files in $RemoteRoot on $dev, found $(if ($null -eq $names) { 'no listing' } else { $names.Count })."
+        if ($null -eq $names -or $names.Count -ne $PushNames.Count) {
+            Say "expected $($PushNames.Count) files in $RemoteRoot on $dev, found $(if ($null -eq $names) { 'no listing' } else { $names.Count })."
             exit 1
         }
-        Say "pushed $($KeyFiles -join ', ') to $RemoteRoot on $dev (the secret key's passphrase is qa-pgp-test-passphrase)."
+        Say "pushed $($PushNames -join ', ') to $RemoteRoot on $dev (the secret key's passphrase is qa-pgp-test-passphrase). For the Replace dialog, tap $PlaceholderName in the Save picker's list; don't type its name."
     }
     finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -225,9 +266,15 @@ try {
         $body = ConvertTo-CrLf $mailBytes
         $answer = Invoke-Imap "APPEND INBOX {$($body.Length)}" $body
         if ($answer -notmatch '^p\d+ OK') { throw "dev-mail refused the message: $answer" }
+        if ($null -ne $replyBytes) {
+            $body = ConvertTo-CrLf $replyBytes
+            $answer = Invoke-Imap "APPEND INBOX {$($body.Length)}" $body
+            if ($answer -notmatch '^p\d+ OK') { throw "dev-mail refused the reply (the first message was delivered): $answer" }
+        }
         try { $null = Invoke-Imap 'LOGOUT' } catch { }
     } finally { $client.Close() }
     Say "delivered $MailFile to $($opt.User) INBOX (unseen): an encrypted message with the attachment qa-attachment.txt, for the key pushed above."
+    if ($null -ne $replyBytes) { Say 'delivered its encrypted reply too, in the same conversation (-Thread): two locked messages for one PIN prompt.' }
     exit 0
 } catch {
     [Console]::Error.WriteLine("${QaName}: $($_.Exception.Message)")

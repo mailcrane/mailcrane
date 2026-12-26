@@ -801,10 +801,23 @@ function Move-DirectoryRetry([string] $From, [string] $To, [int] $Tries = 20, [i
     }
 }
 
+# The full commit SHA of the remote-tracking origin/main, or '' when there is none (#2791). git looks a short name up in
+# refs/heads before refs/remotes, so a local branch called 'origin/main' (any seat can make one; `gh pr checkout` of a
+# PR whose head branch has that name does too) would win a plain "origin/main" lookup and feed the trusted copy. The full
+# refs/remotes/origin/main name is matched as it stands, so no branch can shadow it. A start takes its one commit from
+# Sync-FleetMain (#2809), which sets refs/remotes/origin/main to it.
+function Get-RemoteMainSha([string] $Repo) {
+    try {
+        $sha = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
+        if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { return '' }
+        return $sha
+    } catch { return '' }
+}
+
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
 # (or sits in) a link, since a link into a worktree is the same hole. It writes next to the copy and swaps, and
 # marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
-function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
+function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'refs/remotes/origin/main') {
     $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
     Assert-TrustedFolder $full $Repo 'trusted copy'
     $env:GIT_NO_REPLACE_OBJECTS = '1'   # a refs/replace/<sha> would make git archive read another tree for the commit (#2888 review)
@@ -888,8 +901,10 @@ function Sync-FleetMain([string] $Repo) {
     # but remote.origin.* is refused too (#2888 review).
     $bad = @(& git -C $Repo config --show-scope --name-only --get-regexp '^(url\..*\.insteadof|http\..*|core\.(sshcommand|gitproxy)|credential\..*|include.*|remote\..+\..+)$' 2>$null | ForEach-Object {
         $p = "$_" -split "\s+", 2
-        if ($p.Count -eq 2 -and $p[0] -cnotin 'global', 'system' -and $p[1] -inotmatch '^remote\.origin\.') { $p[1] }
+        if ($p.Count -eq 2 -and $p[0] -cnotin 'global', 'system' -and $p[1] -cnotmatch '^remote\.origin\.') { $p[1] }
     })
+    $cfgCode = $LASTEXITCODE
+    if ($cfgCode -gt 1) { Write-Host "start-fleet: git config could not be read (exit $cfgCode; --show-scope needs git 2.26), so nothing was fetched from $url." -ForegroundColor Red; return $null }
     if ($bad.Count -gt 0) {
         Write-Host "start-fleet: the repository's own config sets $($bad -join ', '), which could redirect the fetch of $url, so nothing was fetched. Remove it (git config --local --unset-all <key>)." -ForegroundColor Red
         return $null
@@ -1825,6 +1840,7 @@ if (-not $mainSha) { Stop-Fleet 'fetching main failed.' }
 # (#2710 review). The trusted copy, refreshed from the main just fetched from the fixed URL, before any window opens and on a restart too
 # (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
 $trustedRoot = Get-TrustedFleetRoot
+# One commit for the start: the SHA Sync-FleetMain returned, never the name 'origin/main' (#2791, #2809).
 try {
     $trustedSha = Update-TrustedFleet $root $trustedRoot $mainSha
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."
@@ -1979,7 +1995,7 @@ function Initialize-Worktree([string] $Seat) {
              else { Write-Warning "mailbot.${Seat}: the trusted checker is older and does not restore settings.local.json; run start-fleet -Restart once the trusted copy refreshes"; Invoke-BranchSettingsCheck $wt $mainSha }
         foreach ($n in $r.Notes) { Write-Host "  mailbot.${Seat}: $n" }
         # The branch's hooks and agent files load at session start and no PreToolUse hook can unload them: no window then.
-        if ($r.Failed -or $r.LocalFailed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, a missing origin/main) and start again." }
+        if ($r.Failed -or $r.LocalFailed -or $r.Unreadable) { Stop-Fleet "mailbot.${Seat}'s worktree still holds the last PR's .claude files ($($r.Notes -join '; ')); no window was opened. Fix that (a locked or read-only file, the synced main commit missing from the shared object store) and start again." }
     }
     return $wt
 }
