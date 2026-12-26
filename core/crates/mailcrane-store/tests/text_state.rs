@@ -315,11 +315,13 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
          ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
+         ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 76);
+    assert_eq!(store.schema_version()?, 77);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

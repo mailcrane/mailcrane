@@ -21,6 +21,13 @@ pub enum AttachmentFailure {
     /// screen lock first (#2222): the apps ask for it, then save again.
     #[error("authentication required")]
     AuthenticationRequired,
+    /// The part is inside an encrypted message whose secret keys can't be
+    /// unlocked on this device any more (#2777): the platform key that wrapped
+    /// them is gone or invalidated (the screen lock was removed, say). Setting
+    /// a lock again doesn't bring them back; the apps say to remove them and
+    /// create or import a key again.
+    #[error("keys unavailable")]
+    KeysUnavailable,
 }
 
 impl From<AttachmentError> for AttachmentFailure {
@@ -72,6 +79,7 @@ pub(crate) fn save_attachment_with(
                 EntityRead::NeedsAuthentication => {
                     return Err(AttachmentFailure::AuthenticationRequired)
                 }
+                EntityRead::KeysUnavailable => return Err(AttachmentFailure::KeysUnavailable),
                 EntityRead::Absent => return Err(AttachmentFailure::NotFound),
             }
         }

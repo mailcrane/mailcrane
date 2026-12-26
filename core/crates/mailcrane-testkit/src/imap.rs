@@ -46,6 +46,9 @@ struct Shared {
     fired: std::sync::Mutex<Vec<String>>,
     /// The APPENDs that armed a [`Fault::SearchWithoutAnswerAfterAppend`].
     appends_armed: AtomicUsize,
+    /// The users whose right password is refused for now (#3047): see
+    /// [`FakeImap::set_signed_out`].
+    signed_out: Arc<std::sync::RwLock<Vec<String>>>,
 }
 use tokio::task::JoinHandle;
 
@@ -89,6 +92,8 @@ pub struct FakeImap {
     fetch_items: Arc<Mutex<Vec<String>>>,
     uid_fetch_sets: Arc<Mutex<Vec<String>>>,
     selected: Arc<Mutex<Vec<String>>>,
+    /// See [`FakeImap::set_signed_out`].
+    signed_out: Arc<std::sync::RwLock<Vec<String>>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
     connections: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
     accepted: Arc<AtomicUsize>,
@@ -273,6 +278,7 @@ impl FakeImapBuilder {
         let fetch_items = Arc::new(Mutex::new(Vec::new()));
         let uid_fetch_sets = Arc::new(Mutex::new(Vec::new()));
         let selected = Arc::new(Mutex::new(Vec::new()));
+        let signed_out = Arc::new(std::sync::RwLock::new(Vec::new()));
         let shared = Arc::new(Shared {
             accounts,
             faults: self.faults,
@@ -287,6 +293,7 @@ impl FakeImapBuilder {
             selected: selected.clone(),
             fired: std::sync::Mutex::new(Vec::new()),
             appends_armed: AtomicUsize::new(0),
+            signed_out: signed_out.clone(),
         });
         let connections = Arc::new(std::sync::Mutex::new(Vec::<AbortHandle>::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -319,6 +326,7 @@ impl FakeImapBuilder {
             fetch_items,
             uid_fetch_sets,
             selected,
+            signed_out,
             shutdown: Arc::new(RwLock::new(Some(handle))),
             connections,
             accepted,
@@ -398,6 +406,18 @@ impl FakeImap {
     /// How many connections the server has accepted so far, on either port.
     pub fn connections_accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Signs these users out on the server's side (#3047), as a password
+    /// changed or revoked elsewhere would: from now on their right password
+    /// gets `NO [AUTHENTICATIONFAILED]` (RFC 5530 §3), which a client takes
+    /// as "sign in again". The list replaces the last one, so an empty one
+    /// lets everyone in again. Sessions already logged in stay open: call
+    /// [`FakeImap::drop_connections`] to make clients log in again.
+    pub fn set_signed_out(&self, users: Vec<String>) {
+        if let Ok(mut list) = self.signed_out.write() {
+            *list = users;
+        }
     }
 
     /// Closes every open connection at once, without a `BYE`, as a network
@@ -671,6 +691,22 @@ fn account_index(shared: &Shared, name: &[u8], pass: &[u8]) -> Option<usize> {
         .position(|a| a.user.as_bytes() == name && a.password.as_bytes() == pass)
 }
 
+/// Account `index` is signed out on the server's side (#3047).
+fn signed_out(shared: &Shared, index: usize) -> bool {
+    let Some(account) = shared.accounts.get(index) else {
+        return false;
+    };
+    shared
+        .signed_out
+        .read()
+        .is_ok_and(|list| list.contains(&account.user))
+}
+
+/// The reply to a right password of a signed-out user (#3047).
+fn revoked(tag: &str) -> String {
+    format!("{tag} NO [AUTHENTICATIONFAILED] credentials revoked\r\n")
+}
+
 /// A login as account `index` succeeded: the connection uses its mailbox
 /// from now on, and is counted there instead of on the one it opened on.
 async fn log_in(shared: &Shared, state: &mut ConnState, index: usize) {
@@ -898,6 +934,8 @@ async fn handle_imap_command(
             };
             if let Some(no) = refusal {
                 no
+            } else if found.is_some_and(|index| signed_out(shared, index)) {
+                revoked(tag)
             } else if let Some(index) = found {
                 log_in(shared, state, index).await;
                 format!("{tag} OK LOGIN completed\r\n")
@@ -929,7 +967,10 @@ async fn handle_imap_command(
             let line = String::from_utf8_lossy(response.get(..read).unwrap_or_default());
             let decoded = decode_base64(line.trim()).unwrap_or_default();
             let want = format!("user={first_user}\x01auth=Bearer {expected}\x01\x01");
-            if decoded == want.as_bytes() && !faults.contains(&Fault::RejectLogin) {
+            if decoded == want.as_bytes()
+                && !faults.contains(&Fault::RejectLogin)
+                && !signed_out(shared, 0)
+            {
                 log_in(shared, state, 0).await;
                 format!("{tag} OK AUTHENTICATE completed\r\n")
             } else {
@@ -972,7 +1013,9 @@ async fn handle_imap_command(
                     (Some(name), Some(pass)) => account_index(shared, name, pass),
                     _ => None,
                 };
-                if let Some(index) = found {
+                if found.is_some_and(|index| signed_out(shared, index)) {
+                    revoked(tag)
+                } else if let Some(index) = found {
                     log_in(shared, state, index).await;
                     format!("{tag} OK AUTHENTICATE completed\r\n")
                 } else {

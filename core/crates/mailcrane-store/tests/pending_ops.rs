@@ -1686,6 +1686,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_scheme;
              ALTER TABLE outbox DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN give_up_from;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 38;",
         )?;

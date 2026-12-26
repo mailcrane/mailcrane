@@ -1,0 +1,1 @@
+QA can send a share with a long generated text (`qa/share.ps1 -TextLength`) and hold a font scale across several flow steps (`font` in `qa-flow.ps1`, put back when the flow ends), on the emulator only (#3070).
