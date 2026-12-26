@@ -179,7 +179,11 @@ class SharerTest {
     private fun contents(
         name: String,
         bytes: Int,
-    ): ByteArray = java.io.ByteArrayOutputStream().also { Sharer.writeContents(name, bytes, it) }.toByteArray()
+    ): ByteArray =
+        java.io
+            .ByteArrayOutputStream()
+            .also { Sharer.writeContents(name, bytes, it) }
+            .toByteArray()
 
     @Test
     fun eachLinkOfAShareHasContentsOfItsOwnAtItsExactSize() {
@@ -228,7 +232,12 @@ class SharerTest {
 
         val dir = java.io.File(context.cacheDir, "qa-share")
         for (i in 1..Sharer.MAX_LINKS + 40) {
-            read(Sharer.link(request.copy(count = Sharer.MAX_LINKS, long = 0, bytes = 8 + i % 3), 1 + i % Sharer.MAX_LINKS))
+            read(
+                Sharer.link(
+                    request.copy(count = Sharer.MAX_LINKS, long = 0, bytes = 8 + i % 3),
+                    1 + i % Sharer.MAX_LINKS,
+                ),
+            )
         }
         val left = dir.listFiles().orEmpty()
         assertTrue("${left.size} files", left.size <= Sharer.MAX_LINKS)
