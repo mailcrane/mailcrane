@@ -35,6 +35,7 @@ const CANARY: &str = "CANARY-527-draft-plaintext";
 const FIXTURE_CANARY: &str = "canary-6f1c2a9e0d4b7e35";
 
 const ENCRYPT: DraftSecurity = DraftSecurity {
+    chosen: true,
     sign: false,
     encrypt: true,
     scheme: mailcrane_store::SecurityScheme::OpenPgp,
@@ -569,7 +570,7 @@ fn a_reply_to_an_inline_encrypted_message_quotes_it_decrypted_and_encrypts() {
         prepare_reply_protected(&w.store, &w.kw, message, ReplyKind::Reply, "x").expect("ready");
     assert!(reply.body_text.contains(CANARY));
     assert!(!reply.body_text.contains("BEGIN PGP MESSAGE"));
-    assert!(reply.security.encrypt);
+    assert!(reply.protection().encrypt);
     assert_eq!(reply.subject, "Re: Inline");
 }
 
@@ -589,8 +590,8 @@ fn a_reply_to_an_encrypted_message_quotes_it_decrypted_and_encrypts() {
         let draft =
             prepare_reply_protected(&w.store, &w.kw, message, kind, "Alice wrote:").expect("ready");
         assert!(draft.body_text.contains(FIXTURE_CANARY), "{kind:?}");
-        assert!(draft.security.encrypt, "{kind:?}");
-        assert!(!draft.security.allow_unencrypted);
+        assert!(draft.protection().encrypt, "{kind:?}");
+        assert!(!draft.protection().allow_unencrypted);
     }
     let reply =
         prepare_reply_protected(&w.store, &w.kw, message, ReplyKind::Reply, "x").expect("ready");
@@ -613,7 +614,7 @@ fn a_reply_to_an_encrypted_message_it_cant_open_quotes_nothing() {
         let draft = prepare_reply(&w.store, message, kind, "Alice wrote:").expect("ready");
         assert!(!draft.body_text.contains("BEGIN PGP"), "{kind:?}");
         assert!(!draft.body_text.contains(FIXTURE_CANARY), "{kind:?}");
-        assert!(draft.security.encrypt, "{kind:?}");
+        assert!(draft.protection().encrypt, "{kind:?}");
         assert!(draft.attachments.is_empty());
         assert_eq!(
             draft.forward_attachments_of, None,
@@ -630,7 +631,7 @@ fn a_reply_to_an_encrypted_message_it_cant_open_quotes_nothing() {
     let draft = prepare_reply_protected(&other.store, &other.kw, message, ReplyKind::Reply, "x")
         .expect("ready");
     assert!(!draft.body_text.contains(FIXTURE_CANARY));
-    assert!(draft.security.encrypt);
+    assert!(draft.protection().encrypt);
 }
 
 /// A forward of an encrypted message takes its decrypted files along, not the ciphertext parts.
@@ -665,7 +666,7 @@ fn a_forward_of_an_encrypted_message_takes_its_decrypted_files() {
     assert_eq!(draft.attachments.len(), 1);
     assert_eq!(draft.attachments[0].filename, "plan.pdf");
     assert_eq!(draft.attachments[0].bytes, b"%PDF-1.4 plan");
-    assert!(draft.security.encrypt);
+    assert!(draft.protection().encrypt);
 
     // A reply doesn't take files along.
     let reply =
@@ -697,5 +698,5 @@ fn a_reply_to_a_plain_message_leaves_encryption_off() {
     let draft =
         prepare_reply_protected(&w.store, &w.kw, message, ReplyKind::Reply, "x").expect("ready");
     assert!(draft.body_text.contains("plain text"));
-    assert!(!draft.security.encrypt);
+    assert!(!draft.protection().encrypt);
 }

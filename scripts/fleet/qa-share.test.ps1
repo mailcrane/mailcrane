@@ -109,7 +109,17 @@ foreach ($case in @(
         @{ A = @('--cmd', "-Text ('a' * 18001) -Serial '$S'"); W = 'a text over 18,000 bytes' },
         @{ A = @('--cmd', "-Text ('a' * 9000) -Subject ('b' * 9001) -Serial '$S'"); W = 'text and subject over 18,000 bytes together' },
         @{ A = @('--cmd', "-Text ('a' + [char]0 + 'b') -Serial '$S'"); W = 'a NUL in the text' },
-        @{ A = @('-Text', 'x', '-Twcie', '-Serial', $S); W = 'a stray argument' })) {
+        @{ A = @('-Text', 'x', '-Twcie', '-Serial', $S); W = 'a stray argument' },
+        @{ A = @('-TextLength', '0', '-Serial', $S); W = '-TextLength 0' },
+        @{ A = @('-TextLength', '-5', '-Serial', $S); W = 'a negative -TextLength' },
+        @{ A = @('-TextLength', 'abc', '-Serial', $S); W = '-TextLength abc' },
+        @{ A = @('-TextLength', '1e5', '-Serial', $S); W = '-TextLength 1e5' },
+        @{ A = @('-TextLength', '050000', '-Serial', $S); W = 'a -TextLength with a leading zero' },
+        @{ A = @('-TextLength', '5 0', '-Serial', $S); W = 'a -TextLength with a space' },
+        @{ A = @('-TextLength', '120001', '-Serial', $S); W = '-TextLength 120001 (over the exec argument limit)' },
+        @{ A = @('-TextLength', '9999999', '-Serial', $S); W = 'a seven-digit -TextLength' },
+        @{ A = @('-TextLength', '10', '-Text', 'x', '-Serial', $S); W = '-TextLength with -Text' },
+        @{ A = @('-TextLength', '10', '-EmptyText', '-Serial', $S); W = '-TextLength with -EmptyText' })) {
     $r = Run $case.A
     CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) "refused with no adb call: $($case.W)"
 }
@@ -195,6 +205,7 @@ foreach ($case in @(
         @{ A = @('-Links', '3', '-StallMs', '-1'); W = 'a negative -StallMs' },
         @{ A = @('-Links', '3', '-Text', 'x'); W = '-Links with -Text' },
         @{ A = @('-Links', '3', '-EmptyText'); W = '-Links with -EmptyText' },
+        @{ A = @('-Links', '3', '-TextLength', '10'); W = '-Links with -TextLength' },
         @{ A = @('-Links', '3', '-Subject', 'x'); W = '-Links with -Subject' },
         @{ A = @('-Links', '3', '-File', $f1); W = '-Links with -File' },
         @{ A = @('-Links', '3', 'stray'); W = '-Links with a stray argument' },
@@ -219,6 +230,18 @@ $r = Run @('-Links', '2', '-Serial', $S) @{ FAKE_PHONE = '1' }
 CheckRun $r ($r.Code -eq 2 -and $r.Cmds.Count -eq 0) '-Links on a phone is refused before any am call'
 $r = Run @('-Links', '2', '-Serial', $S) @{ FAKE_AM_FAIL = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'QA sharer \(app\.mailcrane\.qasharer\) installed\? .*android-qa-sharer-apk') 'a sharer am start that fails (not installed) exits 1 and says how to install it'
+
+# ---- -TextLength (#3070): the text is made on the device, so the command stays short and holds only the digits
+foreach ($len in '1', '50001', '120000') {
+    $r = Run @('-TextLength', $len, '-Subject', 'long', '-Serial', $S)
+    $cmd = if ($r.Cmds.Count -eq 1) { $r.Cmds[0] } else { '' }
+    CheckRun $r ($r.Code -eq 0 -and $cmd -ceq ("set -f;IFS=;t=`$(yes 'qa-long-line 0123456789'|head -c $len;echo x);t=`${t%x};s=`$(printf %s bG9uZw==|base64 -d;echo x);s=`${s%x};am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT `$t --es android.intent.extra.SUBJECT `$s -p $pkg") -and $r.Out -match "sent 1 share\(s\) with a generated text of $len characters") "-TextLength $len sends the fixed generator command and says the length"
+    Check ($cmd.Length -lt 2000 -and $cmd -notmatch '0123456789qa-long-line') "-TextLength ${len}: the command is under 2,000 characters and holds no run of the generated text"
+}
+$r = Run @('-TextLength', '30', '-File', '/sdcard/Download/qa/a.txt', '-Twice', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and $r.Cmds.Count -eq 2 -and $r.Cmds[0] -match 'head -c 30;echo x\);t=\$\{t%x\};am start -a android\.intent\.action\.SEND -t text/plain --es android\.intent\.extra\.TEXT \$t --eu android\.intent\.extra\.STREAM file:///sdcard/Download/qa/a\.txt') '-TextLength works with -File and -Twice'
+$r = Run @('-TextLength', '10', '-Serial', $S) @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and $r.Cmds.Count -eq 0) '-TextLength on a phone is refused before any am call'
 
 # ---- the quoting, run for real
 $nl = "`n"
@@ -273,6 +296,14 @@ else {
     $args2 = @(Invoke-DeviceCommand $r.Cmds[0])
     $i = [array]::IndexOf($args2, 'android.intent.extra.STREAM')
     CheckRun $r ($r.Code -eq 0 -and $i -ge 0 -and $args2[$i + 1] -ceq 'file:///sdcard/Download/qa/my%20file%20%281%29%20%26%20%24x%3B%60id%60.txt,file:///sdcard/Download/qa/z.txt' -and $args2[-1] -ceq $pkg) 'file paths with shell characters arrive as one URI-list argument'
+    # -TextLength: the generated text has exactly n characters, also when the cut falls on a line's newline (24 = one whole line).
+    foreach ($len in 1, 23, 24, 48, 50000, 50001, 120000) {
+        $r = Run @('-TextLength', "$len", '-Serial', $S)
+        $a = @(Invoke-DeviceCommand $r.Cmds[0])
+        $i = [array]::IndexOf($a, 'android.intent.extra.TEXT')
+        $t = if ($i -ge 0) { $a[$i + 1] } else { '' }
+        CheckRun $r ($r.Code -eq 0 -and $t.Length -eq $len -and $t.StartsWith('qa-long-line 0123456789') -eq ($len -ge 23) -and $a[-1] -ceq $pkg) "-TextLength $len arrives as one argument of exactly $len characters (got $($t.Length))"
+    }
     $null = & $bash -c 'test -e /tmp/pwned' 2>&1
     Check ($LASTEXITCODE -ne 0) 'no injected command ran (nothing wrote /tmp/pwned, checked inside bash)'
 }

@@ -244,6 +244,7 @@ fn fields_from_copy(
     let content = decrypted(store, keys.pgp?, raw)?;
     let mut fields = fields_of(raw);
     apply_content(&mut fields, &content);
+    fields.security.chosen = true;
     fields.security.encrypt = true;
     Some(fields)
 }

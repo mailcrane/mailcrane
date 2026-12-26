@@ -4,6 +4,7 @@ Sends a share (ACTION_SEND or ACTION_SEND_MULTIPLE) to the debug app on the emul
 
 .DESCRIPTION
     scripts/fleet/qa/share.ps1 -Text <text> | -EmptyText [-Subject <s>] [-Twice] [-Serial <adb serial>] [-Config <emulators.json>]
+    scripts/fleet/qa/share.ps1 -TextLength <n> [-Subject <s>] [-Twice] [...]
     scripts/fleet/qa/share.ps1 -File <device path> [<device path> ...] [-Subject <s>] [-Text <text>] [-Twice] [...]
     scripts/fleet/qa/share.ps1 -Links <n> [-LongLinks <k>] [-NullLinks <k>] [-Bytes <n>] [-StallMs <ms>] [-NoGrant] [-Twice] [...]
 
@@ -29,11 +30,19 @@ set, and its own provider serves the files: qa-share-<i>.txt, -Bytes bytes of te
 so a file over the app's 35 MB limit can be sent), after waiting -StallMs milliseconds on each open (0 to 180000, past
 the app's 2-minute read limit). -LongLinks pads the first <k> links past 1,024 characters (0 to 20, at most <n>);
 -NullLinks adds <k> null entries after the links (0 to 20); -NoGrant sends the links without the grant (a ClipData of
-plain text, no FLAG_GRANT_READ_URI_PERMISSION). -Links takes none of -Text, -EmptyText, -Subject or -File. The sharer
+plain text, no FLAG_GRANT_READ_URI_PERMISSION). -Links takes none of -Text, -EmptyText, -TextLength, -Subject or -File. The sharer
 checks every extra again and sends nothing for a bad one (logcat tag QaSharer says why); `am` still reports it started,
 so exit 0 means the sharer ran, and the app's notice is the check. Not installed: `am` fails and this exits 1.
 
 -Twice sends the same share two times about a second apart, for the "second share replaces one still waiting" case (#2849).
+
+-TextLength <n> (#3070) sends a generated text of exactly n characters (1 to 120000) as android.intent.extra.TEXT, for the
+long-share cases past -Text's cap (the app cuts a shared body at 50,000 characters and says so). The text is made ON the
+device, so nothing long is on the host command line: `yes 'qa-long-line 0123456789' | head -c <n>`, lines of 23 ASCII
+characters each ended by a newline, cut at n (the trailing-`x` trick keeps a final newline). Only the digits of n reach
+the device shell. 120000 is the hard cap because one exec argument is limited to 131,072 bytes (Linux MAX_ARG_STRLEN)
+and `am` gets the text as one argument. Not with -Text or -EmptyText; -Subject, -File and -Twice still work. n must be
+plain digits (no sign, exponent or leading zero); anything else is refused (exit 2).
 
 Quoting for the device shell: `adb shell` joins its arguments and the device's sh parses the result, so no text is
 ever put in that command line as text. -Text and -Subject travel as base64 (alphabet A-Za-z0-9+/=) that the device
@@ -50,6 +59,7 @@ QA_ADB swaps adb for a fake in the tests.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [AllowEmptyString()] [string] $Text,
+    [string] $TextLength,
     [string] $Subject,
     [switch] $EmptyText,
     [string[]] $File,
@@ -70,8 +80,17 @@ $QaName = 'qa/share'
 $QaSharer = 'app.mailcrane.qasharer'   # android/qa-sharer (#3070): -Links starts it; it shares to $QaPackage only
 
 $MaxTextBytes = 18000   # -Text and -Subject together: base64 of both must keep the whole command under Windows' 32,767-character limit
+$MaxTextLength = 120000 # -TextLength: one exec argument is at most 131,072 bytes on Linux (MAX_ARG_STRLEN), and `am` gets the text as one
 $hasText = $PSBoundParameters.ContainsKey('Text') -or $EmptyText
 if ($EmptyText) { if ($PSBoundParameters.ContainsKey('Text')) { Exit-Refused 'give -Text or -EmptyText, not both.' }; $Text = '' }
+$genLength = 0
+if ($PSBoundParameters.ContainsKey('TextLength')) {
+    if ($hasText) { Exit-Refused 'give -TextLength or -Text (or -EmptyText), not both.' }
+    if ($TextLength -cnotmatch '\A[1-9][0-9]{0,5}\z' -or [int]$TextLength -gt $MaxTextLength) {
+        Exit-Refused "-TextLength needs a whole number from 1 to $MaxTextLength (one exec argument on the device is at most 131,072 bytes); got '$($TextLength -replace '[^\x20-\x7e]', '?')'."
+    }
+    $genLength = [int]$TextLength
+}
 $hasSubject = $PSBoundParameters.ContainsKey('Subject')
 $files = @(@($File) + @($MoreFile) | Where-Object { $null -ne $_ })
 
@@ -128,7 +147,7 @@ $relayArgs = @('LongLinks', 'NullLinks', 'Bytes', 'StallMs', 'NoGrant' | Where-O
 $useRelay = $PSBoundParameters.ContainsKey('Links')
 if (-not $useRelay -and $relayArgs.Count -gt 0) { Exit-Refused "-$($relayArgs[0]) goes with -Links." }
 if ($useRelay) {
-    if ($hasText -or $hasSubject -or $files.Count -gt 0) { Exit-Refused '-Links takes none of -Text, -EmptyText, -Subject or -File.' }
+    if ($hasText -or $genLength -gt 0 -or $hasSubject -or $files.Count -gt 0) { Exit-Refused '-Links takes none of -Text, -EmptyText, -TextLength, -Subject or -File.' }
     $relay = [ordered]@{}
     $n = ConvertTo-QaBoundedInt $Links 1 200
     if ($null -eq $n) { Exit-Refused '-Links must be a whole number from 1 to 200.' }
@@ -144,7 +163,7 @@ if ($useRelay) {
     if ($NoGrant) { $amArgs += @('--ez', 'grant', 'false') }
     $deviceCommand = $amArgs -join ' '
 }
-if (-not $useRelay -and -not $hasText -and $files.Count -eq 0) { Exit-Refused 'give -Text, -Links or at least one -File.' }
+if (-not $useRelay -and -not $hasText -and $genLength -eq 0 -and $files.Count -eq 0) { Exit-Refused 'give -Text, -TextLength, -Links or at least one -File.' }
 $tb = if ($hasText) { [Text.Encoding]::UTF8.GetByteCount($Text) } else { 0 }
 $sb2 = if ($hasSubject) { [Text.Encoding]::UTF8.GetByteCount($Subject) } else { 0 }
 if ($tb + $sb2 -gt $MaxTextBytes) { Exit-Refused "-Text and -Subject together are over $MaxTextBytes bytes." }
@@ -160,6 +179,11 @@ if (-not $useRelay) {
     if ($hasText) {
         $parts += Get-QaVarAssign 't' $Text
         $amArgs += @('--es', 'android.intent.extra.TEXT', $(if ($Text -eq '') { "''" } else { '$t' }))
+    }
+    elseif ($genLength -gt 0) {
+        # Made on the device: only the digits of $genLength reach its shell. The trailing x keeps a final newline that $(...) would drop.
+        $parts += "t=`$(yes 'qa-long-line 0123456789'|head -c $genLength;echo x);t=`${t%x}"
+        $amArgs += @('--es', 'android.intent.extra.TEXT', '$t')
     }
     if ($hasSubject) {
         $parts += Get-QaVarAssign 's' $Subject
@@ -184,6 +208,7 @@ for ($i = 1; $i -le $sends; $i++) {
         exit 1
     }
 }
+$what = if ($genLength -gt 0) { " with a generated text of $genLength characters" } else { '' }
 if ($useRelay) { Write-Output "qa/share: started the QA sharer $sends time(s) for $($relay['count']) link(s) on $dev" }
-else { Write-Output "qa/share: sent $sends share(s) to $QaPackage on $dev" }
+else { Write-Output "qa/share: sent $sends share(s)$what to $QaPackage on $dev" }
 exit 0

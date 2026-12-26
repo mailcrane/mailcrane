@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --manifest-path core/Cargo.toml --package xtask --"
+
+# crates.io 429s and slow replies fail a job that a retry would save (#2839): Cargo's defaults are 3 and 30 s.
+[net]
+retry = 10
+
+[http]
+timeout = 60

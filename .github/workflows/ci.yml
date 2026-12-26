@@ -155,6 +155,8 @@ jobs:
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
+      # The Rust test shards (#2972): linux, less the android/ files no Rust test reads.
+      rust: ${{ steps.pick.outputs.rust }}
       apk: ${{ steps.pick.outputs.apk }}
       windows: ${{ steps.pick.outputs.windows }}
       fleet: ${{ steps.pick.outputs.fleet }}
@@ -244,6 +246,7 @@ jobs:
           # Hand-started runs, and a push without a usable previous commit, check everything.
           lint=true
           linux=true
+          rust=true
           apk=true
           windows=true
           fleet=true
@@ -259,6 +262,14 @@ jobs:
             android=false
             core=false
             fleet_files=false
+            # Fleet-class files that lint reads (#2972): prepush.sh and prepush.ps1 (the ktlint pin
+            # check), the Python tests under scripts/ (test_maestro_mail_env.py reads maestro.yml).
+            lint_files=false
+            # android/ files the Rust tests read (#2972): xtask's tests read android/app/build.gradle.kts,
+            # android/app/licences, android/app/src/main and android/gradlew; ffi's build.rs reads res.
+            # Fails closed: only android/app/src/test, android/app/src/androidTest and android/maestro
+            # leave it false. (prepush.* is read by xtask's pin test too, but lint runs the same check.)
+            android_rust=false
             fleet_scripts=false
             workflows=false
             other=false
@@ -284,15 +295,20 @@ jobs:
                 # It also lists the tracked files here (git ls-files) to check screens.json's path
                 # rules: a file deleted or renamed away (not at HEAD) can break a rule.
                 android/app/src/main/*)
-                  android=true
+                  android=true; android_rust=true
                   if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
                   ;;
-                android/*) android=true ;;
+                # Kotlin tests: no Rust test reads them (#2972).
+                android/app/src/test/* | android/app/src/androidTest/*) android=true ;;
+                android/*) android=true; android_rust=true ;;
                 # qa-pgp-fixture.test.ps1 serves these fixtures to the script it tests.
                 core/crates/mailcrane-pgp/tests/fixtures/qa/*) core=true; fleet_reads=true ;;
-                core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                # cargo-net-retry.test.ps1 reads both cargo config files (#2839).
+                .cargo/* | core/.cargo/*) core=true; fleet_reads=true ;;
+                core/* | Cargo.* | rust-toolchain*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
                 scripts/fleet/fixtures/actionlint/*) actionlint=true ;;
+                scripts/fleet/prepush.sh | scripts/fleet/prepush.ps1) fleet_files=true; fleet_scripts=true; lint_files=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 # actionlint's configuration, fleet work like the workflows it reads (#1201).
                 .github/actionlint.yaml) fleet_files=true; actionlint=true ;;
@@ -302,11 +318,11 @@ jobs:
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
                 .github/actions/*) workflows=true; other=true; actionlint=true ;;
-                .github/workflows/*) fleet_files=true; actionlint=true; fleet_reads=true ;;
+                .github/workflows/*) fleet_files=true; actionlint=true; fleet_reads=true; lint_files=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
-                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
-                scripts/*.py) fleet_files=true ;;
+                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true; lint_files=true ;;
+                scripts/*.py) fleet_files=true; lint_files=true ;;
                 # The nightly's Gradle retry: its test is a fleet test (#1988), whatever the file links.
                 scripts/ci/gradle-retry.sh) other=true; fleet_reads=true ;;
                 scripts/*.md | scripts/*.ps1 | scripts/*.sh | scripts/*.yml)
@@ -331,8 +347,18 @@ jobs:
             # a class known not to need it; any other path (a new top-level file,
             # .cargo, .github/actions) runs it.
             linux="$code"
+            # The Rust test shards (#2972): not for an android/ change no Rust test reads.
+            rust=false
+            if [ "$core" = true ] || [ "$other" = true ] || [ "$android_rust" = true ]; then rust=true; fi
+            # lint reads only core, android/app, design/, the scripts/ Python tests, prepush.* and
+            # the workflow files (#2972): a fleet change outside those skips it and advisories.
             lint=false
-            if [ "$code" = true ] || [ "$fleet_files" = true ]; then lint=true; fi
+            if [ "$code" = true ] || [ "$lint_files" = true ]; then lint=true; fi
+            # A merge group keeps every job it ran before (#2972): the queue is the full check.
+            if [ "$EVENT" = merge_group ]; then
+              rust="$linux"
+              if [ "$fleet_files" = true ]; then lint=true; fi
+            fi
             # Skipped only for docs and fleet files.
             apk="$code"
             # Skipped only for docs, fleet files and android/**.
@@ -361,14 +387,16 @@ jobs:
               fi
               lint=false
               linux=false
+              rust=false
               windows=false
               fleet=false
             fi
           fi
-          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
+          echo "lint=$lint linux=$linux rust=$rust apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
           {
             echo "lint=$lint"
             echo "linux=$linux"
+            echo "rust=$rust"
             echo "apk=$apk"
             echo "windows=$windows"
             echo "fleet=$fleet"
@@ -797,7 +825,7 @@ jobs:
   test:
     name: test (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: true
       matrix:
