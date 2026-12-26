@@ -841,6 +841,13 @@ impl ParsedBody {
 /// in memory when it's opened ([`crate::pgp::open_protected`]), never here.
 /// That includes an encrypted block anywhere in its text, even one it can't
 /// be opened for (text around it, or beside an HTML part).
+///
+/// The paperclip counts the files the reader lists of the message as stored
+/// (#1726). An inline block is opened only when it is the whole message's own
+/// `text/plain` root (#526, the decryption-oracle rule), and such a message has
+/// no other part. A block in an HTML part, or beside other parts, is never
+/// decrypted, with a key or without: the reader shows the outer HTML, so a
+/// `cid:` image that HTML shows is not listed, here as there.
 pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
     match mailcrane_mime::parse_message(raw) {
         Ok(parsed) => {

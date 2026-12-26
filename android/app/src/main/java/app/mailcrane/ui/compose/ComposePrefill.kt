@@ -38,4 +38,9 @@ data class ComposePrefill(
      * Mailcrane's own access (a grant from an earlier pick) must never read a file for a sender that couldn't.
      */
     val filesGranted: Boolean = false,
+    /**
+     * An earlier share that hadn't opened Compose yet was replaced by this one (#1957): the user is told, once, where
+     * the share opens. Only a share in the waiting slot carries it, never a draft, an outbox row or the store.
+     */
+    val replacedShare: Boolean = false,
 ) : Serializable

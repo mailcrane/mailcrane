@@ -116,6 +116,19 @@ $srcDeleted = Invoke-Git @('rev-parse', 'HEAD')
 Invoke-Git @('mv', 'docs/guide.md', 'website/guide.md') | Out-Null
 $moved = Invoke-Git @('commit', '-q', '-m', 'move the linked doc out of docs/') | Out-Null
 $moved = Invoke-Git @('rev-parse', 'HEAD')
+# What the lint job and the Rust test shards read (#2972), one commit each, compared with its parent.
+$ktTest = New-Commit 'a Kotlin unit test' @{ 'android/app/src/test/T.kt' = "a`n" }
+$ktDevice = New-Commit 'a device test' @{ 'android/app/src/androidTest/D.kt' = "a`n" }
+$gradleFile = New-Commit 'build.gradle.kts' @{ 'android/app/build.gradle.kts' = "a`n" }
+$resFile = New-Commit 'a string resource' @{ 'android/app/src/main/res/values/s.xml' = "a`n" }
+$androidMisc = New-Commit 'another android file' @{ 'android/gradle.properties' = "a`n" }
+$prepushFile = New-Commit 'prepush.sh' @{ 'scripts/fleet/prepush.sh' = "a`n" }
+$prChecks = New-Commit 'pr_checks.py' @{ 'scripts/pr_checks.py' = "a`n" }
+$pyTest = New-Commit 'a scripts Python test' @{ 'scripts/test_x.py' = "a`n" }
+$fleetScript = New-Commit 'a fleet script' @{ 'scripts/fleet/y.ps1' = "a`n" }
+# A merge group's base: the commit before each head.
+$ktTestBase = Invoke-Git @('rev-parse', "$ktTest^")
+$fleetScriptBase = Invoke-Git @('rev-parse', "$fleetScript^")
 # The step fetches `before` from origin: here the repository itself, which has every commit.
 Invoke-Git @('remote', 'add', 'origin', ($repo -replace '\\', '/')) | Out-Null
 
@@ -133,7 +146,7 @@ cd "$FAKE/repo"
 [IO.File]::WriteAllText("$dir\step.sh", ($prelude + "`n" + $stepScript + "`n"), $utf8)
 
 # One case: the step's outputs as a hashtable, plus its log and exit code.
-function Invoke-Pick([string] $Event = 'push', [string] $Head, [string] $Before = '', [string] $Forced = 'false', [int] $Queued = 0, [int] $Passed = 1, [switch] $LookupFails) {
+function Invoke-Pick([string] $Event = 'push', [string] $MergeBase = '', [string] $Head, [string] $Before = '', [string] $Forced = 'false', [int] $Queued = 0, [int] $Passed = 1, [switch] $LookupFails) {
     Invoke-Git @('checkout', '-q', '--detach', $Head) | Out-Null
     [IO.File]::WriteAllText("$dir\queued", "$Queued`n", $utf8)
     [IO.File]::WriteAllText("$dir\passed", "$Passed`n", $utf8)
@@ -143,7 +156,7 @@ function Invoke-Pick([string] $Event = 'push', [string] $Head, [string] $Before 
     New-Item -ItemType Directory -Force -Path "$dir\tmp" | Out-Null
     $env:FAKE = $unix
     $env:EVENT = $Event; $env:ACTION = ''; $env:HEAD_SHA = ''; $env:SHA = $Head; $env:REPO = 'o/n'; $env:GH_TOKEN = 'unused'
-    $env:MERGE_GROUP_BASE = ''; $env:BEFORE = $Before; $env:FORCED = $Forced
+    $env:MERGE_GROUP_BASE = $MergeBase; $env:BEFORE = $Before; $env:FORCED = $Forced
     $env:RUNNER_TEMP = "$unix/tmp"; $env:GITHUB_OUTPUT = "$unix/out"
     $ErrorActionPreference = 'Continue'
     $out = & $bash "$unix/step.sh" 2>&1 | ForEach-Object { "$_" }
@@ -168,7 +181,7 @@ $r = Invoke-Pick -Head $fleet -Before $c0 -Queued 1
 Test-Pick 'a queued fleet-only push builds nothing' $r $nothing
 Check ($r.Out -match 'changes no app code') "the log says why no APK is built: $($r.Out)"
 # A fleet-only push straight to main (not queued): lint and fleet, no app jobs.
-Test-Pick 'a fleet-only push not from the queue runs lint and fleet only' (Invoke-Pick -Head $fleet -Before $c0) 'lint=true linux=false apk=false windows=false fleet=true actionlint=false'
+Test-Pick 'a fleet-only push not from the queue runs fleet only (#2972)' (Invoke-Pick -Head $fleet -Before $c0) 'lint=false linux=false apk=false windows=false fleet=true actionlint=false'
 # Docs only: nothing at all, queued or not.
 Test-Pick 'a queued docs-only push builds nothing' (Invoke-Pick -Head $docs -Before $fleet -Queued 1) $nothing
 Test-Pick 'a docs-only push not from the queue runs nothing' (Invoke-Pick -Head $docs -Before $fleet) $nothing
@@ -226,7 +239,7 @@ $fleetOnly = 'lint=false linux=false apk=false windows=false fleet=true actionli
 $none = 'lint=false linux=false apk=false windows=false fleet=false actionlint=false'
 foreach ($c in @(
         @('docs/fleet.md', $fleetDoc, $fleetOnly),
-        @('a role file under .claude/agents', $agentMd, 'lint=true linux=false apk=false windows=false fleet=true actionlint=false'),
+        @('a role file under .claude/agents (lint reads none of it, #2972)', $agentMd, 'lint=false linux=false apk=false windows=false fleet=true actionlint=false'),
         @('AGENTS.md', $agentsMd, $fleetOnly),
         @('README.md', $readme, $fleetOnly),
         @('a docs file that links to fleet.md#rules-for-every-seat', $linked, $fleetOnly),
@@ -249,6 +262,28 @@ foreach ($c in @(
 Test-Pick 'a pull request that changes only board-sync.yml runs fleet, lint and actionlint' (Invoke-Pick -Event 'pull_request' -Head $boardSync) 'lint=true linux=false apk=false windows=false fleet=true actionlint=true'
 # A queued push of these files still builds nothing: the queue ran fleet on the commit already.
 Test-Pick 'a queued docs/fleet.md push builds nothing' (Invoke-Pick -Head $fleetDoc -Before $mixed -Queued 1) $none
+
+# 5. The Rust test shards and lint follow what they read (#2972). `rust` is its own output.
+function Test-Rust([string] $What, $R, [string] $Want, [string] $WantLint) {
+    Check ($R.Code -eq 0 -and $R.O['rust'] -eq $Want -and $R.O['lint'] -eq $WantLint) "$What`n  want rust=$Want lint=$WantLint`n  got  rust=$($R.O['rust']) lint=$($R.O['lint']) (exit $($R.Code))`n$($R.Out)"
+}
+Test-Rust 'a Kotlin unit test skips the Rust tests' (Invoke-Pick -Event 'pull_request' -Head $ktTest) 'false' 'true'
+Test-Rust 'a device test skips the Rust tests' (Invoke-Pick -Event 'pull_request' -Head $ktDevice) 'false' 'true'
+Test-Rust 'build.gradle.kts runs the Rust tests (xtask reads it)' (Invoke-Pick -Event 'pull_request' -Head $gradleFile) 'true' 'true'
+Test-Rust 'a string resource runs the Rust tests (ffi build.rs reads res)' (Invoke-Pick -Event 'pull_request' -Head $resFile) 'true' 'true'
+Test-Rust 'an android file no rule names runs the Rust tests' (Invoke-Pick -Event 'pull_request' -Head $androidMisc) 'true' 'true'
+Test-Rust 'a main-source Kotlin edit runs the Rust tests' (Invoke-Pick -Event 'pull_request' -Head $srcEdited) 'true' 'true'
+Test-Rust 'core runs the Rust tests' (Invoke-Pick -Event 'pull_request' -Head $core) 'true' 'true'
+Test-Rust 'a fleet script skips the Rust tests and lint' (Invoke-Pick -Event 'pull_request' -Head $fleetScript) 'false' 'false'
+Test-Rust 'prepush.sh runs lint (the ktlint pin check)' (Invoke-Pick -Event 'pull_request' -Head $prepushFile) 'false' 'true'
+Test-Rust 'pr_checks.py runs lint' (Invoke-Pick -Event 'pull_request' -Head $prChecks) 'false' 'true'
+Test-Rust 'a scripts Python test runs lint' (Invoke-Pick -Event 'pull_request' -Head $pyTest) 'false' 'true'
+Test-Rust 'a workflow file runs lint (a Python test reads maestro.yml)' (Invoke-Pick -Event 'pull_request' -Head $boardSync) 'false' 'true'
+# A merge group keeps every job it ran before (#2972).
+Test-Rust 'a merge group with a Kotlin test still runs the Rust tests' (Invoke-Pick -Event 'merge_group' -MergeBase $ktTestBase -Head $ktTest) 'true' 'true'
+Test-Rust 'a merge group with a fleet script still runs lint' (Invoke-Pick -Event 'merge_group' -MergeBase $fleetScriptBase -Head $fleetScript) 'false' 'true'
+# The full run (no base) and the schedule check everything, rust too.
+Test-Rust 'a hand-started run runs the Rust tests' (Invoke-Pick -Event 'workflow_dispatch' -Head $ktTest -Before $c0) 'true' 'true'
 
 # Hand-started runs check everything, whatever changed.
 Test-Pick 'a hand-started run checks everything' (Invoke-Pick -Event 'workflow_dispatch' -Head $fleet -Before $c0) $all

@@ -51,7 +51,7 @@ reader shows every line of each paragraph in that paragraph's direction.
 
 `rtl-wrapped-qa/` holds the other device cases of #1867's QA recipe, one
 plain-text message each, to `test@example.org`, for QA to deliver as a
-folder with `scripts/fleet/qa/deliver.ps1` once #2964 adds it. Each line
+folder with `scripts/fleet/qa/deliver.ps1`. Each line
 keeps its own direction:
 
 - `case3-ordinary-english.eml`, "1867 case 3: ordinary English": a short
@@ -63,3 +63,15 @@ keeps its own direction:
 - `case6-long-unwrapped-line.eml`, "1867 case 6: long unwrapped English
   line": an Arabic line, then one unwrapped English line of 437 characters
   that names an Arabic word.
+
+Three invitations to `test@example.org` for #2675:
+
+| Fixture | From | ORGANIZER | The card's line |
+| --- | --- | --- | --- |
+| `invite-organiser-sent-by.eml` | `assistant@corp.example` | `boss@company.example`, `SENT-BY` `assistant@corp.example` | "Sent by assistant@corp.example for the organiser (the sender says so)", neutral |
+| `invite-organiser-calendar-id.eml` | `colleague@company.example` | `abc123@group.calendar.google.com`, a shared Google calendar | "Sent by colleague@company.example; the organiser is a shared calendar", neutral |
+| `invite-organiser-same-org-failed.eml` | `ceo@company.example` | `ceo@company.example` | "Sent by ceo@company.example. The sender check failed for this address", a warning |
+
+The last has the provider's `Authentication-Results` (`mx1.example.org`,
+`dmarc=fail`) above its `Received` header, as `auth-fail.eml`: it is read as the provider's while the
+account has no other authserv-id set.
