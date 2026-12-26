@@ -1910,7 +1910,10 @@ internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): Attachment
     var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
-    val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
+    val openChecked: (AttachmentInfo) -> Unit = { a ->
+        // No screen lock: a key that needed one is gone, and the view model says to set one up (#2777 QA).
+        viewModel.openAttachment(a, attachmentCacheDir(context)) { DeviceAuth.available(context) }
+    }
     val createDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val a = saving
@@ -1922,7 +1925,7 @@ internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): Attachment
                     a,
                     attachmentCacheDir(context),
                     DocumentTarget(context.applicationContext, uri),
-                )
+                ) { DeviceAuth.available(context) }
             }
         }
     UnlockPrompt(viewModel)
