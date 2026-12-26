@@ -20,8 +20,9 @@ Machine-wide daemons a run may start (the adb server, an sccache server that res
 shared by every seat, so they are left running: each process is checked to be in the job before it's
 stopped, and those are skipped by name. So is what a detached one started inside the job (an sccache
 server's rustc compilers compile for every seat, #1686): a process whose parent chain, inside the job, reaches
-a spared process whose own parent isn't in the job. A client the run's own cargo started (cargo, sccache,
-rustc) is spared by name but shelters nothing, so a hung compile of this run is stopped. A link counts only when the parent was created no later than the child, so a reused parent id
+a spared process whose own parent isn't in the job, or is itself spared (a client starting the server). A
+client the run's own cargo started (cargo, sccache, rustc) shelters nothing, and is stopped too once its cargo
+has gone (#3077), so neither a hung compile of this run nor one the client starts late survives. A link counts only when the parent was created no later than the child, so a reused parent id
 spares nothing; a parent that has exited ends the chain, so an orphan is stopped.
 
 The job type is compiled (Add-Type) only when a function needs it, never for the records alone, and a
@@ -155,20 +156,40 @@ public sealed class FleetJob : IDisposable {
         return false;
     }
 
-    // Stops every process in the job but the ones named in keep (an image name without .exe) and what a
-    // spared one started inside the job (its parent chain reaches it, SparedByAncestry), until none is left
-    // or 5 s have passed; each is checked to be in the job through its own handle, so a reused id is never
-    // stopped. Ids() holds at most 1024 processes. Returns how many it couldn't stop; spared ones aren't counted.
+    // Stops every process in the job but the shared daemons named in keep (an image name without .exe) and what
+    // one started inside the job (its parent chain reaches it, SparedByAncestry), until a round finds nothing
+    // left to stop or 5 s have passed; each is checked to be in the job through its own handle, so a reused id is
+    // never stopped. Ids() holds at most 1024 processes. Returns how many it couldn't stop; spared ones aren't
+    // counted.
+    //
+    // A process named in keep is one of two things, told apart by where it sits in the job's tree the first time
+    // it's seen, and remembered by id and creation time (#3077). A shared daemon: its parent isn't in the job (or is
+    // a later process under a reused id, or was never seen), or its parent is itself named in keep (an sccache
+    // client starting the server). It's spared, with what it starts. Or this run's own client: its parent is an
+    // ordinary process of the run (cargo -> sccache -> rustc), alive when the client was created. A client shelters
+    // nothing, and once its parent has gone, or was stopped a round ago and won't go, it's stopped too, so it can't
+    // start a compiler after the last round: until then the round isn't the last. adb and sccache start their
+    // servers from a client of their own (fork-server, --start-server), which is what keeps a server the run
+    // started spared; a server run in the foreground by a plain process of the run would be taken for a client.
     public int StopAllBut(string[] keep) {
         var spare = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
         int left = 0;
-        var detachedAt = new Dictionary<int, long>();
+        // Every process seen in any round: its creation time, and what it was (o ordinary, c client, d daemon).
+        var seenAt = new Dictionary<int, long>();
+        var kind = new Dictionary<int, char>();
+        // The last time each was known alive (its exit time once it has exited), and the ones stopped in an
+        // earlier round (by creation time).
+        var aliveUntil = new Dictionary<int, long>();
+        var told = new Dictionary<int, long>();
         for (int round = 0; round < 50; round++) {
             left = 0;
+            int waiting = 0;
             // One look at the job per round: who is in it, by name, creation time and parent id.
             var create = new Dictionary<int, long>();
+            var until = new Dictionary<int, long>();
+            var toldNow = new Dictionary<int, long>();
             var parent = new Dictionary<int, int>();
-            var spared = new HashSet<int>();
+            var named = new List<int>();
             var ordinary = new List<int>();
             foreach (int id in Ids()) {
                 IntPtr p = OpenProcess(ProcessAccess, false, id);
@@ -180,50 +201,108 @@ public sealed class FleetJob : IDisposable {
                     int length = name.Capacity;
                     string image = QueryFullProcessImageName(p, 0, name, ref length) ? Path.GetFileNameWithoutExtension(name.ToString()) : "";
                     long made, exited, kernel, user;
-                    if (GetProcessTimes(p, out made, out exited, out kernel, out user)) create[id] = made;
+                    if (GetProcessTimes(p, out made, out exited, out kernel, out user)) {
+                        create[id] = made;
+                        until[id] = exited != 0 ? exited : DateTime.UtcNow.ToFileTimeUtc();
+                    }
                     ProcessBasicInformation info;
                     int returned;
                     if (NtQueryInformationProcess(p, 0, out info, Marshal.SizeOf(typeof(ProcessBasicInformation)), out returned) == 0)
                         parent[id] = (int)info.parentId.ToInt64();
-                    if (spare.Contains(image)) spared.Add(id); else ordinary.Add(id);
+                    if (spare.Contains(image)) named.Add(id); else ordinary.Add(id);
                 } finally { CloseHandle(p); }
             }
-            // Only a detached daemon (its parent isn't in the job, or is a later process under a reused id)
-            // shelters its descendants: a client the run's own cargo started (cargo -> sccache -> rustc) is
-            // spared by name but its children are not, so a hung compile of this run is still stopped. The
-            // set is decided from the first look only: once cargo is stopped, its client's parent is gone,
-            // and it must not then look detached in a later round.
-            if (round == 0) {
-                foreach (int id in spared) {
-                    int up;
-                    long upTime, childTime;
-                    if (parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && create.TryGetValue(id, out childTime) && upTime <= childTime) continue;
-                    if (create.TryGetValue(id, out childTime)) detachedAt[id] = childTime;
-                }
-            }
+            foreach (int id in ordinary) { Remember(id, 'o', create, seenAt, kind); Alive(id, create, until, seenAt, aliveUntil); }
+            // Oldest first, so a parent named in keep is placed before its child.
+            named.Sort((a, b) => TimeOf(a, create).CompareTo(TimeOf(b, create)));
             var detached = new HashSet<int>();
-            foreach (var d in detachedAt) {
-                long now;
-                if (create.TryGetValue(d.Key, out now) && now == d.Value) detached.Add(d.Key);
+            foreach (int id in named) {
+                long childTime;
+                if (!create.TryGetValue(id, out childTime)) continue;
+                long known;
+                if (!seenAt.TryGetValue(id, out known) || known != childTime) {
+                    char up = ParentKind(id, childTime, parent, create, seenAt, kind, aliveUntil);
+                    // Its parent was read just before it appeared: placed next round, spared until then.
+                    if (up == '?') { detached.Add(id); waiting++; continue; }
+                    Remember(id, up == 'o' ? 'c' : 'd', create, seenAt, kind);
+                }
+                Alive(id, create, until, seenAt, aliveUntil);
+            }
+            var clients = new List<int>();
+            foreach (int id in named) {
+                long now, known;
+                if (!create.TryGetValue(id, out now) || !seenAt.TryGetValue(id, out known) || known != now) continue;
+                if (kind[id] == 'd') detached.Add(id); else clients.Add(id);
             }
             foreach (int id in ordinary) {
                 if (SparedByAncestry(id, create, parent, detached)) continue;
-                IntPtr p = OpenProcess(ProcessAccess, false, id);
-                if (p == IntPtr.Zero) continue;
-                try {
-                    // Still in the job, and the same process: its creation time is what it was a moment ago.
-                    bool inJob;
-                    long made, exited, kernel, user;
-                    if (!IsProcessInJob(p, job, out inJob) || !inJob) continue;
-                    if (!GetProcessTimes(p, out made, out exited, out kernel, out user) || (create.ContainsKey(id) && create[id] != made)) continue;
-                    TerminateProcess(p, 1);
-                    left++;
-                } finally { CloseHandle(p); }
+                if (Stop(id, create, toldNow)) left++;
             }
-            if (left == 0) return 0;
+            foreach (int id in clients) {
+                // A client a daemon started (it has none, but a reused id could say so) is the daemon's.
+                if (SparedByAncestry(id, create, parent, detached)) continue;
+                int up;
+                long upTime, toldTime;
+                // Its cargo is still there and wasn't stopped in an earlier round: the client goes once it has gone,
+                // or a round after it was stopped, if it won't go.
+                if (parent.TryGetValue(id, out up) && create.TryGetValue(up, out upTime) && upTime <= create[id]
+                    && !(told.TryGetValue(up, out toldTime) && toldTime == upTime)) { waiting++; continue; }
+                if (Stop(id, create, toldNow)) left++;
+            }
+            foreach (var t in toldNow) told[t.Key] = t.Value;
+            if (left == 0 && waiting == 0) return 0;
+            left += waiting;
             Thread.Sleep(100);
         }
         return left;
+    }
+
+    static long TimeOf(int id, Dictionary<int, long> create) {
+        long t;
+        return create.TryGetValue(id, out t) ? t : long.MaxValue;
+    }
+
+    static void Remember(int id, char what, Dictionary<int, long> create, Dictionary<int, long> seenAt, Dictionary<int, char> kind) {
+        long made;
+        if (!create.TryGetValue(id, out made)) return;
+        long known;
+        if (seenAt.TryGetValue(id, out known) && known == made) return;
+        seenAt[id] = made;
+        kind[id] = what;
+    }
+
+    // Notes that the process seen under id (the one remembered) was alive until this round's look at it.
+    static void Alive(int id, Dictionary<int, long> create, Dictionary<int, long> until, Dictionary<int, long> seenAt, Dictionary<int, long> aliveUntil) {
+        long made, known, last;
+        if (create.TryGetValue(id, out made) && seenAt.TryGetValue(id, out known) && known == made && until.TryGetValue(id, out last)) aliveUntil[id] = last;
+    }
+
+    // What the parent of a process created at childTime was, as first seen in any round: o, c or d, or 'd' when
+    // it's not known (not in the job, never seen, or a later process under a reused id, or gone before the child
+    // was created, so the id may have been reused in between), which is how a daemon started from outside the job
+    // looks. '?' when the parent is still there but was last read before the child was created: ask next round.
+    public static char ParentKind(int id, long childTime, Dictionary<int, int> parent, Dictionary<int, long> create, Dictionary<int, long> seenAt, Dictionary<int, char> kind, Dictionary<int, long> aliveUntil) {
+        int up;
+        long upTime, last, now;
+        if (!parent.TryGetValue(id, out up) || !seenAt.TryGetValue(up, out upTime) || upTime > childTime) return 'd';
+        if (aliveUntil.TryGetValue(up, out last) && last >= childTime) return kind[up];
+        return create.TryGetValue(up, out now) && now == upTime ? '?' : 'd';
+    }
+
+    // Stops one process, if it's still in the job and the one seen this round (the same creation time), and notes
+    // it in told once Windows has taken the stop. True when it was there to stop, whether or not that worked: the
+    // round isn't the last.
+    bool Stop(int id, Dictionary<int, long> create, Dictionary<int, long> told) {
+        IntPtr p = OpenProcess(ProcessAccess, false, id);
+        if (p == IntPtr.Zero) return false;
+        try {
+            bool inJob;
+            long made, exited, kernel, user;
+            if (!IsProcessInJob(p, job, out inJob) || !inJob) return false;
+            if (!GetProcessTimes(p, out made, out exited, out kernel, out user) || (create.ContainsKey(id) && create[id] != made)) return false;
+            if (TerminateProcess(p, 1)) told[id] = made;
+            return true;
+        } finally { CloseHandle(p); }
     }
 
     public void Dispose() {
