@@ -317,7 +317,13 @@
         "Bash(powershell -NoProfile -File {trusted}/dev-mail-folder.ps1)",
         "Bash(powershell -NoProfile -File {trusted}/dev-mail-folder.ps1 *)",
         "Bash(pwsh -NoProfile -File {trusted}/dev-mail-folder.ps1 *)",
-        "Bash(powershell.exe -NoProfile -File {trusted}/dev-mail-folder.ps1 *)"
+        "Bash(powershell.exe -NoProfile -File {trusted}/dev-mail-folder.ps1 *)",
+        "Bash({trusted}/qa/navmode.ps1)",
+        "Bash({trusted}/qa/navmode.ps1 *)",
+        "Bash(powershell -NoProfile -File {trusted}/qa/navmode.ps1)",
+        "Bash(powershell -NoProfile -File {trusted}/qa/navmode.ps1 *)",
+        "Bash(pwsh -NoProfile -File {trusted}/qa/navmode.ps1 *)",
+        "Bash(powershell.exe -NoProfile -File {trusted}/qa/navmode.ps1 *)"
       ],
       "ask": [
         "Bash(cargo *)",
