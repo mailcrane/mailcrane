@@ -17,7 +17,7 @@ mod display_name;
 
 pub use display_name::{
     address_claim_warning, address_organisation, display_name_warning, name_claims_other,
-    real_domain, self_claim, unbacked_claim, DisplayNameWarning,
+    real_domain, self_claim, shown_address, unbacked_claim, DisplayNameWarning,
 };
 pub use mailcrane_mime::auth::AuthResult;
 

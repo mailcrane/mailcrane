@@ -527,10 +527,35 @@ fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64
     // separator as well (#2556). A name that claims another address or
     // organisation is left out (#2864): the forward's reader sees this block
     // as plain text with no banner, so a faithful quote would mislead them.
+    // So is an address that claims one by itself: it is quoted as the reader
+    // shows it, only its real domain, and an entry left with neither a name
+    // nor an address is dropped (#3054). The list keeps every honest entry.
     let list = |addrs: &[Address]| {
         addrs
             .iter()
-            .map(|a| mailcrane_mime::line_chars(&format_entry(&without_lookalike_name(a))))
+            .filter_map(|a| {
+                let mut shown = without_lookalike_name(a);
+                shown.email = crate::phishing::shown_address(&a.email);
+                // Only an entry the claim emptied: one stored empty is quoted
+                // as before.
+                let nothing = shown.email.is_empty()
+                    && !a.email.is_empty()
+                    && shown
+                        .name
+                        .as_deref()
+                        .is_none_or(mailcrane_mime::line_shows_nothing);
+                if nothing {
+                    return None;
+                }
+                // A kept name with the claim emptied: the name alone, as the
+                // reader shows it, never `Name <>`.
+                Some(match shown.name {
+                    Some(name) if shown.email.is_empty() && !a.email.is_empty() => {
+                        mailcrane_mime::line_chars(&name)
+                    }
+                    _ => mailcrane_mime::line_chars(&format_entry(&shown)),
+                })
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
