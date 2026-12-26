@@ -9,6 +9,8 @@ One of five parts of the former qa-helpers.test.ps1 (#3095); the shared fakes ar
 scripts/fleet/qa-helpers-misc.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
+. (Join-Path $PSScriptRoot 'git-clean-env.ps1')
+$null = Clear-GitEnv   # this part runs git init; the fakes file clears too, and #2392's guard reads this file for the pair
 . (Join-Path $PSScriptRoot 'qa-helpers.fakes.ps1')
 
 # ---- language.ps1 (#3034): the per-app locale route against the fake adb
