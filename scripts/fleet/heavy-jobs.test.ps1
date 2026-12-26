@@ -113,11 +113,30 @@ function Wait-Gone([int] $Id, [int] $Seconds) {
     while ((Get-Process -Id $Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
     return -not (Get-Process -Id $Id -ErrorAction SilentlyContinue)
 }
+# Whether the process with this id and start time (UTC ticks) is gone (#3076): Windows reuses ids, so a later
+# process holding the same id isn't the one that was stopped.
+function Test-SameProcessAlive([int] $Id, [long] $StartTicks) {
+    $q = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $q) { return $false }
+    # The compiler runs as this account, so its start time is readable: one that can't be read is another process.
+    try { return $q.StartTime.ToUniversalTime().Ticks -eq $StartTicks } catch { return $false }
+}
+function Wait-GoneExact([int] $Id, [long] $StartTicks, [int] $Seconds) {
+    if ($Id -le 0) { return $false }
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Test-SameProcessAlive $Id $StartTicks) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+    return -not (Test-SameProcessAlive $Id $StartTicks)
+}
 function Get-Output($Run) {
     (@('out', 'err') | ForEach-Object { $f = Join-Path $tmp "$($Run.Name).$_"; if (Test-Path $f) { Get-Content $f } }) -join "`n"
 }
 
 $grandPids = @()
+# A process under a reused id isn't the one asked about (#3076): this shell, by its own start time and by another.
+$selfStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+Check (Test-SameProcessAlive $PID $selfStart) 'a process is alive by its id and start time'
+Check (-not (Test-SameProcessAlive $PID ($selfStart - 1))) 'a later process under a reused id is not the one that was stopped'
+Check (Wait-GoneExact $PID ($selfStart - 1) 1) 'Wait-GoneExact counts a stopped process as gone though its id is reused'
 try {
     # 1. -Cancel stops the whole job, a grandchild whose parent has exited included.
     $run = Start-Run 'cancel' 120
@@ -247,7 +266,7 @@ Start-Sleep -Seconds 120
     # of the watchdog's loop, when the client's parent is gone) is still stopped: the detached set is fixed from
     # the first look. The client waits for its parent (the top script) to go, then starts the compiler at once.
     $lateClient = Join-Path $tmp 'scc3-client.ps1'
-    "param(`$Out, `$ChildFile, `$Boss) trap { `$_ | Out-String | Set-Content -LiteralPath (`$Out + '.err'); break }; `$null = [Diagnostics.Process]::Start('$fastChildExe', '-n 1 127.0.0.1'); `$PID | Set-Content -LiteralPath `$Out; while (Get-Process -Id `$Boss -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 5 }; for (`$i = 0; `$i -lt 20; `$i++) { `$c = [Diagnostics.Process]::Start('$fastChildExe', '-n 120 127.0.0.1'); Add-Content -LiteralPath `$ChildFile -Value `$c.Id; Start-Sleep -Milliseconds 100 }; Start-Sleep -Seconds 120" | Set-Content $lateClient
+    "param(`$Out, `$ChildFile, `$Boss) trap { `$_ | Out-String | Set-Content -LiteralPath (`$Out + '.err'); break }; `$null = [Diagnostics.Process]::Start('$fastChildExe', '-n 1 127.0.0.1'); `$PID | Set-Content -LiteralPath `$Out; while (Get-Process -Id `$Boss -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 5 }; for (`$i = 0; `$i -lt 20; `$i++) { `$c = [Diagnostics.Process]::Start('$fastChildExe', '-n 120 127.0.0.1'); Add-Content -LiteralPath `$ChildFile -Value ([string]`$c.Id + ' ' + `$c.StartTime.ToUniversalTime().Ticks); Start-Sleep -Milliseconds 100 }; Start-Sleep -Seconds 120" | Set-Content $lateClient
     $h = @{ c = Join-Path $tmp 'scc3-c.pid'; k = Join-Path $tmp 'scc3-k.pid' }
     $scc3Top = Join-Path $tmp 'scc3-top.ps1'
     @"
@@ -267,13 +286,16 @@ Start-Sleep -Seconds 120
     while ((Get-Date) -lt $until -and -not (Test-Path $h.k)) { Start-Sleep -Milliseconds 100 }
     $lateClientPid = if (Test-Path $h.c) { [int]((Get-Content -Raw $h.c).Trim()) } else { 0 }
     Start-Sleep -Seconds 6
-    $kids = @(try { if (Test-Path $h.k) { Get-Content $h.k -ErrorAction Stop | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } } } catch { })
+    # Each line is a compiler's id and start time: the id alone may already belong to a later compiler (#3076).
+    $kidRows = @(try { if (Test-Path $h.k) { Get-Content $h.k -ErrorAction Stop | Where-Object { $_ -match '^\d+ \d+$' } | ForEach-Object { , @([int]($_ -split ' ')[0], [long]($_ -split ' ')[1]) } } } catch { })
+    $kids = @($kidRows | ForEach-Object { $_[0] })
     $lateChild = if ($kids.Count -gt 0) { $kids[0] } else { 0 }
+    $lateChildStart = if ($kidRows.Count -gt 0) { $kidRows[0][1] } else { 0L }
     $grandPids += $lateClientPid
     if (Test-Path ($h.c + '.err')) { Write-Host (Get-Content -Raw ($h.c + '.err')) }
     $grandPids += $kids
     Check ($lateChild -gt 0) 'the client started a compiler once its cargo was stopped' $out
-    Check ($lateChild -gt 0 -and (Wait-Gone $lateChild 30)) "-Cancel stops a compiler the client starts after its cargo is stopped" ($out + " kids=" + ($kids -join ',') + " alive=" + (@($kids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) -join ',') + " client=$lateClientPid " + [bool](Get-Process -Id $lateClientPid -ErrorAction SilentlyContinue))
+    Check ($lateChild -gt 0 -and (Wait-GoneExact $lateChild $lateChildStart 30)) "-Cancel stops a compiler the client starts after its cargo is stopped" ($out + " kids=" + ($kids -join ',') + " alive=" + (@($kidRows | Where-Object { Test-SameProcessAlive $_[0] $_[1] } | ForEach-Object { $_[0] }) -join ',') + " client=$lateClientPid " + [bool](Get-Process -Id $lateClientPid -ErrorAction SilentlyContinue))
     Check ($p3.WaitForExit(90000)) 'the cancelled run has ended' (Get-Output $c3)
 
     # 3b. A run that ends at once, before its watchdog has even started (#2383): no wait for the watchdog here.
