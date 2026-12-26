@@ -1339,6 +1339,33 @@ fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
     check_unlock_cost(&keys)
 }
 
+/// `n` parsed copies of one key (armored blocks put one after another parse as the first only).
+fn copies(n: usize, armored: &[u8]) -> Vec<ParsedKey> {
+    (0..n).map(|_| only(armored)).collect()
+}
+
+/// `keys` keys, each [`argon2_key_with_parts`] of `parts`, in one file.
+fn argon2_keys(keys: usize, parts: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
+    check_unlock_cost(&copies(keys, &argon2_key_with_parts(parts, m_enc, t)))
+}
+
+/// alice's key with `parts` Argon2-protected parts: the primary key and `parts - 1` subkeys, the
+/// first subkey copied as often as needed.
+fn argon2_key_with_parts(parts: usize, m_enc: u8, t: u8) -> Vec<u8> {
+    let (mut key, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
+    key.primary_key = pgp::packet::SecretKey::new(
+        key.primary_key.public_key().clone(),
+        argon2_params(m_enc, t),
+    )
+    .unwrap();
+    let mut sub = key.secret_subkeys.first().unwrap().clone();
+    sub.key = pgp::packet::SecretSubkey::new(sub.key.public_key().clone(), argon2_params(m_enc, t))
+        .unwrap();
+    key.secret_subkeys = vec![sub; parts - 1];
+    key.to_armored_bytes(ArmorOptions::default()).unwrap()
+}
+
 #[test]
 fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
     // At the per-part cap, two parts fit the file's budget and a third doesn't: each part is within
@@ -1349,14 +1376,29 @@ fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
         argon2_file(3, max.0, max.1),
         Err(KeyError::TooCostlyTogether)
     );
-    // Cheap parts: the count cap.
-    assert_eq!(argon2_file(MAX_PROTECTED_PARTS, 8, 1), Ok(()));
-    assert_eq!(
-        argon2_file(MAX_PROTECTED_PARTS + 1, 8, 1),
-        Err(KeyError::Unsupported {
-            what: "this many passphrase-protected keys in one file"
-        })
-    );
+    // Cheap parts: the per-key and the per-file count caps (#2117), from the numbers in the spec
+    // and the packets built, not from `protected_parts`.
+    let too_many = Err(KeyError::Unsupported {
+        what: "this many passphrase-protected keys in one file",
+    });
+    // 6 keys of a primary and 2 subkeys (18 parts) import: more than one key's cap in all.
+    assert_eq!(argon2_keys(6, 3, 8, 1), Ok(()));
+    // One key: 16 parts pass, 17 are refused.
+    assert_eq!(argon2_keys(1, 16, 8, 1), Ok(()));
+    assert_eq!(argon2_keys(1, 17, 8, 1), too_many);
+    // The file: 64 parts over several keys pass, 65 are refused.
+    assert_eq!(argon2_keys(4, 16, 8, 1), Ok(()));
+    assert_eq!(argon2_keys(5, 16, 8, 1), too_many);
+    let mut sixty_five = copies(4, &argon2_key_with_parts(16, 8, 1));
+    sixty_five.push(only(&argon2_locked_alice(8, 1)));
+    assert_eq!(check_unlock_cost(&sixty_five), too_many);
+    // MAX_KEYS keys with one part each: refused by the file cap.
+    assert_eq!(argon2_file(MAX_KEYS, 8, 1), too_many);
+    // Unprotected and public-only keys count nothing.
+    let mut mixed = copies(4, &argon2_key_with_parts(16, 8, 1));
+    mixed.push(only(&fixture("alice.pub.asc")));
+    mixed.extend(parse_keys(&fixture("alice.sec.asc")).unwrap());
+    assert_eq!(check_unlock_cost(&mixed), Ok(()));
     // One part over its own cap is refused as before.
     assert_eq!(argon2_file(1, max.0 + 1, 1), Err(KeyError::TooCostly));
     // Unprotected keys cost nothing.
