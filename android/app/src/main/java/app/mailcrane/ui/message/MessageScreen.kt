@@ -70,6 +70,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -87,6 +88,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -159,7 +161,10 @@ import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -1970,6 +1975,7 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
     val context = LocalContext.current
     val title = stringResource(R.string.pgp_unlock_title)
     val request by viewModel.unlock.collectAsStateWithLifecycle()
+    val window = LocalWindowInfo.current
     LaunchedEffect(request) {
         val seq = request?.seq ?: return@LaunchedEffect
         val activity = context as? FragmentActivity
@@ -1977,26 +1983,61 @@ private fun UnlockPrompt(viewModel: MessageViewModel) {
             viewModel.appLock.endAuthentication(ok)
             viewModel.unlockDone(seq, ok)
         }
-        when {
-            // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review). One gone
-            // without an answer reaching us counts as a cancel, so no request or app-lock pause is left behind.
-            !viewModel.firstShow(seq) ->
-                if (activity != null &&
-                    DeviceAuth.showing(activity)
-                ) {
-                    DeviceAuth.listen(activity, answer)
-                } else {
-                    answer(false)
+        val asked =
+            when {
+                // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review). One gone
+                // without an answer reaching us counts as a cancel, so no request or app-lock pause is left behind.
+                !viewModel.firstShow(seq) ->
+                    if (activity != null &&
+                        DeviceAuth.showing(activity)
+                    ) {
+                        DeviceAuth.listen(activity, answer)
+                        true
+                    } else {
+                        answer(false)
+                        false
+                    }
+                activity == null || !DeviceAuth.available(context) -> {
+                    viewModel.unlockUnavailable(seq)
+                    false
                 }
-            activity == null || !DeviceAuth.available(context) -> viewModel.unlockUnavailable(seq)
-            // Another message's prompt is up (a conversation's other card, #2777 review): a second one would take
-            // its answer, so this one isn't shown and says to unlock, as a cancel does.
-            DeviceAuth.showing(activity) -> viewModel.unlockDone(seq, ok = false)
-            else -> {
-                viewModel.appLock.beginAuthentication()
-                DeviceAuth.prompt(activity, title, answer)
+                // Another message's prompt is up (a conversation's other card, #2777 review): a second one would take
+                // its answer, so this one isn't shown and says to unlock, as a cancel does.
+                DeviceAuth.showing(activity) -> {
+                    viewModel.unlockDone(seq, ok = false)
+                    false
+                }
+                else -> {
+                    viewModel.appLock.beginAuthentication()
+                    DeviceAuth.prompt(activity, title, answer)
+                    true
+                }
             }
+        // A prompt closed with no answer reaching us (Back on the system PIN screen, #2777 QA) counts as a cancel, so
+        // the notice shows and the tap works again. An answer that did come changes the request and ends this first.
+        if (asked) {
+            awaitPromptClosed(snapshotFlow { window.isWindowFocused })
+            answer(false)
         }
+    }
+}
+
+/** How long the screen keeps its focus back before a prompt counts as closed with no answer (#2777 QA). */
+internal const val PROMPT_CLOSED_AFTER_MS = 1_500L
+
+/**
+ * Returns once the system prompt has closed (#2777 QA): the window lost its focus to it, got it back, and kept it for
+ * [settleMs]. A focus back only for a moment, as when the fingerprint dialog hands over to the PIN screen, doesn't
+ * count. Never returns while the prompt hasn't taken the focus.
+ */
+internal suspend fun awaitPromptClosed(
+    focused: Flow<Boolean>,
+    settleMs: Long = PROMPT_CLOSED_AFTER_MS,
+) {
+    while (true) {
+        focused.first { !it }
+        focused.first { it }
+        if (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) return
     }
 }
 
