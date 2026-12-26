@@ -87,27 +87,28 @@ async fn text_calls_over_a_kept_connection_share_one_connection() {
     assert_eq!(server.connections_accepted() - before, 1);
 }
 
-/// #2458 review: a kept connection idle for longer than the limit is not
-/// reused (the network may have dropped it without a word, and the next call
-/// would wait out the whole timeout on it); one used within it is.
+/// #2454: the capped call sends its own `maxBodyValueBytes`, never above
+/// the usual one.
 #[tokio::test]
-async fn a_kept_connection_idle_too_long_is_replaced() {
+async fn a_capped_text_call_sends_its_own_value_size() {
+    use mailcrane_jmap::{get_text_bodies_capped_on, TEXT_VALUE_MAX_BYTES, TEXT_VALUE_RETRY_BYTES};
     let (server, cfg, auth, session) = setup().await;
+    let conn = JmapConn::new();
     let ids = vec!["m1".to_owned()];
-    let conn = JmapConn::with_idle_limit(Duration::from_millis(400));
-    let before = server.connections_accepted();
-    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids)
-        .await
-        .expect("texts");
-    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids)
-        .await
-        .expect("texts");
-    assert_eq!(server.connections_accepted() - before, 1);
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    get_text_bodies_on(&conn, &session, &auth, &cfg, &ids)
-        .await
-        .expect("texts");
-    assert_eq!(server.connections_accepted() - before, 2);
+    for (asked, sent) in [
+        (TEXT_VALUE_RETRY_BYTES, TEXT_VALUE_RETRY_BYTES),
+        (usize::MAX, TEXT_VALUE_MAX_BYTES),
+    ] {
+        get_text_bodies_capped_on(&conn, &session, &auth, &cfg, &ids, asked)
+            .await
+            .expect("texts");
+        let body = server.api_bodies().pop().expect("a request");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            v["methodCalls"][0][1]["maxBodyValueBytes"].as_u64(),
+            Some(sent as u64)
+        );
+    }
 }
 
 /// #2548: a page can start right after an email (RFC 8620 §5.5 `anchor`,
