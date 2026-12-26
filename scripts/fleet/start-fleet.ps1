@@ -801,10 +801,23 @@ function Move-DirectoryRetry([string] $From, [string] $To, [int] $Tries = 20, [i
     }
 }
 
+# The full commit SHA of the remote-tracking origin/main, or '' when there is none (#2791). git looks a short name up in
+# refs/heads before refs/remotes, so a local branch called 'origin/main' (any seat can make one; `gh pr checkout` of a
+# PR whose head branch has that name does too) would win a plain "origin/main" lookup and feed the trusted copy. The full
+# refs/remotes/origin/main name is matched as it stands, so no branch can shadow it. A start takes its one commit from
+# Sync-FleetMain (#2809), which sets refs/remotes/origin/main to it.
+function Get-RemoteMainSha([string] $Repo) {
+    try {
+        $sha = "$(& git -C $Repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
+        if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { return '' }
+        return $sha
+    } catch { return '' }
+}
+
 # Replaces the copy with $Ref's scripts/fleet. Refuses a folder inside the repository's checkout or one that is
 # (or sits in) a link, since a link into a worktree is the same hole. It writes next to the copy and swaps, and
 # marks the files read-only. Throws with a message; the caller decides whether that stops the fleet.
-function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main') {
+function Update-TrustedFleet([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'refs/remotes/origin/main') {
     $full = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\')
     Assert-TrustedFolder $full $Repo 'trusted copy'
     $env:GIT_NO_REPLACE_OBJECTS = '1'   # a refs/replace/<sha> would make git archive read another tree for the commit (#2888 review)
@@ -1825,6 +1838,7 @@ if (-not $mainSha) { Stop-Fleet 'fetching main failed.' }
 # (#2710 review). The trusted copy, refreshed from the main just fetched from the fixed URL, before any window opens and on a restart too
 # (#2594). A failure stops a start; a restart keeps the copy it has (a dead seat must come back) and says so.
 $trustedRoot = Get-TrustedFleetRoot
+# One commit for the start: the SHA Sync-FleetMain returned, never the name 'origin/main' (#2791, #2809).
 try {
     $trustedSha = Update-TrustedFleet $root $trustedRoot $mainSha
     Write-Host "Trusted copy of scripts/fleet at $((Get-TrustedFleetScripts $trustedRoot)): origin/main $($trustedSha.Substring(0, 9))."

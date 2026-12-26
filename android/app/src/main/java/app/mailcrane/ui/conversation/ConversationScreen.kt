@@ -284,6 +284,11 @@ class ConversationViewModel
         // Whether a read has set the messages expanded at open (#1383).
         private var expandedAtOpen = false
 
+        // Main thread only: the list shown when the conversation closed, kept while a reopen reads again. A reread
+        // that fails with a passing failure puts it back, so a reopen never shows only the error where the user had a
+        // list (#2005, #781); a read that succeeds drops it.
+        private var lastRead: List<MessageSummary>? = null
+
         // The last read's oldest message by arrival among the newest it kept (#2905 review); null when that read
         // was under the cap.
         private var arrivalFloor: MessageSummary? = null
@@ -352,6 +357,9 @@ class ConversationViewModel
                 expandedAtOpen = false
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
+                // Only a non-empty list is put back after a failed reread: an empty one would show a blank
+                // screen with no error and no Try again.
+                lastRead = _messages.value?.takeIf { it.isNotEmpty() }
                 _messages.value = null
                 _loadFailed.value = false
                 reload()
@@ -791,6 +799,7 @@ class ConversationViewModel
                 follows.keys.retainAll(listed)
                 unlistedCopies.removeAll(listed)
                 _messages.value = read
+                lastRead = null
                 // After the messages, so a frame never sees this visit's flag with the last visit's list.
                 if (at == closes && !closed) _readThisVisit.value = true
                 _loadFailed.value = false
@@ -801,6 +810,17 @@ class ConversationViewModel
                     notices.post(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
                 }
                 _loadFailed.value = true
+                // A reopen whose reread failed: the list from before the close, expanded as a first open would,
+                // never an error screen over messages the user had (#2005). Not this visit's read (#1846).
+                val before = lastRead
+                if (_messages.value == null && before != null) {
+                    expandedAtOpen = true
+                    _expanded.value = initialExpanded(before)
+                    // Rows acted on before the close may show again until the next read: it is the list the
+                    // user last saw, and the next change reads again.
+                    _messages.value = before
+                    lastRead = null
+                }
             }
         }
 
