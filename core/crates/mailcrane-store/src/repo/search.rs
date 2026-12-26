@@ -3,6 +3,7 @@
 
 use super::messages::{from_row, one_copy_each, COLS};
 use super::narrow;
+use super::text_budget::set_text_bytes;
 use crate::{
     AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, RowIdentity, Store,
     StoreError, TextState,
@@ -94,10 +95,15 @@ impl Store {
     /// Indexes a message's body text for search (plain text, or text from
     /// its HTML). Returns whether the message exists.
     pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<bool, StoreError> {
-        let n = self.conn.execute(
+        let tx = self.write_tx()?;
+        let n = tx.execute(
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        if n > 0 {
+            set_text_bytes(&tx, id, text.len())?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -130,6 +136,7 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        set_text_bytes(&tx, id, text.len())?;
         tx.commit()?;
         Ok(true)
     }
@@ -188,13 +195,15 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        set_text_bytes(&tx, id, text.len())?;
         tx.commit()?;
         Ok(true)
     }
 
     /// How many messages [`Store::search_messages`] would search with
     /// `filter` without their text (#2052): no body downloaded and no text
-    /// indexed ([`TextState::NotSearched`]), of accounts with a server. Every
+    /// indexed ([`TextState::NotSearched`]), or text dropped for the
+    /// account's budget (`text_dropped`, #2124), of accounts with a server. Every
     /// field of `filter` but `limit` narrows the count as it narrows a
     /// search. `fts` should hold only terms on the header columns
     /// (`from_text`, `to_text`, `subject`), which every message has indexed:
@@ -222,14 +231,16 @@ impl Store {
         let sql = format!(
             "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
              JOIN accounts a ON a.id = f.account_id \
-             WHERE m.body_state = 'none' AND m.text_state = 0 AND a.local_only = 0 \
+             WHERE ((m.body_state = 'none' AND m.text_state = 0) OR m.text_dropped = 1) \
+             AND a.local_only = 0 \
              AND m.hidden = 0 AND m.deleted = 0{outer}{matched} \
              AND NOT EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
                WHERE m.message_id_header IS NOT NULL \
                AND c.message_id_header = m.message_id_header AND cf.account_id = f.account_id \
                AND c.date = m.date AND c.size = m.size AND c.id <> m.id \
                AND c.hidden = 0 AND c.deleted = 0{inner} \
-               AND (c.body_state <> 'none' OR c.text_state <> 0 OR c.id < m.id))",
+               AND (((c.body_state <> 'none' OR c.text_state <> 0) AND c.text_dropped = 0) \
+                 OR c.id < m.id))",
             outer = on_rows(&conditions, "m", "f"),
             inner = on_rows(&conditions, "c", "cf"),
         );

@@ -23,6 +23,7 @@ mod settings;
 mod sign_in;
 mod smime;
 mod snooze;
+mod text_budget;
 mod threads;
 mod trusted_images;
 
