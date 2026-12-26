@@ -141,6 +141,10 @@ pub struct Participant {
     pub partstat: PartStat,
     /// `RSVP=TRUE`.
     pub rsvp: bool,
+    /// The address of the `SENT-BY` parameter's `mailto:` value, as written
+    /// (RFC 5545 §3.2.18: who acts for this participant), or `None` without
+    /// one or for another URI. The sender writes it, so it is a claim only.
+    pub sent_by: Option<String>,
 }
 
 /// The event an invite carries, and what answering it needs.
@@ -574,8 +578,9 @@ pub(crate) fn mailto_address(value: &str) -> Option<String> {
 }
 
 fn participant(p: &Property) -> Option<Participant> {
+    let (address, sent_by) = participant_address(p)?;
     Some(Participant {
-        address: mailto_address(&p.value)?,
+        address,
         name: p
             .param("CN")
             .map(|n| n.trim().to_owned())
@@ -584,7 +589,32 @@ fn participant(p: &Property) -> Option<Participant> {
         rsvp: p
             .param("RSVP")
             .is_some_and(|r| r.eq_ignore_ascii_case("TRUE")),
+        sent_by,
     })
+}
+
+/// A participant's address and its `SENT-BY` address (RFC 5545 §3.2.18).
+/// The URI is quoted there, but some clients leave it bare
+/// (`SENT-BY=mailto:a@b.example:mailto:c@d.example`), and §3.2 lets no bare
+/// value hold a `:`, so the line splits after `SENT-BY=mailto`, with the
+/// rest left in the value: that is read as the `SENT-BY` address, a `:`, and
+/// the participant's own URI. Only when both parts are addresses; any other
+/// line keeps its value whole, and a `SENT-BY` that isn't a `mailto:` is
+/// `None`.
+fn participant_address(p: &Property) -> Option<(String, Option<String>)> {
+    let sent_by = p.param("SENT-BY");
+    if sent_by.is_some_and(|s| s.eq_ignore_ascii_case("mailto")) {
+        let split = p.value.split_once(':').and_then(|(by, own)| {
+            Some((
+                mailto_address(own)?,
+                mailto_address(&format!("mailto:{by}"))?,
+            ))
+        });
+        if let Some((address, by)) = split {
+            return Some((address, Some(by)));
+        }
+    }
+    Some((mailto_address(&p.value)?, sent_by.and_then(mailto_address)))
 }
 
 fn rrule_freq(rule: &str) -> Option<String> {

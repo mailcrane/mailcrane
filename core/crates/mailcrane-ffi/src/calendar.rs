@@ -178,6 +178,23 @@ pub enum OrganiserSender {
     /// (none, or not a `mailto:`). `from` is the From address, or "" when
     /// the message has none to compare ("an unknown sender").
     OtherOrganisation { from: String },
+    /// Another organisation than the organiser's, but the From is the
+    /// address the invite's `SENT-BY` names as acting for the organiser
+    /// (#2675, RFC 5545 §3.2.18): a neutral "Sent by <from> for the
+    /// organiser (the sender says so)". The sender writes the `SENT-BY`, so
+    /// it changes the wording, never removes the line.
+    OnBehalf { from: String },
+    /// The organiser is a shared calendar's own address, not a person's
+    /// (#2675: `<id>@group.calendar.google.com` or
+    /// `<id>@resource.calendar.google.com`): a neutral "Sent by <from>; the
+    /// organiser is a shared calendar". The answer still goes to the
+    /// calendar.
+    SharedCalendar { from: String },
+    /// The organiser's own organisation, or its own address, but the sender
+    /// check failed for the From (#2675): "Sent by <from>. The sender check
+    /// failed for this address", as a warning. Only a `Failed` verdict: one
+    /// that isn't verified is most mail.
+    CheckFailed { from: String },
 }
 
 impl From<core::InviteState> for InviteCard {
@@ -279,14 +296,16 @@ impl From<InviteError> for InviteFailure {
 }
 
 /// The card for an invite parsed from a message of `account` whose From
-/// address is `from`.
+/// address is `from`, which the sender check failed when `check_failed`
+/// (its `Failed` verdict, the header chip's).
 pub(crate) fn card_for(
     store: &Store,
     account: mailcrane_store::AccountId,
     invite: mime::Invite,
     from: Option<&str>,
+    check_failed: bool,
 ) -> Result<Option<InviteCard>, mailcrane_store::StoreError> {
-    let sender = organiser_sender(&invite, from);
+    let sender = organiser_sender(&invite, from, check_failed);
     Ok(
         core::invite_state_for(store, account, invite)?.map(|s| InviteCard {
             organiser_sender: sender,
@@ -303,7 +322,19 @@ pub(crate) fn card_for(
 /// The organisation rule is the From name check's
 /// ([`mailcrane_core::phishing::address_organisation`]); addresses compare
 /// by [`same_address`].
-fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<OrganiserSender> {
+///
+/// What the sender writes changes only the wording (#2675): another
+/// organisation's From is named neutrally when the organiser is a shared
+/// calendar or the organiser's `SENT-BY` is the From, and as a warning
+/// otherwise; no list of calendar or scheduling services is kept, as a
+/// genuine service and a forger send the same bytes. Only the sender check
+/// is evidence, so a From of the organiser's own organisation whose check
+/// failed is named as a warning; one not verified is most mail, and isn't.
+fn organiser_sender(
+    invite: &mime::Invite,
+    from: Option<&str>,
+    check_failed: bool,
+) -> Option<OrganiserSender> {
     use mailcrane_core::phishing::address_organisation;
     // RFC 5546 §1.4: an attendee sends a REPLY or a COUNTER, so its From is
     // never the organiser's.
@@ -316,15 +347,52 @@ fn organiser_sender(invite: &mime::Invite, from: Option<&str>) -> Option<Organis
             from: String::new(),
         });
     };
-    let organiser = invite.organizer.as_ref().map(|o| o.address.as_str());
+    let organiser = invite.organizer.as_ref();
+    let address = organiser.map(|o| o.address.as_str());
     // As the reader shows the sender (#2672): an address claiming another
     // organisation by itself shows only its real domain (self-review).
     let shown = crate::sender::reader_addr(from);
-    if organiser.and_then(address_organisation).as_deref() != Some(from_org.as_str()) {
-        return Some(OrganiserSender::OtherOrganisation { from: shown });
+    if address.and_then(address_organisation).as_deref() != Some(from_org.as_str()) {
+        // A failed check is evidence against the From (self-review): no
+        // claim of the sender's softens the warning then.
+        return Some(if check_failed {
+            OrganiserSender::OtherOrganisation { from: shown }
+        } else if address.is_some_and(shared_calendar) {
+            OrganiserSender::SharedCalendar { from: shown }
+        } else if organiser
+            .and_then(|o| o.sent_by.as_deref())
+            .is_some_and(|by| same_address(by, from))
+        {
+            OrganiserSender::OnBehalf { from: shown }
+        } else {
+            OrganiserSender::OtherOrganisation { from: shown }
+        });
     }
-    (!organiser.is_some_and(|o| same_address(o, from)))
+    if check_failed {
+        return Some(OrganiserSender::CheckFailed { from: shown });
+    }
+    (!address.is_some_and(|o| same_address(o, from)))
         .then_some(OrganiserSender::SameOrganisation { from: shown })
+}
+
+/// The domains of Google Calendar's shared and resource calendars, whose
+/// addresses are calendars, not people (#2675).
+const SHARED_CALENDAR_DOMAINS: [&str; 2] =
+    ["group.calendar.google.com", "resource.calendar.google.com"];
+
+/// `address` is a shared calendar's: its domain is one of
+/// [`SHARED_CALENDAR_DOMAINS`], in any ASCII case, with or without the
+/// root's `.`. Exactly: Google gives these calendars no subdomain, and a
+/// substring or a longer domain (`evilgroup.calendar.google.com`,
+/// `group.calendar.google.com.example`) is anyone's.
+fn shared_calendar(address: &str) -> bool {
+    let Some((_, domain)) = address.trim().rsplit_once('@') else {
+        return false;
+    };
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    SHARED_CALENDAR_DOMAINS
+        .iter()
+        .any(|d| domain.eq_ignore_ascii_case(d))
 }
 
 /// One address (#2670, criterion 4): the local part exactly as written (RFC

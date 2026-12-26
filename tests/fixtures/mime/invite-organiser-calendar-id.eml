@@ -1,0 +1,34 @@
+From: Colleague <colleague@company.example>
+To: test@example.org
+Subject: Invitation: Team offsite
+Date: Mon, 21 Dec 2026 09:00:00 +0000
+Message-ID: <organiser-calendar-id-1@company.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt9"
+
+--alt9
+Content-Type: text/plain; charset=UTF-8
+
+You have been invited to Team offsite.
+
+--alt9
+Content-Type: text/calendar; charset=UTF-8; method=REQUEST
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example Corp//Example Calendar 70.9054//EN
+METHOD:REQUEST
+BEGIN:VEVENT
+DTSTART:20261230T140000Z
+DTEND:20261230T143000Z
+DTSTAMP:20261221T090000Z
+ORGANIZER;CN=Team calendar:mailto:abc123@group.calendar.google.com
+UID:organiser-calendar-id-1@company.example
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Test:mailto:test@example.org
+SEQUENCE:0
+STATUS:CONFIRMED
+SUMMARY:Team offsite
+END:VEVENT
+END:VCALENDAR
+
+--alt9--

@@ -399,6 +399,63 @@ ORGANIZER:{value}\nEND:VEVENT\nEND:VCALENDAR\n"
     }
 }
 
+/// #2675: the `SENT-BY` address (RFC 5545 §3.2.18), quoted as §3.2 asks,
+/// bare as some clients write it, or in another case; a value that isn't
+/// a `mailto:` is no address, and the participant's own address stays.
+#[test]
+fn sent_by_is_read_quoted_bare_or_in_any_case() {
+    for (line, address, sent_by) in [
+        (
+            "ORGANIZER;CN=Boss;SENT-BY=\"mailto:assistant@corp.example\":mailto:boss@company.example",
+            Some("boss@company.example"),
+            Some("assistant@corp.example"),
+        ),
+        (
+            "ORGANIZER;SENT-BY=mailto:assistant@corp.example:mailto:boss@company.example",
+            Some("boss@company.example"),
+            Some("assistant@corp.example"),
+        ),
+        (
+            "organizer;sent-by=\"MAILTO:Assistant@Corp.example\":mailto:boss@company.example",
+            Some("boss@company.example"),
+            Some("Assistant@Corp.example"),
+        ),
+        (
+            "ORGANIZER;SENT-BY=\"http://corp.example/a\":mailto:boss@company.example",
+            Some("boss@company.example"),
+            None,
+        ),
+        (
+            "ORGANIZER;SENT-BY=\"mailto:a;b@corp.example\":mailto:boss@company.example",
+            Some("boss@company.example"),
+            None,
+        ),
+        // Bare, but what follows isn't an address and a URI: the value as
+        // written, which here is the participant's own `mailto:`.
+        (
+            "ORGANIZER;SENT-BY=mailto:mailto:boss@company.example",
+            Some("boss@company.example"),
+            None,
+        ),
+        ("ORGANIZER:mailto:boss@company.example", Some("boss@company.example"), None),
+    ] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
+{line}\nATTENDEE;SENT-BY=\"mailto:pa@corp.example\":mailto:alice@example.org\n\
+END:VEVENT\nEND:VCALENDAR\n"
+        );
+        let i = parse_invite(ics.as_bytes()).expect("invite");
+        let o = i.organizer.as_ref();
+        assert_eq!(o.map(|o| o.address.as_str()), address, "{line}");
+        assert_eq!(o.and_then(|o| o.sent_by.as_deref()), sent_by, "{line}");
+        assert_eq!(
+            i.attendees[0].sent_by.as_deref(),
+            Some("pa@corp.example"),
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn debug_output_holds_no_personal_data() {
     let i = invite("google-iana.ics");
