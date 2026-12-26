@@ -118,7 +118,8 @@ function Wait-Gone([int] $Id, [int] $Seconds) {
 function Test-SameProcessAlive([int] $Id, [long] $StartTicks) {
     $q = Get-Process -Id $Id -ErrorAction SilentlyContinue
     if (-not $q) { return $false }
-    try { return $q.StartTime.ToUniversalTime().Ticks -eq $StartTicks } catch { return $true }
+    # The compiler runs as this account, so its start time is readable: one that can't be read is another process.
+    try { return $q.StartTime.ToUniversalTime().Ticks -eq $StartTicks } catch { return $false }
 }
 function Wait-GoneExact([int] $Id, [long] $StartTicks, [int] $Seconds) {
     if ($Id -le 0) { return $false }
