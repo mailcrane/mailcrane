@@ -42,9 +42,11 @@ $middle = Join-Path $tmp 'middle.ps1'
 "param(`$PidFile) (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')).Id | Set-Content -LiteralPath `$PidFile" | Set-Content $middle
 # A run that ends at once can end before its watchdog has opened the run's job object (a slow runner takes
 # seconds to start the watchdog's PowerShell and compile the job type); the watchdog then finds no job to stop
-# and the leftover lives on (#2381). So each run waits, before it ends, until its watchdog is running and has
-# opened the job (idling between polls): the watchdog is a process whose command line is `-Watch <the run's pid>`,
-# and the run is one of this script's ancestors. A bounded wait (60 s), never an unbounded one.
+# and the leftover lives on (#2381). So each run waits, before it ends, until its watchdog has opened the job:
+# the watchdog is a process whose command line is `-Watch <the run's pid>`, the run is one of this script's
+# ancestors, and the watchdog writes <the run's job record>.watching once it holds the job (#2383). A bounded
+# wait (60 s), never an unbounded one. (#3090: it read the watchdog's CPU time until two samples a second apart
+# showed it idle, seconds more per run than the marker.)
 $waitWatch = Join-Path $tmp 'wait-watch.ps1'
 @'
 $ids = @(); $id = $PID
@@ -54,27 +56,18 @@ for ($i = 0; $i -lt 8 -and $id -gt 0; $i++) {
     $id = if ($parent) { [int]$parent.ParentProcessId } else { 0 }
 }
 $until = (Get-Date).AddSeconds(60)
-$dog = $null
-while (-not $dog -and (Get-Date) -lt $until) {
-    $dog = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        $c = "$($_.CommandLine)"; $c -match 'heavy\.ps1' -and ($ids | Where-Object { $c -match "-Watch $_ " })
-    } | Select-Object -First 1
-    if (-not $dog) { Start-Sleep -Milliseconds 200 }
+$runPid = 0
+while ($runPid -eq 0 -and (Get-Date) -lt $until) {
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue)) {
+        $c = "$($p.CommandLine)"
+        if ($c -match 'heavy\.ps1' -and $c -match '-Watch (\d+) ' -and $ids -contains [int]$Matches[1]) { $runPid = [int]$Matches[1]; break }
+    }
+    if ($runPid -eq 0) { Start-Sleep -Milliseconds 200 }
 }
-if (-not $dog) { Write-Host 'wait-watch: no watchdog for this run was found within 60 s'; exit 0 }
-# The watchdog opens the job in its first poll, after its start-up and the job type's compile (seconds of
-# CPU); after that it only sleeps and polls. So it has opened the job once it has used over 1 s of CPU and
-# then two samples a second apart each show under 0.3 s more: it is idling between polls.
-$idle = 0; $last = $null
-while ($idle -lt 2 -and (Get-Date) -lt $until) {
-    $proc = Get-Process -Id $dog.ProcessId -ErrorAction SilentlyContinue
-    if (-not $proc) { break }
-    $cpu = $proc.TotalProcessorTime.TotalSeconds
-    if ($null -ne $last -and $cpu -gt 1 -and ($cpu - $last) -lt 0.3) { $idle++ } else { $idle = 0 }
-    $last = $cpu
-    Start-Sleep -Milliseconds 1000
-}
-if ($idle -lt 2) { Write-Host 'wait-watch: the watchdog did not settle within 60 s' }
+if ($runPid -eq 0) { Write-Host 'wait-watch: no watchdog for this run was found within 60 s'; exit 0 }
+$marker = "$env:MAILCRANE_HEAVY_LOCK_FILE.job-$runPid.json.watching"
+while (-not (Test-Path -LiteralPath $marker) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
+if (-not (Test-Path -LiteralPath $marker)) { Write-Host 'wait-watch: the watchdog did not open the job within 60 s' }
 '@ | Set-Content $waitWatch
 # The run's command: the middle script, then either a long sleep (to be cancelled) or an end at once.
 $top = Join-Path $tmp 'top.ps1'
