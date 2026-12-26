@@ -333,6 +333,7 @@ mod tests {
         let t = create_template(path.clone(), input("Hours")).expect("created");
         let draft = ComposeDraft {
             security: Default::default(),
+            keep_photo_details: false,
             priority: Default::default(),
             request_read_receipt: false,
             account_id: account,

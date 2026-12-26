@@ -71,8 +71,11 @@
     <string name="compose_attach_refused_too_many">%1$s: not attached. One share can add %2$s files at most.</string>
     <!-- Toast: another app shared something, or a mail link was opened, before any account was added (#1341). -->
     <string name="share_needs_account">Add an account first, then share again.</string>
-    <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341). -->
-    <string name="share_link_refused">Mailcrane can’t open this: it’s too long or has too many recipients.</string>
+    <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341).
+         At most 40 characters: a toast shows two lines at most (#1982, ToastLengthTest). -->
+    <string name="share_link_refused">Too long or too many recipients to open</string>
+    <!-- Notice over Compose: another app shared again before the earlier share had opened Compose, so the earlier share (its text and files) was replaced by this one (#1957). -->
+    <string name="share_replaced">An earlier share hadn’t opened yet, so this one replaced it.</string>
     <!-- Notice: the text shared from another app was cut to the limit: %1$s is the limit, a number formatted for the locale (#1341). -->
     <string name="share_text_cut">The shared text was too long. Only the first %1$s characters were added.</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
@@ -108,4 +111,11 @@
     <string name="compose_bcc_invalid">Fix or remove “%1$s”: it isn’t a valid address.</string>
     <!-- #2928: the notice after Send when the message was kept in the Outbox because the phone's secure storage couldn't be read just then (any Keystore failure; the app runs only after the first unlock, so not a locked phone), so the account's sign-in couldn't be read. The Outbox tries again by itself, so this doesn't say "back online" as compose_queued does. -->
     <string name="compose_queued_locked">Saved to your Outbox. Your sign-in couldn’t be read just now; it will be sent automatically.</string>
+    <!-- #3019: the question at Send or Schedule when the subject or the user's own text mentions a file (attached, enclosed…) and nothing is attached. Quotes, the signature and a forwarded message don't count. -->
+    <string name="compose_forgot_attachment_title">Forgot the attachment?</string>
+    <string name="compose_forgot_attachment_text">Your message mentions an attachment, but no file is attached.</string>
+    <!-- #3019: sends (or schedules) the message as it is; not asked again until the text changes. -->
+    <string name="compose_forgot_attachment_send">Send anyway</string>
+    <!-- #3019: closes the question without sending and opens the file picker. -->
+    <string name="compose_forgot_attachment_add">Add attachment</string>
 </resources>

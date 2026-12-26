@@ -208,6 +208,12 @@ fun ComposeScreen(
                 onSign = viewModel::setSign,
                 onSendUnencrypted = viewModel::sendUnencrypted,
                 onCancelMissingKeys = viewModel::cancelMissingKeys,
+                onSendWithoutAttachment = viewModel::sendWithoutAttachment,
+                onAddForgottenAttachment = {
+                    viewModel.cancelForgotAttachment()
+                    pickFiles.launch(arrayOf("*/*"))
+                },
+                onCancelForgotAttachment = viewModel::cancelForgotAttachment,
                 onConfirmPlainReply = viewModel::confirmPlainReply,
                 onKeepEncrypted = viewModel::keepEncrypted,
             ),
@@ -258,6 +264,12 @@ data class ComposeActions(
     val onSendUnencrypted: () -> Unit = {},
     /** Cancel, or the dialog dismissed, after recipients with no key (#529): nothing is sent. */
     val onCancelMissingKeys: () -> Unit = {},
+    /** "Send anyway" after "Forgot the attachment?" (#3019): sends, or schedules, as it was going to. */
+    val onSendWithoutAttachment: () -> Unit = {},
+    /** "Add attachment" after "Forgot the attachment?" (#3019): nothing is sent; the file picker opens. */
+    val onAddForgottenAttachment: () -> Unit = {},
+    /** "Forgot the attachment?" dismissed (#3019): nothing is sent. */
+    val onCancelForgotAttachment: () -> Unit = {},
     /** Encryption turned off on a reply to encrypted mail, as confirmed (#529). */
     val onConfirmPlainReply: () -> Unit = {},
     /** A reply to encrypted mail kept encrypted (#529). */
@@ -473,12 +485,48 @@ fun ComposeContent(
             },
         )
     }
+    if (state.forgotAttachment != null) {
+        ForgotAttachmentDialog(
+            onSendAnyway = actions.onSendWithoutAttachment,
+            onAdd = actions.onAddForgottenAttachment,
+            onCancel = actions.onCancelForgotAttachment,
+        )
+    }
     if (CryptoUi.enabled) {
         state.missingKeys?.let { MissingKeysDialog(it, actions.onSendUnencrypted, actions.onCancelMissingKeys) }
         if (state.confirmingPlainReply) {
             PlainReplyDialog(actions.onConfirmPlainReply, actions.onKeepEncrypted, state.originalEncrypted)
         }
     }
+}
+
+/**
+ * "Forgot the attachment?" (#3019): the text mentions a file and none is attached. Adding one is the default button;
+ * the title is a heading, so TalkBack starts there, and the buttons keep their 48 dp touch targets.
+ */
+@Composable
+internal fun ForgotAttachmentDialog(
+    onSendAnyway: () -> Unit,
+    onAdd: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = {
+            Text(
+                stringResource(R.string.compose_forgot_attachment_title),
+                Modifier.semantics { heading() },
+            )
+        },
+        text = { Text(stringResource(R.string.compose_forgot_attachment_text)) },
+        confirmButton = {
+            TextButton(onClick = onAdd) { Text(stringResource(R.string.compose_forgot_attachment_add)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onSendAnyway) { Text(stringResource(R.string.compose_forgot_attachment_send)) }
+        },
+        modifier = Modifier.testTag("compose-forgot-attachment"),
+    )
 }
 
 /**

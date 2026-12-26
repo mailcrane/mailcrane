@@ -3,7 +3,8 @@
 Tests scripts/fleet/qa/pgp-fixture.ps1 (#2975) against a fake adb with a fake /sdcard, a fake gh serving the checked-in
 fixtures, and a fake dev-mail IMAP server (TLS on a free loopback port, with a CA and a certificate for 127.0.0.1 made
 here): the argument checks, the emulator-only guard, the remote-path guard, what is pushed, the media scan, -Clear,
--Only, a certificate another CA signed, LOGIN sent as atoms, and that the message delivered is the fixture byte for byte.
+-Only, a certificate another CA signed, LOGIN sent as atoms, that the message delivered is the fixture byte for byte,
+the qa-attachment.txt placeholder for the Save picker's Replace dialog and -Thread's reply in the same conversation (#3087).
 
 .EXAMPLE
 scripts/fleet/qa-pgp-fixture.test.ps1
@@ -170,6 +171,7 @@ function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}, [string] $Sd = 
     $env:FAKE_SD = if ($Sd) { $Sd } else { Join-Path $work 'sd' }
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
     foreach ($k in 'FAKE_PHONE', 'FAKE_PUSH_FAIL', 'FAKE_GH_FAIL', 'FAKE_GH_TYPE', 'FAKE_GH_SWAP') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    $env:FAKE_FIXTURES = (Resolve-Path $fixtures).ProviderPath
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @HelperArgs 2>&1
     $code = $LASTEXITCODE
@@ -197,7 +199,9 @@ try {
             @{ A = @('-User', 'x@example.com', '-Serial', $S); W = 'a -User off the dev domain' },
             @{ A = @('-Port', '0', '-Serial', $S); W = '-Port 0' },
             @{ A = @('-Clear', '-Only', 'key', '-Serial', $S); W = '-Clear with -Only' },
-            @{ A = @('-Clear', '-Ref', 'main', '-Serial', $S); W = '-Clear with -Ref' })) {
+            @{ A = @('-Clear', '-Ref', 'main', '-Serial', $S); W = '-Clear with -Ref' },
+            @{ A = @('-Clear', '-Thread', '-Serial', $S); W = '-Clear with -Thread' },
+            @{ A = @('-Only', 'key', '-Thread', '-Serial', $S); W = '-Thread with -Only key' })) {
         $r = Run $case.A
         CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) "refused with no adb or gh call: $($case.W)"
     }
@@ -217,7 +221,9 @@ try {
     Reset-Server
     $r = Run (@('-Serial', $S) + $mail)
     $names = Names $r
-    CheckRun $r ($r.Code -eq 0 -and $names.Count -eq 2 -and $names -contains 'qa-pgp.sec.asc' -and $names -contains 'qa-pgp.pub.asc' -and $r.Out -match 'qa-pgp-test-passphrase' -and $r.Out -match 'delivered qa-pgp-encrypted\.eml') 'pushes the two key files and delivers the message'
+    CheckRun $r ($r.Code -eq 0 -and $names.Count -eq 3 -and $names -contains 'qa-pgp.sec.asc' -and $names -contains 'qa-pgp.pub.asc' -and $names -contains 'qa-attachment.txt' -and $r.Out -match 'qa-pgp-test-passphrase' -and $r.Out -match 'delivered qa-pgp-encrypted\.eml') 'pushes the two key files and the placeholder, and delivers the message'
+    Check ((Get-Content -LiteralPath (Join-Path $r.Sd 'Download\qa-pgp\qa-attachment.txt') -Raw) -match '^QA placeholder \(#3087\)' -and $r.Out -match 'tap qa-attachment\.txt') "the placeholder has the attachment's name (#3087), and the output says to tap it for Replace"
+    Check ((Stored).Count -eq 1 -and $r.Out -notmatch 'reply') 'without -Thread, one message and no reply'
     Check ((Get-Content -LiteralPath (Join-Path $r.Sd 'Download\qa-pgp\qa-pgp.sec.asc') -Raw) -match '^-----BEGIN PGP PRIVATE KEY BLOCK-----') 'the pushed secret key is the fixture'
     Check (@($r.Log | Where-Object { $_ -match 'scan_volume' }).Count -eq 1 -and @($r.Log | Where-Object { $_ -match 'MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/qa-pgp$' }).Count -eq 1) 'triggers a media scan'
     $iPush = [array]::IndexOf(@($r.Log | ForEach-Object { $_ -match ' push ' }), $true)
@@ -247,7 +253,7 @@ try {
     Reset-Server
     $sd = Join-Path $dir 'sd-clear'
     $r = Run (@('-Only', 'key', '-Serial', $S)) @{} $sd
-    Check ((Names $r).Count -eq 2 -and (Stored).Count -eq 0) '-Only key pushes the files and delivers no mail'
+    Check ((Names $r).Count -eq 3 -and (Stored).Count -eq 0) '-Only key pushes the files and delivers no mail'
     $r = Run @('-Clear', '-Serial', $S) @{} $sd
     CheckRun $r ($r.Code -eq 0 -and -not (Test-Path (Join-Path $sd 'Download\qa-pgp')) -and (Calls $r 'gh').Count -eq 0 -and $r.Out -match 'stays in dev-mail') '-Clear removes the folder, reads nothing from gh, and says the mail stays'
 
@@ -255,12 +261,49 @@ try {
     $sd = Join-Path $dir 'sd-reuse'
     $null = Run @('-Only', 'key', '-Serial', $S) @{} $sd
     $r = Run @('-Only', 'key', '-Serial', $S) @{} $sd
-    CheckRun $r ($r.Code -eq 0 -and (Names $r).Count -eq 2 -and -not (Test-Path (Join-Path $sd 'Download\qa-pgp\qa-pgp'))) 'a second run leaves exactly the two files, none nested'
+    CheckRun $r ($r.Code -eq 0 -and (Names $r).Count -eq 3 -and -not (Test-Path (Join-Path $sd 'Download\qa-pgp\qa-pgp'))) 'a second run leaves exactly the three files, none nested'
 
     # ---- -Only mail needs no device
     Reset-Server
     $r = Run (@('-Only', 'mail', '-Ref', 'my-branch/x') + $mail)
     CheckRun $r ($r.Code -eq 0 -and (Calls $r 'adb').Count -eq 0 -and (Stored).Count -eq 1 -and @(Calls $r 'gh' | Where-Object { $_ -match '\?ref=my-branch/x$' }).Count -eq 1) '-Only mail delivers one message, reads one fixture at the given -Ref and calls no adb'
+
+    # ---- -Thread (#3087): the fixture, then a reply to it in the same conversation with the same encrypted body
+    Reset-Server
+    $r = Run (@('-Only', 'mail', '-Thread') + $mail)
+    $st = Stored
+    $sent = [IO.File]::ReadAllBytes((Join-Path $fixtures 'qa-pgp-encrypted.eml'))
+    CheckRun $r ($r.Code -eq 0 -and $st.Count -eq 2 -and (Calls $r 'adb').Count -eq 0 -and (Calls $r 'gh').Count -eq 1 -and $r.Out -match 'same conversation') '-Thread delivers two messages from one fixture read'
+    if ($st.Count -eq 2) {
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        $first = [IO.File]::ReadAllBytes($st[0].FullName)
+        Check ([Convert]::ToBase64String($first) -ceq [Convert]::ToBase64String($sent)) 'the first is the fixture, byte for byte'
+        $two = $latin1.GetString([IO.File]::ReadAllBytes($st[1].FullName))
+        $orig = $latin1.GetString($sent)
+        $split = { param($t) $i = $t.IndexOf("`r`n`r`n"); @($t.Substring(0, $i), $t.Substring($i)) }
+        $h2, $b2 = & $split $two
+        $h1, $b1 = & $split $orig
+        Check ($b2 -ceq $b1) "the reply's body (the PGP/MIME parts) is the fixture's, byte for byte"
+        Check ($h2 -cmatch '(?m)^Message-ID: <qa-pgp-fixture-reply@example\.org>\r?$' -and $h2 -cmatch '(?m)^In-Reply-To: <qa-pgp-fixture@example\.org>\r?$' -and $h2 -cmatch '(?m)^References: <qa-pgp-fixture@example\.org>\r?$') 'the reply has its own Message-ID, and In-Reply-To and References name the first'
+        Check ($h2 -cmatch '(?m)^Subject: Re: QA encrypted message with an attachment\r?$' -and @([regex]::Matches($h2, '(?im)^Subject:')).Count -eq 1 -and @([regex]::Matches($h2, '(?im)^Message-ID:')).Count -eq 1) 'the reply has one Subject, with Re:, and one Message-ID'
+        Check ($h2 -cmatch '(?m)^Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";\r?$' -and $h2 -match '(?m)^From: QA Sender') 'the reply keeps the other outer headers'
+        Check ((Get-Content -LiteralPath ($st[1].FullName -replace '\.eml$', '.flags') -Raw).Trim() -eq '') 'the reply is unseen too'
+    }
+    # A fixture whose headers can't be replied to: refused before anything is delivered.
+    $bad = Join-Path $dir 'fixtures-bad'
+    New-Item -ItemType Directory -Force $bad | Out-Null
+    Copy-Item (Join-Path $fixtures '*') $bad
+    $badMail = Join-Path $bad 'qa-pgp-encrypted.eml'
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    [IO.File]::WriteAllBytes($badMail, $latin1.GetBytes(($latin1.GetString($sent) -replace '(?m)^Message-ID:[^\r\n]*\r?\n', '')))
+    Reset-Server
+    $r = Run (@('-Thread', '-Serial', $S) + $mail) @{ FAKE_FIXTURES = $bad }
+    CheckRun $r ($r.Code -eq 2 -and (Stored).Count -eq 0 -and -not (Test-Path (Join-Path $r.Sd 'Download')) -and $r.Out -match 'no single Message-ID') '-Thread with a fixture that has no Message-ID: refused before the push or any delivery'
+    [IO.File]::WriteAllBytes($badMail, $latin1.GetBytes(($latin1.GetString($sent) -replace '(?m)^(Message-ID:[^\r\n]*\r?\n)', "`$1In-Reply-To: <x@example.org>`r`n")))
+    $r = Run (@('-Only', 'mail', '-Thread') + $mail) @{ FAKE_FIXTURES = $bad }
+    CheckRun $r ($r.Code -eq 2 -and (Stored).Count -eq 0) '-Thread with a fixture that already replies to something: refused'
+    $r = Run (@('-Only', 'mail') + $mail) @{ FAKE_FIXTURES = $bad }
+    CheckRun $r ($r.Code -eq 0 -and (Stored).Count -eq 1) 'without -Thread that fixture is still delivered as it is'
 
     # ---- fixtures that aren't what they should be: refused, nothing pushed or delivered
     Reset-Server

@@ -7,11 +7,14 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.BuildConfig
 import app.mailcrane.R
 import app.mailcrane.core.CannotDecryptReason
@@ -164,6 +167,72 @@ class CryptoBannerTest {
             }
         assertTrue(details.all { it != null })
         assertEquals(details.size, details.toSet().size)
+    }
+
+    /** #2764: only a body whose key waits for the screen lock offers Unlock. */
+    @Test
+    fun onlyAKeyWaitingForTheScreenLockOffersUnlock() {
+        val unlockable =
+            CannotDecryptReason.entries.filter {
+                cryptoBannerOf(status(CryptoSignature.None, CryptoEncryption.CannotDecrypt(it)), sender)!!.unlockable
+            }
+        assertEquals(listOf(CannotDecryptReason.AUTHENTICATION_REQUIRED), unlockable)
+        assertFalse(cryptoBannerOf(status(CryptoSignature.Valid(fpr, true)), sender)!!.unlockable)
+    }
+
+    /** #2764 (P8): the banner's spoken text ends with Unlock, and TalkBack's click is the button's. */
+    @Test
+    fun theUnlockIsSpokenWithTheBannerAndIsItsClick() {
+        var unlocks = 0
+        compose.setContent {
+            MailcraneTheme {
+                Column {
+                    Box(Modifier.testTag("locked")) {
+                        CryptoBanner(
+                            cryptoBannerOf(
+                                status(
+                                    CryptoSignature.None,
+                                    CryptoEncryption.CannotDecrypt(CannotDecryptReason.AUTHENTICATION_REQUIRED),
+                                ),
+                                sender,
+                            ),
+                            onUnlock = { unlocks++ },
+                        )
+                    }
+                    Box(Modifier.testTag("other")) {
+                        CryptoBanner(
+                            cryptoBannerOf(
+                                status(
+                                    CryptoSignature.None,
+                                    CryptoEncryption.CannotDecrypt(CannotDecryptReason.NO_SECRET_KEY),
+                                ),
+                                sender,
+                            ),
+                            onUnlock = { unlocks++ },
+                        )
+                    }
+                }
+            }
+        }
+        val unlockLabel =
+            ApplicationProvider.getApplicationContext<Application>().getString(R.string.pgp_unlock_action)
+        val locked =
+            compose.onNode(hasTestTag(cryptoBannerTag(CryptoTone.ERROR)) and hasAnyAncestor(hasTestTag("locked")))
+        val spoken =
+            locked
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.ContentDescription]
+                .single()
+        assertTrue(spoken, spoken.endsWith(". $unlockLabel"))
+        assertEquals(unlockLabel, locked.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        locked.performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(1, unlocks)
+        val other =
+            compose
+                .onNode(hasTestTag(cryptoBannerTag(CryptoTone.ERROR)) and hasAnyAncestor(hasTestTag("other")))
+                .fetchSemanticsNode()
+        assertFalse(other.config[SemanticsProperties.ContentDescription].single().endsWith(unlockLabel))
+        assertFalse(SemanticsActions.OnClick in other.config)
     }
 
     @Test
