@@ -88,7 +88,16 @@ if ($after.Count -eq 0) { Remove-Item -LiteralPath $file -Force -ErrorAction Sil
 else {
     $tmp = "$file.tmp-$PID"
     [IO.File]::WriteAllText($tmp, (($after -join "`n") + "`n"), [Text.Encoding]::ASCII)
-    Move-Item -LiteralPath $tmp -Destination $file -Force
+    # Never a moment without the file: dev-mail reads a missing file as nobody signed out (#3069 review). Move-Item -Force
+    # on PS 5.1 deletes the target first; File.Replace swaps it in one step, and a plain move is atomic when none exists.
+    # [NullString]::Value, not $null: PowerShell passes $null to a string parameter as '', which Replace refuses.
+    $full = [IO.Path]::GetFullPath($file); $tmpFull = [IO.Path]::GetFullPath($tmp)
+    try {
+        if ([IO.File]::Exists($full)) { [IO.File]::Replace($tmpFull, $full, [NullString]::Value) } else { [IO.File]::Move($tmpFull, $full) }
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Say "could not write $file`: $($_.Exception.Message)"; exit 1
+    }
 }
 
 # ---- confirm with a login: refused after a sign-out, accepted after -Restore
