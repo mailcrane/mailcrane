@@ -454,16 +454,23 @@ fn entry(a: &Address, line: fn(&str) -> String) -> String {
         .filter(|n| !n.is_empty());
     match name {
         None => email,
-        Some(n)
-            if n.chars()
-                .all(|c| c.is_alphanumeric() || " .-'_".contains(c)) =>
-        {
-            format!("{n} <{email}>")
-        }
-        Some(n) => {
-            let escaped = n.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{escaped}\" <{email}>")
-        }
+        Some(n) => format!("{} <{email}>", phrase(&n)),
+    }
+}
+
+/// A display name as an RFC 5322 §3.2.5 phrase: as it is when it holds only
+/// letters, digits and `" .-'_"`, otherwise a quoted string (§3.2.4) with `\`
+/// and `"` escaped, so a special such as a comma (§3.2.3) can't split the
+/// entry in a comma-joined list.
+fn phrase(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_alphanumeric() || " .-'_".contains(c))
+    {
+        name.to_owned()
+    } else {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
     }
 }
 
@@ -548,10 +555,12 @@ fn forwarded(original: &ParsedMessage, text: &str, intro: &str, stored_date: i64
                     return None;
                 }
                 // A kept name with the claim emptied: the name alone, as the
-                // reader shows it, never `Name <>`.
+                // reader shows it, never `Name <>`, quoted as a phrase when it
+                // holds specials (RFC 5322 §3.2.3), so `Carol, C.` stays one
+                // entry of the comma-joined line.
                 Some(match shown.name {
                     Some(name) if shown.email.is_empty() && !a.email.is_empty() => {
-                        mailcrane_mime::line_chars(&name)
+                        phrase(mailcrane_mime::line_chars(&name).trim())
                     }
                     _ => mailcrane_mime::line_chars(&format_entry(&shown)),
                 })

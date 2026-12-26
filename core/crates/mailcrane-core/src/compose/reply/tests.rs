@@ -770,6 +770,24 @@ fn a_forwards_quoted_headers_drop_a_bare_claim() {
     assert!(!body.contains("yourbank"), "{body}");
 }
 
+/// #3059 review: a kept name left alone by a bare claim is still one entry
+/// of the comma-joined line: one with a special (RFC 5322 §3.2.3) is quoted.
+#[test]
+fn a_forwards_name_alone_with_a_comma_stays_one_entry() {
+    let mut o = original();
+    o.cc = vec![
+        addr(Some("Carol, C."), "yourbank.example"),
+        addr(Some("Dan \"D\" Doe"), "yourbank.example"),
+        addr(Some("Eve"), "yourbank.example"),
+        addr(None, "plain@example.com"),
+    ];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(
+        body.contains("\nCc: \"Carol, C.\", \"Dan \\\"D\\\" Doe\", Eve, plain@example.com\n"),
+        "{body}"
+    );
+}
+
 /// #3054: what isn't a claim of another organisation stays as written: a
 /// quoted local part holding an `@` and an address that claims its own
 /// domain.
