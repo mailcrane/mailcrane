@@ -155,6 +155,13 @@ val settingsRegistry: List<SettingEntry> =
             synonyms = listOf(R.string.search_syn_delay),
             screen = SettingsScreenId.General,
         ),
+        SettingEntry(
+            "attachment_reminder",
+            R.string.settings_attachment_reminder,
+            R.string.settings_attachment_reminder_summary,
+            synonyms = listOf(R.string.search_syn_attachment_reminder),
+            screen = SettingsScreenId.General,
+        ),
         // General: swipe actions.
         SettingEntry(
             "swipe_right",

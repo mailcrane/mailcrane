@@ -136,6 +136,52 @@ $r = Run @('install', '-Apk', $apk, '-Emulator', 'fakeonly')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'qa-emulators\.json' -and -not $r.Log) "EMU_TEST must be exactly 1 ('true' isn't)"
 Set-TestEnv
 
+# ---- capture (#2886)
+Set-TestEnv
+$r = Run @('capture', 'on')
+$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb -s *' })
+CheckRun $r ($adb -contains 'adb -s 127.0.0.1:5557 shell run-as app.mailcrane.debug mkdir -p files') 'capture on makes files/ first, for a fresh install'
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'capture on for app\.mailcrane\.debug on 127\.0\.0\.1:5557') 'capture on works on an emulator'
+CheckRun $r ($adb[-2] -ceq 'adb -s 127.0.0.1:5557 shell run-as app.mailcrane.debug touch files/qa-capture' -and $adb[-1] -ceq 'adb -s 127.0.0.1:5557 shell am force-stop app.mailcrane.debug') 'capture on is exactly run-as touch, then force-stop, on the debug app id'
+$r = Run @('capture', 'off')
+$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb -s *' })
+CheckRun $r ($r.Code -eq 0 -and $adb[-2] -ceq 'adb -s 127.0.0.1:5557 shell run-as app.mailcrane.debug rm -f files/qa-capture') 'capture off is exactly run-as rm -f'
+$r = Run @('capture', 'status')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'capture is on for' -and $r.Log -match 'run-as app\.mailcrane\.debug ls files/qa-capture') 'capture status reads the file'
+$env:FAKE_LS_EXIT = '1'
+$r = Run @('capture', 'status')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'capture is off for') 'capture status says off with no file'
+$env:FAKE_LS_EXIT = '1'
+$env:FAKE_LS_OUT = 'run-as: package not debuggable: app.mailcrane.debug'
+$r = Run @('capture', 'status')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the capture flag") 'capture status with run-as failing is an error, not off'
+Remove-Item Env:\FAKE_LS_OUT
+Remove-Item Env:\FAKE_LS_EXIT
+foreach ($v in 'EMPTY', '0') {
+    $env:FAKE_KERNEL = $v
+    foreach ($a in 'on', 'off') {
+        $r = Run @('capture', $a)
+        CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not an emulator' -and -not ($r.Log -match 'run-as|force-stop')) "capture $a on a non-emulator (qemu '$v') is refused, nothing written"
+        CheckRun $r (@(Get-LogLines $r | Where-Object { $_ -like 'adb *' })[-1] -ceq 'adb disconnect 127.0.0.1:5557') "capture $a refused on a non-emulator still drops the connection it made"
+    }
+}
+Set-TestEnv
+$env:FAKE_STATE = 'offline'
+$r = Run @('capture', 'on')
+CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'run-as')) 'capture on an offline device is refused, nothing written'
+CheckRun $r (@(Get-LogLines $r | Where-Object { $_ -like 'adb *' }).Count -eq 0 -or @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })[-1] -ceq 'adb disconnect 127.0.0.1:5557') 'capture refused offline leaves no connection open'
+Set-TestEnv
+$r = Run @('capture', 'on', '-Emulator', 'nope')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "no enabled emulator named 'nope'" -and -not $r.Log) 'capture -Emulator nope exits 1 and calls nothing'
+foreach ($bad in 'sideways', 'on; id') {
+    $r = Run @('capture', $bad)
+    CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'run-as')) "capture '$bad' is not an action: refused, nothing written"
+}
+$r = Run @('capture')
+CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'run-as')) 'capture with no action is refused, nothing written'
+$src = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'emu.ps1')
+CheckRun (Run @('capture')) ($src -notmatch "run-as app\.mailcrane[ '`"]") 'no run-as on the release app id appears in emu.ps1'
+
 # ---- dev-mail
 
 # 13. the keeper without start's token. The record holds only the token's SHA-256.

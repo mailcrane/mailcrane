@@ -817,8 +817,12 @@ async fn handle_imap_command(
         return Ok(());
     }
     for fault in faults {
-        if let Fault::Delay(duration) = fault {
-            tokio::time::sleep(*duration).await;
+        match fault {
+            Fault::Delay(duration) => tokio::time::sleep(*duration).await,
+            Fault::DelayBodyFetch(duration) if fetches_body(&line) => {
+                tokio::time::sleep(*duration).await;
+            }
+            _ => {}
         }
     }
     if faults.contains(&Fault::MalformedResponse) {
@@ -1594,6 +1598,13 @@ async fn select_response(
         "* {count} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}]\r\n* OK [UIDNEXT {}]\r\n",
         mailbox.selected_uidnext(folder).await
     );
+    if quirks.contains(&Quirk::HugeFlagsLine) {
+        out.push_str("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft");
+        for i in 0..8_000 {
+            out.push_str(&format!(" $kw{i:08}"));
+        }
+        out.push_str(")\r\n");
+    }
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
     if quirks.contains(&Quirk::NoCustomKeywords)
         || quirks.contains(&Quirk::SessionOnlyKeywords)
@@ -1640,6 +1651,38 @@ async fn select_response(
         }
     }
     out + &format!("{tag} OK {command} completed\r\n")
+}
+
+/// Whether a command line (upper-cased, without its tag) is a `FETCH` or
+/// `UID FETCH` that asks for message bytes beyond the header (#3002): a
+/// `BODY[`, `BODY.PEEK[`, `BINARY[` or `BINARY.PEEK[` item whose section
+/// doesn't start with `HEADER` (RFC 9051 §6.4.5), or `RFC822` or
+/// `RFC822.TEXT` (RFC 3501 §6.4.5). `BINARY.SIZE`, `RFC822.SIZE` and
+/// `RFC822.HEADER` carry no body bytes.
+pub(crate) fn fetches_body(line: &str) -> bool {
+    let Some(items) = line
+        .strip_prefix("FETCH ")
+        .or_else(|| line.strip_prefix("UID FETCH "))
+    else {
+        return false;
+    };
+    let section_item = ["BODY[", "BODY.PEEK[", "BINARY[", "BINARY.PEEK["]
+        .iter()
+        .any(|item| {
+            items.match_indices(item).any(|(at, found)| {
+                // `BODY[` must start an item, not end `X-BODY[`.
+                let starts_item = items
+                    .get(..at)
+                    .and_then(|before| before.chars().last())
+                    .is_none_or(|c| c == ' ' || c == '(');
+                let section = items.get(at.saturating_add(found.len())..).unwrap_or("");
+                starts_item && !section.starts_with("HEADER")
+            })
+        });
+    section_item
+        || items
+            .split([' ', '(', ')'])
+            .any(|token| token == "RFC822" || token == "RFC822.TEXT")
 }
 
 /// Decodes standard base64 (RFC 4648 §4); `None` if it is not valid.

@@ -496,3 +496,34 @@ fn search_leaves_out_a_retiring_draft() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn a_split_op_takes_the_drafts_of_its_messages_with_it() -> R {
+    // #2238: the copied messages of a half-done op leave it for an op of
+    // their own; their drafts go with that op, the rest's with the old one.
+    let f = fixture()?;
+    let (a, _) = f.opened(1, "a@example.org")?;
+    let (b, b_draft) = f.opened(2, "b@example.org")?;
+    let op = f.to_trash(&[(a, 1), (b, 2)])?;
+    assert_eq!(
+        f.store.split_op_messages(op, &[MessageId(9_999)], 1)?,
+        None,
+        "none of them is in the op"
+    );
+    assert_eq!(
+        f.store
+            .split_op_messages(mailcrane_store::OpId(9_999), &[a], 1)?,
+        None,
+        "no such op"
+    );
+    let new = f
+        .store
+        .split_op_messages(op, &[a, MessageId(9_999)], 1)?
+        .ok_or("split")?;
+    assert_ne!(new, op);
+    f.store.complete_op(new, true)?;
+    assert_eq!(f.ids()?, vec![b_draft], "a's draft went with the new op");
+    f.store.complete_op(op, true)?;
+    assert!(f.ids()?.is_empty());
+    Ok(())
+}

@@ -318,6 +318,38 @@ fn a_name_with_a_visible_character_is_not_blank() {
     assert_eq!(name_to_store("\u{200B}Bob"), Ok("\u{200B}Bob".into()));
 }
 
+/// #1839: the check the app makes before Sign in with Google is the one the
+/// save makes, name for name.
+#[test]
+fn the_sender_name_check_agrees_with_what_a_save_stores() {
+    for name in [
+        "Ann",
+        " Ann ",
+        "",
+        "\u{200B}",
+        "\u{3164}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
+        "\u{200F}\u{05D3}",
+        "Ann \u{202E}moc",
+        "Ann\u{200F}",
+        "Ann\nBob",
+        "Ann\u{7}",
+    ] {
+        let refused = name_to_store(name).is_err();
+        assert_eq!(sender_name_problem(name).is_some(), refused, "{name:?}");
+        if refused {
+            assert_eq!(
+                sender_name_problem(name),
+                Some(FieldProblem::InvalidCharacters)
+            );
+        }
+    }
+    assert!(sender_name_problem("Ann \u{202E}moc").is_some());
+    assert!(sender_name_problem("Ann\u{200F}").is_some());
+    assert!(sender_name_problem("\u{200F}\u{05D3}").is_none());
+}
+
 #[test]
 fn a_name_of_only_invisible_characters_is_stored_empty() {
     assert_eq!(name_to_store("\u{3164}"), Ok(String::new()));
