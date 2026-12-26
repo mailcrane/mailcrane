@@ -130,7 +130,12 @@ class AppLock
             owner: Any,
             success: Boolean,
         ) {
-            if (!owners.remove(owner) || owners.isNotEmpty()) return
+            if (!owners.remove(owner)) return
+            if (owners.isNotEmpty()) {
+                // A success while another prompt holds the pause still proves the owner is here.
+                if (success) state.forgetAway()
+                return
+            }
             state.endAuthentication(success)
             publish()
         }
