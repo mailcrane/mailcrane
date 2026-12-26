@@ -3692,6 +3692,28 @@ class MessageViewModelTest {
         assertEquals(listOf<MessageEffect>(MessageEffect.StillLocked), effectsOf(vm))
     }
 
+    /**
+     * #2777 review: the body's Unlock reads the message again with the shown page kept, never the loading state,
+     * so a conversation card doesn't shrink to a spinner under the finger (#2007).
+     */
+    @Test
+    fun aBodyUnlockReadsAgainWithThePageKept() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            val before = ready(vm)
+            val reads = core.gets.size
+            vm.unlockBody()
+            val gate = CompletableDeferred<Unit>()
+            core.holdGet = gate
+            vm.unlockDone(requireNotNull(vm.unlock.value).seq, ok = true)
+            assertEquals("kept while it reads", before, vm.state.value)
+            gate.complete(Unit)
+            assertTrue(vm.state.value is MessageState.Ready)
+            assertEquals("read again", reads + 1, core.gets.size)
+        }
+
     @Test
     fun cancellingTheUnlockSaysTheAttachmentNeedsItAndFreesTheNextTap() =
         withCache { cache ->

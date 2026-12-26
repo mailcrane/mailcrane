@@ -849,6 +849,13 @@ class MessageViewModel
          */
         private fun reload() = loadFrom(savedFailure())
 
+        /**
+         * The body's Unlock worked: read again with a shown page kept, as a card back on screen does, so a
+         * conversation card doesn't shrink to a spinner under the finger and the list doesn't jump (#2007; #2777
+         * review).
+         */
+        private fun reloadKept() = loadFrom(savedFailure(), keepShown = _state.value is MessageState.Ready)
+
         /** Loads the message, downloading the body first if needed, showing [savedFailure] or the loading state. */
         private fun loadFrom(
             savedFailure: MessageState.Failed?,
@@ -1734,7 +1741,7 @@ class MessageViewModel
                 UnlockPurpose.Body ->
                     if (ok) {
                         bodyUnlocked.set(true)
-                        reload()
+                        reloadKept()
                     }
             }
             return true
@@ -1795,7 +1802,7 @@ class MessageViewModel
                 UnlockPurpose.Body ->
                     if (ok) {
                         bodyUnlocked.set(true)
-                        reload()
+                        reloadKept()
                     }
             }
             return true
