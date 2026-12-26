@@ -102,9 +102,11 @@ without a prompt. Safe to run twice: each part that is already up is left alone.
 - dev-mail: `emu.ps1 dev-mail start` (above), unless -NoDevMail. A dev-mail already running keeps its own
   interval: -NewMailEvery then isn't applied (restore says so; `dev-mail stop` first to change it).
 
-shutdown: the end of a QA session: `dev-mail stop`, `adb disconnect`, the recorded tunnel stopped (and
-confirmed gone), the VM stopped and confirmed `stopped`. Exits 1 if the tunnel port still listens afterwards
-(a tunnel this script didn't open) or dev-mail didn't stop.
+shutdown: the end of a QA session: a navigation mode qa/navmode.ps1 switched put back first
+(`navmode.ps1 -Mode restore` when its navmode-was-<serial>.txt is there; best effort, a failure is a warning, #3070),
+`dev-mail stop`, `adb disconnect`, the recorded tunnel stopped (and confirmed gone), the VM stopped and confirmed
+`stopped`. restore warns while such a file is there. Exits 1 if the tunnel port still listens afterwards (a tunnel
+this script didn't open) or dev-mail didn't stop.
 
 .PARAMETER Verb
 install, capture, dev-mail, restore, shutdown, or keep-dev-mail (internal, started only by `dev-mail start`).
@@ -165,7 +167,7 @@ function Exit-Refused([string] $Why) {
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
-$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS', 'EMU_TRUSTED_SRC')
+$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS', 'EMU_TRUSTED_SRC', 'EMU_NAVMODE_SECONDS')
 # A path override counts only under the temp folder, where the tests put their fakes (#1962): one variable can no
 # longer point the script at any program. Resolved with GetFullPath and compared case-insensitively with a
 # trailing separator, so C:\Temp2 isn't under C:\Temp.
@@ -256,6 +258,9 @@ $portPollMs = 500
 if (Get-Override 'EMU_POLL_MS') { $portPollMs = [Math]::Max(10, [int](Get-Override 'EMU_POLL_MS')) }
 $stopWait = $null
 if (Get-Override 'EMU_STOP_WAIT_SECONDS') { $stopWait = [int](Get-Override 'EMU_STOP_WAIT_SECONDS') }
+# shutdown's navmode.ps1 restore (#3070): ten read-backs QA_SETTLE_MS apart and a few adb calls fit well inside it.
+$navWait = 90
+if (Get-Override 'EMU_NAVMODE_SECONDS') { $navWait = [int](Get-Override 'EMU_NAVMODE_SECONDS') }
 $waitOverride = Get-Override 'EMU_WAIT_SECONDS'
 if ($waitOverride) { $startWait = [int]$waitOverride }
 # restore and shutdown (#2011): the maintainer's ssh config names the key, so no command here names it.
@@ -653,6 +658,11 @@ function Get-TokenHash([string] $Token) {
     return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Token)) | ForEach-Object { $_.ToString('x2') }))
 }
 function Clear-State { Remove-Item -Force -LiteralPath $statePath -ErrorAction SilentlyContinue }
+# qa/navmode.ps1's saved original navigation mode for a serial (#3070): the file it writes under qa-artifacts, beside
+# this script's state. A switched mode outlives the session, also across the VM's reboot, until it is put back.
+function Get-NavModeFile([string] $Serial) {
+    return (Join-Path (Join-Path $stateDir 'qa-artifacts') ('navmode-was-' + ($Serial -replace '[^A-Za-z0-9._-]', '_') + '.txt'))
+}
 
 # A process's start time in UTC ticks, or $null when it is gone.
 function Get-StartTicks([int] $Id) {
@@ -1570,6 +1580,9 @@ function Invoke-Restore {
             Write-Output "emu: dev-mail was already running and keeps its own interval: -NewMailEvery $NewMailEvery was not applied (run dev-mail stop, then restore again)."
         }
     }
+    if (Test-Path -LiteralPath (Get-NavModeFile $serial)) {
+        Write-Output "emu: WARNING: navmode.ps1 saved an original navigation mode for $serial that was never put back: the device may still be in the switched mode. Run qa/navmode.ps1 -Mode restore (shutdown runs it too)."
+    }
     Write-Output "emu: restored: VM running, tunnel open, $serial ready$(if (-not $NoDevMail) { ', dev-mail up' })."
     exit 0
 }
@@ -1578,7 +1591,38 @@ function Invoke-Shutdown {
     $entry = Resolve-VmEntry
     $serial = Get-Serial $entry
     Enter-RestoreLock
-    # dev-mail first, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
+    # A navigation mode navmode.ps1 switched (#3070) is put back first, while the device still answers (dev-mail's stop
+    # drops the adb link too): best effort, a failure is a warning and doesn't change the exit code. Its saved file and
+    # adb are this script's, so both agree. It runs as a child with a deadline ($navWait s), its output in files: a
+    # wedged device that hangs an adb call can't hold the VM up or the lock, and a stderr line can't throw here.
+    $navFile = Get-NavModeFile $serial
+    if (Test-Path -LiteralPath $navFile) {
+        $navKeep = @{ QA_NAVMODE_STATE_DIR = $env:QA_NAVMODE_STATE_DIR; QA_ADB = $env:QA_ADB }
+        $navLogs = @([IO.Path]::GetTempFileName(), [IO.Path]::GetTempFileName())
+        $navCode = 'none'
+        try {
+            $env:QA_NAVMODE_STATE_DIR = Split-Path $navFile -Parent
+            $env:QA_ADB = $adbExe
+            $np = Start-Process -FilePath $psExeForHeavy -PassThru -WindowStyle Hidden -RedirectStandardOutput $navLogs[0] -RedirectStandardError $navLogs[1] `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $PSScriptRoot 'qa/navmode.ps1') + '"'), '-Mode', 'restore', '-Serial', $serial)
+            $null = $np.Handle
+            if ($np.WaitForExit($navWait * 1000)) { $np.WaitForExit(); $navCode = $np.ExitCode }
+            else {
+                # Only the child this call started, and what it started (its adb call): by its own id.
+                $null = Invoke-Native 'taskkill.exe' @('/T', '/F', '/PID', "$($np.Id)")
+                $navCode = "none: stopped after $navWait s"
+            }
+            foreach ($log in $navLogs) {
+                foreach ($line in @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)) { if ("$line".Trim()) { Write-Output "$line" } }
+            }
+        } catch { Write-Output "emu: navmode.ps1 could not run: $($_.Exception.Message)" }
+        finally {
+            foreach ($k in $navKeep.Keys) { [Environment]::SetEnvironmentVariable($k, $navKeep[$k]) }
+            foreach ($log in $navLogs) { Remove-Item -Force -LiteralPath $log -ErrorAction SilentlyContinue }
+        }
+        if ("$navCode" -ne '0') { Write-Output "emu: WARNING: the navigation mode was not put back (navmode.ps1 exit $navCode); the next session should run qa/navmode.ps1 -Mode restore, then -Mode show." }
+    }
+    # dev-mail next, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
     # still serving that seat's test. Its keeper and server would otherwise outlive the session and hold the
     # memory the floor protects.
     $st = Read-State

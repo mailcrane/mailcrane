@@ -55,6 +55,12 @@ interface ComposeCore {
     ): List<ForwardedFile>? = null
 
     /**
+     * Whether to ask "Forgot the attachment?" before sending [draft] (#3019): its subject or its own text (not a
+     * quote, signature or forwarded message) mentions a file and it carries none. False when that can't be told.
+     */
+    suspend fun forgotAttachment(draft: ComposeDraft): Boolean = false
+
+    /**
      * A JMAP account's identities as the last sync stored them, in the server's order (#1661, RFC 8621 §6); empty
      * for an IMAP account or one not synced yet. @throws SyncFailure when the database can't be read.
      */
@@ -235,6 +241,9 @@ class UniffiComposeCore(
         messageId: Long,
         own: List<ComposeAttachment>,
     ): List<ForwardedFile>? = withContext(io) { app.mailcrane.core.forwardAttachments(dbPath, messageId, own) }
+
+    override suspend fun forgotAttachment(draft: ComposeDraft): Boolean =
+        withContext(io) { composeForgotAttachment(dbPath, draft) }
 
     override suspend fun listIdentities(accountId: Long): List<IdentitySummary> =
         withContext(io) { app.mailcrane.core.listIdentities(dbPath, accountId) }

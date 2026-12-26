@@ -369,6 +369,19 @@ class ComposeViewModelTest {
             forwardedReads += own.map { it.filename }
             return forwarded(own)
         }
+
+        /** What [forgotAttachment] answers (#3019), and the drafts it was asked about. */
+        var forgot: (ComposeDraft) -> Boolean = { false }
+        val forgotAsked = mutableListOf<ComposeDraft>()
+
+        /** When set, [forgotAttachment] waits for it: a slow check (#3019 review). */
+        var forgotGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun forgotAttachment(draft: ComposeDraft): Boolean {
+            forgotAsked += draft
+            forgotGate?.await()
+            return forgot(draft)
+        }
     }
 
     @Before
@@ -3922,6 +3935,39 @@ class ComposeViewModelTest {
         val refused = listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.TOO_MANY))
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(refused = refused))
         assertEquals(refused, vm.state.value.attachNotice)
+    }
+
+    @Test
+    fun aSharesLeftOutLinksAreCountedInTheNoticeUntilDismissed() {
+        // #1956: 9 links never reached Compose; the notice says so, with or without a refused file of its own.
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(9, vm.state.value.attachDropped)
+        assertNull(vm.state.value.attachNotice)
+        // A rotation starts the same share again: the count is the same, not added again.
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.dismissAttachNotice()
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aShareWithNothingLeftOutHasNoCount() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared)
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aLaterPickReplacesTheLeftOutCountWithTheNotice() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.filesPicked(listOf("content://picker/1"))
+        vm.pickedFilesRead(vm.state.value.pickedFiles!!, picked(pickedFile()))
+        assertEquals(0, vm.state.value.attachDropped)
     }
 
     @Test

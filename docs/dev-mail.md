@@ -96,6 +96,17 @@ It connects over TLS 1.2 or newer and checks the server certificate against dev-
 
 Give exactly one of `-Name` (the IMAP name in modified UTF-7, RFC 3501 section 5.1.3), `-Unicode` (the name as text) or `-CodePoints` (hexadecimal code points, comma separated, exact whatever the shell does to non-ASCII text). Quote the name: `&` starts a command in a shell. `-User` is a `<name>@example.org` account (default `test@example.org`, password `password`). The script connects to `127.0.0.1:1993` only (no host parameter), logs in, sends one `CREATE` and logs out. A folder that exists already is not an error. Dev-mail keeps folders in memory, so run it again after a restart. Exit 0: the folder exists; exit 1: refused, with the reason.
 
+## An account signed out on the server
+
+A check that needs an account the app holds but can't sign in to (a password changed elsewhere, #3040) signs it out on dev-mail's side with `scripts/fleet/qa/account-signout.ps1` (#3047):
+
+```
+powershell -NoProfile -File <trusted>/qa/account-signout.ps1 -Account test2
+powershell -NoProfile -File <trusted>/qa/account-signout.ps1 -Account test2 -Restore
+```
+
+The account keeps its mail, but dev-mail answers its right password with `NO [AUTHENTICATIONFAILED]` (RFC 5530), which the app takes as "sign in again", and drops the open IMAP sessions, so the app finds out at its next connection (the other account just reconnects). `-Restore` lets it log in again; then sign it in again in the app with the password above. The script writes the `signed-out` file in dev-mail's state folder, which the running server reads every second, and confirms the change with a login of its own (TLS checked against dev-mail's CA). Only the IMAP users `test` and `test2` can be signed out, not the JMAP account, and SMTP still accepts them. A new dev-mail starts with everyone signed in; one built before #3047 ignores the file, and the script says so.
+
 ## What it can't do
 
 - Two IMAP accounts and one JMAP account, password sign-in only (no OAuth).

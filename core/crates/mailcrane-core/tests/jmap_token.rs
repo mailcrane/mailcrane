@@ -351,6 +351,7 @@ async fn a_token_account_syncs_and_sends() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],

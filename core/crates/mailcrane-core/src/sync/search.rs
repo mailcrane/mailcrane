@@ -5,7 +5,8 @@
 
 use mailcrane_imap::SearchKey;
 use mailcrane_store::{
-    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, SearchFilter, Store,
+    colour_bit, colour_mask, AccountId, FolderId, MessageHeader, MessageId, Protocol, SearchFilter,
+    Store,
 };
 
 use super::initial::{FolderSyncer, SyncError};
@@ -66,6 +67,35 @@ impl ServerSearch {
     }
 }
 
+/// The IMAP SEARCH keys for `query` (RFC 3501 §6.4.4): empty when it has
+/// nothing the server can search (dates and attachments are checked here).
+fn imap_keys(query: &SearchQuery) -> Vec<SearchKey> {
+    let mut keys: Vec<SearchKey> = Vec::new();
+    // The server matches words anywhere, so phrases are sent word by word.
+    for word in query
+        .words
+        .iter()
+        .chain(&query.phrases)
+        .flat_map(|t| t.split_whitespace())
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+    {
+        keys.push(SearchKey::Text(word.to_owned()));
+    }
+    keys.extend(query.from.iter().map(|v| SearchKey::From(v.clone())));
+    keys.extend(query.to.iter().map(|v| SearchKey::To(v.clone())));
+    keys.extend(query.subject.iter().map(|v| SearchKey::Subject(v.clone())));
+    if query.unread {
+        keys.push(SearchKey::Unseen);
+    }
+    if query.flagged {
+        keys.push(SearchKey::Flagged);
+    }
+    // Colour flags the server stores (#262); ones kept on this device only
+    // are found by the local search.
+    keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
+    keys
+}
+
 impl FolderSyncer<'_> {
     /// Asks the server for messages in `folder` matching `query`, stores
     /// the headers of the ones not stored yet (newest first, at most 200),
@@ -77,29 +107,7 @@ impl FolderSyncer<'_> {
         folder: FolderId,
         query: &SearchQuery,
     ) -> Result<ServerSearch, SyncError> {
-        let mut keys: Vec<SearchKey> = Vec::new();
-        // The server matches words anywhere, so phrases are sent word by word.
-        for word in query
-            .words
-            .iter()
-            .chain(&query.phrases)
-            .flat_map(|t| t.split_whitespace())
-            .filter(|w| w.chars().any(char::is_alphanumeric))
-        {
-            keys.push(SearchKey::Text(word.to_owned()));
-        }
-        keys.extend(query.from.iter().map(|v| SearchKey::From(v.clone())));
-        keys.extend(query.to.iter().map(|v| SearchKey::To(v.clone())));
-        keys.extend(query.subject.iter().map(|v| SearchKey::Subject(v.clone())));
-        if query.unread {
-            keys.push(SearchKey::Unseen);
-        }
-        if query.flagged {
-            keys.push(SearchKey::Flagged);
-        }
-        // Colour flags the server stores (#262); ones kept on this device only
-        // are found by the local search.
-        keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
+        let keys = imap_keys(query);
         if keys.is_empty() {
             return Ok(ServerSearch::default());
         }
@@ -335,6 +343,32 @@ impl FolderSyncer<'_> {
     fn in_scope(&self, folder: FolderId, query: &SearchQuery) -> Result<bool, SyncError> {
         in_scope(self.store, self.account, folder, query)
     }
+}
+
+/// Whether the server search would ask `folder` about `query` once it can
+/// (#1573 review): its account has a server (not a local account), its
+/// `in:` and `account:` keep the folder ([`in_scope`]), and the query has
+/// something that server searches (`has:attachment` and dates only narrow,
+/// for IMAP and JMAP alike). A folder the search didn't ask although this is
+/// true wasn't searched: its account is signed out, or it or its JMAP
+/// account isn't synced yet. False for a folder that doesn't exist.
+pub fn server_search_would_ask(
+    store: &Store,
+    folder: FolderId,
+    query: &SearchQuery,
+) -> Result<bool, SyncError> {
+    let Some(found) = store.get_folder(folder)? else {
+        return Ok(false);
+    };
+    let account = found.details.account_id;
+    if store.is_local_account(account)? {
+        return Ok(false);
+    }
+    let searchable = match store.account_protocol(account)? {
+        Some(Protocol::Jmap { .. }) => super::jmap::server_searches(query),
+        _ => !imap_keys(query).is_empty(),
+    };
+    Ok(searchable && in_scope(store, account, folder, query)?)
 }
 
 /// Whether `folder` of `account` is one `query`'s `in:` and `account:`

@@ -2,7 +2,7 @@
 .SYNOPSIS
 Tests qa-flow.ps1 (#2016) against a fake adb: a clean flow with screenshots, a failing step, a wait-text
 timeout, a wait-text that succeeds after some polls, a non-emulator refusal (before any other call), bad
-flow lines, restoring light and 1.0 after a failure, and the 1 KB output limit.
+flow lines, restoring light and 1.0 after a failure, the 1 KB output limit, and the font step (#3070).
 
 .EXAMPLE
 scripts/fleet/qa-flow.test.ps1
@@ -45,6 +45,8 @@ elseif ($j -like 'exec-out uiautomator dump*') {
     if ($after -ne 'never' -and $n -ge [int]$after) { $x += '<node text="Reply &amp; forward" /><node content-desc="Reply" />' }
     $x
 }
+elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_FONT0) { $env:FAKE_FONT0 } }
+elseif ($j -like 'shell settings put system font_scale*' -and $env:FAKE_FONT_PUT_FAIL) { exit 1 }
 elseif ($j -eq 'shell settings get system accelerometer_rotation') { if ($env:FAKE_ACCEL_NULL) { 'null' } else { '1' } }
 elseif ($j -like 'shell settings put system user_rotation*') { Set-Content (Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt') $rest[-1] }
 elseif ($j -eq 'shell dumpsys window' -and $env:FAKE_APP) {
@@ -104,7 +106,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'FAKE_DIALOG', 'FAKE_PIDOF_ERR', 'FAKE_KILL_FIRST_NOOP', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'FAKE_DIALOG', 'FAKE_PIDOF_ERR', 'FAKE_KILL_FIRST_NOOP', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S', 'FAKE_FONT0', 'FAKE_FONT_PUT_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -383,6 +385,35 @@ foreach ($st in 'kill-app', 'relaunch') {
     $r = Run $st @{ FAKE_PHONE = '1'; FAKE_APP = 'running' }
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not an emulator' -and $r.Log -notmatch 'am kill|monkey|KEYCODE_HOME') "$st on a phone is refused before any change"
 }
+
+# 12. the font step (#3070): holds a scale, reads the original once, puts it back at the end, even after a failure
+$r = Run "font 1.5`ntap 1 2`nfont 2.0`nshot big" @{ FAKE_FONT0 = '1.15' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'qa-flow: ok, 4 steps, 1 shots') "font steps parse and run (got $($r.Code))"
+Check (([regex]::Matches($r.Log, 'settings get system font_scale')).Count -eq 1) 'the original font scale is read once, at the first font step'
+$p15 = $r.Log.IndexOf('font_scale 1.5'); $tap = $r.Log.IndexOf('input tap'); $p20 = $r.Log.IndexOf('font_scale 2.0'); $cap = $r.Log.IndexOf('screencap')
+Check ($p15 -ge 0 -and $p15 -lt $tap -and $tap -lt $p20 -and $p20 -lt $cap) 'each font step sets its scale before the steps after it'
+Check ($r.Log.TrimEnd().EndsWith('settings put system font_scale 1.15')) 'the original scale (1.15) is put back at the end'
+Check ($r.Log -notmatch 'night') 'a font step does not touch the night mode'
+$r = Run "font 1.3`ntap 1 2`nshot never" @{ FAKE_FONT0 = '1.0'; FAKE_TAP_FAIL = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Log.TrimEnd().EndsWith('settings put system font_scale 1.0')) 'the original scale is put back after a failure'
+$r = Run "font 1.3" @{ FAKE_FONT0 = 'null' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log.TrimEnd().EndsWith('settings delete system font_scale')) 'no scale set before (null): the end deletes it'
+$r = Run "font 1.3"
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read the font scale' -and ([regex]::Matches($r.Log, 'put system font_scale')).Count -eq 1) 'an unreadable original is not guessed: a warning, no restore'
+$r = Run "font 1.3`nshot never" @{ FAKE_FONT0 = '1.0'; FAKE_FONT_PUT_FAIL = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1' -and $r.Out -match 'could not put the font scale back') 'a failing put fails the step and the end warns'
+$r = Run "tap 1 2"
+Check ($r.Log -notmatch 'font_scale') 'a flow without a font step never reads or sets the font scale'
+foreach ($bad in 'font 3.0', 'font 1,3', 'font none', 'font 1.30', 'font 1', 'font', 'font 1.0 1.3', 'font 1.0;ls') {
+    $r = Run "tap 1 2`n$bad" @{ FAKE_FONT0 = '1.0' }
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'flow line 2' -and $r.Log -notmatch 'input|font_scale') "bad font line '$bad' is refused before any adb change"
+}
+$r = Run "font 1.5`nshot a`nshots b" @{ FAKE_FONT0 = '1.0' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'flow line 3' -and $r.Out -match 'shots resets the font scale; use shot' -and $r.Log -notmatch 'font_scale|screencap') 'shots after a font step is refused before anything runs'
+$r = Run "shots a`nfont 1.5`nshot b" @{ FAKE_FONT0 = '1.0' }
+CheckRun $r ($r.Code -eq 0) 'shots before a font step is fine'
+$r = Run "font 1.5`nshot a" @{ FAKE_PHONE = '1'; FAKE_FONT0 = '1.0' }
+CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch 'font_scale') 'a font step on a phone is refused before any change'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
