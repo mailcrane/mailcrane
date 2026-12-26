@@ -53,7 +53,8 @@ $env:QA_ADB = Join-Path $dir 'adb.ps1'
 $env:QA_SETTLE_MS = '0'
 $state = Join-Path $dir 'state'
 $env:QA_NAVMODE_STATE_DIR = $state
-$stateFile = Join-Path $state 'navmode-was.txt'
+$stateFile = Join-Path $state 'navmode-was-127.0.0.1_5557.txt'
+$otherFile = Join-Path $state 'navmode-was-emulator-5554.txt'
 $env:FAKE_NAV_FILE = Join-Path $dir 'nav.txt'
 
 $n = 0
@@ -90,7 +91,7 @@ CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) 'a stray argument is refused
 
 # ---- a phone or an offline device is refused before any cmd or settings call
 foreach ($m in 'threebutton', 'gesture', 'show', 'restore') {
-    Set-Content -LiteralPath (New-Item -ItemType Directory -Force $state | Join-Path -ChildPath 'navmode-was.txt') -Value 'gesture'
+    Set-Content -LiteralPath (New-Item -ItemType Directory -Force $state | Join-Path -ChildPath (Split-Path -Leaf $stateFile)) -Value 'gesture'
     $r = Run 'navmode.ps1' @('-Mode', $m, '-Serial', $S) @{ FAKE_PHONE = '1' }
     $calls = @($r.Log | Where-Object { $_ -match '^adb ' })
     $allowed = @($calls | Where-Object { $_ -match 'get-state$|getprop ro\.(kernel|boot)\.qemu$' })
@@ -195,6 +196,19 @@ CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'not restored .*offline' -and (Ove
 $r = Run 'teardown.ps1' @('-Serial', $S) @{ FAKE_PHONE = '1' }
 CheckRun $r ($r.Code -eq 2 -and (Overlays $r).Count -eq 0 -and (Saved) -ceq 'gesture') 'teardown still refuses a phone before any restore'
 ClearSaved
+
+# ---- another emulator's saved original never applies to this one
+SetNav '0'
+[IO.File]::WriteAllText($otherFile, 'threebutton')
+$r = Run 'navmode.ps1' @('-Mode', 'restore', '-Serial', $S)
+CheckRun $r ($r.Code -eq 1 -and (Overlays $r).Count -eq 0 -and [IO.File]::ReadAllText($otherFile) -ceq 'threebutton') "restore on $S ignores another serial's saved file and leaves it"
+$r = Run 'teardown.ps1' @('-Serial', $S, '-Keep')
+CheckRun $r ($r.Code -eq 0 -and (Overlays $r).Count -eq 0 -and (Test-Path -LiteralPath $otherFile)) "teardown of $S doesn't restore or remove another serial's saved mode"
+SetNav '2'
+$r = Run 'navmode.ps1' @('-Mode', 'threebutton', '-Serial', $S)
+CheckRun $r ($r.Code -eq 0 -and (Saved) -ceq 'gesture' -and -not ($r.Out -match 'keeping the original') -and [IO.File]::ReadAllText($otherFile) -ceq 'threebutton') "a set on $S saves its own original beside another serial's"
+ClearSaved
+Remove-Item -LiteralPath $otherFile -Force -ErrorAction SilentlyContinue
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 Remove-Item Env:QA_ADB, Env:QA_SETTLE_MS, Env:QA_NAVMODE_STATE_DIR, Env:FAKE_NAV_FILE, Env:FAKE_LOG -ErrorAction SilentlyContinue

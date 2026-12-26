@@ -19,9 +19,9 @@ Gradle stop and the memory report still run, and the exit is 1. A reachable devi
 refused (exit 2) before anything runs. Each adb and Gradle result is checked: a step that failed is named and
 the exit is 1. Exits 0 when every step worked.
 
-When navmode.ps1 left a saved original navigation mode (navmode-was.txt in the QA artifact folder, #3070), a
-reachable device gets `navmode.ps1 -Mode restore` first, -Keep or not. That is best effort: a failed restore is a
-warning and doesn't change the exit code.
+When navmode.ps1 left a saved original navigation mode for this serial (navmode-was-<serial>.txt in the QA
+artifact folder, #3070), a reachable device gets `navmode.ps1 -Mode restore` first, -Keep or not. That is best
+effort: a failed restore is a warning and doesn't change the exit code.
 #>
 param([string] $Serial, [switch] $Gradle, [switch] $Keep, [string] $Config)
 $ErrorActionPreference = 'Stop'
@@ -33,7 +33,7 @@ $failed = @()
 # which would stop teardown (exit 2) outside a checkout.
 $navDir = $env:QA_NAVMODE_STATE_DIR
 if (-not $navDir) { $navCommon = Get-QaRepoPath '--git-common-dir'; if ($navCommon) { $navDir = Join-Path (Split-Path $navCommon.Path -Parent) '.worktrees/qa-artifacts' } }
-if ($navDir -and (Test-Path -LiteralPath (Join-Path $navDir 'navmode-was.txt'))) {
+if ($navDir -and (Test-Path -LiteralPath (Join-Path $navDir ('navmode-was-' + ($Serial -replace '[^A-Za-z0-9._-]', '_') + '.txt')))) {
     if ($QaOffline) { Write-Output "qa/teardown: warning: a navigation mode saved by navmode.ps1 was not restored ($Serial is offline); run navmode.ps1 -Mode restore when it is back" }
     else {
         $navArgs = @{ Mode = 'restore'; Serial = $Serial }

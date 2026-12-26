@@ -9,14 +9,15 @@ Raw `adb` is refused for QA by design; this is the trusted way to change the sys
 chosen and checked as in share.ps1 (common.ps1): a phone is refused (exit 2) before any `cmd` or `settings` call.
 
 -Mode threebutton or gesture: reads the current mode (`settings get secure navigation_mode`: 0 three-button,
-2 gestural), saves it in navmode-was.txt under the QA artifact folder (.worktrees/qa-artifacts) BEFORE the change,
+2 gestural), saves it in navmode-was-<serial>.txt under the QA artifact folder (.worktrees/qa-artifacts; one file per
+emulator, the serial's characters other than `A-Za-z0-9._-` as `_`) BEFORE the change,
 and only when no valid saved original is there: a second call never overwrites it, so restore goes back to the real
 original (it says it is keeping it). Then `cmd overlay enable-exclusive --category <overlay>` with one of two fixed
 overlay names, com.android.internal.systemui.navbar.threebutton or com.android.internal.systemui.navbar.gestural
 (enable-exclusive turns the other navigation overlays of the category off). It reads the mode back, polling up to
 10 times QA_SETTLE_MS apart (default 500), and exits 1 when the overlay call fails or the mode never shows.
 -Mode show: prints the current mode (threebutton, gesture, twobutton or unknown) and changes nothing.
--Mode restore: sets the saved original back, reads it back, then deletes navmode-was.txt; exit 1 when nothing is
+-Mode restore: sets the saved original back, reads it back, then deletes that serial's file; exit 1 when nothing is
 saved or the read-back fails (the file is kept then). teardown.ps1 runs it too when the file exists.
 
 The mode lasts until restored, also across a reboot of the VM: always restore, and check with show. The saved
@@ -27,7 +28,7 @@ with exit 2 before any adb call, and never reaches `cmd overlay`.
 
 Not yet checked on the API 34 image (no emulator run was available to the author): whether enable-exclusive is the
 call that switches the mode there; if it isn't, the read-back fails and the exit is 1, never a silent success.
-QA_ADB swaps adb for a fake and QA_NAVMODE_STATE_DIR the folder of navmode-was.txt in the tests.
+QA_ADB swaps adb for a fake and QA_NAVMODE_STATE_DIR the folder of the saved files in the tests.
 Exit 0: done and read back. Exit 1: failed, not confirmed, or nothing to restore. Exit 2: refused.
 #>
 [CmdletBinding(PositionalBinding = $false)]
@@ -49,10 +50,11 @@ if (@($Rest | Where-Object { $null -ne $_ }).Count) { Exit-Refused "unknown argu
 if ($Mode -cnotmatch '\A(threebutton|gesture|show|restore)\z') { Exit-Refused "-Mode needs one of threebutton, gesture, show, restore; got '$($Mode -replace '[^\x20-\x7e]', '?')'." }
 
 $stateDir = if ($env:QA_NAVMODE_STATE_DIR) { $env:QA_NAVMODE_STATE_DIR } else { Get-QaArtifactRoot }
-$stateFile = Join-Path $stateDir 'navmode-was.txt'
 $settleMs = if ($env:QA_SETTLE_MS -match '^\d+$') { [int]$env:QA_SETTLE_MS } else { 500 }
 
 $Serial = Resolve-QaDevice $Serial $Config
+# One saved original per emulator, as language.ps1 keeps one per serial: another emulator's never applies here.
+$stateFile = Join-Path $stateDir ('navmode-was-' + ($Serial -replace '[^A-Za-z0-9._-]', '_') + '.txt')
 
 # The current mode: threebutton, gesture, twobutton, or $null when it can't be read.
 function Get-NavMode {
