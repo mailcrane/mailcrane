@@ -27,7 +27,9 @@ so this starts the QA sharer, a separate debug-only app (android/qa-sharer, docs
 app.mailcrane.qasharer/.SendActivity, startable only by a caller holding DUMP, which the adb shell has), with the numbers
 as Int extras. It must be installed first. It shares to $QaPackage with every link in the ClipData and the read grant
 set, and its own provider serves the files: qa-share-<i>.txt, -Bytes bytes of text each (0 to 40000000, default 1024,
-so a file over the app's 35 MB limit can be sent), after waiting -StallMs milliseconds on each open (0 to 180000, past
+so a file over the app's 35 MB limit can be sent), each with contents of its own (its first line holds a hash of its
+name, #3098), so the app attaches every one rather than dropping a copy as already attached. That holds from 16 bytes:
+under 16, two files can match, and at 0 bytes they are all empty, the same contents. The files are served after waiting -StallMs milliseconds on each open (0 to 180000, past
 the app's 2-minute read limit). -LongLinks pads the first <k> links past 1,024 characters (0 to 20, at most <n>);
 -NullLinks adds <k> null entries after the links (0 to 20); -NoGrant sends the links without the grant (a ClipData of
 plain text, no FLAG_GRANT_READ_URI_PERMISSION). -Links takes none of -Text, -EmptyText, -TextLength, -Subject or -File. The sharer
