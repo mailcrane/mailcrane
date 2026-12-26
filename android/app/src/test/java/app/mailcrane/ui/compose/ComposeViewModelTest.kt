@@ -3969,20 +3969,116 @@ class ComposeViewModelTest {
     }
 
     @Test
-    fun eachCloseWhileFilesAreReadIsAnsweredWithANotice() {
-        // #1959: Back during the read looked ignored, and a second press changed no state the screen could show.
+    fun theFirstCloseWhileFilesAreReadIsAnsweredWithANotice() {
+        // #1959: Back during the read looked ignored. (#2041: a second press now leaves, see below.)
         val core = identityCore()
         val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.requestClose()
         val notices = vm.notices.items.value
         assertEquals(listOf(ComposeNotice.CLOSE_AFTER_FILES), notices.map { it.value })
-        vm.requestClose()
-        assertEquals(2, vm.notices.items.value.size)
-        assertNull("still waits for the read", vm.state.value.result)
+        assertNull("waits for the read", vm.state.value.result)
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
         assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
         assertEquals("saved once", 1, core.drafts.size)
+    }
+
+    @Test
+    fun aSecondBackWhileASharesFilesAreReadClosesWithoutThemAndSavesTheRest() {
+        // #2041: the person asked to leave twice; waiting out a 30 s read is not an answer.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
+        val links = vm.state.value.sharedFiles!!
+        vm.onBodyChange("hello")
+        vm.requestClose()
+        assertNull(vm.state.value.result)
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        assertFalse(vm.state.value.closeWhenRead)
+        assertNull(vm.state.value.sharedFiles)
+        val draft = core.drafts.values.single()
+        assertTrue("the draft has no files", draft.attachments.isEmpty())
+        // The read ends late: its result is ignored.
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        val attached = vm.state.value.attachments
+        assertTrue(attached.isEmpty())
+        assertEquals(1, core.drafts.size)
+    }
+
+    @Test
+    fun aSecondBackWhileAPickIsReadWithNothingElseToKeepClosesWithoutTheFiles() {
+        val core = FakeCore()
+        val vm = readyToSend(core)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        assertNull(vm.state.value.pickedFiles)
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        val attached = vm.state.value.attachments
+        assertTrue(attached.isEmpty())
+    }
+
+    @Test
+    fun keepingEditingAfterDiscardTakesBackACloseThatWaitsForFiles() {
+        // #2041: Back, then More options > Discard > Keep editing: the end of the read closed Compose mid-sentence.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        assertTrue(vm.state.value.closeWhenRead)
+        vm.requestDiscard()
+        assertFalse("never both", vm.state.value.closeWhenRead && vm.state.value.confirmingDiscard)
+        vm.keepEditing()
+        assertFalse(vm.state.value.closeWhenRead)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertNull("stays open", vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun anEditAfterBackTakesBackTheCloseThatWaitsForFiles() {
+        // #2041: each edit entry point, then the read ends: Compose stays open with the files.
+        val edits: List<(ComposeViewModel) -> Unit> =
+            listOf(
+                { it.onBodyChange("typed") },
+                { it.onSubjectChange("Subject") },
+                { it.onRecipientInput(RecipientField.TO, "x@example.net") },
+                { it.removeAttachment(0) },
+                { it.setPriority(Priority.HIGH) },
+                { it.setRequestReadReceipt(true) },
+            )
+        for ((i, edit) in edits.withIndex()) {
+            val vm = viewModel(identityCore())
+            vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
+            vm.addAttachments(picked(pickedFile()))
+            vm.requestClose()
+            assertTrue("edit $i: waits", vm.state.value.closeWhenRead)
+            edit(vm)
+            assertFalse("edit $i clears the wait", vm.state.value.closeWhenRead)
+            vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+            assertNull("edit $i: stays open", vm.state.value.result)
+        }
+    }
+
+    @Test
+    fun aCloseAfterAnEditWaitsAgainAndClosesWhenTheReadEnds() {
+        // #2041 tricky input: Back, an edit, Back again: waits (the second Back is the first of a new wait).
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        assertNull("waits, as the first Back", vm.state.value.result)
+        assertTrue(vm.state.value.closeWhenRead)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
     }
 
     @Test
