@@ -5,11 +5,12 @@
 //! a template is exactly as rich as a draft. What is stored is always what
 //! this module wrote: the input is checked here, and a stored rich body that
 //! can't be read comes back as plain text (`body_text` is always kept), never
-//! an error. Links are kept as given, as a draft keeps them; `to_html` and
-//! `to_plain` drop any that `safe_link` refuses when the message is built.
+//! an error. A link `safe_link` refuses (a `javascript:` one, say) is
+//! dropped before the template is stored, so no reader of a stored template
+//! ever gets it; the span's text stays.
 //! Nothing here sends, queues or stores a message, and nothing is logged.
 
-use mailcrane_mime::richtext::{Block, RichDoc, Span};
+use mailcrane_mime::richtext::{safe_link, Block, RichDoc, Span};
 use mailcrane_store::{Store, StoreError, StoredTemplate, TemplateFields, TemplateId};
 
 use crate::drafts::{rich_from_json, rich_to_json};
@@ -91,6 +92,36 @@ fn rich_has_nul(doc: &RichDoc) -> bool {
     })
 }
 
+/// `spans` with every link `safe_link` refuses taken off.
+fn safe_spans(spans: &[Span]) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|s| Span {
+            link: s.link.as_deref().and_then(safe_link).map(str::to_owned),
+            ..s.clone()
+        })
+        .collect()
+}
+
+/// `doc` with every link `safe_link` refuses taken off.
+fn safe_links(doc: &RichDoc) -> RichDoc {
+    RichDoc {
+        blocks: doc
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Paragraph(spans) => Block::Paragraph(safe_spans(spans)),
+                Block::BulletList(items) => {
+                    Block::BulletList(items.iter().map(|i| safe_spans(i)).collect())
+                }
+                Block::NumberedList(items) => {
+                    Block::NumberedList(items.iter().map(|i| safe_spans(i)).collect())
+                }
+            })
+            .collect(),
+    }
+}
+
 /// The fields to store for `input`, or why it can't be.
 fn checked(input: &TemplateInput) -> Result<TemplateFields, TemplateError> {
     let name = input.name.trim();
@@ -123,7 +154,7 @@ fn checked(input: &TemplateInput) -> Result<TemplateFields, TemplateError> {
     }
     let body_rich = match &input.rich {
         Some(doc) => {
-            let json = rich_to_json(doc);
+            let json = rich_to_json(&safe_links(doc));
             if json.len() > MAX_BODY_RICH_BYTES {
                 return Err(TemplateError::BodyTooLarge);
             }
@@ -151,7 +182,8 @@ fn template(t: StoredTemplate) -> Template {
     }
 }
 
-/// Every template, by name ignoring case, then oldest first among equal names.
+/// Every template, by name ignoring ASCII case (`COLLATE NOCASE`: "émile"
+/// sorts after "zebra"), then oldest first among equal names.
 pub fn list(store: &Store) -> Result<Vec<Template>, TemplateError> {
     Ok(store.list_templates()?.into_iter().map(template).collect())
 }
