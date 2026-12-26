@@ -3008,6 +3008,11 @@ mod outbox;
 #[path = "jmap_search.rs"]
 mod search;
 
+/// Whether `query` has something a JMAP server searches (#1573 review).
+pub(super) fn server_searches(query: &crate::search::SearchQuery) -> bool {
+    !search::jmap_search(query).is_empty()
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::{escape_segment, jmap_path_names, merged_by_a_slash, unescape_segment};

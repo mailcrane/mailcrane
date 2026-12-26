@@ -202,6 +202,22 @@ pub fn real_domain(email: &str) -> Option<String> {
     (!org_domain(&ascii_domain(&domain)).is_empty()).then_some(domain)
 }
 
+/// `email` as a reader may be shown it (#2672, #3054): unchanged, but for an
+/// address that shows another organisation's by itself ([`self_claim`]) only
+/// the domain after its last `@`, the real organisation, as the checks read
+/// it ([`real_domain`]), and `""` for such an address with no organisation:
+/// nothing could challenge the claim, so it doesn't show. The one rule the
+/// reader, its printout and a forward's quoted headers all show addresses by.
+pub fn shown_address(email: &str) -> String {
+    if self_claim(email).is_none() {
+        return email.to_owned();
+    }
+    if address_claim_warning(email).is_none() {
+        return String::new();
+    }
+    real_domain(email).unwrap_or_default()
+}
+
 /// The organisation of the domain after the last `@` of `email`, or `None`
 /// without one ([`real_domain`]).
 fn real_org(email: &str) -> Option<String> {

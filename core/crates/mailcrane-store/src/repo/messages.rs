@@ -245,7 +245,14 @@ impl Store {
     }
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
-    /// cached-body state is kept. A row still without a body takes the one
+    /// cached-body state is kept, and so are a downloaded body's paperclip
+    /// and snippet (#1726): the server's guess from the header doesn't undo
+    /// what the body settled. After "forget downloaded bodies" the paperclip
+    /// holds only while the body's attachment rows are there (it keeps them,
+    /// #1438); a body that stored none gets the header's guess back. The
+    /// snippet then follows a non-empty server snippet (JMAP's preview); an
+    /// empty one (IMAP's) never blanks a stored one. The size stays the
+    /// server's. A row still without a body takes the one
     /// kept for it when its message was moved into the folder (#1457). The
     /// header's attachment names go to the search index unless the body's
     /// own attachment list is there (#1441).
@@ -274,7 +281,11 @@ impl Store {
                seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered, \
                draft = excluded.draft, deleted = excluded.deleted, \
                keywords_json = excluded.keywords_json, \
-               has_attachments = excluded.has_attachments, snippet = excluded.snippet \
+               has_attachments = CASE WHEN messages.body_state = 'fetched' \
+                 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id) \
+                 THEN messages.has_attachments ELSE excluded.has_attachments END, \
+               snippet = CASE WHEN messages.body_state = 'fetched' OR excluded.snippet = '' \
+                 THEN messages.snippet ELSE excluded.snippet END \
              RETURNING id, body_state = 'none'",
             params![
                 m.folder_id.0,

@@ -94,17 +94,13 @@ pub(crate) fn shown_sender_addr(addr: &str) -> String {
 /// the claim ([`phishing::address_claim_warning`]). `""` for such an address
 /// with no organisation: nothing could challenge it, so it doesn't show.
 pub(crate) fn reader_addr(addr: &str) -> String {
-    if phishing::self_claim(addr).is_none() {
-        return address_line(addr);
-    }
-    if phishing::address_claim_warning(addr).is_none() {
+    // The rule a forward's quoted headers use too (#3054): the domain as the
+    // check read it, trimmed, each hidden character a U+FFFD.
+    let shown = phishing::shown_address(addr);
+    if shown.is_empty() {
         return String::new();
     }
-    // The domain as the check read it (#2672 self-review): trimmed, each
-    // hidden character a U+FFFD.
-    phishing::real_domain(addr)
-        .map(|domain| address_line(&domain))
-        .unwrap_or_default()
+    address_line(&shown)
 }
 
 /// The address a rule may be made from or prefilled with (#2672

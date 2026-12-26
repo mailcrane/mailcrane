@@ -104,7 +104,10 @@ private val printing = mutableSetOf<WebView>()
  * and a print still loading then is dropped with it (#1407 review: else the web view, and the activity it holds,
  * would stay in [printing] for good). The dialog opens only if [stillWanted] says so once the page has loaded (#1407
  * review: not over another screen once the reader was left). [onNotStarted] runs if the print dialog wasn't asked
- * for, whatever the reason (#1407 QA: Print then takes a tap again). [onStarted] runs once [startJob] has returned
+ * for, whatever the reason (#1407 QA: Print then takes a tap again). [onTimedOut] runs after it when the page's
+ * load took longer than [PRINT_LOAD_DEADLINE_MS] with the screen started, so the drop is not silent (#2908); a drop
+ * for any other reason does not call it. That time counts only while the activity is started: Home stops the clock,
+ * and the screen coming back starts it again in full. [onStarted] runs once [startJob] has returned
  * (#1833). [startJob] returns what tells the job its renderer is gone, if there is one. From then on a dead
  * renderer calls it, once (#2904: Android says a web view whose renderer is gone is not to be used again, and the print adapter would go on
  * calling it, for a paper-size change say); the adapter then fails the layout and write it is asked for, and its
@@ -120,6 +123,7 @@ internal fun printMessage(
     allowRemote: Boolean,
     inlinePart: (contentId: String) -> InlinePart?,
     onNotStarted: () -> Unit = {},
+    onTimedOut: () -> Unit = {},
     onStarted: () -> Unit = {},
     stillWanted: () -> Boolean = { true },
     startJob: (WebView, String) -> (() -> Unit)? = ::startPrintJob,
@@ -136,32 +140,51 @@ internal fun printMessage(
     // True from the load to the page's end, or the renderer's (#1833 review).
     var loading = true
     val handler = Handler(Looper.getMainLooper())
+    var dropIfLoading: LifecycleEventObserver? = null
     val deadline =
         Runnable {
             // A page that never finishes (an image server holding the connection open): stop it, so Print and Share
             // take a tap again instead of staying held for the whole visit.
             if (loading && view in printing) {
                 loading = false
+                dropIfLoading?.let { owner?.lifecycle?.removeObserver(it) }
                 view.stopLoading()
                 release(view)
                 onNotStarted()
+                // Not over another screen, if the reader was left meanwhile.
+                if (stillWanted()) onTimedOut()
             }
         }
-    val dropIfLoading =
+
+    // One deadline at a time: arming again restarts it.
+    fun arm() {
+        handler.removeCallbacks(deadline)
+        handler.postDelayed(deadline, PRINT_LOAD_DEADLINE_MS)
+    }
+
+    val observer =
         LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_DESTROY && view in printing) {
-                loading = false
-                handler.removeCallbacks(deadline)
-                release(view)
-                onNotStarted()
+            if (!loading || view !in printing) return@LifecycleEventObserver
+            when (event) {
+                // Time in the background is not the page's: stop the clock, and give the full time again on return.
+                Lifecycle.Event.ON_STOP -> handler.removeCallbacks(deadline)
+                Lifecycle.Event.ON_START -> arm()
+                Lifecycle.Event.ON_DESTROY -> {
+                    loading = false
+                    handler.removeCallbacks(deadline)
+                    release(view)
+                    onNotStarted()
+                }
+                else -> {}
             }
         }
+    dropIfLoading = observer
     view.webViewClient =
         PrintWebViewClient(
             inlinePart,
             onGone = { gone ->
                 // The renderer died (killed for memory, or crashed on the page): nothing to print from.
-                owner?.lifecycle?.removeObserver(dropIfLoading)
+                owner?.lifecycle?.removeObserver(observer)
                 loading = false
                 handler.removeCallbacks(deadline)
                 if (!started && gone in printing) {
@@ -180,12 +203,15 @@ internal fun printMessage(
                 }
             },
         ) { loaded ->
-            owner?.lifecycle?.removeObserver(dropIfLoading)
+            owner?.lifecycle?.removeObserver(observer)
             loading = false
             handler.removeCallbacks(deadline)
             // Released already: the activity went while the page loaded.
             if (loaded !in printing) return@PrintWebViewClient
-            if (!stillWanted()) {
+            // Not while the screen is in the background: the deadline is stopped there (#2908), so a page that
+            // finishes late must not open a print dialog long after the person gave up.
+            val hidden = owner != null && !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (hidden || !stillWanted()) {
                 release(loaded)
                 onNotStarted()
                 return@PrintWebViewClient
@@ -203,8 +229,9 @@ internal fun printMessage(
             onStarted()
         }.also { it.allowRemote = allowRemote }
     printing += view
-    owner?.lifecycle?.addObserver(dropIfLoading)
-    handler.postDelayed(deadline, PRINT_LOAD_DEADLINE_MS)
+    owner?.lifecycle?.addObserver(observer)
+    // A stopped activity's clock starts at its ON_START (the observer arms it); otherwise now.
+    if (owner == null || owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) arm()
     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
     view.loadDataWithBaseURL(null, document, "text/html", "utf-8", null)
     return view
