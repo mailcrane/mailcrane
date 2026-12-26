@@ -88,9 +88,13 @@ $lockPath = [IO.Path]::GetFullPath("$file.lock")
 $lock = $null
 $lockDeadline = (Get-Date).AddSeconds(30)
 while (-not $lock) {
-    try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-    catch [IO.IOException] {
-        if ((Get-Date) -ge $lockDeadline) { Say "another account-signout run held the list for 30 s; nothing changed."; exit 1 }
+    try {
+        # Read access is enough to hold it: a lock file another user made, which this one can't write, still locks.
+        if ([IO.File]::Exists($lockPath)) { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
+        else { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    } catch {
+        if ($_.Exception -isnot [IO.IOException] -and $_.Exception -isnot [UnauthorizedAccessException] -and $_.Exception.InnerException -isnot [IO.IOException] -and $_.Exception.InnerException -isnot [UnauthorizedAccessException]) { throw }
+        if ((Get-Date) -ge $lockDeadline) { Say "another account-signout run held the list for 30 s, or $lockPath can't be opened ($($_.Exception.Message)); nothing changed."; exit 1 }
         Start-Sleep -Milliseconds 100
     }
 }
@@ -120,8 +124,11 @@ try {
                     try { [IO.File]::Move($tmpFull, $full); break } catch { $why = $_.Exception.Message }
                 }
                 if ((Get-Date) -ge $swapDeadline) {
-                    if ([IO.File]::Exists($full)) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue }
-                    Say "could not write $file`: $why"; exit 1
+                    if ([IO.File]::Exists($full)) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue; Say "could not write $file`: $why"; exit 1 }
+                    # The old list is gone and the new one won't move in: write it in place as a last resort.
+                    try { [IO.File]::WriteAllText($full, (($after -join "`n") + "`n"), [Text.Encoding]::ASCII) } catch { }
+                    if ([IO.File]::Exists($full)) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue; Say "could not swap $file in one step ($why), so it was written in place; the list is as asked."; break }
+                    Say "could not write $file`: $why. The list is MISSING, so dev-mail lets every account sign in; the new list is in ${tmpFull}: copy it to $file by hand."; exit 1
                 }
                 Start-Sleep -Milliseconds 100
             }
