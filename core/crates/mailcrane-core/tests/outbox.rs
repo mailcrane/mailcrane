@@ -219,6 +219,93 @@ async fn temporary_failures_back_off_then_give_up_after_a_day() {
     assert!(s.smtp.sent().await.is_empty());
 }
 
+/// #2804: the day counts from when the message was due, not from when it
+/// was queued: one held for two days gets its day of retries at its time.
+#[tokio::test]
+async fn a_message_held_for_two_days_gets_its_day_of_retries_when_due() {
+    let s = setup(&[Fault::TempFailure]).await;
+    let due = NOW + 2 * GIVE_UP_AFTER_SECS;
+    let id = enqueue(&s.store, &draft(&s, "Later"), due, NOW).expect("queued");
+    assert_eq!(state(&s, id).give_up_from, due);
+
+    // Its first attempt, two days after it was queued, fails for now.
+    let report = send_due_at(&s, due).await;
+    assert_eq!((report.failed, report.remaining), (0, 1), "retried");
+    assert_eq!(state(&s, id).state, OutboxState::Queued);
+
+    // A day after it was due, it fails for good.
+    let report = send_due_at(&s, due + GIVE_UP_AFTER_SECS).await;
+    assert_eq!(report.failed, 1);
+    assert_eq!(state(&s, id).state, OutboxState::Failed);
+
+    // Retry gives it a new day.
+    let again = due + GIVE_UP_AFTER_SECS + 60;
+    retry(&s.store, id, again).expect("retried");
+    assert_eq!(state(&s, id).give_up_from, again);
+}
+
+/// #2804: a message moved to a later time, or held back for a sign-in, gets
+/// its day from that time too.
+#[tokio::test]
+async fn a_moved_or_signed_out_message_counts_its_day_from_then() {
+    let s = setup(&[Fault::TempFailure]).await;
+    let later = NOW + 3 * GIVE_UP_AFTER_SECS;
+    let moved = schedule(&s.store, &draft(&s, "Moved"), NOW + 600, NOW).expect("scheduled");
+    reschedule(&s.store, moved, later).expect("moved");
+    assert_eq!(state(&s, moved).give_up_from, later);
+
+    let waiting = enqueue(&s.store, &draft(&s, "Waited"), 0, NOW).expect("queued");
+    s.store
+        .outbox_held_for_sign_in(waiting, later)
+        .expect("held for a sign-in");
+    assert_eq!(state(&s, waiting).give_up_from, later);
+    // An older note never moves it back.
+    s.store
+        .outbox_held_for_sign_in(waiting, NOW)
+        .expect("held for a sign-in");
+    assert_eq!(state(&s, waiting).give_up_from, later);
+
+    let report = send_due_at(&s, later).await;
+    assert_eq!((report.failed, report.sent), (0, 0), "both retried");
+    assert_eq!(state(&s, waiting).state, OutboxState::Queued);
+    assert_eq!(state(&s, moved).state, OutboxState::Queued);
+}
+
+/// #2874 review: two messages wait for a sign-in. The pass stops at the
+/// first, so the second is never tried while signed out; its day starts
+/// again with the first's hold all the same, and its first failure after
+/// the sign-in is retried, not given up.
+#[tokio::test]
+async fn every_message_waiting_for_a_sign_in_gets_its_day_after_it() {
+    let s = setup(&[Fault::RejectLogin]).await;
+    let first = enqueue(&s.store, &draft(&s, "First"), 0, NOW).expect("queued");
+    let second = enqueue(&s.store, &draft(&s, "Second"), 0, NOW).expect("queued");
+    send_due_at(&s, NOW).await;
+    assert_eq!(
+        state(&s, first).last_error.as_deref(),
+        Some("sign_in_again")
+    );
+    assert_eq!(state(&s, second).last_error, None, "never tried");
+
+    // Still signed out two days on: the pass stops at the first again.
+    let held = NOW + 2 * GIVE_UP_AFTER_SECS;
+    send_due_at(&s, held).await;
+    assert_eq!(state(&s, second).give_up_from, held);
+
+    // Signed in, the server refuses for now: the first is retried and the
+    // pass stops there; the next pass tries the second, which fails for now
+    // too.
+    s.store.clear_sign_in_needed(s.account).expect("signed in");
+    s.smtp.set_faults(vec![Fault::TempFailure]);
+    send_due_at(&s, held + 60).await;
+    assert_eq!(state(&s, first).attempts, 1);
+    assert_eq!(state(&s, second).attempts, 0, "not tried yet");
+    let report = send_due_at(&s, held + 70).await;
+    assert_eq!(report.failed, 0, "not given up");
+    let m = state(&s, second);
+    assert_eq!((m.state, m.attempts), (OutboxState::Queued, 1));
+}
+
 #[tokio::test]
 async fn permanent_failures_fail_at_once_and_can_be_retried() {
     let s = setup(&[Fault::PermFailure]).await;
@@ -987,6 +1074,34 @@ async fn undo_within_the_delay_returns_the_whole_draft_and_sends_nothing() {
     assert!(s.store.get_outbox(id).expect("read").is_none());
     send_due_at(&s, NOW + 60).await;
     assert!(s.smtp.sent().await.is_empty());
+}
+
+/// #2492: a deliberate "off" and no choice stay apart through Undo send and Edit, and both send plain.
+#[tokio::test]
+async fn undo_send_and_edit_keep_no_choice_and_a_chosen_off_apart() {
+    use mailcrane_core::compose::ComposeSecurity;
+    let s = setup(&[]).await;
+    for (security, label) in [
+        (None, "no choice"),
+        (Some(ComposeSecurity::default()), "chosen off"),
+        (
+            Some(ComposeSecurity {
+                scheme: mailcrane_store::SecurityScheme::Smime,
+                ..Default::default()
+            }),
+            "chosen off, S/MIME",
+        ),
+    ] {
+        let mut d = draft(&s, label);
+        d.security = security;
+        let id = enqueue(&s.store, &d, NOW + 10, NOW).expect("sends plain, queued");
+        assert_eq!(undo(&s, id).expect("in time").security, security, "{label}");
+        let id = enqueue(&s.store, &d, NOW + 10, NOW).expect("queued again");
+        let edited = edit(&s.store, id, NOW).expect("edited");
+        let saved = s.store.get_draft(edited).expect("read").expect("saved");
+        let back = mailcrane_core::drafts::compose_of_fields(saved.account_id, saved.fields);
+        assert_eq!(back.security, security, "{label}, edited");
+    }
 }
 
 #[tokio::test]

@@ -453,6 +453,23 @@ val resolveUnitTestClasspath by tasks.registering {
     }
 }
 
+// Downloads every file of Android lint's own runtime (lint-gradle and its jars, AGP's `androidLintTool`
+// configuration) and nothing else (#2790). Only `lintDebug` resolves it, and only the android-lint job runs that, so
+// the Gradle home android-apk and android-test save holds it through this task (GRADLE_WARM_TASKS in `cargo xtask`).
+// A missing or empty configuration fails the task, so an AGP rename shows up as a red job, not a silent gap.
+val resolveLintTool by tasks.registering {
+    group = "verification"
+    description = "Downloads Android lint's own runtime, to warm the Gradle dependency cache."
+    val lintTool = configurations.named("androidLintTool")
+    doLast {
+        val files = lintTool.get().resolve()
+        if (files.isEmpty()) {
+            throw GradleException("androidLintTool resolved no files: did AGP rename the configuration?")
+        }
+        logger.lifecycle("Lint tool: ${files.size} files resolved.")
+    }
+}
+
 tasks.named("check") { dependsOn(checkFreeDependencies) }
 
 // OAuth redirect (#405): Google sends the authorization code to

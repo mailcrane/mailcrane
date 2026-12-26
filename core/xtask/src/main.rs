@@ -136,8 +136,8 @@ Commands:
             then lintDebug; verifyRoborazziDebug; assembleDebug, assembleDebugAndroidTest,
             checkFreeDependencies and the debug APK's core check; and the release build with
             both APKs' core checks (CI runs it only in the merge queue, on main and by hand, #1542). The first three
-            also run resolve-only tasks (resolveUnitTestClasspath, loadKtlintReporters and the two lint models,
-            #2720, #2784) so each job's Gradle home serves the others. Only with
+            also run resolve-only tasks (resolveUnitTestClasspath, loadKtlintReporters, the two lint models and
+            resolveLintTool, #2720, #2784, #2790) so each job's Gradle home serves the others. Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
@@ -154,7 +154,7 @@ Commands:
             a nightly build's versionName (<next pre-release>-nightly.<date>) and versionCode
             (one below that release's), from the newest v* tag (#1072); --apply writes them
             into the working copy's build.gradle.kts. For nightly.yml. Not part of ci.
-  dev-mail [--new-mail-every <seconds>] [--no-build]
+  dev-mail [--new-mail-every <seconds>] [--fetch-body-delay-ms <ms>] [--no-build]
             run a fake IMAP and SMTP server for the Android emulator, seeded with tests/fixtures;
             copy its CA certificate to running emulators and forward its ports with adb reverse,
             so the app reaches it at 127.0.0.1 (docs/dev-mail.md). --no-build runs the already built
@@ -1215,6 +1215,7 @@ fn android(ctx: &Ctx) -> Result<Outcome, Error> {
         "ktlintCheck",
         "lintDebug",
         "verifyRoborazziDebug",
+        QA_SHARER_TESTS,
         "assembleDebug",
         "assembleDebugAndroidTest",
         "checkFreeDependencies",
@@ -1255,10 +1256,14 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
     };
     // The Gradle home this job saves holds what the other jobs need too, so whichever job's entry is the newest on
     // main (the one a job without its own entry restores) has it (#2784, `GRADLE_WARM_TASKS`).
-    let mut args = vec!["verifyRoborazziDebug"];
+    let mut args = vec!["verifyRoborazziDebug", QA_SHARER_TESTS];
     args.extend(GRADLE_WARM_TASKS);
     Ok(gradle_run(&dir, &wrapper, &args)?.unwrap_or(Outcome::Passed))
 }
+
+/// The QA sharer's unit tests (#3070): `verifyRoborazziDebug` runs only in projects with the Roborazzi plugin, which
+/// android/qa-sharer (a small debug-only helper app with no screens) doesn't apply, so its tests are named here.
+const QA_SHARER_TESTS: &str = ":qa-sharer:testDebugUnitTest";
 
 /// Gradle tasks that fetch jars and write models but run no check: the unit-test classpath (#2720), ktlint's
 /// reporters and the two lint models' dependencies (#2784). android-apk and android-test run all of them; android-lint
@@ -1267,13 +1272,14 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
 /// because a job without a home entry of its own restores the NEWEST one any job saved, and which job that is depends
 /// on which finished last (android-test, at about 10 minutes, usually after android-apk, at about 7). android-apk's
 /// own androidTest packaging is the one thing the others' entries lack; its build compiles the same app. android-lint's
-/// own runtime
-/// (`lint-gradle` and its jars) is resolved only by `lintDebug`, which only that job runs (#2790).
-const GRADLE_WARM_TASKS: [&str; 4] = [
+/// own runtime (`lint-gradle` and its jars) is resolved by `lintDebug`, which only that job runs, so
+/// `resolveLintTool` fetches it for the other two (#2790).
+const GRADLE_WARM_TASKS: [&str; 5] = [
     "resolveUnitTestClasspath",
     "loadKtlintReporters",
     "generateDebugLintModel",
     "generateDebugUnitTestLintModel",
+    "resolveLintTool",
 ];
 
 /// `android`'s debug build (#604): the debug APK, the device-test APK (#1494), the free-dependencies

@@ -60,7 +60,7 @@ pub use listed::{
 };
 pub use marks::is_non_spacing_mark;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
-pub use quote::{split_html_quote, split_plain_quote};
+pub use quote::{forward_marker_start, split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
 pub use text_chars::{
     draft_chars, line_chars, line_shows_nothing, own_chars, own_line_chars, shown_chars,
