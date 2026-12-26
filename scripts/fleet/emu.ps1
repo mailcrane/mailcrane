@@ -102,9 +102,11 @@ without a prompt. Safe to run twice: each part that is already up is left alone.
 - dev-mail: `emu.ps1 dev-mail start` (above), unless -NoDevMail. A dev-mail already running keeps its own
   interval: -NewMailEvery then isn't applied (restore says so; `dev-mail stop` first to change it).
 
-shutdown: the end of a QA session: `dev-mail stop`, `adb disconnect`, the recorded tunnel stopped (and
-confirmed gone), the VM stopped and confirmed `stopped`. Exits 1 if the tunnel port still listens afterwards
-(a tunnel this script didn't open) or dev-mail didn't stop.
+shutdown: the end of a QA session: a navigation mode qa/navmode.ps1 switched put back first
+(`navmode.ps1 -Mode restore` when its navmode-was-<serial>.txt is there; best effort, a failure is a warning, #3070),
+`dev-mail stop`, `adb disconnect`, the recorded tunnel stopped (and confirmed gone), the VM stopped and confirmed
+`stopped`. restore warns while such a file is there. Exits 1 if the tunnel port still listens afterwards (a tunnel
+this script didn't open) or dev-mail didn't stop.
 
 .PARAMETER Verb
 install, capture, dev-mail, restore, shutdown, or keep-dev-mail (internal, started only by `dev-mail start`).
@@ -653,6 +655,11 @@ function Get-TokenHash([string] $Token) {
     return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Token)) | ForEach-Object { $_.ToString('x2') }))
 }
 function Clear-State { Remove-Item -Force -LiteralPath $statePath -ErrorAction SilentlyContinue }
+# qa/navmode.ps1's saved original navigation mode for a serial (#3070): the file it writes under qa-artifacts, beside
+# this script's state. A switched mode outlives the session, also across the VM's reboot, until it is put back.
+function Get-NavModeFile([string] $Serial) {
+    return (Join-Path (Join-Path $stateDir 'qa-artifacts') ('navmode-was-' + ($Serial -replace '[^A-Za-z0-9._-]', '_') + '.txt'))
+}
 
 # A process's start time in UTC ticks, or $null when it is gone.
 function Get-StartTicks([int] $Id) {
@@ -1570,6 +1577,9 @@ function Invoke-Restore {
             Write-Output "emu: dev-mail was already running and keeps its own interval: -NewMailEvery $NewMailEvery was not applied (run dev-mail stop, then restore again)."
         }
     }
+    if (Test-Path -LiteralPath (Get-NavModeFile $serial)) {
+        Write-Output "emu: WARNING: navmode.ps1 saved an original navigation mode for $serial that was never put back: the device may still be in the switched mode. Run qa/navmode.ps1 -Mode restore (shutdown runs it too)."
+    }
     Write-Output "emu: restored: VM running, tunnel open, $serial ready$(if (-not $NoDevMail) { ', dev-mail up' })."
     exit 0
 }
@@ -1578,7 +1588,24 @@ function Invoke-Shutdown {
     $entry = Resolve-VmEntry
     $serial = Get-Serial $entry
     Enter-RestoreLock
-    # dev-mail first, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
+    # A navigation mode navmode.ps1 switched (#3070) is put back first, while the device still answers (dev-mail's stop
+    # drops the adb link too): best effort, a failure is a warning and doesn't change the exit code. Its saved file and
+    # adb are this script's, so both agree.
+    $navFile = Get-NavModeFile $serial
+    if (Test-Path -LiteralPath $navFile) {
+        $navKeep = @{ QA_NAVMODE_STATE_DIR = $env:QA_NAVMODE_STATE_DIR; QA_ADB = $env:QA_ADB }
+        $env:QA_NAVMODE_STATE_DIR = Split-Path $navFile -Parent
+        $env:QA_ADB = $adbExe
+        $navCode = 1
+        try {
+            $navOut = & $psExeForHeavy -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qa/navmode.ps1') -Mode restore -Serial $serial 2>&1
+            $navCode = $LASTEXITCODE
+            foreach ($line in @($navOut)) { if ("$line".Trim()) { Write-Output "$line" } }
+        } catch { Write-Output "emu: $($_.Exception.Message)" }
+        finally { foreach ($k in $navKeep.Keys) { [Environment]::SetEnvironmentVariable($k, $navKeep[$k]) } }
+        if ($navCode -ne 0) { Write-Output "emu: WARNING: the navigation mode was not put back (navmode.ps1 exit $navCode); the next session should run qa/navmode.ps1 -Mode restore, then -Mode show." }
+    }
+    # dev-mail next, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
     # still serving that seat's test. Its keeper and server would otherwise outlive the session and hold the
     # memory the floor protects.
     $st = Read-State

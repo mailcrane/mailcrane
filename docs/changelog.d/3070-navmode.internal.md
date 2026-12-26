@@ -1,1 +1,1 @@
-QA can switch the emulator between three-button and gesture navigation and back with `qa/navmode.ps1`, and `qa/teardown.ps1` puts a mode it saved back (#3070).
+QA can switch the emulator between three-button and gesture navigation and back with `qa/navmode.ps1`; `qa/teardown.ps1` and `emu.ps1 shutdown` put a mode it saved back, and `emu.ps1 restore` warns while one is pending (#3070).

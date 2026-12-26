@@ -63,6 +63,7 @@ elseif ($args[0] -eq 'disconnect') { "disconnected $($args[1])" }
 elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_STATE) { $env:FAKE_STATE } else { 'device' } }
 elseif ($rest -join ' ' -eq 'shell getprop ro.kernel.qemu') { [Console]::Out.Write((Prop $env:FAKE_KERNEL '1') + "`r`n") }
 elseif ($rest -join ' ' -eq 'shell getprop ro.boot.qemu') { [Console]::Out.Write((Prop $env:FAKE_BOOT '') + "`r`n") }
+elseif ($rest -join ' ' -eq 'shell settings get secure navigation_mode') { [Console]::Out.Write((Prop $env:FAKE_NAVMODE '0') + "`r`n") }
 elseif ($rest[3] -eq 'ls') { if ($env:FAKE_LS_EXIT) { if ($env:FAKE_LS_OUT) { $env:FAKE_LS_OUT } else { 'ls: files/qa-capture: No such file or directory' }; exit [int]$env:FAKE_LS_EXIT } }
 elseif ($rest[0] -eq 'install') {
     # What it installs: the file's content at the moment adb reads it.

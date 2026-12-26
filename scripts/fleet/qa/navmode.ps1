@@ -18,7 +18,8 @@ overlay names, com.android.internal.systemui.navbar.threebutton or com.android.i
 10 times QA_SETTLE_MS apart (default 500), and exits 1 when the overlay call fails or the mode never shows.
 -Mode show: prints the current mode (threebutton, gesture, twobutton or unknown) and changes nothing.
 -Mode restore: sets the saved original back, reads it back, then deletes that serial's file; exit 1 when nothing is
-saved or the read-back fails (the file is kept then). teardown.ps1 runs it too when the file exists.
+saved or the read-back fails (the file is kept then). teardown.ps1 and emu.ps1 shutdown run it too when the file
+exists, and emu.ps1 restore warns while it is there.
 
 The mode lasts until restored, also across a reboot of the VM: always restore, and check with show. The saved
 file is read only as exactly `threebutton` or `gesture`; anything else counts as absent. An original that isn't one
