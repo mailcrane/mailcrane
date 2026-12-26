@@ -94,7 +94,7 @@
     <!-- #1462: added below accounts_remove_text when the Outbox couldn't be read, so the count is unknown. -->
     <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
     <!-- #1324: a toast when a notification or widget row of a removed account is tapped. -->
-    <string name="open_request_account_removed">That account was removed from this device.</string>
+    <string name="open_request_account_removed">That account is no longer on this device</string>
     <!-- #1283: under Push wake-ups, the explanation that used to be its switch's summary. -->
     <string name="push_footer">Mailcrane is woken without keeping a connection open. JMAP accounts are told the push address and push by themselves. IMAP servers don\'t: they need a push gateway on your side that watches your mailbox and sends to that address.</string>
     <!-- #1283 self-review: search words the shortened switch summaries no longer carry, comma-separated. -->
@@ -233,4 +233,9 @@
     <string name="rules_preview_unavailable">Couldn’t check which messages match</string>
     <string name="rules_preview_show_all">Show all</string>
     <string name="rules_sender_hidden_chars">This sender’s address has hidden characters, so a rule can’t match it.</string>
+    <!-- #3019: General › Writing. On by default: Send and Schedule ask "Forgot the attachment?" when the message mentions a file and none is attached. -->
+    <string name="settings_attachment_reminder">Remind me about forgotten attachments</string>
+    <string name="settings_attachment_reminder_summary">Ask before sending when the message mentions an attachment but has none</string>
+    <!-- #3019: other words Settings search finds the reminder by, comma-separated as the other search_syn_ strings. -->
+    <string name="search_syn_attachment_reminder">attachment, file, forgot, missing attachment</string>
 </resources>

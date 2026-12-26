@@ -155,6 +155,23 @@ function Get-TlsProtocols {
     return $p
 }
 
+# One TLS connection to dev-mail's IMAP port with the same certificate check as below (#2948: qa/dev-mail-thread.ps1 uses it, and this
+# file is where the network type names may sit). Returns the client and the SslStream; the caller closes the client.
+function Open-DevMailTls([int] $Port, [string] $CaFile, [int] $TimeoutMs = 30000) {
+    if (-not $CaFile) { $CaFile = Get-DevCaPath }
+    if (-not $CaFile -or -not (Test-Path -LiteralPath $CaFile -PathType Leaf)) { throw "dev-mail's CA file isn't there ($CaFile); start dev-mail once with <trusted>/emu.ps1 dev-mail start, which makes it" }
+    $script:CaCert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($CaFile)
+    $client = [Net.Sockets.TcpClient]::new()
+    try {
+        $client.Connect('127.0.0.1', $Port)
+        $client.ReceiveTimeout = $TimeoutMs
+        $client.SendTimeout = $TimeoutMs
+        $ssl = [Net.Security.SslStream]::new($client.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $c -ne $null -and (Test-DevServerCert ([Security.Cryptography.X509Certificates.X509Certificate2]::new($c)) $script:CaCert) }))
+        $ssl.AuthenticateAsClient('127.0.0.1', $null, (Get-TlsProtocols), $false)
+    } catch { $client.Close(); throw }
+    return [pscustomobject]@{ Client = $client; Stream = $ssl }
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 try {

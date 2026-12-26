@@ -337,3 +337,49 @@ async fn a_deleted_drafts_rewritten_copy_goes_with_its_leftover() {
         .expect("read")
         .is_empty());
 }
+
+/// #2881 review: a leftover of a draft whose copy a queued delete holds
+/// takes no rewritten copy as its own, as `upload_one` doesn't (#2799
+/// review): the copy is the delete's, so it stays for the op.
+#[tokio::test]
+async fn a_held_drafts_leftover_keeps_the_rewritten_copy_for_the_op() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let id = save_draft(&store, account, None, &typed("Café one"), NOW).expect("saved");
+    let lost = rewriting_and_silent(&imap).await;
+    let report = upload(&lost, &store, account, NOW).await;
+    assert_eq!((report.uploaded, report.remaining), (1, 0));
+    let drafts_id = drafts_folder(&store, account)
+        .expect("read")
+        .expect("has drafts");
+    let mut session = connect(&imap).await;
+    {
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &listener,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(drafts_id).await.expect("sync");
+    }
+    session.logout().await;
+    let message = store.list_messages(drafts_id, 10, 0).expect("list")[0].id;
+    act(&store, message, crate::actions::Action::Delete);
+    assert_eq!(store.held_drafts(account).expect("held"), vec![id]);
+    // The held path left the draft's floor, digests and all, as a leftover.
+    store.leave_draft_upload_leftovers(id).expect("left");
+    let left = store.draft_upload_leftovers(account).expect("read");
+    assert_eq!(left.len(), 1);
+    assert!(!left[0].field_hashes.is_empty(), "the digest is kept");
+
+    let retry = fake_sharing(&imap, &[Quirk::NoUidplus]).await;
+    upload(&retry, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert!(
+        live.iter().any(|(_, text)| text.contains("8bit")),
+        "the copy the delete holds is still there: {live:?}"
+    );
+}

@@ -651,6 +651,9 @@ async fn remove_leftovers(
         .map_err(store_error)?
         .into_iter()
         .collect();
+    // Drafts whose copy a queued move or delete holds: their leftovers take
+    // no rewritten copy as theirs (see `remove_copies`).
+    let held: Vec<DraftId> = store.held_drafts(account).map_err(store_error)?;
     for leftover in leftovers {
         // Another Drafts folder, or this one renumbered: they can't be told
         // from other copies now.
@@ -714,7 +717,8 @@ async fn remove_leftovers(
                 .draft_copy_uid_unknown(draft.id, Some(folder))
                 .map_err(store_error)?;
         } else if !void {
-            match remove_copies(store, session, account, leftover, &kept, now).await {
+            let held = live.as_ref().is_some_and(|d| held.contains(&d.id));
+            match remove_copies(store, session, account, leftover, &kept, held, now).await {
                 Ok(Removal::Done) => {}
                 // No answer (#1924): tried again next time, with no limit:
                 // the next search may well be answered.
@@ -761,13 +765,15 @@ async fn remove_leftovers(
 /// Deletes `leftover`'s copies other than `kept` (only those its tries sent,
 /// so not another client's). [`Removal::NoAnswer`] when the server's search
 /// had no answer, [`Removal::Unread`] when it wouldn't send one of the
-/// copies: either way it is tried again later.
+/// copies: either way it is tried again later. `held`: a queued move or
+/// delete holds the draft's copy, so no rewritten copy is taken as ours.
 async fn remove_copies(
     store: &Store,
     session: &mut Session,
     account: AccountId,
     leftover: &DraftUploadLeftover,
     kept: &BTreeSet<u32>,
+    held: bool,
     now: i64,
 ) -> Result<Removal, ChangeError> {
     let Some(hits) = session
@@ -785,7 +791,10 @@ async fn remove_copies(
         sent_here(session, candidates.iter().copied(), &leftover.hashes).await?;
     // Copies the server rewrote (#2515): they decode to the fields of one of
     // the draft's uploads, so they are ours too, as in the live path (#2823).
-    if !leftover.field_hashes.is_empty() {
+    // Not for a draft a queued move or delete holds: its old copy, which the
+    // op still needs and whose UID may be unknown, could be taken for one of
+    // these and deleted, as in `upload_one` (#2799 review, #2881 review).
+    if !held && !leftover.field_hashes.is_empty() {
         // The ones it wouldn't send are not asked for again.
         let rest = candidates
             .iter()

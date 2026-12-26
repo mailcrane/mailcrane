@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mailcrane_testkit::{
-    DevCertificates, FakeEmail, FakeImap, FakeJmap, FakeSmtp, Mailbox, TestTls,
+    DevCertificates, FakeEmail, FakeImap, FakeJmap, FakeSmtp, Fault, Mailbox, TestTls,
 };
 use serde_json::{json, Value};
 
@@ -49,7 +49,19 @@ const JMAP_WILDCARD_ID: &str = "id-any";
 const CA_FILE: &str = "mailcrane-dev-ca.crt";
 const LEAF_FILE: &str = "server.der";
 const LEAF_KEY_FILE: &str = "server.key.der";
+/// The IMAP users signed out on the server's side (#3047), one per line,
+/// as `scripts/fleet/qa/account-signout.ps1` writes it. Read every second;
+/// removed at start, so a new server starts with everyone signed in.
+const SIGNED_OUT_FILE: &str = "signed-out";
 
+/// The environment variable that sets `--fetch-body-delay-ms` (#3002), for a
+/// launcher that passes no flags through (QA's `emu.ps1 dev-mail start`).
+const FETCH_BODY_DELAY_ENV: &str = "MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS";
+/// The longest body-fetch delay. Opening a message or searching the server
+/// gives up after 20 s of silence (`OPEN_LIMIT` in mailcrane-ffi), which
+/// counts the wait for a connection a held prefetch may be using and then
+/// the open's own held FETCH: two delays must stay well under it.
+const MAX_FETCH_BODY_DELAY_MS: u64 = 8_000;
 /// Larger fixture files are skipped (they are a few KB each).
 const MAX_FIXTURE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -57,18 +69,24 @@ struct Args {
     state: PathBuf,
     fixtures: PathBuf,
     new_mail_every: Option<Duration>,
+    /// Hold every IMAP FETCH that carries message bodies this long (#3002).
+    fetch_body_delay: Option<Duration>,
     /// Make (or keep) the certificates, print the CA's path and stop.
     certs_only: bool,
 }
 
 const USAGE: &str = "\
-Usage: dev-mail --state <dir> --fixtures <dir> [--new-mail-every <seconds>]
+Usage: dev-mail --state <dir> --fixtures <dir> [--new-mail-every <seconds>] [--fetch-body-delay-ms <ms>]
        dev-mail --state <dir> --certs-only
 
   --state <dir>            where the dev CA and server certificate are kept
   --fixtures <dir>         tests/fixtures; every .eml under it goes in the Inbox,
                            or in Sent when named *.sent.eml
   --new-mail-every <secs>  also deliver a new message this often (for IDLE and notifications)
+  --fetch-body-delay-ms <ms>
+                           answer each IMAP FETCH that carries message bodies after this
+                           pause (1 to 8000), so a text download is slow enough to watch;
+                           MAILCRANE_DEV_MAIL_FETCH_BODY_DELAY_MS sets it too (the flag wins)
   --certs-only             make the certificates if needed, print the CA's path, and stop
 ";
 
@@ -77,6 +95,7 @@ fn parse_args() -> Result<Args, String> {
     let mut fixtures = None;
     let mut new_mail_every = None;
     let mut certs_only = false;
+    let mut fetch_body_delay = None;
     // `args_os`, not `args`: a folder name that isn't valid Unicode would
     // make `args` panic.
     let mut args = std::env::args_os().skip(1);
@@ -96,6 +115,10 @@ fn parse_args() -> Result<Args, String> {
                 }
                 new_mail_every = Some(Duration::from_secs(seconds));
             }
+            "--fetch-body-delay-ms" => {
+                let value = value()?;
+                fetch_body_delay = Some(fetch_body_delay_ms(&value.to_string_lossy())?);
+            }
             "--certs-only" => certs_only = true,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
@@ -107,12 +130,38 @@ fn parse_args() -> Result<Args, String> {
         (None, true) => PathBuf::new(),
         (None, false) => return Err(format!("--fixtures is required\n\n{USAGE}")),
     };
+    let fetch_body_delay = match fetch_body_delay {
+        Some(delay) => Some(delay),
+        None => match std::env::var_os(FETCH_BODY_DELAY_ENV) {
+            Some(value) if !value.is_empty() => Some(
+                fetch_body_delay_ms(&value.to_string_lossy())
+                    .map_err(|e| format!("{FETCH_BODY_DELAY_ENV}: {e}"))?,
+            ),
+            _ => None,
+        },
+    };
     Ok(Args {
         state,
         fixtures,
         new_mail_every,
+        fetch_body_delay,
         certs_only,
     })
+}
+
+/// Reads a `--fetch-body-delay-ms` value: whole milliseconds, 1 to
+/// [`MAX_FETCH_BODY_DELAY_MS`] (#3002).
+fn fetch_body_delay_ms(value: &str) -> Result<Duration, String> {
+    let ms: u64 = value
+        .trim()
+        .parse()
+        .map_err(|_| "--fetch-body-delay-ms takes a whole number of milliseconds".to_owned())?;
+    if ms == 0 || ms > MAX_FETCH_BODY_DELAY_MS {
+        return Err(format!(
+            "--fetch-body-delay-ms must be 1 to {MAX_FETCH_BODY_DELAY_MS}"
+        ));
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 /// Loads the certificates from `state`, or makes and saves new ones when
@@ -610,7 +659,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mailbox = dev_mailbox(inbox, sent, started);
     let second = dev_mailbox(vec![welcome_message(started)], Vec::new(), started);
 
-    let imap = FakeImap::builder()
+    let mut imap = FakeImap::builder()
         .user(USER, PASSWORD)
         .mailbox(mailbox)
         .account(USER2, PASSWORD, second)
@@ -620,9 +669,11 @@ async fn run(args: Args) -> Result<(), String> {
         .special_use("Junk", "\\Junk")
         .special_use("Trash", "\\Trash")
         .tls(TestTls::from_chain(&dev)?)
-        .ports(IMAP_PORTS.0, IMAP_PORTS.1)
-        .start()
-        .await?;
+        .ports(IMAP_PORTS.0, IMAP_PORTS.1);
+    if let Some(delay) = args.fetch_body_delay {
+        imap = imap.fault(Fault::DelayBodyFetch(delay));
+    }
+    let imap = imap.start().await?;
     let smtp = FakeSmtp::builder()
         .tls(TestTls::from_chain(&dev)?)
         .ports(SMTP_PORTS.0, SMTP_PORTS.1)
@@ -665,6 +716,12 @@ async fn run(args: Args) -> Result<(), String> {
         );
         println!();
     }
+    if let Some(delay) = args.fetch_body_delay {
+        println!(
+            "  IMAP FETCHes that carry message bodies wait {} ms each (--fetch-body-delay-ms).",
+            delay.as_millis()
+        );
+    }
     println!("  CA certificate: {}", ca.display());
     if new {
         println!("  This CA is NEW: install it on each emulator again (docs/dev-mail.md).");
@@ -672,6 +729,13 @@ async fn run(args: Args) -> Result<(), String> {
     println!("  Mail sent to {USER} or {USER2} arrives in that user's Inbox. Ctrl+C stops.");
 
     let mut delivered = 0usize;
+    // A sign-out left by an earlier server doesn't carry over (#3047).
+    match std::fs::remove_file(args.state.join(SIGNED_OUT_FILE)) {
+        Ok(()) => println!("dev-mail: an earlier server's sign-out list was cleared."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("dev-mail: could not clear {SIGNED_OUT_FILE}: {error}"),
+    }
+    let mut signed_out: Vec<String> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut drip = args.new_mail_every.map(tokio::time::interval);
     if let Some(drip) = drip.as_mut() {
@@ -691,6 +755,20 @@ async fn run(args: Args) -> Result<(), String> {
                     }
                 }
                 delivered = sent.len();
+                if let Some(now) = read_signed_out(&args.state).filter(|now| *now != signed_out) {
+                    imap.set_signed_out(now.clone());
+                    // Clients log in again, so a signed-out user's session ends now.
+                    imap.drop_connections();
+                    if now.is_empty() {
+                        println!("dev-mail: every user can sign in again (IMAP sessions dropped).");
+                    } else {
+                        println!(
+                            "dev-mail: signed out on the server: {} (IMAP sessions dropped).",
+                            now.join(", ")
+                        );
+                    }
+                    signed_out = now;
+                }
             }
             _ = async {
                 match drip.as_mut() {
@@ -712,6 +790,27 @@ async fn run(args: Args) -> Result<(), String> {
                 }
             }
         }
+    }
+}
+
+/// The users the signed-out file's text names: dev-mail's IMAP users only,
+/// each once, in [`USERS`]' order. A line is a user name exactly, spaces
+/// around it aside; anything else is ignored.
+fn signed_out_users(text: &str) -> Vec<String> {
+    USERS
+        .iter()
+        .filter(|user| text.lines().any(|line| line.trim() == **user))
+        .map(|user| (*user).to_owned())
+        .collect()
+}
+
+/// The signed-out users now: none when the file isn't there, `None` when it
+/// couldn't be read (the last list stays).
+fn read_signed_out(state: &Path) -> Option<Vec<String>> {
+    match std::fs::read(state.join(SIGNED_OUT_FILE)) {
+        Ok(bytes) => Some(signed_out_users(&String::from_utf8_lossy(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
     }
 }
 
@@ -746,6 +845,32 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use mailcrane_jmap::{Auth, ClientConfig, Outgoing};
+
+    /// #3047: the signed-out file names IMAP users, one per line; other
+    /// lines, the JMAP user and near misses are ignored.
+    #[test]
+    fn the_signed_out_file_names_only_dev_mail_users() {
+        assert!(signed_out_users("").is_empty());
+        assert_eq!(
+            signed_out_users("test2@example.org\r\n"),
+            vec![USER2.to_owned()]
+        );
+        assert_eq!(
+            signed_out_users(" test2@example.org \ntest@example.org\ntest2@example.org\n"),
+            vec![USER.to_owned(), USER2.to_owned()],
+            "in USERS' order, each once"
+        );
+        assert!(
+            signed_out_users("TEST@example.org\njmap@example.org\nx test@example.org\n").is_empty()
+        );
+
+        let dir = std::env::temp_dir().join(format!("dev-mail-signed-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(read_signed_out(&dir), Some(Vec::new()), "no file: nobody");
+        std::fs::write(dir.join(SIGNED_OUT_FILE), "test@example.org\n").expect("write");
+        assert_eq!(read_signed_out(&dir), Some(vec![USER.to_owned()]));
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     /// The Inbox fixtures, as `cargo xtask dev-mail` reads them (all of
     /// `tests/fixtures`).
@@ -939,6 +1064,20 @@ mod tests {
         let want = mailcrane_mime::parse_message(&crlf_fixture).expect("parses");
         assert!(parsed.subject.is_some());
         assert_eq!(parsed.subject, want.subject);
+    }
+
+    /// #3002: the body-fetch delay takes whole milliseconds, 1 to 8000.
+    #[test]
+    fn the_fetch_body_delay_takes_whole_milliseconds_within_the_cap() {
+        assert_eq!(fetch_body_delay_ms("2500"), Ok(Duration::from_millis(2500)));
+        assert_eq!(fetch_body_delay_ms(" 1 "), Ok(Duration::from_millis(1)));
+        assert_eq!(
+            fetch_body_delay_ms("8000"),
+            Ok(Duration::from_millis(MAX_FETCH_BODY_DELAY_MS))
+        );
+        for bad in ["0", "8001", "-5", "1.5", "", "soon"] {
+            assert!(fetch_body_delay_ms(bad).is_err(), "refused: {bad:?}");
+        }
     }
 
     /// A restart must change UIDVALIDITY, because UIDs start again at 1

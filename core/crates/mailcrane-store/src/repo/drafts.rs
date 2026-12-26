@@ -459,6 +459,25 @@ pub(crate) fn retire_message_in_tx(
     )?)
 }
 
+/// Message `message` of op `old` moves to op `new` (a half-done op split,
+/// #2238): the drafts marked as going with `old` whose copy is that message's
+/// go with `new`. Called before the message's row changes op.
+pub(crate) fn repoint_retired_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old: i64,
+    new: i64,
+    message: i64,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        &format!(
+            "UPDATE drafts SET retired_by_op = ?2 WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = d.retired_by_op WHERE o.id = ?1 AND {})",
+            owns_op_copy("pm.message_id = ?3")
+        ),
+        params![old, new, message],
+    )?)
+}
+
 /// Writes a new dirty draft inside `tx`, which the caller commits: on its
 /// own ([`Store::create_draft`]) or with the outbox row it replaces
 /// ([`Store::outbox_to_draft`], #1151).
