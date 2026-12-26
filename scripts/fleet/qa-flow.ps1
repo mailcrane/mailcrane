@@ -49,9 +49,17 @@ The flow file has one step per line; blank lines and lines starting with # are i
   relaunch                     starts the debug app again (`monkey -p app.mailcrane.debug -c LAUNCHER 1`) and polls
                                until it has the focus (up to 20 s, QA_FLOW_LAUNCH_S), so it restores its saved state
                                after a kill-app. Fails when it never comes up; waits until the screen settles.
+  font 1.0|1.15|1.3|1.5|2.0    holds that font scale (`settings put system font_scale`) for the steps after it, until the
+                               flow ends or another font step (#3070): for a screen that needs several steps at a large
+                               scale (a snackbar, a dialog) and then `shot`. Only those five values; anything else (3.0,
+                               1,3, none) refuses the flow. The first font step reads the scale as it was, and the flow
+                               puts it back when it ends, even after a failure (`settings delete` when none was set; a
+                               scale that couldn't be read isn't guessed: a warning says so). Waits for the screen to
+                               settle after each change. `shots` after a font step is refused, as it resets the scale.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
-                               -large.png; light and 1.0 are put back afterwards, even after a failure.
+                               -large.png; light and 1.0 are put back afterwards, even after a failure. It resets the
+                               font scale, so it can't follow a font step: use font and shot to hold a scale.
 
 Safety: the device must be an emulator (`getprop ro.kernel.qemu` or `ro.boot.qemu` is 1, like emu.ps1 and
 qa-batch.ps1); anything else is refused before any other adb call. Without -Serial the first enabled
@@ -90,6 +98,7 @@ if (-not (Test-Path -LiteralPath $Flow -PathType Leaf)) { Exit-Refused "no flow 
 # ---- parse the whole flow first, so a typo fails before the first tap
 $steps = @()
 $n = 0
+$sawFont = $false
 foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     $line = "$raw".Trim()
     if (-not $line -or $line.StartsWith('#')) { continue }
@@ -127,7 +136,15 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
-        { $_ -in 'shot', 'shots' } { if ($rest -notmatch '^[A-Za-z0-9_-]+$') { $bad = "$name needs a plain name" } else { $arg = $rest } }
+        'font' {
+            if ($rest -cnotmatch '\A(1\.0|1\.15|1\.3|1\.5|2\.0)\z') { $bad = "font needs one of 1.0, 1.15, 1.3, 1.5, 2.0 (got '$rest')" }
+            else { $arg = $rest; $sawFont = $true }
+        }
+        { $_ -in 'shot', 'shots' } {
+            if ($rest -notmatch '^[A-Za-z0-9_-]+$') { $bad = "$name needs a plain name" }
+            elseif ($name -eq 'shots' -and $sawFont) { $bad = 'shots resets the font scale; use shot' }
+            else { $arg = $rest }
+        }
         default { $bad = "unknown step '$name'" }
     }
     if ($bad) { Exit-Refused "flow line $n ($line): $bad." }
@@ -330,6 +347,8 @@ function Start-AppAgain {
 
 $script:shotCount = 0
 $touchedLook = $false
+$touchedFont = $false
+$fontWas = $null
 $touchedRotation = $false
 $autoRotateWas = $null
 $autoRotateUnknown = $false
@@ -371,6 +390,17 @@ try {
                 }
                 'kill-app' { Stop-AppProcess }
                 'relaunch' { Start-AppAgain }
+                'font' {
+                    if (-not $touchedFont) {
+                        $touchedFont = $true
+                        # The scale as it was: a number, or 'null' (nothing set, so the end deletes it). $null: unreadable, not written back.
+                        $f = Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'font_scale')
+                        $vals = @("$($f.Out)" -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(\d+(\.\d+)?|null)$' })
+                        if ($f.Code -eq 0 -and $vals.Count -eq 1) { $fontWas = $vals[0] }
+                    }
+                    Invoke-Step @('shell', 'settings', 'put', 'system', 'font_scale', $s.Arg)
+                    Wait-Settled
+                }
                 'shot' { Save-Shot $s.Arg }
                 'shots' {
                     $touchedLook = $true
@@ -411,6 +441,14 @@ finally {
         $a = Invoke-Adb $Serial @('shell', 'cmd', 'uimode', 'night', 'no')
         $b = Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
         if ($a.Code -ne 0 -or $b.Code -ne 0) { Write-Output "qa-flow: WARNING: could not put light and 1.0 back on $Serial; do it by hand." }
+    }
+    if ($touchedFont) {
+        if ($null -eq $fontWas) { Write-Output "qa-flow: WARNING: could not read the font scale before the first font step, so it is left as the flow set it on $Serial; set it by hand." }
+        else {
+            $c = if ($fontWas -eq 'null') { Invoke-Adb $Serial @('shell', 'settings', 'delete', 'system', 'font_scale') }
+            else { Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', $fontWas) }
+            if ($c.Code -ne 0) { Write-Output "qa-flow: WARNING: could not put the font scale back to $(if ($fontWas -eq 'null') { 'the default' } else { $fontWas }) on $Serial; do it by hand." }
+        }
     }
 }
 Write-Output "qa-flow: ok, $done steps, $($script:shotCount) shots"
