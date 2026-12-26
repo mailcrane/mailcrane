@@ -1215,6 +1215,7 @@ fn android(ctx: &Ctx) -> Result<Outcome, Error> {
         "ktlintCheck",
         "lintDebug",
         "verifyRoborazziDebug",
+        QA_SHARER_TESTS,
         "assembleDebug",
         "assembleDebugAndroidTest",
         "checkFreeDependencies",
@@ -1255,10 +1256,14 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
     };
     // The Gradle home this job saves holds what the other jobs need too, so whichever job's entry is the newest on
     // main (the one a job without its own entry restores) has it (#2784, `GRADLE_WARM_TASKS`).
-    let mut args = vec!["verifyRoborazziDebug"];
+    let mut args = vec!["verifyRoborazziDebug", QA_SHARER_TESTS];
     args.extend(GRADLE_WARM_TASKS);
     Ok(gradle_run(&dir, &wrapper, &args)?.unwrap_or(Outcome::Passed))
 }
+
+/// The QA sharer's unit tests (#3070): `verifyRoborazziDebug` runs only in projects with the Roborazzi plugin, which
+/// android/qa-sharer (a small debug-only helper app with no screens) doesn't apply, so its tests are named here.
+const QA_SHARER_TESTS: &str = ":qa-sharer:testDebugUnitTest";
 
 /// Gradle tasks that fetch jars and write models but run no check: the unit-test classpath (#2720), ktlint's
 /// reporters and the two lint models' dependencies (#2784). android-apk and android-test run all of them; android-lint

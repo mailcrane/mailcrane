@@ -25,6 +25,7 @@ Write one when you add a dependency, change a public API or the database schema,
 | [0014](0014-colour-flags.md) | Colour flags use Thunderbird's tag keywords | accepted |
 | [0015](0015-smime-library-and-crate.md) | S/MIME with RustCrypto in its own crate, private keys in the platform keystore | accepted |
 | [0016](0016-version-scheme-and-trunk-releases.md) | Versions are pre-releases of 1.0 (`1.0.0-alpha.N`) with a computed versionCode; releases are tags on `main` (trunk-based) | accepted |
+| [0017](0017-qa-sharer-app.md) | A separate debug-only app (`android/qa-sharer`) sends QA's multi-file shares; never released | accepted |
 
 ## Template
 

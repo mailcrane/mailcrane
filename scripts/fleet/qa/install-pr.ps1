@@ -3,7 +3,7 @@
 Installs a PR's debug APK, from the CI run for the PR's current head, on the emulator (#722).
 
 .DESCRIPTION
-    scripts/fleet/qa/install-pr.ps1 -Pr <n> [-Crypto] [-Run <run id>] [-Serial <adb serial>] [-ApkDir <folder>]
+    scripts/fleet/qa/install-pr.ps1 -Pr <n> [-Crypto | -Sharer] [-Run <run id>] [-Serial <adb serial>] [-ApkDir <folder>]
 
 After the emulator check it reads the PR's head SHA, and refuses a PR from a fork. It takes the newest
 successful run of .github/workflows/ci.yml on that SHA, from a pull_request or a workflow_dispatch event, in
@@ -18,11 +18,17 @@ The APK artifact is android-debug-apk, the build QA installs. With -Crypto it is
 instead (#3006): the debug build with the crypto screens on, such as the key import screens (ci.yml, #2530). The
 checks are the same for both; the crypto APK is saved as <sha>-crypto-ui.apk and the last line says
 "crypto-ui build".
+
+With -Sharer it is android-qa-sharer-apk instead (#3070): the QA sharer (android/qa-sharer,
+docs/decisions/0017-qa-sharer-app.md), a separate debug-only app that qa/share.ps1 -Links starts. Every CI run that
+builds the debug APK builds it too, so any open PR's run will do. Same checks; saved as <sha>-qa-sharer.apk and the
+last line says "QA sharer". -Crypto and -Sharer can't be given together.
 #>
 param(
     [Parameter(Mandatory)] [int] $Pr,
     [string] $Run,
     [switch] $Crypto,
+    [switch] $Sharer,
     [string] $Serial,
     [string] $ApkDir,
     [string] $Config
@@ -31,12 +37,13 @@ $ErrorActionPreference = 'Stop'
 $QaName = 'qa/install-pr'
 . (Join-Path $PSScriptRoot 'common.ps1')
 # -Run is text a seat took from somewhere anyone can write: digits only, checked before anything else runs.
+if ($Crypto -and $Sharer) { Exit-Refused 'give -Crypto or -Sharer, not both.' }
 if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+\z') { Exit-Refused "-Run must be a run id (digits only)." }
 $Serial = Resolve-QaDevice $Serial $Config
 if (-not $ApkDir) { $ApkDir = Join-Path (Get-QaArtifactRoot) 'apk' }
 $ApkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkDir)
 # The one artifact name every check, refusal and the download use (#3006).
-$Artifact = if ($Crypto) { 'android-debug-apk-crypto-ui' } else { 'android-debug-apk' }
+$Artifact = if ($Crypto) { 'android-debug-apk-crypto-ui' } elseif ($Sharer) { 'android-qa-sharer-apk' } else { 'android-debug-apk' }
 
 # The PR's open head SHA and whether it comes from a fork; the run stops on anything unreadable.
 function Get-PrHead {
@@ -110,7 +117,7 @@ try {
     Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', $Artifact, '-D', $tmp) | Out-Null
     $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
     if (-not $apk) { Exit-Refused "run $runId's $Artifact couldn't be downloaded." }
-    $path = Join-Path $ApkDir $(if ($Crypto) { "$sha-crypto-ui.apk" } else { "$sha.apk" })
+    $path = Join-Path $ApkDir $(if ($Crypto) { "$sha-crypto-ui.apk" } elseif ($Sharer) { "$sha-qa-sharer.apk" } else { "$sha.apk" })
     Move-Item -LiteralPath $apk.FullName -Destination $path -Force
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -119,5 +126,5 @@ finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyCon
 if ((Get-PrHead) -ne $sha) { Exit-Refused "PR #$Pr got a new head while its APK downloaded: run this again." }
 $i = Invoke-Adb $Serial @('install', '-r', $path) -KeepErr
 if ($i.Code -ne 0 -or $i.Out -notmatch '(?m)^Success\s*$') { Exit-Refused "adb install failed: $($i.Out)" }
-Write-Output "qa/install-pr: installed PR #$Pr at $sha (run $runId, $runEvent$(if ($Crypto) { ', crypto-ui build' })) on $Serial"
+Write-Output "qa/install-pr: installed PR #$Pr at $sha (run $runId, $runEvent$(if ($Crypto) { ', crypto-ui build' } elseif ($Sharer) { ', QA sharer' })) on $Serial"
 exit 0
