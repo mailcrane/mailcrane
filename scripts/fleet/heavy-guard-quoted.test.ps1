@@ -44,6 +44,9 @@ foreach ($n in $notes) {
     $free.Add("powershell -NoProfile -File $trusted/clear.ps1 -Pr 5 -Revoke -Reason `"$n`"")
     $free.Add("powershell -NoProfile -File $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note '$n'")
 }
+# -File in any case: powershell.exe takes -file and -FILE, and the check must too (#3074 review).
+$free.Add("powershell -NoProfile -file $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"use make`"")
+$free.Add("powershell -noprofile -FILE $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"covers clear.test.ps1`"")
 # Other trusted scripts with a free-text parameter, and the spec's tricky inputs.
 $long = 'covers make and hash sort ' * 200
 foreach ($cmd in @(
@@ -80,8 +83,21 @@ foreach ($cmd in @("$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"heavy.ps1 refu
     Check (-not (Test-UntrustedHeavyScript $cmd 'mailbot.review' $trusted $true)) "#2611 not refused: '$cmd'"
 }
 
+# --- Masking never throws, whatever the case of -File or what follows it (#3074 review)
+foreach ($cmd in @("powershell -NoProfile -file $trusted/clear.ps1 -Note `"x`"", "powershell -NoProfile -FILE $trusted/clear.ps1 -Note `"x`"",
+        "powershell -NoProfile -fIlE C:/elsewhere/x.ps1 -Note `"x`"", "pwsh -file $trusted/clear.ps1 -Note `"x`"")) {
+    $threw = $false
+    try { $null = Get-MaskedTrustedRun $cmd "$trusted/" } catch { $threw = $true }
+    Check (-not $threw) "masking does not throw: '$cmd'"
+}
+
 # --- Still asked: anything that runs something, a path value, the branch's copy, or text the shells read differently
 $asks = @(
+    # -File in any case with something after it: masking never throws (an error let the hook's exit 1 through, #3074
+    # review), and what follows is still checked.
+    "powershell -NoProfile -file $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"ok`"; cargo test",
+    "powershell -NoProfile -FILE $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"ok`" make",
+    "powershell -NoProfile -file scripts/fleet/clear.ps1 -Pr 5 -Note `"x`"",
     "powershell -NoProfile -File $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"`$(cargo test)`"",
     ("powershell -NoProfile -File $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note " + '"`cargo test`"'),
     "powershell -NoProfile -File $trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"`$x`"",

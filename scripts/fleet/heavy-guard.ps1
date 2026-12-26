@@ -271,6 +271,11 @@ $script:FreeTextParams = @{
 # newline, or a quote left open. A value naming the trusted folder (or a short name) is kept: a write into the copy
 # is what the check exists for. Anything else in the command is checked as before.
 function Get-MaskedTrustedRun([string]$Text, [string]$Dir) {
+    # Never throws: the hook treats an error as exit 1, which lets the command through unchecked (#3074 review).
+    # On any error the text comes back unmasked, which is checked as strictly as before #3068.
+    try { return (Get-MaskedTrustedRunCore $Text $Dir) } catch { return $Text }
+}
+function Get-MaskedTrustedRunCore([string]$Text, [string]$Dir) {
     if (-not $Dir -or -not $Text) { return $Text }
     if ($Text -match '[`\r\n\u2018-\u201F]' -or $Text -match '\\[''"]') { return $Text }
     if (@(Get-CommandParts $Text | Where-Object { $_.Trim() }).Count -ne 1) { return $Text }
@@ -299,9 +304,10 @@ function Get-MaskedTrustedRun([string]$Text, [string]$Dir) {
     if ((Test-InTrusted $first $Dir) -and $first.Trim("'", '"') -match '\.(ps1|sh)$') { $script = $first }
     elseif (Test-TrustedPowerShellRun $Text $Dir) {
         $words = @($Text.Trim() -split '\s+' | Where-Object { $_ })
-        $script = $words[[array]::IndexOf($words, '-File') + 1]
+        # The first -File, in any case, as Test-TrustedPowerShellRun and powershell.exe take it (-file, -FILE).
+        for ($w = 1; $w -lt $words.Count - 1; $w++) { if ($words[$w] -eq '-File') { $script = $words[$w + 1]; break } }
     }
-    if (-not $script) { return $Text }
+    if (-not $script -or -not (Test-InTrusted $script $Dir)) { return $Text }
     $relative = ($script.Trim("'", '"') -replace '\\', '/').Substring($Dir.Length)
     $params = @($script:FreeTextParams.GetEnumerator() | Where-Object { $_.Key -eq $relative } | ForEach-Object { $_.Value })
     if ($params.Count -eq 0) { return $Text }
@@ -368,7 +374,9 @@ function Test-BranchBuildCommand([string]$Text, [string]$Seat, [string]$Trusted 
     $trustedPs = $single -and (Test-TrustedPowerShellRun $Text $dir)
     $first = $true
     $words = @($Text -split '\s+' | Where-Object { $_ })
-    $trustedFile = if ($trustedPs) { $words[[array]::IndexOf($words, '-File') + 1] } else { $null }
+    # The first -File in any case (-file, -FILE), as Test-TrustedPowerShellRun takes it (#3074 review).
+    $trustedFile = $null
+    if ($trustedPs) { for ($w = 1; $w -lt $words.Count - 1; $w++) { if ($words[$w] -eq '-File') { $trustedFile = $words[$w + 1]; break } } }
     # The trusted folder named another way (~/..., a relative path, its parent then a cd): its name asks too.
     $trustedName = if ($dir) { (($dir.TrimEnd('/') -replace '/scripts/fleet$', '') -split '/')[-1] } else { $null }
     foreach ($word in $words) {
