@@ -366,6 +366,9 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
              ALTER TABLE messages DROP COLUMN text_dropped;
              ALTER TABLE messages DROP COLUMN text_bytes;
              DROP TABLE one_time_fixups;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              PRAGMA user_version = 77;",
         )?;
         db.execute(
