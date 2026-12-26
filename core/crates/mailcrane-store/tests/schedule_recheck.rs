@@ -421,6 +421,7 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
          ALTER TABLE drafts DROP COLUMN keep_photo_details;
          ALTER TABLE outbox DROP COLUMN keep_photo_details;
          ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
+         DROP TABLE templates;
          PRAGMA user_version = 76;",
     )?;
     let store = Store::open(&path)?;
