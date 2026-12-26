@@ -367,6 +367,11 @@ data class ComposeUiState(
      */
     val attachNotice: List<RefusedFile>? = null,
     /**
+     * How many of a share's links were left out before Compose (#1956), told in the attach notice with
+     * [attachNotice]; cleared with it. Screen state only: never saved with a draft, Undo send or the outbox.
+     */
+    val attachDropped: Int = 0,
+    /**
      * Files another app shared (#1341), as links, still to be read in by the screen; null once read. Set once per
      * prefill, so a rotation never reads them again. Screen state only.
      */
@@ -760,6 +765,7 @@ class ComposeViewModel
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
                             sharedFilesGranted = prefill.filesGranted,
+                            attachDropped = prefill.droppedFiles,
                         ).filledFromOutside()
                 }
             }
@@ -1718,7 +1724,7 @@ class ComposeViewModel
         ) {
             if (_state.value.sharedFiles != files) return
             _state.update { it.copy(sharedFiles = null) }
-            filesRead(picked)
+            filesRead(picked, keepDropped = true)
         }
 
         /**
@@ -1741,7 +1747,7 @@ class ComposeViewModel
         ) {
             if (_state.value.pickedFiles != files) return
             _state.update { it.copy(pickedFiles = null) }
-            filesRead(picked)
+            filesRead(picked, keepDropped = readsOverlapped || _state.value.sharedFiles != null)
         }
 
         /**
@@ -1750,8 +1756,15 @@ class ComposeViewModel
          */
         private fun dropCloseNotices() = notices.drop { it == ComposeNotice.CLOSE_AFTER_FILES }
 
-        private fun filesRead(picked: PickedFiles) {
+        private fun filesRead(
+            picked: PickedFiles,
+            keepDropped: Boolean,
+        ) {
             val leftOut = addAttachments(picked, keepNotice = readsOverlapped)
+            // A pick replaces the last notice, the share's left-out count with it (#1956), unless it overlapped one.
+            if (!keepDropped && (picked.files.isNotEmpty() || picked.refused.isNotEmpty())) {
+                _state.update { it.copy(attachDropped = 0) }
+            }
             readsOverlapped = _state.value.readsPending
             // Closed while they were read (#1341 review): it closes now, the draft saved with them, once no other read
             // is left (#1960). With a file left out (by the reader, or here as already attached or too large) it stays
@@ -1759,7 +1772,7 @@ class ComposeViewModel
             // would make.
             val s = _state.value
             if (!s.closeWhenRead) return
-            if (leftOut.isNotEmpty()) {
+            if (leftOut.isNotEmpty() || s.attachDropped > 0) {
                 _state.update { it.copy(closeWhenRead = false) }
                 dropCloseNotices()
             } else if (!s.readsPending) {
@@ -1770,7 +1783,7 @@ class ComposeViewModel
 
         /** The person closed the notice about files that weren't attached. */
         fun dismissAttachNotice() {
-            _state.update { it.copy(attachNotice = null) }
+            _state.update { it.copy(attachNotice = null, attachDropped = 0) }
         }
 
         fun removeAttachment(index: Int) {
