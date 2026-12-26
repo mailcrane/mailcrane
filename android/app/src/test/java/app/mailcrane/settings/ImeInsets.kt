@@ -5,10 +5,12 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,16 +40,22 @@ internal fun ComposeContentTestRule.showKeyboard(view: View): Dp {
     return window - height
 }
 
-/** Focuses [field] and checks it ends above [keyboardTop]: the bound comes from the inset sent, not the code. */
+/**
+ * Focuses [field] and checks it ends above [keyboardTop] (plus [slack], for a case that overlaps on purpose; say why at
+ * the call). The bound comes from the inset sent, not the code, and the field's end is its unclipped one: inside a
+ * scroll, `getBoundsInRoot` stops at the scroll's edge, which is the keyboard's top, so a field running under the
+ * keyboard would always pass (#2395).
+ */
 internal fun ComposeContentTestRule.assertAboveKeyboard(
     name: String,
     field: SemanticsNodeInteraction,
     keyboardTop: Dp,
+    slack: Dp = 0.dp,
 ) {
     field.requestFocus()
     waitForIdle()
-    val bottom = field.getBoundsInRoot().bottom
-    assertTrue("$name ends at $bottom, under the keyboard at $keyboardTop", bottom <= keyboardTop)
+    val bottom = field.getUnclippedBoundsInRoot().bottom
+    assertTrue("$name ends at $bottom, under the keyboard at $keyboardTop", bottom <= keyboardTop + slack)
 }
 
 /**
