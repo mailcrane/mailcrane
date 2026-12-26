@@ -228,7 +228,9 @@ async fn query_text_arrives_as_data_and_no_ids_is_asked_with_no_matches() {
         ServerSearch {
             asked: true,
             stored: 0,
-            matches: vec![]
+            matches: vec![],
+            incomplete: false,
+            refreshed_partly: false,
         }
     );
     let sent = searches(&s);
@@ -467,6 +469,36 @@ async fn more_than_200_matches_return_the_newest_200() {
     // #1572 review: the first page holds the newest 200, so it is the only
     // call, however few of them the folder held.
     assert_eq!(searches(&s).len(), 1, "one Email/query call");
+}
+
+/// #2868 review: a server that lowers `limit` (RFC 8620 §5.5) can run the
+/// search out of pages before it has listed every match or found 200. The
+/// search then says it is incomplete, never "no more on the server". One
+/// whose list ends within the pages is complete.
+#[tokio::test]
+async fn a_server_that_lowers_the_limit_makes_a_search_incomplete() {
+    for (count, incomplete) in [(150, true), (40, false)] {
+        let emails: Vec<FakeEmail> = (0..count)
+            .map(|i| {
+                email(
+                    &format!("e{i:03}"),
+                    &format!("2026-11-01T{:02}:{:02}:00Z", i / 60, i % 60),
+                    "a needle",
+                )
+            })
+            .collect();
+        let s = setup(emails, &[]).await;
+        let mut j = syncer(&s, 10).await;
+        let inbox = synced_inbox(&mut j).await;
+        s.server.clamp_email_query_limit(5);
+        let found = j
+            .search_server(inbox, &parse_query("needle"))
+            .await
+            .expect("search");
+        assert!(found.asked);
+        assert_eq!(found.incomplete, incomplete, "{count} matches");
+        assert_eq!(found.matches.len(), count.min(100), "{count} matches");
+    }
 }
 
 /// #1572 review: loading older mail after a search skips nothing. The

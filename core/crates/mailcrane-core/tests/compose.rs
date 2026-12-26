@@ -98,6 +98,21 @@ mod compose {
             .expect("send must not hang")
     }
 
+    /// What the app does with a prepared send (the FFI's `send_with`): send it,
+    /// then settle a rejected login against the sign-in it read the password
+    /// under (#1873).
+    async fn finish(
+        store: &Store,
+        account: AccountId,
+        prepared: mailcrane_core::compose::PreparedSend,
+    ) -> Result<(), SendError> {
+        let epoch = prepared.sign_in_epoch();
+        mailcrane_core::compose::send_prepared(prepared)
+            .await
+            .map(|_| ())
+            .map_err(|e| mailcrane_core::compose::settle_sign_out(store, account, epoch, e))
+    }
+
     #[tokio::test]
     async fn sends_end_to_end_over_tls_and_starttls() {
         for security in [Security::Tls, Security::Starttls] {
@@ -271,6 +286,54 @@ Noon?\r\n";
             run(&s, &draft(s.account)).await,
             Err(SendError::SignInAgain)
         );
+    }
+
+    /// #1873: the user signed in again after the send read its password; the
+    /// server's 535 is the old password's, so it signs nothing out, and the
+    /// send is a temporary failure the outbox retries.
+    #[tokio::test]
+    async fn a_rejection_after_signing_in_again_is_not_recorded() {
+        use mailcrane_store::SignInScope;
+        let s = setup(&[Fault::RejectLogin], Security::Tls).await;
+        let prepared =
+            prepare_send(&s.store, &s.secrets, &draft(s.account), &options(&s)).expect("prepared");
+        s.store.clear_sign_in_needed(s.account).expect("signed in");
+        let got = finish(&s.store, s.account, prepared).await;
+        assert!(
+            matches!(got, Err(SendError::CannotConnect)),
+            "temporary, not SignInAgain: {got:?}"
+        );
+        assert!(!s
+            .store
+            .needs_sign_in_for(s.account, SignInScope::Sending)
+            .expect("read"));
+    }
+
+    /// #1873: without a sign-in in between, the same 535 is recorded.
+    #[tokio::test]
+    async fn a_rejection_with_no_new_sign_in_is_still_recorded() {
+        use mailcrane_store::SignInScope;
+        let s = setup(&[Fault::RejectLogin], Security::Tls).await;
+        let prepared =
+            prepare_send(&s.store, &s.secrets, &draft(s.account), &options(&s)).expect("prepared");
+        let got = finish(&s.store, s.account, prepared).await;
+        assert!(matches!(got, Err(SendError::SignInAgain)), "{got:?}");
+        assert!(s
+            .store
+            .needs_sign_in_for(s.account, SignInScope::Sending)
+            .expect("read"));
+    }
+
+    /// #1873: the account deleted meanwhile is reported as gone.
+    #[tokio::test]
+    async fn a_rejection_for_a_deleted_account_says_it_is_gone() {
+        let s = setup(&[Fault::RejectLogin], Security::Tls).await;
+        let prepared =
+            prepare_send(&s.store, &s.secrets, &draft(s.account), &options(&s)).expect("prepared");
+        s.store.clear_sign_in_needed(s.account).expect("signed in");
+        s.store.delete_account(s.account).expect("deleted");
+        let got = finish(&s.store, s.account, prepared).await;
+        assert!(matches!(got, Err(SendError::AccountNotFound)), "{got:?}");
     }
 
     #[tokio::test]

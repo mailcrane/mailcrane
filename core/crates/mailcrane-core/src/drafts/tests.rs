@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 mod rewriting;
+mod rewritten;
 
 const USER: &str = "alice@example.org";
 const PASSWORD: &str = "s3cret-value";
