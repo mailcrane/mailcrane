@@ -126,9 +126,11 @@ try {
                 if ((Get-Date) -ge $swapDeadline) {
                     if ([IO.File]::Exists($full)) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue; Say "could not write $file`: $why"; exit 1 }
                     # The old list is gone and the new one won't move in: write it in place as a last resort.
-                    try { [IO.File]::WriteAllText($full, (($after -join "`n") + "`n"), [Text.Encoding]::ASCII) } catch { }
-                    if ([IO.File]::Exists($full)) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue; Say "could not swap $file in one step ($why), so it was written in place; the list is as asked."; break }
-                    Say "could not write $file`: $why. The list is MISSING, so dev-mail lets every account sign in; the new list is in ${tmpFull}: copy it to $file by hand."; exit 1
+                    $want = ($after -join "`n") + "`n"
+                    $wrote = $false
+                    try { [IO.File]::WriteAllText($full, $want, [Text.Encoding]::ASCII); $wrote = ([IO.File]::ReadAllText($full) -ceq $want) } catch { $why = $_.Exception.Message }
+                    if ($wrote) { Remove-Item -LiteralPath $tmpFull -Force -ErrorAction SilentlyContinue; Say "could not swap $file in one step ($why), so it was written in place; the list is as asked."; break }
+                    Say "could not write $file`: $why. The list is missing or incomplete, so dev-mail may let accounts sign in that should not; the new list is in ${tmpFull}: copy it to $file by hand."; exit 1
                 }
                 Start-Sleep -Milliseconds 100
             }
