@@ -347,7 +347,7 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
     } = s;
     drop(store);
     // What a build before #2486 left: the server's text as it came, at the server's state, in a
-    // schema at version 68, so without 0070's column (#2478) or 0071's table (#2548) either.
+    // schema at version 68, so without 0070's column (#2478), 0071's table (#2548) or 0076's column (#2492) either.
     rusqlite::Connection::open(&path)
         .expect("open")
         .execute_batch(&format!(
@@ -356,6 +356,9 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
              DROP TABLE jmap_paging;
+             ALTER TABLE drafts DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN security_chosen;
+             ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
              PRAGMA user_version = 68;"
         ))
         .expect("downgrade");

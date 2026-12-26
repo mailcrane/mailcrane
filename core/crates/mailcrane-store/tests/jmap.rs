@@ -608,8 +608,11 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
              DROP TABLE snippet_repairs;
              ALTER TABLE folders DROP COLUMN first_sync_failures;
              ALTER TABLE drafts DROP COLUMN security_scheme;
+             ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_scheme;
+             ALTER TABLE outbox DROP COLUMN security_chosen;
              ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+             ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 49;",
         )?;
