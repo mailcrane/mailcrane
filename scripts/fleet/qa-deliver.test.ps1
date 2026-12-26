@@ -50,7 +50,8 @@ New-Item -ItemType Directory -Force (Join-Path $repo 'tests/fixtures/sentonly') 
 for ($i = 1; $i -le 10; $i++) { [IO.File]::WriteAllBytes((Join-Path $repo ('tests/fixtures/sixteen/s{0:00}.eml' -f $i)), [byte[]]::new(250KB)) }
 
 # Fake gh: `pr view` answers from FAKE_PR (json), the second and later calls from FAKE_PR2 when set; `api .../contents/<p>?ref=<sha>`
-# answers from the repo folder only for the head SHA. Every call is logged.
+# answers from the repo folder only for the head SHA. Every call is logged. FAKE_SYMLINK='<asked>=<target>' answers a
+# request for <asked> as the contents API answers a symlink to a file: the target's content and path, type file.
 Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
 Add-Content -LiteralPath $env:FAKE_LOG -Value ('gh ' + ($args -join ' '))
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
@@ -62,6 +63,8 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/mailcrane/mailcrane/contents/(?<p>[^?]+)\?ref=(?<r>[0-9a-f]+)$') {
     if ($Matches.r -ne ('a' * 40)) { [Console]::Error.WriteLine('gh: Not Found (HTTP 404)'); exit 1 }
+    $asked = $Matches.p
+    if ($env:FAKE_SYMLINK -and $asked -ceq ($env:FAKE_SYMLINK -split '=', 2)[0]) { $Matches.p = ($env:FAKE_SYMLINK -split '=', 2)[1] }
     $f = Join-Path (Join-Path $env:FAKE_DIR 'repo') $Matches.p
     if (Test-Path -LiteralPath $f -PathType Container) {
         $rows = @(Get-ChildItem -LiteralPath $f | ForEach-Object { [ordered]@{ name = $_.Name; path = "$($Matches.p)/$($_.Name)"; type = $(if ($_.PSIsContainer) { 'dir' } else { 'file' }); size = $(if ($_.PSIsContainer) { 0 } else { $_.Length }) } })
@@ -281,6 +284,12 @@ try {
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'b\.eml is empty' -and (Get-Msgs $goodDir).Count -eq 0 -and -not (Test-Path (Join-Path $goodDir 'imap.log'))) 'a folder with an empty .eml is refused (exit 2) and nothing is delivered'
     $r = Invoke-Deliver (@('-Pr', '5', '-Path', 'tests/fixtures/withempty/b.eml') + (Common))
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'is empty' -and (Get-Msgs $goodDir).Count -eq 0) 'one empty .eml is refused (exit 2)'
+    # A symlink under tests/fixtures to a file elsewhere (#2964 self-review): GitHub answers with the target's path, refused.
+    Reset-Server $goodDir
+    $env:FAKE_SYMLINK = "$rootDir/shared.eml=other/outside.eml"
+    $r = Invoke-Deliver (@('-Pr', '5', '-Path', "$rootDir/shared.eml") + (Common))
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'other/outside\.eml' -and (Get-Msgs $goodDir).Count -eq 0) 'a symlink to a file outside the fixtures is refused (exit 2), nothing delivered'
+    Remove-Item Env:FAKE_SYMLINK
     $env:FAKE_NO_CONTENT = '1'
     $r = Invoke-Deliver (@('-Pr', '5', '-Path', "$rootDir/shared.eml") + (Common))
     CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'without its content') 'an answer with no content is refused'

@@ -106,6 +106,8 @@ function Get-EmlFile([string] $FilePath, [string] $Sha, $Answer) {
     if ($FilePath -cnotmatch '\.eml\z') { Exit-Refused "$FilePath is not an .eml file." }
     $c = if ($Answer) { $Answer } else { Get-Contents $FilePath $Sha }
     if ($c.IsFolder -or "$($c.Data.type)" -ne 'file') { Exit-Refused "$FilePath is not a plain file." }
+    # A symlink to a file comes back as that file, under the target's path (#2964): only the path asked for is read.
+    if ("$($c.Data.path)" -cne $FilePath) { Exit-Refused "$FilePath came back as '$("$($c.Data.path)" -replace '[^\x20-\x7e]', '?')' (a symlink?)." }
     if ("$($c.Data.encoding)" -ne 'base64') { Exit-Refused "$FilePath came back without its content (too large for the API)." }
     $size = [long] $c.Data.size
     if ($size -lt 1) { Exit-Refused "$FilePath is empty." }
