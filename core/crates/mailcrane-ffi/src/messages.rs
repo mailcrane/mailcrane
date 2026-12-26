@@ -110,6 +110,12 @@ pub struct MessageSummary {
     /// Its colour flags (#262), in Thunderbird's order.
     #[uniffi(default = [])]
     pub colour_flags: Vec<crate::actions::ColourFlag>,
+    /// When it arrived, unix seconds UTC: the server's arrival time when
+    /// known, else the header date. The order a conversation read picks its
+    /// newest by (#2905), so the app can tell a message that arrived from
+    /// one the read took in from the older end.
+    #[uniffi(default = 0)]
+    pub arrival: i64,
 }
 
 /// Colours for account markers.
@@ -293,9 +299,11 @@ fn display_filename(name: &str) -> String {
 
 impl From<MessageHeader> for MessageSummary {
     fn from(m: MessageHeader) -> Self {
+        let arrival = m.arrival();
         let d = m.details;
         Self {
             priority: m.priority.into(),
+            arrival,
             id: m.id.0,
             from_name: crate::sender::shown_sender_name(
                 d.from_name.as_deref().unwrap_or_default(),
@@ -595,6 +603,13 @@ pub struct MessageDetail {
     /// would also catch the real organisation's mail.
     #[uniffi(default = "")]
     pub rule_sender: String,
+    /// The address [`MessageDetail::crypto`]'s signature was checked
+    /// against, for its banner (#2702): the whole stored From address, even
+    /// where [`MessageDetail::from`] shows only its real domain, since a key
+    /// is on file for an address, not a domain. `""` when there is none or
+    /// the banner mustn't name it ([`crate::sender::crypto_addr`]).
+    #[uniffi(default = "")]
+    pub crypto_sender: String,
     /// The sender's name for a reply's quote line ("On <date>, <name>
     /// wrote:", #2717): the name the rows show
     /// ([`crate::sender::shown_sender_name`] on the stored From name and
@@ -994,15 +1009,17 @@ pub(crate) fn get_message_with(
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<MessageDetail, SyncFailure> {
-    read_message(db_path, message_id, allow_remote, kw).map(|(detail, _)| detail)
+    read_message(db_path, message_id, allow_remote, kw, true).map(|(detail, _)| detail)
 }
 
-/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]).
+/// [`get_message_with`], and the addresses Print names ([`PrintAddresses`]). The reader's open
+/// passes `record_gossip: true`; Print, which the open came before, passes `false` (#1833).
 pub(crate) fn read_message(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
     kw: Option<&Arc<dyn KeyWrap>>,
+    record_gossip: bool,
 ) -> Result<(MessageDetail, PrintAddresses), SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
@@ -1054,6 +1071,7 @@ pub(crate) fn read_message(
         account_id: account.map_or(0, |a| a.0),
         receipt_request: None,
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
+        crypto_sender: crate::sender::crypto_addr(d.from_addr.as_deref().unwrap_or_default()),
         quote_name: String::new(),
     };
     // A look-alike name stays only beside the banner that names it. With no
@@ -1086,7 +1104,7 @@ pub(crate) fn read_message(
         d.from_addr.as_deref().unwrap_or_default(),
     );
     detail.crypto = opened.as_ref().map(|o| o.status.clone().into());
-    if let Some(opened) = opened.as_ref() {
+    if let Some(opened) = opened.as_ref().filter(|_| record_gossip) {
         crate::autocrypt::gossip_on_open(&store, d.folder_id, d.internal_date, &raw, opened);
     }
     let protected = Protected::of(opened.as_deref());
@@ -3592,6 +3610,49 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #1726: an inline encrypted block in the HTML part of a `multipart/related`, beside a
+    /// `cid:` image that HTML shows. Only a `text/plain` root's block is the message's own
+    /// (#526, the decryption-oracle rule), so it's never decrypted: with alice's key or
+    /// without, the reader shows the outer HTML, which shows the image, and lists nothing.
+    /// The paperclip stored through sync's own path (`save_body`, via `import_fixtures`)
+    /// agrees.
+    #[cfg(feature = "debug-fixtures")]
+    #[test]
+    fn inline_pgp_in_html_lists_what_the_stored_paperclip_says() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let kw = with_alice_key(&path, true);
+        let store = Store::open(&path).expect("store");
+        let name = "pgp/inline-encrypted-html-related.eml";
+        let files = [mailcrane_core::fixtures::FixtureFile {
+            path: name.into(),
+            bytes: fixture("pgp", "inline-encrypted-html-related.eml"),
+        }];
+        let report =
+            mailcrane_core::fixtures::import_fixtures(&store, &files, 1_000_000).expect("import");
+        let rows = store.list_messages(report.inbox, 10, 0).expect("list");
+        let [row] = rows.as_slice() else {
+            panic!("one message: {rows:?}");
+        };
+        assert!(!row.details.has_attachments, "the HTML shows the image");
+        for key in [Some(&kw), None] {
+            let m = get_message_with(&path, row.id.0, false, key).expect("message");
+            assert_eq!(m.crypto, None, "not opened, key: {}", key.is_some());
+            let MessageBody::Html { html, .. } = &m.body else {
+                panic!("the outer HTML: {:?}", m.body);
+            };
+            assert!(html.contains(&cid_url("logo@example.org")), "{html}");
+            assert!(!html.contains("canary-"), "never decrypted: {html}");
+            assert_eq!(
+                row.details.has_attachments,
+                !m.attachments.is_empty(),
+                "key: {}, {:?}",
+                key.is_some(),
+                m.attachments
+            );
+        }
+    }
+
     /// Before #1427 a body was stored with rows for PGP/MIME's own parts (the control part and
     /// the ciphertext), and no migration removed them. Once decrypted, such a message lists
     /// only its own files; without a key it still lists the stored rows.
@@ -4238,6 +4299,25 @@ Subject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
                 .autocrypt_peer(account, "carol@example.org")
                 .expect("read"),
             None
+        );
+
+        // Print reads the message too, but the reader's open recorded the gossip, so it records none (#1833).
+        let labels = crate::share_print::PrintLabels {
+            subject: "Subject".into(),
+            from: "From".into(),
+            to: "To".into(),
+            cc: "Cc".into(),
+            date: "Date".into(),
+            date_text: "date".into(),
+        };
+        let printed = crate::share_print::print_document_with(&path, id, false, &labels, Some(&kw));
+        assert!(matches!(printed, Ok(Some(_))), "{printed:?}");
+        assert_eq!(
+            store
+                .autocrypt_peer(account, "carol@example.org")
+                .expect("read"),
+            None,
+            "Print records no gossip"
         );
 
         let m = get_message_with(&path, id, false, Some(&kw)).expect("message");

@@ -1,5 +1,6 @@
 package app.mailcrane.ui.folders
 
+import android.content.res.Resources
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Column
@@ -236,9 +237,41 @@ private fun FolderItem(
     )
 }
 
-/** The name to show: the translated name for a standard folder, otherwise the server's decoded name. */
+/**
+ * The name to show: the translated name for a standard folder, otherwise the server's decoded name, or "Unnamed
+ * folder" when that shows nothing (#2871), numbered when the core says several siblings read alike (#2757).
+ */
 @Composable
-fun folderName(folder: FolderSummary): String = folder.role?.let { stringResource(roleName(it)) } ?: folder.displayName
+fun folderName(folder: FolderSummary): String =
+    folder.role?.let { stringResource(roleName(it)) } ?: unnamedIfBlank(folder.displayName) {
+        if (folder.unnamedNumber > 0u) {
+            stringResource(R.string.folder_unnamed_numbered, folder.unnamedNumber.toInt())
+        } else {
+            stringResource(R.string.folder_unnamed)
+        }
+    }
+
+/** [folderName] outside composition, from [res]. */
+internal fun folderName(
+    folder: FolderSummary,
+    res: Resources,
+): String =
+    folder.role?.let { res.getString(roleName(it)) } ?: unnamedIfBlank(folder.displayName) {
+        if (folder.unnamedNumber > 0u) {
+            res.getString(R.string.folder_unnamed_numbered, folder.unnamedNumber.toInt())
+        } else {
+            res.getString(R.string.folder_unnamed)
+        }
+    }
+
+/**
+ * A folder [name] as shown, or [unnamed] when it shows nothing (#2871): the core leaves the name empty when neither the
+ * folder's name nor its server name shows anything, and a removed folder's name on a rule can be empty too.
+ */
+internal inline fun unnamedIfBlank(
+    name: String,
+    unnamed: () -> String,
+): String = name.ifBlank(unnamed)
 
 @StringRes
 internal fun roleName(role: FolderRole): Int =

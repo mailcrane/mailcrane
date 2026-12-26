@@ -77,6 +77,7 @@ it too fails if a new `.eml` has no row.
 | `signed-no-signature.eml` | None | no signature part: no status |
 | `inline-encrypted.eml` | Inline encrypted, whole | decrypts to `inline-encrypted.inner.txt` |
 | `inline-encrypted-partial.eml` | None | text outside the block: not opened (decryption oracle, like `encrypted-in-mixed-efail.eml`) |
+| `inline-encrypted-html-related.eml` | None | `inline-encrypted.eml`'s block in the HTML part of a `multipart/related` beside a `cid:` image the HTML shows: not opened, only a `text/plain` root is (#1726; made by hand from `inline-encrypted.eml`) |
 | `inline-signed.eml` | Inline signed, whole | valid; dash-escaped lines |
 | `inline-signed-partial.eml` | Inline signed, partial | valid; unsigned text around the block isn't part of it (tricky input 4) |
 | `inline-quoted-then-signed.eml` | Inline signed, partial | valid; the quoted encrypted block before it is passed over, not opened |
