@@ -8,6 +8,7 @@ class FakeAppSettings(
     cleanLinks: Boolean = true,
     confirmLinks: Boolean = true,
     undoSendSeconds: Int = 0,
+    attachmentReminder: Boolean = true,
 ) : AppSettings {
     private val clean = MutableStateFlow(cleanLinks)
     override val cleanLinks: StateFlow<Boolean> = clean
@@ -28,6 +29,13 @@ class FakeAppSettings(
 
     override suspend fun setUndoSendSeconds(seconds: Int) {
         undo.value = seconds
+    }
+
+    private val reminder = MutableStateFlow(attachmentReminder)
+    override val attachmentReminder: StateFlow<Boolean> = reminder
+
+    override suspend fun setAttachmentReminder(enabled: Boolean) {
+        reminder.value = enabled
     }
 
     private val download = MutableStateFlow(BackgroundDownloadSetting.WIFI_ONLY)

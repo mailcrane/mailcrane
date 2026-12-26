@@ -357,3 +357,329 @@ async fn a_wake_with_no_search_answer_changes_nothing_and_keeps_its_step() {
     let after = row(&store, account);
     assert_eq!((after.state, after.step), (before.state, before.step));
 }
+
+/// A server on `imap`'s mailbox with these quirks and faults.
+async fn degraded(
+    imap: &FakeImap,
+    quirks: &[mailcrane_testkit::Quirk],
+    faults: Vec<mailcrane_testkit::Fault>,
+) -> FakeImap {
+    let mut builder = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD);
+    for q in quirks {
+        builder = builder.quirk(*q);
+    }
+    for f in faults {
+        builder = builder.fault(f);
+    }
+    builder.start().await.expect("imap")
+}
+
+async fn run_on(server: &FakeImap, store: &Store, account: AccountId, now: i64) {
+    let mut session = connect(server).await;
+    let _ = Box::pin(sync_snoozes(
+        store,
+        &mut session,
+        &Quiet,
+        account,
+        now,
+        SyncConfig::default(),
+    ))
+    .await;
+    session.logout().await;
+}
+
+/// #1932: a wake whose search never gets an answer waits through four
+/// runs, then is given up on the fifth that is a day after the first, as a
+/// refused wake is: the message is shown in Snoozed and the row is gone.
+#[tokio::test]
+async fn an_unanswered_wake_gives_up_after_a_day() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let silent = degraded(
+        &imap,
+        &[
+            mailcrane_testkit::Quirk::SearchWithoutAnswer,
+            mailcrane_testkit::Quirk::Imap4Rev2Only,
+        ],
+        Vec::new(),
+    )
+    .await;
+    let first = WAKE + 120;
+    for run in 0..4 {
+        Box::pin(run_on(&silent, &store, account, first + run * 6 * 3600)).await;
+        let r = row(&store, account);
+        assert_eq!(r.state, SnoozeState::ToWake, "run {run}");
+        assert_eq!(r.attempts, u32::try_from(run).expect("small") + 1);
+        assert_eq!(r.step, 0, "nothing was done on a guess");
+    }
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 0);
+    Box::pin(run_on(&silent, &store, account, first + 25 * 3600)).await;
+    assert!(
+        list_snoozed(&store, Some(account))
+            .expect("list")
+            .is_empty(),
+        "given up"
+    );
+    let snoozed = imap.mailbox().messages("Snoozed").await;
+    assert_eq!(snoozed.len(), 1, "the message stays in Snoozed");
+    assert!(
+        snoozed[0]
+            .flags
+            .iter()
+            .all(|f| !f.starts_with(KEYWORD_PREFIX)),
+        "no snooze keyword is left: {:?}",
+        snoozed[0].flags
+    );
+}
+
+/// #1932: a transient refusal of the wake's COPY or MOVE (RFC 5530
+/// `UNAVAILABLE`) is given up the same way.
+#[tokio::test]
+async fn a_wake_refused_as_unavailable_gives_up_after_a_day() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let refusing = degraded(
+        &imap,
+        &[],
+        ["UID COPY", "UID MOVE"]
+            .into_iter()
+            .map(|text| mailcrane_testkit::Fault::RefuseCommandWithCode {
+                text: text.into(),
+                code: "UNAVAILABLE".into(),
+            })
+            .collect(),
+    )
+    .await;
+    let first = WAKE + 120;
+    for run in 0..4 {
+        Box::pin(run_on(&refusing, &store, account, first + run * 6 * 3600)).await;
+        assert_eq!(row(&store, account).state, SnoozeState::ToWake, "run {run}");
+    }
+    Box::pin(run_on(&refusing, &store, account, first + 25 * 3600)).await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 0);
+}
+
+/// #1932: one row whose search gets no answer waits alone; the next due row
+/// of the same run is carried out. A dropped connection still defers all.
+#[tokio::test]
+async fn an_unanswered_row_does_not_defer_the_rest() {
+    let first = b"From: Bob <bob@example.net>\r\nTo: alice@example.org\r\nSubject: Lunch\r\n\
+        Message-ID: <lunch@example.net>\r\n\r\nHello\r\n"
+        .to_vec();
+    let second = b"From: Bob <bob@example.net>\r\nTo: alice@example.org\r\nSubject: Dinner\r\n\
+        Message-ID: <dinner@example.net>\r\n\r\nHello\r\n"
+        .to_vec();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![first, second])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: USER.into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: USER.into(),
+        })
+        .expect("account");
+    Box::pin(sync_all(&imap, &store, account)).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &shown(&store, inbox), WAKE, &Quiet).expect("snooze");
+    Box::pin(run_sync(&imap, &store, account, NOW)).await;
+    Box::pin(sync_all(&imap, &store, account)).await;
+    assert_eq!(wake_acked(&store, WAKE + 60).len(), 2);
+
+    let once = degraded(
+        &imap,
+        &[mailcrane_testkit::Quirk::Imap4Rev2Only],
+        vec![mailcrane_testkit::Fault::SearchWithoutAnswerOnce(
+            "UID SEARCH".into(),
+        )],
+    )
+    .await;
+    Box::pin(run_on(&once, &store, account, WAKE + 120)).await;
+    let rows = list_snoozed(&store, Some(account)).expect("list");
+    assert_eq!(rows.len(), 1, "one row waits, the other was woken");
+    assert_eq!(rows[0].attempts, 1);
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
+}
+
+/// #1932: a wake whose COPY went through (step 2) and then gets no search
+/// answer for a day is not given up: the copy is in the destination, and a
+/// give-up would leave the message there and in Snoozed, twice.
+#[tokio::test]
+async fn an_unanswered_wake_after_the_copy_is_not_given_up() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let id = row(&store, account).id;
+    store
+        .set_snooze_step(id, STEP_COPIED, Some(1))
+        .expect("step");
+    let silent = degraded(
+        &imap,
+        &[
+            mailcrane_testkit::Quirk::SearchWithoutAnswer,
+            mailcrane_testkit::Quirk::Imap4Rev2Only,
+        ],
+        Vec::new(),
+    )
+    .await;
+    let first = WAKE + 120;
+    for run in 0..6 {
+        Box::pin(run_on(&silent, &store, account, first + run * 6 * 3600)).await;
+    }
+    let r = row(&store, account);
+    assert_eq!((r.state, r.step), (SnoozeState::ToWake, STEP_COPIED));
+    assert!(r.attempts >= 6, "still counting: {}", r.attempts);
+}
+
+/// UNAVAILABLE (RFC 5530) for each of these commands.
+fn unavailable(commands: &[&str]) -> Vec<mailcrane_testkit::Fault> {
+    commands
+        .iter()
+        .map(|text| mailcrane_testkit::Fault::RefuseCommandWithCode {
+            text: (*text).into(),
+            code: "UNAVAILABLE".into(),
+        })
+        .collect()
+}
+
+/// #1932 review: a wake at step 1 whose search for its copy gets no answer
+/// for a day is not given up. The COPY sent before may have landed, so a
+/// give-up could show the message twice; only a refused COPY or MOVE
+/// itself (back at step 0) is given up.
+#[tokio::test]
+async fn an_unanswered_wake_at_step_one_is_not_given_up() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let id = row(&store, account).id;
+    store
+        .set_snooze_step(id, STEP_COPY_STARTED, Some(1))
+        .expect("step");
+    let silent = degraded(
+        &imap,
+        &[
+            mailcrane_testkit::Quirk::SearchWithoutAnswer,
+            mailcrane_testkit::Quirk::Imap4Rev2Only,
+        ],
+        Vec::new(),
+    )
+    .await;
+    let first = WAKE + 120;
+    for run in 0..6 {
+        Box::pin(run_on(&silent, &store, account, first + run * 6 * 3600)).await;
+    }
+    let r = row(&store, account);
+    assert_eq!((r.state, r.step), (SnoozeState::ToWake, STEP_COPY_STARTED));
+}
+
+/// #1932 review: a snooze whose MOVE and COPY are refused for now for a day
+/// is given up as a rollback is: the keyword it put on the original before
+/// the COPY comes off, so no install learns the snooze from it.
+#[tokio::test]
+async fn a_snooze_refused_for_a_day_is_given_up_without_its_keyword() {
+    let (imap, store, account) = Box::pin(lunch()).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &shown(&store, inbox), WAKE, &Quiet).expect("snooze");
+    let refusing = degraded(&imap, &[], unavailable(&["UID COPY", "UID MOVE"])).await;
+    for run in 0..4 {
+        Box::pin(run_on(&refusing, &store, account, NOW + run * 6 * 3600)).await;
+        let r = row(&store, account);
+        assert_eq!((r.state, r.step), (SnoozeState::ToSnooze, 0), "run {run}");
+    }
+    Box::pin(run_on(&refusing, &store, account, NOW + 25 * 3600)).await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    let messages = imap.mailbox().messages("INBOX").await;
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0]
+            .flags
+            .iter()
+            .all(|f| !f.starts_with(KEYWORD_PREFIX)),
+        "the original keeps no snooze keyword: {:?}",
+        messages[0].flags
+    );
+    assert!(imap.mailbox().messages("Snoozed").await.is_empty());
+}
+
+/// #1932 review: the give-up counts refusals in a row only. One refusal,
+/// then dropped connections for a day, then one more refusal: not given up,
+/// since the drops ended the first run and the last refusal starts a new one.
+#[tokio::test]
+async fn dropped_connections_end_a_run_of_refusals() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let refusing = degraded(&imap, &[], unavailable(&["UID COPY", "UID MOVE"])).await;
+    let first = WAKE + 120;
+    Box::pin(run_on(&refusing, &store, account, first)).await;
+    assert_eq!(row(&store, account).rollback_since, Some(first));
+    for run in 1..=5 {
+        let dropping = degraded(
+            &imap,
+            &[],
+            vec![mailcrane_testkit::Fault::DropAfterCommandOnce(
+                "Message-ID".into(),
+            )],
+        )
+        .await;
+        Box::pin(run_on(&dropping, &store, account, first + run * 3600)).await;
+        assert_eq!(row(&store, account).state, SnoozeState::ToWake, "run {run}");
+    }
+    Box::pin(run_on(&refusing, &store, account, first + 25 * 3600)).await;
+    let r = row(&store, account);
+    assert_eq!(r.state, SnoozeState::ToWake, "not given up");
+    assert_eq!(r.rollback_since, Some(first + 25 * 3600), "a new run");
+    assert_eq!(r.attempts, 1);
+}
+
+/// #1932 review: a wake given up while the server refuses, for now, to take
+/// its keyword off keeps its row and tries again on the next sync, rather
+/// than leave the keyword in Snoozed for another install to learn.
+#[tokio::test]
+async fn a_give_up_whose_cleanup_is_refused_keeps_the_row() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let refusing = degraded(
+        &imap,
+        &[],
+        unavailable(&["UID COPY", "UID MOVE", "UID STORE"]),
+    )
+    .await;
+    let first = WAKE + 120;
+    for run in 0..4 {
+        Box::pin(run_on(&refusing, &store, account, first + run * 6 * 3600)).await;
+    }
+    Box::pin(run_on(&refusing, &store, account, first + 25 * 3600)).await;
+    assert_eq!(row(&store, account).state, SnoozeState::ToWake, "kept");
+    let snoozed = imap.mailbox().messages("Snoozed").await;
+    assert_eq!(snoozed.len(), 1);
+    assert!(snoozed[0]
+        .flags
+        .iter()
+        .any(|f| f.starts_with(KEYWORD_PREFIX)));
+
+    // Once the server takes it, the give-up goes through.
+    Box::pin(run_on(
+        &degraded(&imap, &[], unavailable(&["UID COPY", "UID MOVE"])).await,
+        &store,
+        account,
+        first + 26 * 3600,
+    ))
+    .await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    let snoozed = imap.mailbox().messages("Snoozed").await;
+    assert!(snoozed[0]
+        .flags
+        .iter()
+        .all(|f| !f.starts_with(KEYWORD_PREFIX)));
+}

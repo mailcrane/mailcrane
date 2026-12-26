@@ -535,6 +535,7 @@ async fn server_search_of_a_never_used_folder_sends_no_search() {
     // in this folder on the server" is true (#1339).
     assert!(found.asked);
     assert!(found.matches.is_empty());
+    assert!(!found.incomplete);
     let after = imap.received_commands().await;
     assert!(
         !after.iter().skip(before).any(|c| c == "UID SEARCH"),
@@ -572,6 +573,49 @@ async fn a_server_search_with_no_answer_is_an_error_not_no_matches() {
     let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
     assert!(found.asked);
     assert_eq!((found.stored, found.matches.len()), (1, 1));
+    // The whole folder was searched (#2699).
+    assert!(!found.incomplete);
+}
+
+/// #2699: a server that says `* 4294967295 EXISTS` and answers every window
+/// of a search empty costs the window cap's `UID SEARCH` commands, not about
+/// a million; the search is asked, no error, and says it covers only the
+/// newer messages. Before the fix it sent a command per 4,096 messages down
+/// to 1.
+#[tokio::test]
+async fn a_hostile_message_count_costs_the_window_cap_and_says_incomplete() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "Noon?")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let liar = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .fault(Fault::SelectExistsOnce(Some("4294967295".into())))
+        .start()
+        .await
+        .expect("imap");
+    let mut session = connect(&liar).await;
+    let found = FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default())
+        .search_server(inbox, &parse_query("zebrafish"))
+        .await
+        .expect("an answer, not an error");
+    session.logout().await;
+    assert!(found.asked && found.incomplete, "{found:?}");
+    assert!(found.matches.is_empty());
+    // The documented budget: 1,024 windows (MAX_UID_WINDOWS 256 times 4
+    // rounds), plus one per 4,096 UIDs the stored mail spans (here one).
+    let searches = liar
+        .received_commands()
+        .await
+        .iter()
+        .filter(|c| *c == "UID SEARCH")
+        .count();
+    assert_eq!(searches, 1024 + 1);
 }
 
 /// A fake server with `count` messages (`Msg 1`, `Msg 2`, ...), with or without CONDSTORE.

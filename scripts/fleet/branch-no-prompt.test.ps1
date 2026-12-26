@@ -42,9 +42,19 @@ function Invoke-Quiet([scriptblock] $Body) {
     try { $out = & $Body 2>&1 | ForEach-Object { "$_" }; return [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") } }
     finally { $ErrorActionPreference = $before }
 }
+# True when one line of a merged 2>&1 output is exactly $Sha. git rev-parse of an ambiguous name prints the sha on
+# stdout and a warning on stderr, and 2>&1 doesn't keep the two in order (#3071): the sha can come first or last.
+function Test-ShaLine([string] $Out, [string] $Sha) {
+    return [bool]($Sha -and @($Out -split "`r?`n" | Where-Object { $_.Trim() -ceq $Sha }).Count)
+}
 function Invoke-G([string[]] $GitArgs) {
     Invoke-Quiet { & git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.autocrlf=false @GitArgs }
 }
+
+$sha0 = '0123456789abcdef0123456789abcdef01234567'; $warn = "warning: refname 'origin/main' is ambiguous."
+Check (Test-ShaLine "$warn`n$sha0" $sha0) 'Test-ShaLine: the sha after the ambiguity warning is found (#3071)'
+Check (Test-ShaLine "$sha0`n$warn" $sha0) 'Test-ShaLine: the sha before the ambiguity warning is found too (#3071)'
+Check (-not (Test-ShaLine "$warn`nx$sha0" $sha0) -and -not (Test-ShaLine $warn '')) 'Test-ShaLine: only a whole line counts, and an empty sha never matches'
 
 # --- git: merge, switch --detach, add, status, diff, log, fetch -------------------------------------------------
 $marker = Join-Path $tmp 'git-marker.txt'
@@ -107,7 +117,7 @@ try {
     $planted = (Invoke-G @('commit-tree', '-m', 'planted', '4b825dc642cb6eb9a060e54bf8d69288fbee4904')).Out
 $null = Invoke-G @('branch', 'origin/main', $planted)
     $plantedMain = (Invoke-G @('rev-parse', 'refs/heads/origin/main')).Out
-    Check ($plantedMain -ne $realMain -and (Invoke-G @('rev-parse', 'origin/main')).Out -match "$plantedMain`$") 'shadow control: the short name origin/main resolves to the planted local branch'
+    Check ($plantedMain -ne $realMain -and (Test-ShaLine (Invoke-G @('rev-parse', 'origin/main')).Out $plantedMain)) 'shadow control: the short name origin/main resolves to the planted local branch'
     $null = Invoke-G @('switch', '-q', '--detach', 'refs/remotes/origin/main')
     Check ((Invoke-G @('rev-parse', 'HEAD')).Out -eq $realMain) 'git switch --detach refs/remotes/origin/main lands on the remote-tracking commit, not the planted branch'
     Check ((Invoke-G @('diff', '--name-only', 'refs/remotes/origin/main...HEAD')).Out -eq '') 'git diff refs/remotes/origin/main...HEAD compares with the remote-tracking commit'

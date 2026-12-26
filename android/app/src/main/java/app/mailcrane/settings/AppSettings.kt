@@ -50,6 +50,14 @@ interface AppSettings {
 
     suspend fun setUndoSendSeconds(seconds: Int)
 
+    /**
+     * "Remind me about forgotten attachments" (#3019): Send and Schedule ask "Forgot the attachment?" when the text
+     * mentions a file and none is attached. On by default.
+     */
+    val attachmentReminder: Flow<Boolean>
+
+    suspend fun setAttachmentReminder(enabled: Boolean)
+
     /** Light, dark or as the system says. */
     val themeMode: Flow<ThemeMode>
 
@@ -507,6 +515,12 @@ class DataStoreAppSettings(
         dataStore.edit { it[UNDO_SEND] = seconds }
     }
 
+    override val attachmentReminder: Flow<Boolean> = prefs.map { it[ATTACHMENT_REMINDER] ?: true }
+
+    override suspend fun setAttachmentReminder(enabled: Boolean) {
+        dataStore.edit { it[ATTACHMENT_REMINDER] = enabled }
+    }
+
     override val mailboxDensity: Flow<MailboxDensity> =
         prefs.map { p -> MailboxDensity.entries.firstOrNull { it.name == p[DENSITY] } ?: MailboxDensity.COMFORTABLE }
 
@@ -613,6 +627,7 @@ class DataStoreAppSettings(
         val CONFIRM_LINKS = booleanPreferencesKey("confirm_links")
         val CONTACTS_PROMPT = booleanPreferencesKey("contacts_prompt_answered")
         val UNDO_SEND = intPreferencesKey("undo_send_seconds")
+        val ATTACHMENT_REMINDER = booleanPreferencesKey("attachment_reminder")
         val THEME = stringPreferencesKey("theme_mode")
         val DENSITY = stringPreferencesKey("mailbox_density")
         val CONTACT_PHOTOS = booleanPreferencesKey("contact_photos")

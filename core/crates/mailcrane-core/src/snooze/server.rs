@@ -309,8 +309,52 @@ async fn move_rows(
                 report.failed += 1;
             }
             Err(ChangeError::Imap(ImapError::Store(e))) => return Err(SyncError::Store(e)),
+            // A transient refusal, or a search with no answer (#1924): the
+            // connection is fine, so only this row waits, and a run that
+            // lasts is given up as a refused wake is (#1932).
+            Err(ChangeError::Refused { transient: true }) => {
+                let Some(fresh) = store
+                    .get_snooze_by_id(s.id)?
+                    .filter(|f| f.seen() == cur.seen())
+                else {
+                    continue;
+                };
+                // Only a row at step 0 is given up: nothing of the move is on
+                // the server. A COPY or MOVE refused for now sends its row
+                // back there (`copy_refused`). At step 1 the refusal was the
+                // search for a copy an earlier COPY may have made, and from
+                // step 2 on a copy is surely there: a give-up would show the
+                // message twice (AGENTS.md section 3), and removing the copy
+                // needs the very answers the server is not giving, so the
+                // row keeps waiting. A message twice is worse than one late.
+                if give_up_due(&fresh, now) && cur.step == STEP_NONE {
+                    tracing::warn!(snooze = s.id.0, state = ?s.state, "transient refusals given up");
+                    let outcome = if s.state == SnoozeState::ToWake {
+                        Box::pin(refused_wake(store, session, &cur, now, listener)).await
+                    } else {
+                        // As the rollback give-up: the keyword comes off the
+                        // original and any copy, so no install re-learns it.
+                        Box::pin(give_up(store, session, &fresh, listener))
+                            .await
+                            .map(|()| true)
+                    };
+                    tally(store, &cur, now, outcome, &mut report)?;
+                } else {
+                    if !store.note_snooze_refusal_if(&cur.seen(), now)? {
+                        // Changed by the user meanwhile: the next sync decides.
+                        continue;
+                    }
+                    let attempts = fresh.attempts.saturating_add(1);
+                    store.defer_snooze(s.id, now.saturating_add(backoff_secs(attempts)))?;
+                    report.remaining = report.remaining.saturating_add(1);
+                }
+            }
             Err(e) if e.is_transient() => {
                 for later in work.get(index..).unwrap_or_default() {
+                    // A dropped connection is no refusal: it ends a run of
+                    // them, so the give-up counts only refusals in a row
+                    // (#1932 review).
+                    store.end_snooze_refusal_run(later.id)?;
                     let attempts = later.attempts.saturating_add(1);
                     store.defer_snooze(later.id, now.saturating_add(backoff_secs(attempts)))?;
                 }
@@ -531,15 +575,23 @@ async fn give_up(
             // The original is still in Snoozed, and a copy may sit in the
             // destination (a rollback that couldn't remove it).
             SnoozeState::ToWake => {
-                let first = strip_original_keywords(session, s, &folder).await;
+                let first = strip_given_up_original(store, session, s, &folder).await;
                 if let Ok(dest) = wake_destination(store, s) {
                     best_effort(s, Box::pin(unsnooze_copy(session, s, &dest)).await)?;
                 }
                 first
             }
-            // A copy in Snoozed that couldn't be removed.
-            _ => fix_copy_keyword(session, s, &folder, None).await,
+            // The original, which got its keyword before the COPY, and a
+            // copy in Snoozed that couldn't be removed.
+            _ => {
+                best_effort(s, strip_snooze_original(store, session, s, &folder).await)?;
+                fix_copy_keyword(session, s, &folder, None).await
+            }
         };
+        // A cleanup the server refuses for now keeps the row, so the
+        // give-up is tried again on the next sync rather than leave a
+        // keyword that another install would learn the snooze from
+        // (invariant 2, #1932 review).
         best_effort(s, stripped)?;
     }
     undo(store, s, listener).map_err(store_err)
@@ -557,6 +609,63 @@ fn best_effort(s: &Snooze, result: Result<(), ChangeError>) -> Result<(), Change
         }
         Ok(()) => Ok(()),
     }
+}
+
+/// [`strip_original_keywords`] for a give-up of a wake: when the search for
+/// the original gets no answer, the keyword comes off the original by the
+/// UID this device has for it in Snoozed (#1932 review), so a server that
+/// never answers the search can still see the wake given up.
+async fn strip_given_up_original(
+    store: &Store,
+    session: &mut Session,
+    s: &Snooze,
+    snoozed: &Folder,
+) -> Result<(), ChangeError> {
+    match strip_original_keywords(session, s, snoozed).await {
+        Err(ChangeError::Refused { transient: true }) => {
+            let Some(id) = store
+                .find_message_by_header(snoozed.id, &s.message_id_header)
+                .map_err(store_err)?
+            else {
+                return Err(ChangeError::Refused { transient: true });
+            };
+            let Some(header) = store.get_message_header(id).map_err(store_err)? else {
+                return Err(ChangeError::Refused { transient: true });
+            };
+            session.select(&snoozed.details.remote_name).await?;
+            strip_keywords(session, header.details.uid).await
+        }
+        other => other,
+    }
+}
+
+/// Removes every snooze keyword from a given-up snooze's original, which
+/// got its keyword before the COPY (#1932 review): by its hidden row's UID
+/// in its folder, or, snoozed again from Snoozed (no hidden row), by
+/// Message-ID there. One whose row is gone is left alone.
+async fn strip_snooze_original(
+    store: &Store,
+    session: &mut Session,
+    s: &Snooze,
+    snoozed: &Folder,
+) -> Result<(), ChangeError> {
+    let Some(local) = s.local_message_id else {
+        return strip_original_keywords(session, s, snoozed).await;
+    };
+    let Some(header) = store.get_message_header(local).map_err(store_err)? else {
+        return Ok(());
+    };
+    let Some(folder) = store
+        .get_folder(header.details.folder_id)
+        .map_err(store_err)?
+    else {
+        return Ok(());
+    };
+    let info = session.select(&folder.details.remote_name).await?;
+    if !info.custom_keywords {
+        return Ok(());
+    }
+    strip_keywords(session, header.details.uid).await
 }
 
 /// Removes every snooze keyword from the messages in Snoozed with this
@@ -790,6 +899,11 @@ fn copy_is_ours(s: &Snooze) -> bool {
 /// message's Message-ID, at or above the UIDNEXT recorded before the COPY.
 /// An older message with the same Message-ID is never included.
 async fn find_copies(session: &mut Session, s: &Snooze) -> Result<Vec<u32>, ChangeError> {
+    // No COPY was started: there is nothing of this move to find, and no
+    // search to wait on (#1932 review).
+    if s.copy_uid.is_none() && s.target_uidnext.is_none() {
+        return Ok(Vec::new());
+    }
     let found = search_message_id(session, &s.message_id_header).await?;
     // The server named the copy (COPYUID, #450): that one, and nothing a
     // search could also match. Only while that UID still carries this
@@ -832,7 +946,7 @@ async fn move_uids(
             if !start_move(store, s, target.uidnext)? {
                 return Ok(false);
             }
-            let copy = session.uid_move_returning(uids, to).await?;
+            let copy = copy_refused(store, s, session.uid_move_returning(uids, to).await)?;
             return advance(store, s, STEP_FLAGGED_DELETED, copy);
         }
     }
@@ -845,7 +959,7 @@ async fn move_uids(
             if !start_move(store, s, target.uidnext)? {
                 return Ok(false);
             }
-            copy = session.uid_copy_returning(uids, to).await?;
+            copy = copy_refused(store, s, session.uid_copy_returning(uids, to).await)?;
         }
         if !advance(store, s, STEP_COPIED, copy)? {
             return Ok(false);
@@ -873,6 +987,26 @@ async fn move_uids(
         }
     }
     Ok(true)
+}
+
+/// A COPY or MOVE the server refused for now changed nothing (RFC 9051
+/// §6.4.7, §6.4.8): the row goes back to step 0, so a run of such refusals
+/// can be given up with no copy left behind (#1932 review). Any other
+/// refusal at step 1 (the search for a copy an earlier COPY may have made)
+/// keeps the step.
+fn copy_refused<T>(
+    store: &Store,
+    s: &mut Snooze,
+    result: Result<T, ChangeError>,
+) -> Result<T, ChangeError> {
+    if matches!(result, Err(ChangeError::Refused { transient: true }))
+        && store.cancel_snooze_move_if(&s.seen()).map_err(store_err)?
+    {
+        s.step = STEP_NONE;
+        s.target_uidnext = None;
+        s.copy_uid = None;
+    }
+    result
 }
 
 /// With `to` selected: its `SELECT` answer (for UIDNEXT), and whether this

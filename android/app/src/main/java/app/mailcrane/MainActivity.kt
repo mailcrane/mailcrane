@@ -52,6 +52,7 @@ import app.mailcrane.ui.components.WelcomeState
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ShareRequest
 import app.mailcrane.ui.compose.logLine
+import app.mailcrane.ui.compose.replaceWaiting
 import app.mailcrane.ui.compose.saveShare
 import app.mailcrane.ui.compose.shareOnCreate
 import app.mailcrane.ui.compose.shareRequestOf
@@ -106,7 +107,8 @@ class MainActivity : FragmentActivity() {
     private fun takeShare(request: ShareRequest) {
         NavLog.event(request.logLine())
         when (request) {
-            is ShareRequest.Open -> shareRequest = request.prefill
+            // One still waiting is replaced, and the user told (#1957): never silently.
+            is ShareRequest.Open -> shareRequest = replaceWaiting(shareRequest, request.prefill)
             ShareRequest.Refused -> Toast.makeText(this, R.string.share_link_refused, Toast.LENGTH_LONG).show()
         }
     }

@@ -12,3 +12,14 @@ ALTER TABLE outbox ADD COLUMN give_up_from INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outbox_deleted ADD COLUMN give_up_from INTEGER NOT NULL DEFAULT 0;
 UPDATE outbox SET give_up_from = max(created_at, not_before);
 UPDATE outbox_deleted SET give_up_from = max(created_at, not_before);
+-- A message held for a sign-in at upgrade, and the account's other due
+-- messages the pass stopped before, start their day at the last hold: its
+-- recheck time less the 15 minutes the hold waits (#2874 review).
+UPDATE outbox SET give_up_from = max(give_up_from, (
+    SELECT max(h.next_attempt_at) - 900 FROM outbox h
+    WHERE h.account_id = outbox.account_id AND h.state = 'queued'
+      AND h.last_error = 'sign_in_again'))
+WHERE state = 'queued' AND EXISTS (
+    SELECT 1 FROM outbox h
+    WHERE h.account_id = outbox.account_id AND h.state = 'queued'
+      AND h.last_error = 'sign_in_again');
