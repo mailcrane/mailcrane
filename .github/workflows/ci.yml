@@ -291,7 +291,7 @@ jobs:
                 core/crates/mailcrane-pgp/tests/fixtures/qa/*) core=true; fleet_reads=true ;;
                 # cargo-net-retry.test.ps1 reads both cargo config files (#2839).
                 .cargo/* | core/.cargo/*) core=true; fleet_reads=true ;;
-                core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                core/* | Cargo.* | rust-toolchain*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
                 scripts/fleet/fixtures/actionlint/*) actionlint=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
