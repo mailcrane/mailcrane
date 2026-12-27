@@ -61,7 +61,6 @@ function Format-Runs($Runs, [string[]] $Files) {
 # watchdog's stop is several round trips behind its poll. The waits return as soon as the condition holds,
 # so a quiet machine pays nothing for the larger budget.
 $slow = 60
-# Polls $Condition every 300 ms until it is true or $Seconds pass; returns whether it held.
 # Cleanup kill (#3143): an empty or unset PID reaches Stop-Process as 0 (the Idle process, "Access is
 # denied") and a failed kill must never fail the suite, so skip PID <= 0 or null and ignore errors.
 function Stop-Quiet($ProcessId) {
@@ -69,6 +68,7 @@ function Stop-Quiet($ProcessId) {
     if ($null -eq $ProcessId -or -not [int]::TryParse("$ProcessId", [ref]$id) -or $id -le 0) { return }
     Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
 }
+# Polls $Condition every 300 ms until it is true or $Seconds pass; returns whether it held.
 function Wait-Until([scriptblock] $Condition, [int] $Seconds = $slow) {
     $until = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $until) {
@@ -247,7 +247,7 @@ Check $childUp 'the killed run started its child before the wrapper was killed'
 # Kill the wrapper first, as a crash or a closed window would, so it never releases the mutex; then its
 # child.
 $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)")
-Stop-Quiet $holder.Id
+if ($holder.Id -gt 0) { Stop-Process -Id $holder.Id -Force }  # the step under test: a failed kill must show
 $children | ForEach-Object { Stop-Quiet $_.ProcessId }
 $started = Get-Date
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
@@ -487,7 +487,8 @@ while (-not $build -and (Get-Date) -lt $until) {
     if (-not $build) { Start-Sleep -Milliseconds 300 }
 }
 Start-Sleep -Seconds 6
-Stop-Quiet $runPid
+Check ($runPid -gt 0) "the run pid was read from the lock file"
+if ($runPid -gt 0) { Stop-Process -Id $runPid -Force }  # the step under test: a failed kill must show
 $until = (Get-Date).AddSeconds(20)
 while ($build -and (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
 $why = if (-not $build) { 'the build never showed up as a child of the run' } else { "build pid $($build.ProcessId)" }
