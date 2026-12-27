@@ -269,12 +269,17 @@ pub async fn update_password(
             return keep_new_password(store, secrets, account, password);
         }
         crate::account::jmap::swap_secret_and_kind(account, || {
+            // Read again under the lock, so a swap that finished meanwhile
+            // is what gets put back (#1854 self-review).
+            let before = store
+                .jmap_signs_in_with_token(account)
+                .map_err(|_| AddAccountError::SaveFailed)?;
             store
                 .set_jmap_signs_in_with_token(account, checked.signs_in_with_token)
                 .map_err(|_| AddAccountError::SaveFailed)?;
             put_checked_password(store, secrets, account, password).inspect_err(|_| {
                 if store
-                    .set_jmap_signs_in_with_token(account, was_token)
+                    .set_jmap_signs_in_with_token(account, before)
                     .is_err()
                 {
                     tracing::warn!(account = account.0, "couldn't put the old sign-in kind back");
