@@ -69,7 +69,7 @@ Three invitations to `test@example.org` for #2675:
 | Fixture | From | ORGANIZER | The card's line |
 | --- | --- | --- | --- |
 | `invite-organiser-sent-by.eml` | `assistant@corp.example` | `boss@company.example`, `SENT-BY` `assistant@corp.example` | "Sent by assistant@corp.example for the organiser (the sender says so)", neutral |
-| `invite-organiser-calendar-id.eml` | `colleague@company.example` | `abc123@group.calendar.google.com`, a shared Google calendar | "Sent by colleague@company.example; the organiser is a shared calendar", neutral |
+| `invite-organiser-calendar-id.eml` | `colleague@company.example` | `abc123@group.calendar.google.com`, a shared Google calendar | "Sent by colleague@company.example; the organiser is a shared calendar (the sender says so)", neutral |
 | `invite-organiser-same-org-failed.eml` | `ceo@company.example` | `ceo@company.example` | "Sent by ceo@company.example. The sender check failed for this address", a warning |
 
 The last has the provider's `Authentication-Results` (`mx1.example.org`,
