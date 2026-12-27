@@ -98,25 +98,57 @@ const MAX_THREAD_MESSAGES: u32 = 500;
 /// Most unread messages older than the newest [`MAX_THREAD_MESSAGES`] a
 /// conversation read also returns (#2905 review): the row counts them, so
 /// they must be reachable, but a flood of unread ones still has a bound.
-/// Older unread ones past it are left out until older messages page in
-/// (#2931).
+/// Older unread ones past it are reached by paging (#2923, #2931).
 const MAX_OLDER: u32 = 250;
 
-/// Most ids `keep_ids` is read with (#2905 review): as many as a read returns
-/// with no kept ones, so a read is never more than twice that.
-const MAX_KEEP: usize = (MAX_THREAD_MESSAGES + MAX_OLDER) as usize;
+/// Most messages a page of older ones returns (#2931). Held here, not taken
+/// from the caller, so no caller can ask for more.
+const OLDER_PAGE: u32 = 250;
+
+/// Most pages of older messages the app reads into one open conversation
+/// (#2931): past them its row says how many are left.
+const MAX_PAGES: u32 = 20;
+
+/// Most ids `keep_ids` is read with (#2905 review, #2931): every message a
+/// screen shows after its first read and [`MAX_PAGES`] pages, so each read
+/// is still one query over a bounded set.
+const MAX_KEEP: usize = (MAX_THREAD_MESSAGES + MAX_OLDER + MAX_PAGES * OLDER_PAGE) as usize;
+
+/// A place in a conversation's arrival order (#2931): newest first by
+/// [`MessageSummary::arrival`], then by id. A page of older messages starts
+/// strictly after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ArrivalKey {
+    pub arrival: i64,
+    pub id: i64,
+}
+
+/// A conversation read, or a page of its older messages (#2935, #2931).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ThreadMessageList {
+    /// Oldest first by date.
+    pub messages: Vec<MessageSummary>,
+    /// How many messages of the conversation are neither in it nor among
+    /// `keep_ids`: older ones, still to page (#2935). Copies count once;
+    /// Trash, Spam and hidden ones not at all.
+    pub left_out: u32,
+    /// Where the next page starts ([`list_older_thread_messages`]); none when
+    /// nothing is left out.
+    pub next: Option<ArrivalKey>,
+}
 
 /// The newest [`MAX_THREAD_MESSAGES`] (500) messages of a conversation across
 /// folders (Sent included, Trash and Spam left out), with the newest
 /// [`MAX_OLDER`] (250) older unread ones, and the older ones in `keep_ids`
-/// (the messages the screen shows, at most [`MAX_KEEP`]), oldest first. Newest by arrival
-/// ([`MessageSummary::arrival`]), not by the `Date:` its sender wrote. Opened
-/// from a conversation row of a Trash or Spam folder (`origin_folder_id`,
-/// #2150), that folder's messages of it instead, as the row counted them. No
-/// origin (the Unified Inbox, search), or one that isn't the thread account's
-/// Trash or Spam, reads as before. A list of 500 or more may have left older
-/// read ones out, and one holding 250 older unread ones older unread ones
-/// too: the app says so.
+/// (the messages the screen shows, at most [`MAX_KEEP`]), oldest first.
+/// Newest by arrival ([`MessageSummary::arrival`]), not by the `Date:` its
+/// sender wrote. Opened from a conversation row of a Trash or Spam folder
+/// (`origin_folder_id`, #2150), that folder's messages of it instead, as the
+/// row counted them. No origin (the Unified Inbox, search), or one that isn't
+/// the thread account's Trash or Spam, reads as before. `left_out` says how
+/// many older ones it left out (#2935), read or unread: more than 250 older
+/// unread ones leave the oldest of them out too (#2923), and
+/// [`list_older_thread_messages`] pages them in from `next` (#2931).
 /// Actions on the conversation row still act on all of its messages
 /// (`apply_bulk_action`).
 #[uniffi::export]
@@ -125,7 +157,7 @@ pub fn list_thread_messages(
     thread_id: i64,
     origin_folder_id: Option<i64>,
     keep_ids: Vec<i64>,
-) -> Result<Vec<MessageSummary>, SyncFailure> {
+) -> Result<ThreadMessageList, SyncFailure> {
     let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
     // As list_threads: a member stored by a sync that hasn't threaded it yet
@@ -135,9 +167,9 @@ pub fn list_thread_messages(
     if let Err(e) = threading::assign_new(&store, None) {
         tracing::warn!(error = %e, "threading before reading a conversation failed");
     }
-    let keep: Vec<MessageId> = keep_ids.into_iter().take(MAX_KEEP).map(MessageId).collect();
-    let rows = store
-        .thread_messages(
+    let keep = kept(keep_ids);
+    let read = store
+        .read_thread(
             ThreadId(thread_id),
             origin_folder_id.map(FolderId),
             ThreadRead {
@@ -147,10 +179,62 @@ pub fn list_thread_messages(
             },
         )
         .map_err(storage)?;
+    message_list(&store, read)
+}
+
+/// The next page of a conversation's older messages (#2931): at most
+/// [`OLDER_PAGE`] (250) of those strictly older than (`before_arrival`,
+/// `before_id`) in its arrival order (the `next` of the last read or page),
+/// the newest of them, leaving out the ones in `keep_ids` (those the screen
+/// shows, at most [`MAX_KEEP`]), oldest first. The same folders and
+/// `origin_folder_id` as [`list_thread_messages`]. A keyset page: mail
+/// arriving meanwhile never shifts it, and a message at `before` that has
+/// gone still marks the same place. The app adds the page to the ids it keeps
+/// so later reads hold it.
+#[uniffi::export]
+pub fn list_older_thread_messages(
+    db_path: String,
+    thread_id: i64,
+    origin_folder_id: Option<i64>,
+    before_arrival: i64,
+    before_id: i64,
+    keep_ids: Vec<i64>,
+) -> Result<ThreadMessageList, SyncFailure> {
+    let storage = store_failure;
+    let store = Store::open(&db_path).map_err(storage)?;
+    let keep = kept(keep_ids);
+    let page = store
+        .thread_messages_before(
+            ThreadId(thread_id),
+            origin_folder_id.map(FolderId),
+            mailcrane_store::ArrivalKey {
+                arrival: before_arrival,
+                id: MessageId(before_id),
+            },
+            OLDER_PAGE,
+            &keep,
+        )
+        .map_err(storage)?;
+    message_list(&store, page)
+}
+
+/// The first [`MAX_KEEP`] of `keep_ids`.
+fn kept(keep_ids: Vec<i64>) -> Vec<MessageId> {
+    keep_ids.into_iter().take(MAX_KEEP).map(MessageId).collect()
+}
+
+/// `read` as the app takes it, each message with its account.
+fn message_list(
+    store: &Store,
+    read: mailcrane_store::ThreadMessages,
+) -> Result<ThreadMessageList, SyncFailure> {
+    let storage = store_failure;
     // Each message's account, from its folder (#571): a conversation's actions (move's folder
     // picker) need it. One lookup per folder.
     let mut accounts: HashMap<i64, i64> = HashMap::new();
-    rows.into_iter()
+    let messages = read
+        .messages
+        .into_iter()
         .map(|header| {
             let mut summary = MessageSummary::from(header);
             let account = match accounts.get(&summary.folder_id) {
@@ -167,7 +251,15 @@ pub fn list_thread_messages(
             summary.account_id = account;
             Ok(summary)
         })
-        .collect()
+        .collect::<Result<Vec<_>, SyncFailure>>()?;
+    Ok(ThreadMessageList {
+        messages,
+        left_out: read.left_out,
+        next: read.next.map(|k| ArrivalKey {
+            arrival: k.arrival,
+            id: k.id.0,
+        }),
+    })
 }
 
 /// A store error as the app hears it: a database held by another connection
@@ -259,7 +351,8 @@ mod tests {
         assert_eq!(threads[1].message_count, 2);
         assert_eq!(threads[1].participants, ["P2", "P1"]);
         let messages =
-            list_thread_messages(path, threads[1].thread_id, None, Vec::new()).expect("messages");
+            list_thread_messages(path, threads[1].thread_id, None, Vec::new()).expect("messages")
+            .messages;
         assert_eq!(messages.len(), 2);
         // #571: each message carries its real account and folder, for the conversation's actions.
         for message in &messages {
@@ -322,7 +415,8 @@ mod tests {
             .upsert_message_header(&header(archive, 7, "b@x", "[\"a@x\"]", "Re: Plan"))
             .expect("m");
         drop(store);
-        let messages = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages");
+        let messages = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages")
+            .messages;
         assert_eq!(
             messages.len(),
             2,
@@ -382,16 +476,19 @@ mod tests {
         let thread = threads[0].thread_id;
         let shown: Vec<i64> = list_thread_messages(path.clone(), thread, Some(trash.0), Vec::new())
             .expect("messages")
+            .messages
             .iter()
             .map(|m| m.id)
             .collect();
         assert_eq!(shown, ids, "oldest first, the three the row counts");
         assert!(list_thread_messages(path.clone(), thread, None, Vec::new())
             .expect("messages")
+            .messages
             .is_empty());
         assert!(
             list_thread_messages(path, thread, Some(987_654), Vec::new())
                 .expect("a stale origin never fails the read")
+            .messages
                 .is_empty()
         );
     }
@@ -504,6 +601,15 @@ mod tests {
     /// Trash folder; the
     /// database path, the Inbox, the thread and the ids oldest first.
     fn flood(dir: &tempfile::TempDir, n: u32) -> (String, FolderId, ThreadId, Vec<i64>) {
+        flood_with(dir, n, |_| false)
+    }
+
+    /// [`flood`], with message `uid` unread where `unread(uid)`.
+    fn flood_with(
+        dir: &tempfile::TempDir,
+        n: u32,
+        unread: impl Fn(u32) -> bool,
+    ) -> (String, FolderId, ThreadId, Vec<i64>) {
         let path = dir.path().join("m.db").to_string_lossy().into_owned();
         let store = Store::open(&path).expect("store");
         let account = store
@@ -552,9 +658,9 @@ mod tests {
                         );
                         h.date = i64::from(uid);
                         h.internal_date = h.date;
-                        // Read, so only the newest 500 come (#2905 review:
-                        // older unread ones would come too).
-                        h.flags.seen = true;
+                        // Read unless asked, so only the newest 500 come
+                        // (#2905 review: older unread ones would come too).
+                        h.flags.seen = !unread(uid);
                         // No Message-ID: a row with one inserts slower the
                         // more the folder holds (minutes for 20,000 in debug).
                         h.message_id_header = None;
@@ -576,6 +682,7 @@ mod tests {
         let (path, inbox, thread, ids) = flood(&dir, 501);
         let shown: Vec<i64> = list_thread_messages(path.clone(), thread.0, None, Vec::new())
             .expect("messages")
+            .messages
             .iter()
             .map(|m| m.id)
             .collect();
@@ -616,6 +723,7 @@ mod tests {
         assert!(
             list_thread_messages(path, thread.0, None, Vec::new())
                 .expect("messages")
+            .messages
                 .is_empty(),
             "all went to Trash, which the read leaves out"
         );
@@ -655,7 +763,8 @@ mod tests {
             .set_message_thread(no_arrival, thread, "flood", 0, h.date)
             .expect("thread");
         drop(store);
-        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages");
+        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages")
+            .messages;
         let arrival = |id: MessageId| {
             read.iter()
                 .find(|m| m.id == id.0)
@@ -672,10 +781,205 @@ mod tests {
         let (path, _, thread, ids) = flood(&dir, 20_000);
         let shown: Vec<i64> = list_thread_messages(path, thread.0, None, Vec::new())
             .expect("messages")
+            .messages
             .iter()
             .map(|m| m.id)
             .collect();
         assert_eq!(shown.len(), 500);
         assert_eq!(shown, ids[ids.len() - 500..]);
+    }
+
+    /// Every id shown after the first read and each page, as the app keeps
+    /// them, and each page's length (#2931).
+    fn page_all(path: &str, thread: ThreadId) -> (Vec<i64>, Vec<usize>) {
+        let first = list_thread_messages(path.into(), thread.0, None, Vec::new()).expect("read");
+        assert!(first.messages.len() <= 750, "the first read is bounded");
+        let mut shown: Vec<i64> = first.messages.iter().map(|m| m.id).collect();
+        let mut pages = Vec::new();
+        let mut next = first.next;
+        while let Some(before) = next {
+            let page = list_older_thread_messages(
+                path.into(),
+                thread.0,
+                None,
+                before.arrival,
+                before.id,
+                shown.clone(),
+            )
+            .expect("page");
+            assert!(page.messages.len() <= 250, "a page is bounded");
+            pages.push(page.messages.len());
+            shown.extend(page.messages.iter().map(|m| m.id));
+            next = page.next;
+            assert!(pages.len() <= 100, "paging never ends");
+        }
+        (shown, pages)
+    }
+
+    /// The conversation row's unread count in `folder`.
+    fn row_unread(path: &str, folder: FolderId) -> u32 {
+        list_threads(path.into(), folder.0, 0, 50).expect("threads")[0].unread_count
+    }
+
+    /// Runs `action` on `message_ids`, or on the whole row of `thread`.
+    fn act(
+        path: &str,
+        folder: FolderId,
+        message_ids: Vec<i64>,
+        thread: Option<ThreadId>,
+        action: crate::actions::MessageAction,
+    ) -> Vec<i64> {
+        struct Quiet;
+        impl crate::sync::CoreEventListener for Quiet {
+            fn on_event(&self, _event: crate::sync::CoreEvent) {}
+        }
+        let engine = crate::sync::SyncEngine::new(path.into(), std::sync::Arc::new(Quiet));
+        engine
+            .apply_bulk_action(
+                crate::actions::BulkSelection {
+                    message_ids,
+                    folder_id: folder.0,
+                    thread_ids: thread.map(|t| t.0).into_iter().collect(),
+                },
+                action,
+            )
+            .expect("applies")
+            .message_ids
+    }
+
+    /// #2935: 500 messages leave nothing out and say so; 501 leave one.
+    #[test]
+    fn a_read_says_how_many_it_left_out() {
+        for (n, left) in [(500, 0), (501, 1)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (path, _, thread, ids) = flood(&dir, n);
+            let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("read");
+            assert_eq!(read.left_out, left, "{n} messages");
+            assert_eq!(read.messages.len(), 500, "{n} messages");
+            let next = (n > 500).then(|| ArrivalKey {
+                arrival: 2,
+                id: ids[1],
+            });
+            assert_eq!(read.next, next, "{n} messages");
+        }
+    }
+
+    /// #2923: 1,000 messages with only message 10 unread read as the newest
+    /// 500 and message 10, first; once those are marked read, the row counts
+    /// none unread.
+    #[test]
+    fn an_old_unread_message_is_read_in_and_its_row_clears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, inbox, thread, ids) = flood_with(&dir, 1_000, |uid| uid == 10);
+        assert_eq!(row_unread(&path, inbox), 1);
+        let read = list_thread_messages(path.clone(), thread.0, None, Vec::new()).expect("read");
+        let shown: Vec<i64> = read.messages.iter().map(|m| m.id).collect();
+        let mut expected = vec![ids[9]];
+        expected.extend(&ids[500..]);
+        assert_eq!(shown, expected, "message 10 first, then the newest 500");
+        assert_eq!(read.left_out, 499);
+        act(
+            &path,
+            inbox,
+            shown,
+            None,
+            crate::actions::MessageAction::MarkRead,
+        );
+        assert_eq!(row_unread(&path, inbox), 0, "nothing unread left");
+    }
+
+    /// #2923: all read, the newest 500 only; the newest 500 and 5 old ones
+    /// unread, 505.
+    #[test]
+    fn old_unread_ones_join_the_newest_500() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _, thread, ids) = flood(&dir, 1_000);
+        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("read");
+        let shown: Vec<i64> = read.messages.iter().map(|m| m.id).collect();
+        assert_eq!(shown, ids[500..]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = [3, 50, 200, 333, 499];
+        let (path, _, thread, ids) = flood_with(&dir, 1_000, |uid| uid > 500 || old.contains(&uid));
+        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("read");
+        let shown: Vec<i64> = read.messages.iter().map(|m| m.id).collect();
+        let mut expected: Vec<i64> = old.iter().map(|&uid| ids[uid as usize - 1]).collect();
+        expected.extend(&ids[500..]);
+        assert_eq!(shown, expected);
+        assert_eq!(read.left_out, 495);
+    }
+
+    /// #2923, #2931: 300 unread messages older than the newest 500, so 50
+    /// are past the first read's 250: paged in and marked read, the row
+    /// counts none unread.
+    #[test]
+    fn unread_ones_past_the_first_read_are_paged_in_and_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, inbox, thread, ids) = flood_with(&dir, 1_200, |uid| uid <= 300);
+        assert_eq!(row_unread(&path, inbox), 300);
+        let first = list_thread_messages(path.clone(), thread.0, None, Vec::new()).expect("read");
+        assert_eq!(first.messages.len(), 750);
+        assert_eq!(first.left_out, 450);
+        let (shown, pages) = page_all(&path, thread);
+        assert_eq!(pages, [250, 200]);
+        let mut sorted = shown.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, ids, "every message once");
+        act(
+            &path,
+            inbox,
+            shown,
+            None,
+            crate::actions::MessageAction::MarkRead,
+        );
+        assert_eq!(row_unread(&path, inbox), 0);
+    }
+
+    /// #2931: 1,200 messages: the first read and three pages of at most 250
+    /// reach every message once, and a read keeping them leaves none out.
+    #[test]
+    fn paging_reaches_every_message_of_1200() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _, thread, ids) = flood_with(&dir, 1_200, |uid| uid % 5 == 0);
+        let (shown, pages) = page_all(&path, thread);
+        assert!(pages.len() <= 3, "{pages:?}");
+        let mut sorted = shown.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, ids, "every message once");
+        let all = list_thread_messages(path, thread.0, None, shown).expect("read");
+        assert_eq!(all.messages.len(), 1_200);
+        assert_eq!((all.left_out, all.next), (0, None));
+    }
+
+    /// #2923: 20,000 messages with 600 old unread ones: the read stays at
+    /// 500 and 250 of them, and counts the rest left out.
+    #[test]
+    fn a_20000_message_conversation_with_600_old_unread_reads_750() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _, thread, ids) = flood_with(&dir, 20_000, |uid| uid <= 600);
+        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("read");
+        let shown: Vec<i64> = read.messages.iter().map(|m| m.id).collect();
+        let mut expected = ids[350..600].to_vec();
+        expected.extend(&ids[ids.len() - 500..]);
+        assert_eq!(shown, expected);
+        assert_eq!(read.left_out, 20_000 - 750);
+    }
+
+    /// #2931 (same root cause): Mark read on the conversation row marks all
+    /// 1,000, not the 500 a read shows.
+    #[test]
+    fn mark_read_on_the_row_marks_all_1000() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, inbox, thread, ids) = flood_with(&dir, 1_000, |_| true);
+        let mut marked = act(
+            &path,
+            inbox,
+            Vec::new(),
+            Some(thread),
+            crate::actions::MessageAction::MarkRead,
+        );
+        marked.sort_unstable();
+        assert_eq!(marked, ids);
+        assert_eq!(row_unread(&path, inbox), 0);
     }
 }

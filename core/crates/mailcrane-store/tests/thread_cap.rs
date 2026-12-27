@@ -287,6 +287,20 @@ fn a_20000_message_conversation_reads_500_quickly() -> R {
         took < std::time::Duration::from_secs(10),
         "read keeping 750 took {took:?}"
     );
+
+    // #2931: a screen paged to its ceiling keeps 5,750 ids (the newest
+    // here): the read returns them, counts the rest and stays bounded.
+    let keep = &ids[ids.len() - 5_750..];
+    let started = std::time::Instant::now();
+    let read = m.counted(None, keep)?;
+    let took = started.elapsed();
+    assert_eq!(read.messages.len(), 5_750);
+    assert_eq!(read.left_out, 20_000 - 5_750);
+    assert_eq!(read.next, Some(key(20_000 - 5_750 + 1, keep[0])));
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "read keeping 5,750 took {took:?}"
+    );
     Ok(())
 }
 
@@ -523,5 +537,297 @@ fn a_kept_message_is_kept_by_its_copy() -> R {
         "the copy shown now, kept by the row shown before"
     );
     assert_eq!(read.len(), 501);
+    Ok(())
+}
+
+/// The page of older messages the app reads at once, as a number (the FFI's
+/// `OLDER_PAGE`, #2931).
+const PAGE: u32 = 250;
+
+impl Mailbox {
+    /// The first read, counted (#2935), by a screen showing `keep`.
+    fn counted(
+        &self,
+        origin: Option<FolderId>,
+        keep: &[MessageId],
+    ) -> Result<ThreadMessages, StoreError> {
+        self.store.read_thread(
+            self.thread,
+            origin,
+            ThreadRead {
+                newest: CAP,
+                older: OLDER_UNREAD,
+                keep,
+            },
+        )
+    }
+
+    /// The page before `before` (#2931), by a screen showing `keep`.
+    fn page(
+        &self,
+        origin: Option<FolderId>,
+        before: ArrivalKey,
+        keep: &[MessageId],
+    ) -> Result<ThreadMessages, StoreError> {
+        self.store
+            .thread_messages_before(self.thread, origin, before, PAGE, keep)
+    }
+
+    /// Reads the conversation as the app does: the first read, then a page
+    /// at a time from its `next`, each with every id shown so far kept,
+    /// until nothing is left out. Every id shown, in the order shown, and
+    /// each page's length.
+    fn page_all(
+        &self,
+        origin: Option<FolderId>,
+    ) -> Result<(Vec<MessageId>, Vec<usize>), StoreError> {
+        let first = self.counted(origin, &[])?;
+        let mut shown: Vec<MessageId> = first.messages.iter().map(|h| h.id).collect();
+        let mut pages = Vec::new();
+        let mut next = first.next;
+        while let Some(before) = next {
+            let page = self.page(origin, before, &shown)?;
+            pages.push(page.messages.len());
+            shown.extend(page.messages.iter().map(|h| h.id));
+            next = page.next;
+            assert!(pages.len() <= 1_000, "paging never ends");
+        }
+        Ok((shown, pages))
+    }
+}
+
+/// The place of the message `id` inserted by [`Mailbox::row`] on `date`,
+/// arrived then.
+fn key(date: i64, id: MessageId) -> ArrivalKey {
+    ArrivalKey { arrival: date, id }
+}
+
+/// #2935: a read counts exactly what it left out, so a conversation of
+/// exactly 500 has nothing left out and one of 501 has one. `next` is the
+/// oldest of the newest 500 while anything is left out.
+#[test]
+fn a_read_counts_what_it_left_out() -> R {
+    for n in [0u32, 1, 500, 501, 750, 751] {
+        let m = Mailbox::new()?;
+        let ids = m.fill(m.inbox, n, None)?;
+        let read = m.counted(None, &[])?;
+        let left = n.saturating_sub(CAP);
+        assert_eq!(read.left_out, left, "{n} messages");
+        assert_eq!(read.messages.len() as u32, n - left, "{n} messages");
+        let floor = (n > CAP).then(|| {
+            let i = (n - CAP) as usize;
+            key(i as i64 + 1, ids[i])
+        });
+        assert_eq!(read.next, floor, "{n} messages");
+    }
+    Ok(())
+}
+
+/// #2935: an older unread message read in is not left out; 251 older unread
+/// ones leave the oldest out.
+#[test]
+fn older_unread_ones_read_in_are_not_left_out() -> R {
+    let m = Mailbox::new()?;
+    m.seen.set(false);
+    m.row(m.inbox, None, 1)?;
+    m.seen.set(true);
+    m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.row(m.inbox, None, 1_000 + i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let read = m.counted(None, &[])?;
+    assert_eq!((read.messages.len(), read.left_out), (501, 0));
+    assert_eq!(read.next, None);
+
+    let m = Mailbox::new()?;
+    m.seen.set(false);
+    let unread = m.fill(m.inbox, 251, None)?;
+    m.seen.set(true);
+    let newest: Vec<MessageId> = m.store.in_transaction(|_| {
+        (0..500)
+            .map(|i| m.row(m.inbox, None, 1_000 + i))
+            .collect::<Result<_, _>>()
+    })?;
+    let read = m.counted(None, &[])?;
+    assert_eq!(read.messages.len(), 750);
+    assert_eq!(read.left_out, 1, "the oldest unread one");
+    assert!(!read.messages.iter().any(|h| h.id == unread[0]));
+    // Whole from the newest down to the oldest unread one read in: the one
+    // left out is older.
+    assert_eq!(read.next, Some(key(2, unread[1])));
+    assert_eq!(read.messages.first().map(|h| h.id), Some(unread[1]));
+    assert_eq!(read.messages.last().map(|h| h.id), newest.last().copied());
+    Ok(())
+}
+
+/// #2935: kept ones are not left out; copies count once; Trash, Spam and
+/// hidden ones not at all, with or without a Trash origin.
+#[test]
+fn kept_copies_and_trash_are_not_left_out() -> R {
+    let m = Mailbox::new()?;
+    let ids = m.fill(m.inbox, 600, None)?;
+    assert_eq!(m.counted(None, &[])?.left_out, 100);
+    let read = m.counted(None, &ids[..100])?;
+    assert_eq!((read.messages.len(), read.left_out), (600, 0));
+    assert_eq!(read.next, None);
+
+    let m = Mailbox::new()?;
+    m.store.in_transaction(|_| {
+        for i in 1..=500i64 {
+            let id = format!("m{i}@example.org");
+            m.row(m.inbox, Some(&id), i)?;
+            if i % 100 == 0 {
+                m.row(m.all_mail, Some(&id), i)?;
+            }
+        }
+        Ok(())
+    })?;
+    let read = m.counted(None, &[])?;
+    assert_eq!((read.messages.len(), read.left_out), (500, 0));
+
+    // 10 in Trash and one hidden beside the 500: not counted.
+    m.fill(m.trash, 10, None)?;
+    let hidden = m.row(m.inbox, None, 5_000)?;
+    m.store.set_message_hidden(hidden, true)?;
+    let read = m.counted(None, &[])?;
+    assert_eq!((read.messages.len(), read.left_out), (500, 0));
+    let read = m.counted(Some(m.trash), &[])?;
+    assert_eq!((read.messages.len(), read.left_out), (10, 0));
+    Ok(())
+}
+
+/// #2935: after a read of 501, paging the 501st in (or deleting it) leaves
+/// nothing out.
+#[test]
+fn the_501st_paged_in_or_gone_leaves_nothing_out() -> R {
+    let m = Mailbox::new()?;
+    let ids = m.fill(m.inbox, 501, None)?;
+    let read = m.counted(None, &[])?;
+    assert_eq!(read.left_out, 1);
+    let shown: Vec<MessageId> = read.messages.iter().map(|h| h.id).collect();
+    let page = m.page(None, read.next.ok_or("a next page")?, &shown)?;
+    assert_eq!(page.messages.iter().map(|h| h.id).collect::<Vec<_>>(), [ids[0]]);
+    assert_eq!((page.left_out, page.next), (0, None));
+    let mut all = shown.clone();
+    all.push(ids[0]);
+    assert_eq!(m.counted(None, &all)?.left_out, 0);
+
+    m.store.delete_message_rows(&[ids[0]])?;
+    assert_eq!(m.counted(None, &shown)?.left_out, 0);
+    assert_eq!(m.counted(None, &[])?.left_out, 0);
+    Ok(())
+}
+
+/// #2931: 1,200 messages, read and unread mixed: the first read is at most
+/// 750, each page at most 250, three pages reach every message once, and
+/// nothing is left out after.
+#[test]
+fn paging_reaches_all_of_1200_once() -> R {
+    let m = Mailbox::new()?;
+    let ids: Vec<MessageId> = m.store.in_transaction(|_| {
+        (1..=1_200i64)
+            .map(|i| {
+                m.seen.set(i % 7 != 0);
+                m.row(m.inbox, None, i)
+            })
+            .collect::<Result<_, _>>()
+    })?;
+    let first = m.counted(None, &[])?;
+    assert!(first.messages.len() <= 750);
+    assert_eq!(first.left_out as usize, 1_200 - first.messages.len());
+    let (shown, pages) = m.page_all(None)?;
+    assert!(pages.len() <= 3, "{pages:?}");
+    assert!(pages.iter().all(|&p| p <= PAGE as usize), "{pages:?}");
+    let mut sorted = shown.clone();
+    sorted.sort_unstable_by_key(|id| id.0);
+    sorted.dedup();
+    assert_eq!(sorted.len(), shown.len(), "no message twice");
+    assert_eq!(sorted, ids, "every message");
+    let all = m.counted(None, &shown)?;
+    assert_eq!((all.messages.len(), all.left_out), (1_200, 0));
+    assert_eq!(
+        all.messages.iter().map(|h| h.id).collect::<Vec<_>>(),
+        ids,
+        "oldest first"
+    );
+    Ok(())
+}
+
+/// #2931: a page is the slice after its place, newest first: 1,000 read
+/// messages page as ids 251..=500, then 1..=250, each returned oldest first.
+#[test]
+fn a_page_is_the_next_slice_down() -> R {
+    let m = Mailbox::new()?;
+    let ids = m.fill(m.inbox, 1_000, None)?;
+    let first = m.counted(None, &[])?;
+    assert_eq!(first.next, Some(key(501, ids[500])));
+    let shown: Vec<MessageId> = first.messages.iter().map(|h| h.id).collect();
+    let page = m.page(None, key(501, ids[500]), &shown)?;
+    assert_eq!(
+        page.messages.iter().map(|h| h.id).collect::<Vec<_>>(),
+        ids[250..500]
+    );
+    assert_eq!(page.left_out, 250);
+    assert_eq!(page.next, Some(key(251, ids[250])));
+    let last = m.page(None, key(251, ids[250]), &[])?;
+    assert_eq!(
+        last.messages.iter().map(|h| h.id).collect::<Vec<_>>(),
+        ids[..250]
+    );
+    assert_eq!((last.left_out, last.next), (0, None));
+    Ok(())
+}
+
+/// #2931: arrival ties across a page edge (an import, all at one time):
+/// the id breaks them, and no message is missed or doubled.
+#[test]
+fn ties_across_a_page_edge_are_broken_by_id() -> R {
+    let m = Mailbox::new()?;
+    let ids = m.fill(m.inbox, 1_001, Some(7))?;
+    let (shown, pages) = m.page_all(None)?;
+    assert_eq!(pages, [250, 250, 1]);
+    let mut sorted = shown.clone();
+    sorted.sort_unstable_by_key(|id| id.0);
+    assert_eq!(sorted, ids);
+    Ok(())
+}
+
+/// #2931: a message arriving between pages is newer than the place, so the
+/// next page is the same; and a place whose message was deleted meanwhile
+/// still marks the same position.
+#[test]
+fn a_page_holds_while_mail_comes_and_goes() -> R {
+    let m = Mailbox::new()?;
+    let ids = m.fill(m.inbox, 800, None)?;
+    let first = m.counted(None, &[])?;
+    let before = first.next.ok_or("a next page")?;
+    assert_eq!(before, key(301, ids[300]));
+    m.row(m.inbox, Some("late@example.org"), 10_000)?;
+    m.store.delete_message_rows(&[ids[300]])?;
+    let page = m.page(None, before, &[])?;
+    assert_eq!(
+        page.messages.iter().map(|h| h.id).collect::<Vec<_>>(),
+        ids[50..300]
+    );
+    assert_eq!(page.left_out, 50);
+    Ok(())
+}
+
+/// #2931: from a Trash row, pages are that folder's messages only, as its
+/// first read; with no origin, Trash is never paged in.
+#[test]
+fn a_trash_origin_pages_its_own_messages() -> R {
+    let m = Mailbox::new()?;
+    let trash = m.fill(m.trash, 600, None)?;
+    let inbox = m.fill(m.inbox, 100, None)?;
+    let (shown, pages) = m.page_all(Some(m.trash))?;
+    assert_eq!(pages, [100]);
+    let mut sorted = shown.clone();
+    sorted.sort_unstable_by_key(|id| id.0);
+    assert_eq!(sorted, trash);
+    let (shown, pages) = m.page_all(None)?;
+    assert!(pages.is_empty());
+    assert_eq!(shown, inbox);
     Ok(())
 }
