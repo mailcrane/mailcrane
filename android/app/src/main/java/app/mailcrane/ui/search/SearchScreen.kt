@@ -1876,6 +1876,7 @@ internal fun SearchChips(
                     modifier = Modifier.testTag("chip-account"),
                 )
                 DropdownMenu(expanded = pickingAccount, onDismissRequest = { pickingAccount = false }) {
+                    val searched = searchedAccount(actions.accounts, chosen)
                     ChoiceMenuItem(
                         chosen = chosen == null,
                         text = { Text(stringResource(R.string.search_chip_all_accounts)) },
@@ -1886,7 +1887,7 @@ internal fun SearchChips(
                     )
                     actions.accounts.forEach { account ->
                         ChoiceMenuItem(
-                            chosen = account.email.equals(chosen, ignoreCase = true),
+                            chosen = account.id == searched?.id,
                             leadingIcon = { AccountDot(account.color.toInt()) },
                             text = { AddressText(account.email) },
                             onClick = {
@@ -1910,6 +1911,21 @@ internal fun SearchChips(
         )
     }
 }
+
+/**
+ * The one account an `account:` [query] searches, to tick in the Account chip's menu (#1780). The store keeps every
+ * account whose address or name contains the query, ignoring case (`repo/search.rs`), so a query that matches
+ * several accounts, or none, ticks none: a tick on one would hide the others it also searches.
+ */
+internal fun searchedAccount(
+    accounts: List<AccountSummary>,
+    query: String?,
+): AccountSummary? =
+    query?.let { q ->
+        accounts
+            .filter { it.email.contains(q, ignoreCase = true) || it.displayName.contains(q, ignoreCase = true) }
+            .singleOrNull()
+    }
 
 /**
  * A chip menu's item that may be the current choice (#1780): a check at the row's end, in the menu's own content

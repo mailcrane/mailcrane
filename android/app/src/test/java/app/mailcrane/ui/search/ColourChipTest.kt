@@ -35,6 +35,7 @@ import app.mailcrane.core.SearchFilters
 import app.mailcrane.ui.components.colourFlagName
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -276,5 +277,20 @@ class ColourChipTest {
         item("ana@example.org").assertIsNotSelected()
         checksIn("ana@example.org").assertCountEquals(0)
         item(all).assertIsNotSelected()
+    }
+
+    @Test
+    fun theSearchedAccountIsTheOneTheStoreWouldMatch() {
+        // The store keeps every account whose address or name contains `account:`, ignoring case (self-review).
+        val ana = AccountSummary(1, "ana@example.org", "Ana Home")
+        val hana = AccountSummary(2, "hana@example.org", "Hana")
+        val bo = AccountSummary(3, "bo@example.net", "Bo Work")
+        val accounts = listOf(ana, hana, bo)
+        assertEquals(bo, searchedAccount(accounts, "bo work"))
+        assertEquals(ana, searchedAccount(accounts, "ANA HOME"))
+        // "ana@example.org" is in Hana's address too: both are searched, so neither is ticked.
+        assertNull(searchedAccount(accounts, "ana@example.org"))
+        assertNull(searchedAccount(accounts, "nobody"))
+        assertNull(searchedAccount(accounts, null))
     }
 }
