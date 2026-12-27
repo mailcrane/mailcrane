@@ -75,3 +75,9 @@ Three invitations to `test@example.org` for #2675:
 The last has the provider's `Authentication-Results` (`mx1.example.org`,
 `dmarc=fail`) above its `Received` header, as `auth-fail.eml`: it is read as the provider's while the
 account has no other authserv-id set.
+
+`long-link-plain.eml` holds a 20,020-character plain-text link and
+`long-link-html.eml` a 10,020-character `href`, each beside a short one
+(#3127): over the app's 8,192-character link cap, for QA to tap on a device.
+Both are quoted-printable, so no line is over 76 characters, and the decoded
+link is one line.
