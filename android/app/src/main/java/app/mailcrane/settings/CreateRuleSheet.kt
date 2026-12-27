@@ -60,6 +60,7 @@ import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 
@@ -400,6 +401,7 @@ private fun FolderPick(
         OutlinedButton(
             onClick = { open = true },
             modifier = Modifier.heightIn(min = 48.dp).testTag(QUICK_FOLDER_TAG),
+            border = outlinedButtonBorder(),
         ) {
             Text(
                 name?.let { isolate(it) } ?: stringResource(R.string.rules_quick_pick_folder),
