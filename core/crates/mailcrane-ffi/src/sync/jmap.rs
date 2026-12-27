@@ -280,7 +280,7 @@ fn jmap_auth_with(
     }
     // The secret and how it signs in, from the same side of an Update
     // password (#1194 self-review).
-    let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(|| {
+    let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(account, || {
         let password = secret(&SecretKey::account_password(account.0))
             .map_err(secret_error_kind)?
             .ok_or(events::SyncErrorKind::Auth)?;

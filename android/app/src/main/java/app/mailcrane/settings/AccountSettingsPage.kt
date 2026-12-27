@@ -419,6 +419,8 @@ private fun AccountPageScope.AccountRows(
         // Closes once a sign-in finishes after it opened, even across a recreation (#1150).
         OnSignedIn(signIn, account.id) {
             updatingPassword = false
+            // A password can become an app token, or back, so the page reads how it signs in again (#1854).
+            viewModel.refresh()
             // When the page shows the Sign in again banner, it re-reads the accounts for this sign-in (#1153 review).
             if (!account.needsSignIn) onChanged()
         }
@@ -437,7 +439,15 @@ private fun AccountPageScope.AccountRows(
         onNotifications = { openNotificationSettings(context, account) },
         onOpen = { open(it) },
         onUpdatePassword = { updatingPassword = true },
-        signInAgain = { SignInAgainBanner(account, onSignedIn = onChanged) },
+        signInAgain = {
+            SignInAgainBanner(
+                account,
+                onSignedIn = {
+                    viewModel.refresh()
+                    onChanged()
+                },
+            )
+        },
         yourName = {
             DisplayNameSection(account, onChanged = onChanged, jmap = state.details?.protocol == AccountProtocol.JMAP)
         },
@@ -562,13 +572,15 @@ private fun SignInRow(
         when (kind) {
             SignInKind.OAUTH -> R.string.account_page_sign_in_google
             SignInKind.PASSWORD -> R.string.account_page_sign_in_password
+            SignInKind.TOKEN -> R.string.account_page_sign_in_token
             null -> R.string.account_page_details_failed
         }
     ListItem(
         headlineContent = { Text(stringResource(R.string.account_page_sign_in_header)) },
         supportingContent = { Text(stringResource(how)) },
     )
-    if (kind == SignInKind.PASSWORD) {
+    // An app token is changed the same way as a password (#1854).
+    if (kind == SignInKind.PASSWORD || kind == SignInKind.TOKEN) {
         // Opens a dialog on this page, so no chevron (#1283: a chevron opens a screen).
         ListItem(
             headlineContent = { Text(stringResource(R.string.account_page_update_password)) },
