@@ -1915,7 +1915,7 @@ internal fun SearchChips(
 /**
  * The one account an `account:` [query] searches, to tick in the Account chip's menu (#1780). The store keeps every
  * account whose address or shown name contains the query, SQLite's `lower` folding ASCII letters only
- * (`repo/search.rs`), so this folds the same way: "ÉMILE" doesn't find "Émile" there, nor here. [AccountSummary]'s
+ * (`repo/search.rs`), so this folds the same way: "ÉMILE" doesn't find "émile" there, nor here. [AccountSummary]'s
  * name is already the shown one. A query that matches several accounts, or none, ticks none: a tick on one would
  * hide the others it also searches.
  */

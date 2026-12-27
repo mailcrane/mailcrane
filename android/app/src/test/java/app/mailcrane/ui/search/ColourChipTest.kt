@@ -291,9 +291,9 @@ class ColourChipTest {
         // "ana@example.org" is in Hana's address too: both are searched, so neither is ticked.
         assertNull(searchedAccount(accounts, "ana@example.org"))
         assertNull(searchedAccount(accounts, "nobody"))
-        // SQLite's `lower` folds ASCII only, so the store doesn't find "Émile" for "ÉMILE": nor does the tick.
-        val emile = AccountSummary(4, "e@example.com", "Émile")
-        assertEquals(emile, searchedAccount(accounts + emile, "Émile"))
+        // SQLite's `lower` folds ASCII only, so the store doesn't find "émile" for "ÉMILE": nor does the tick.
+        val emile = AccountSummary(4, "e@example.com", "émile")
+        assertEquals(emile, searchedAccount(accounts + emile, "éMILE"))
         assertNull(searchedAccount(accounts + emile, "ÉMILE"))
         assertNull(searchedAccount(accounts, null))
     }
