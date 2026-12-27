@@ -21,7 +21,8 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
     if (-not $ok) { Write-Output "     exit $($Run.Code)"; Write-Output "     out: $($Run.Out)"; Write-Output "     log: $($Run.Log -join "`n          ")" }
 }
 # The setup screen as uiautomator writes it, every node with bounds; Server and Port twice, IMAP above SMTP.
-$labels = [ordered]@{ 'Add account' = 100; 'Set up manually' = 200; 'Email address' = 300; 'Server' = 400; 'Port' = 500; 'Username' = 1000; 'Password' = 1100; 'Sign in' = 1200; 'Inbox' = 50 }
+# JMAP and "Password or API token" are the JMAP choice's chip and secret label (#3122); the IMAP flow never taps them.
+$labels = [ordered]@{ 'Add account' = 100; 'Set up manually' = 200; 'Email address' = 300; 'Server' = 400; 'Port' = 500; 'Username' = 1000; 'Password' = 1100; 'Sign in' = 1200; 'Inbox' = 50; 'JMAP' = 1300; 'Password or API token' = 1400 }
 $nodes = foreach ($k in $labels.Keys) { "<node text=`"$k`" bounds=`"[0,$($labels[$k])][200,$($labels[$k] + 40)]`" />" }
 $nodes += '<node text="Server" bounds="[0,700][200,740]" />', '<node text="Port" bounds="[0,800][200,840]" />'
 Set-Content -LiteralPath (Join-Path $dir 'dump.xml') -Encoding utf8 -Value ('<hierarchy>' + ($nodes -join '') + '</hierarchy>')
@@ -57,7 +58,8 @@ function Run([string[]] $A, [hashtable] $EnvVars = @{}) {
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
     foreach ($k in 'FAKE_PHONE', 'FAKE_BACKGROUND', 'FAKE_DUMP_FILE', 'FAKE_NO_IME', 'FAKE_SDK', 'FAKE_GRANT_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
-    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qa/account.ps1') @A 2>&1
+    $script = if ($EnvVars.ContainsKey('ACCOUNT_SCRIPT')) { $EnvVars['ACCOUNT_SCRIPT'] } else { Join-Path $PSScriptRoot 'qa/account.ps1' }
+    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @A 2>&1
     $code = $LASTEXITCODE
     return [pscustomobject]@{ Code = $code; Out = (@($out) -join "`n"); Log = @(Get-Content -LiteralPath $env:FAKE_LOG | Where-Object { $_ }) }
 }
