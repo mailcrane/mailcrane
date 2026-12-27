@@ -4,6 +4,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -158,6 +159,7 @@ fun CreateRuleFromMessage(
             } else {
                 QuickRuleSheet(
                     prefill = found.prefill,
+                    stateKey = "quick-rule-$messageId",
                     onClose = onClose,
                     onMore = onMore,
                     viewModel =
@@ -183,12 +185,14 @@ private enum class QuickDo(
 
 /**
  * The quick sheet (#2334): what to match, what to do, a count of the inbox mail it matches now, and "Also apply
- * now". The choices survive a rotation; the count is read again.
+ * now". The choices survive a rotation; the count is read again. [stateKey] names them, because a rotation can move
+ * the sheet from one pane to two, and a position-based key would start it over (#2860 QA).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun QuickRuleSheet(
     prefill: RulePrefill,
+    stateKey: String,
     onClose: (Pair<Int, Int>?) -> Unit,
     onMore: (accountId: Long, draft: RuleDraft) -> Unit,
     viewModel: RulesViewModel,
@@ -198,11 +202,12 @@ internal fun QuickRuleSheet(
     val quick by viewModel.quick.collectAsStateWithLifecycle()
     val resources = LocalResources.current
     val offered = remember(prefill) { QuickMatch.offered(prefill) }
-    var match by rememberSaveable { mutableStateOf(QuickMatch.default(prefill) ?: QuickMatch.SENDER) }
-    var doing by rememberSaveable { mutableStateOf(QuickDo.ARCHIVE) }
-    var folderId by rememberSaveable { mutableStateOf<Long?>(null) }
-    var applyNow by rememberSaveable { mutableStateOf(false) }
-    var askDelete by rememberSaveable { mutableStateOf(false) }
+    val firstMatch = QuickMatch.default(prefill) ?: QuickMatch.SENDER
+    var match by rememberSaveable(key = "$stateKey-match") { mutableStateOf(firstMatch) }
+    var doing by rememberSaveable(key = "$stateKey-doing") { mutableStateOf(QuickDo.ARCHIVE) }
+    var folderId by rememberSaveable(key = "$stateKey-folderId") { mutableStateOf<Long?>(null) }
+    var applyNow by rememberSaveable(key = "$stateKey-applyNow") { mutableStateOf(false) }
+    var askDelete by rememberSaveable(key = "$stateKey-askDelete") { mutableStateOf(false) }
     val target = folderId.takeIf { doing == QuickDo.MOVE }
     val draft =
         RuleDraft.fromPrefill(prefill, match, ActionDraft(doing.kind, target))
@@ -296,10 +301,10 @@ internal fun QuickRuleSheet(
                     Switch(checked = applyNow, onCheckedChange = null)
                 }
             }
-            Row(
+            // A FlowRow, so large text puts Save on a line of its own rather than one letter per line (#2860 QA).
+            FlowRow(
                 Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = { onClose(null) }) { Text(stringResource(R.string.rules_cancel)) }
                 TextButton(
@@ -365,7 +370,10 @@ private fun matchLabel(match: QuickMatch): Int =
         QuickMatch.SUBJECT -> R.string.rules_quick_match_subject
     }
 
-/** One radio row at least 48 dp tall, its text wrapped to two lines (a long address) and then cut. */
+/**
+ * One radio row at least 48 dp tall, its text wrapped as far as it needs: the end of an address is what tells two
+ * rules apart, so it is never cut (#2860 QA).
+ */
 @Composable
 private fun ChoiceRow(
     label: String,
@@ -385,8 +393,6 @@ private fun ChoiceRow(
         Text(
             label,
             modifier = Modifier.padding(start = 12.dp),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }
