@@ -756,6 +756,10 @@ pub enum Imported {
     /// The server already has it (`alreadyExists`, RFC 8621 §4.8), as this
     /// email id if it said which.
     AlreadyExists(Option<String>),
+    /// Not imported, with the SetError type (RFC 8620 §5.3, RFC 8621 §4.8)
+    /// such as `tooLarge`, `invalidEmail` or `overQuota`. An error for the
+    /// whole call is an `Err` instead.
+    NotCreated(String),
 }
 
 /// Seconds from 1970 to the year 10000, the first a `UTCDate` can't hold.
@@ -804,7 +808,7 @@ pub fn import_call(
 
 /// The outcome for creation id `m` in an `Email/import` answer: created,
 /// already there (`alreadyExists` with its `existingId`, RFC 8621 §4.8), or
-/// the SetError type as [`JmapError::Method`].
+/// not created with the SetError type.
 pub fn parse_import(args: &Value) -> Result<Imported, JmapError> {
     match created_id(args, "m") {
         Ok(id) => Ok(Imported::Created(id)),
@@ -814,6 +818,8 @@ pub fn parse_import(args: &Value) -> Result<Imported, JmapError> {
                 .filter(|id| !id.is_empty() && id.len() <= 255)
                 .map(str::to_owned),
         )),
+        // `created_id` gives `Method` only for a `notCreated` entry.
+        Err(JmapError::Method(kind)) => Ok(Imported::NotCreated(kind)),
         Err(e) => Err(e),
     }
 }
@@ -932,10 +938,10 @@ mod tests {
             parse_import(&json!({"notCreated": {"m": {"type": "alreadyExists"}}})).ok(),
             Some(Imported::AlreadyExists(None))
         );
-        assert!(matches!(
-            parse_import(&json!({"notCreated": {"m": {"type": "overQuota"}}})),
-            Err(JmapError::Method(kind)) if kind == "overQuota"
-        ));
+        assert_eq!(
+            parse_import(&json!({"notCreated": {"m": {"type": "overQuota"}}})).ok(),
+            Some(Imported::NotCreated("overQuota".into()))
+        );
         assert!(matches!(
             parse_import(&json!({})),
             Err(JmapError::Malformed)

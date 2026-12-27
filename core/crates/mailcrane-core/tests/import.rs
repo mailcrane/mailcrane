@@ -16,7 +16,7 @@ use mailcrane_core::import::{
 use mailcrane_core::sync::{FolderSyncer, JmapSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity};
 use mailcrane_jmap::{Auth, ClientConfig};
-use mailcrane_store::{AccountId, FolderId, NewAccount, Security, Store};
+use mailcrane_store::{AccountId, Flags, FolderId, NewAccount, Security, Store};
 use mailcrane_testkit::{FakeImap, FakeJmap, Fault, Quirk};
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -272,8 +272,7 @@ async fn an_mbox_of_three_appends_three_and_a_second_run_none() {
     let second = &s.imap.mailbox().messages("Archive").await[1].raw;
     assert!(second.ends_with(b"\r\n\r\nFrom me to you, a body line and no separator\r\n"));
 
-    // After a sync, the folder knows the three Message-IDs.
-    s.sync("Archive").await;
+    // No sync in between: the server is asked (UID SEARCH HEADER).
     let report = s
         .import("Archive", mbox(THREE), &Watch::default())
         .await
@@ -286,6 +285,48 @@ async fn an_mbox_of_three_appends_three_and_a_second_run_none() {
         }
     );
     assert_eq!(s.appends().await.len(), 3, "nothing sent the second time");
+}
+
+/// Without a server search, the store tells, and a row deleted there
+/// doesn't count.
+#[tokio::test]
+async fn without_a_search_the_store_tells_and_deleted_rows_dont_count() {
+    let s = Imap::start(builder().fault(Fault::RefuseCommand {
+        folder: None,
+        text: "HEADER MESSAGE-ID".into(),
+    }))
+    .await;
+    s.import("Archive", mbox(THREE), &Watch::default())
+        .await
+        .expect("import");
+    s.sync("Archive").await;
+    let folder = s.folder("Archive");
+    let one = s
+        .store
+        .find_message_by_header(folder, "one@example.org")
+        .expect("find")
+        .expect("synced");
+    s.store
+        .set_flags(
+            one,
+            Flags {
+                deleted: true,
+                ..Flags::default()
+            },
+        )
+        .expect("flags");
+    let report = s
+        .import("Archive", mbox(THREE), &Watch::default())
+        .await
+        .expect("import again");
+    assert_eq!(
+        report,
+        ImportReport {
+            imported: 1,
+            skipped_duplicate: 2,
+            ..ImportReport::default()
+        }
+    );
 }
 
 #[tokio::test]
@@ -312,11 +353,9 @@ async fn an_mboxo_file_with_crlf_and_odd_messages() {
     // the end and a Latin-1 subject, arrives byte for byte.
     assert!(stored[0]
         .raw
-        .ends_with(b"\r\n\r\n>From an mboxo body, kept as it is"));
-    assert!(stored[2]
-        .raw
-        .windows(14)
-        .any(|w| w == b"Subject: Caf\xe9 in"));
+        .ends_with(b"\r\n\r\n>From an mboxo body, kept as it is\r\n"));
+    let latin1: &[u8] = b"Subject: Caf\xe9 in";
+    assert!(stored[2].raw.windows(latin1.len()).any(|w| w == latin1));
     assert!(stored[2].raw.ends_with(b"sent without a date."));
 }
 

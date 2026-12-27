@@ -5,10 +5,14 @@
 //! `From ` is not a separator. Both quoting styles are read: mboxo, where a
 //! body `From ` line was written as `>From ` and can't be told from a real
 //! `>From ` (left as it is), and mboxrd, where every `>*From ` line got one
-//! more `>` (one is taken off again). A file is read as mboxrd once it looks
-//! like one: a `>>From ` line, or the `From MAILER-DAEMON` separators this
-//! app's export writes. Memory is bounded by one message: a longer one is
-//! skipped without keeping its bytes.
+//! more `>` (one is taken off again). The style is decided once, from the
+//! first separator: the `From MAILER-DAEMON` separators this app's export
+//! writes mean mboxrd, anything else mboxo. Deciding later, on a `>>From `
+//! line, would read the messages before it one way and those after it the
+//! other, and in an mboxo file such a line is just text. An mboxrd file from
+//! elsewhere is read as mboxo, which leaves one `>` too many on a quoted line
+//! and changes nothing else. Memory is bounded by one message: a longer one
+//! is skipped without keeping its bytes.
 
 use std::io::{self, BufRead};
 
@@ -127,9 +131,6 @@ impl<R: BufRead> MboxReader<R> {
         } else if message.ends_with(b"\n\n") {
             message.truncate(message.len().saturating_sub(1));
         }
-        if !self.rd && has_rd_quoting(&message) {
-            self.rd = true;
-        }
         if self.rd {
             unquote_rd(&mut message);
         }
@@ -185,13 +186,6 @@ fn trim_end(line: &[u8]) -> &[u8] {
 fn quoted_from(line: &[u8]) -> Option<usize> {
     let quotes = line.iter().take_while(|&&b| b == b'>').count();
     (quotes > 0 && line.get(quotes..)?.starts_with(b"From ")).then_some(quotes)
-}
-
-/// Whether `message` has a `>>From ` line: quoting only mboxrd writes.
-fn has_rd_quoting(message: &[u8]) -> bool {
-    message
-        .split(|&b| b == b'\n')
-        .any(|line| quoted_from(line).is_some_and(|q| q >= 2))
 }
 
 /// Takes one `>` off every `>*From ` line (mboxrd, RFC 4155 §2 notes).
@@ -409,13 +403,14 @@ mod tests {
             b"Subject: a\n\n>From here\nFrom me to you\n"
         );
 
-        let mboxrd = b"From x Mon Jan  1 10:00:00 2024\nSubject: a\n\n>From you\n>>From me\n\n";
-        assert_eq!(
-            raw(&items(mboxrd)[0]),
-            b"Subject: a\n\nFrom you\n>From me\n"
-        );
+        // A `>>From ` line doesn't make the file mboxrd: in mboxo it is text,
+        // and later messages would be read differently from earlier ones.
+        let two = b"From x Mon Jan  1 10:00:00 2024\nSubject: a\n\n>From you\n\nFrom y Tue Jan  2 10:00:00 2024\nSubject: b\n\n>>From me\n>From you\n\n";
+        let found = items(two);
+        assert_eq!(raw(&found[0]), b"Subject: a\n\n>From you\n");
+        assert_eq!(raw(&found[1]), b"Subject: b\n\n>>From me\n>From you\n");
 
-        // This app's export is mboxrd even when no `>>From ` line shows it.
+        // This app's export is mboxrd.
         let export = b"From MAILER-DAEMON Mon Jan  1 10:00:00 2024\nSubject: a\n\n>From you\n\n";
         assert_eq!(raw(&items(export)[0]), b"Subject: a\n\nFrom you\n");
     }

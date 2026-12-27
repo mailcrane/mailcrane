@@ -9,7 +9,10 @@ use super::{
 /// Reads the message in `input`: [`Item::TooLarge`] past the limit (the
 /// rest isn't read), [`Item::NotMail`] without a header block (an empty file
 /// included). Dated by its first `Received:` field, else its `Date:`, else
-/// not at all (the server then uses the time it gets it); marked read.
+/// not at all (the server then uses the time it gets it); marked read. A
+/// leading mbox `From ` line, which some programs write when they save one
+/// message, is left out: it is the mbox envelope, not part of the message
+/// (RFC 4155 §2).
 pub(crate) fn read_eml(input: &mut dyn Read) -> io::Result<Item> {
     let mut raw = Vec::new();
     let limit = u64::try_from(MAX_MESSAGE_BYTES)
@@ -19,6 +22,7 @@ pub(crate) fn read_eml(input: &mut dyn Read) -> io::Result<Item> {
     if raw.len() > MAX_MESSAGE_BYTES {
         return Ok(Item::TooLarge);
     }
+    drop_envelope(&mut raw);
     let Some(found) = header_flags(&raw) else {
         return Ok(Item::NotMail);
     };
@@ -32,6 +36,21 @@ pub(crate) fn read_eml(input: &mut dyn Read) -> io::Result<Item> {
         date,
         message_id: found.message_id,
     }))
+}
+
+/// Removes a first line that is an mbox separator, its line end included.
+fn drop_envelope(raw: &mut Vec<u8>) {
+    if !raw.starts_with(b"From ") {
+        return;
+    }
+    let Some(end) = raw.iter().position(|&b| b == b'\n') else {
+        return;
+    };
+    let line = raw.get(..end).unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if super::mbox::separator(line).is_some() {
+        raw.drain(..=end);
+    }
 }
 
 /// The date of the first `Received:` field (after its last `;`, RFC 5321
@@ -89,6 +108,14 @@ mod tests {
         assert!(matches!(read(date_only), Item::Message(m) if m.date == Some(1_704_103_200)));
         let neither = b"Subject: x\r\n\r\nbody\r\n";
         assert!(matches!(read(neither), Item::Message(m) if m.date.is_none()));
+    }
+
+    #[test]
+    fn a_leading_mbox_from_line_is_left_out() {
+        let saved = b"From - Mon Jan  1 10:00:00 2024\r\nSubject: x\r\n\r\nbody\r\n";
+        assert!(matches!(read(saved), Item::Message(m) if m.raw == b"Subject: x\r\n\r\nbody\r\n"));
+        // Not a separator: then it isn't mail either, and nothing is cut.
+        assert!(matches!(read(b"From me to you\r\n\r\nbody"), Item::NotMail));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! `APPEND` (RFC 9051 §6.3.12) and finding messages by header, for drafts,
 //! sent copies and imported mail.
 
+use std::time::Duration;
+
 use crate::command::Arg;
 use crate::error::ImapError;
 use crate::parser::{Code, StatusKind};
@@ -43,6 +45,11 @@ pub struct AppendOptions {
     /// `None`, or when it can't be written as an IMAP `date-time` (before
     /// 1970 or after 9999): the server then uses the time it got it.
     pub internal_date: Option<i64>,
+    /// The slowest upload, in bytes a second, to allow for: the session's
+    /// command time limit grows by the message's length at that rate for
+    /// this `APPEND`, so a large message on a slow link isn't cut off.
+    /// `None` keeps the session's limit.
+    pub min_upload_rate: Option<u64>,
 }
 
 /// Every flag list an append can send, indexed by `seen | answered << 1 |
@@ -250,7 +257,14 @@ impl Session {
         // A quoted string: `date-time` is DQUOTE ... DQUOTE (RFC 9051 §9).
         args.extend(date.as_deref().map(|d| Arg::Str(d.as_bytes())));
         args.push(Arg::Literal(message));
-        let done = self.run_command("APPEND", &args).await?;
+        let limit = self.command_timeout;
+        if let Some(rate) = options.min_upload_rate.filter(|&r| r > 0) {
+            let secs = u64::try_from(message.len()).unwrap_or(u64::MAX) / rate;
+            self.command_timeout = limit.saturating_add(Duration::from_secs(secs));
+        }
+        let done = self.run_command("APPEND", &args).await;
+        self.command_timeout = limit;
+        let done = done?;
         if done.status == StatusKind::Ok {
             return Ok(appenduid(done.text.code.as_ref()));
         }
@@ -418,6 +432,7 @@ mod tests {
             flagged,
             draft,
             internal_date: None,
+            min_upload_rate: None,
         };
         assert_eq!(o(false, false, false, false).flag_list(), None);
         assert_eq!(o(true, false, false, false).flag_list(), Some("(\\Seen)"));

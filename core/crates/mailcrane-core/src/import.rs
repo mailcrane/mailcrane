@@ -8,18 +8,21 @@
 //! any flag beyond the three read here. Messages are uploaded as they are
 //! (an encrypted one stays encrypted), once each: one the server refuses is
 //! counted, never tried again. A message whose Message-ID the folder
-//! already holds is skipped, so importing the same file twice adds nothing.
-//! The imported messages show after the folder's next sync; nothing is
-//! written to the store here.
+//! already holds is skipped (the IMAP server is asked; for JMAP, or when the
+//! server can't tell, the store and the server's `alreadyExists`), so
+//! importing the same file twice adds only the messages without a
+//! Message-ID again. The imported messages show after the folder's next
+//! sync; nothing is written to the store here.
 
 mod eml;
 mod mbox;
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, Read};
 use std::time::{Duration, Instant};
 
-use mailcrane_imap::{AppendError, AppendOptions, ImapError, Session};
+use mailcrane_imap::{AppendError, AppendOptions, ChangeError, ImapError, SearchAnswer, Session};
 use mailcrane_jmap::{ImportKeywords, Imported, JmapError};
 use mailcrane_store::{Folder, FolderRole, Store, StoreError};
 
@@ -40,6 +43,11 @@ pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
 /// Progress is reported at most this often, and once at the end.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// The slowest upload allowed for, in bytes a second (256 kbit/s): a
+/// message's upload gets the usual time limit plus its length at this rate,
+/// so a 50 MB message has about 27 minutes.
+const MIN_UPLOAD_RATE: u64 = 32 * 1024;
 
 /// The flags a message in a file can carry. `deleted` messages are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -202,6 +210,7 @@ pub async fn import_imap(
     let mut upload = ImapUpload {
         session,
         name: target.details.remote_name,
+        searchable: None,
     };
     run(store, folder, Items::new(source), &mut upload, watch).await
 }
@@ -236,6 +245,11 @@ enum Uploaded {
 
 /// Sends one message to the server.
 trait Upload {
+    /// Whether the folder on the server has a message with Message-ID `id`
+    /// (without angle brackets), or `None` when the server can't tell: the
+    /// store is asked then.
+    async fn has(&mut self, id: &str) -> Result<Option<bool>, ImportError>;
+
     async fn upload(&mut self, message: FileMessage) -> Result<Uploaded, ImportError>;
 }
 
@@ -243,9 +257,36 @@ struct ImapUpload<'s> {
     session: &'s mut Session,
     /// The folder's raw name.
     name: String,
+    /// Whether the folder is selected for searching: `None` before the
+    /// first search, `Some(false)` when the `SELECT` was refused.
+    searchable: Option<bool>,
 }
 
 impl Upload for ImapUpload<'_> {
+    /// `UID SEARCH HEADER Message-ID` among the messages not deleted (RFC
+    /// 9051 §6.4.4): the server, not the store, knows what an import that
+    /// stopped half way already sent, and messages outside the synced
+    /// window.
+    async fn has(&mut self, id: &str) -> Result<Option<bool>, ImportError> {
+        if self.searchable.is_none() {
+            // A refused SELECT (a folder gone shows at the APPEND) or one
+            // without the UID fields leaves the store to tell.
+            self.searchable = match self.session.select(&self.name).await {
+                Ok(_) => Some(true),
+                Err(ImapError::CommandFailed | ImapError::Protocol) => Some(false),
+                Err(e) => return Err(ImportError::Imap(e)),
+            };
+        }
+        if self.searchable != Some(true) {
+            return Ok(None);
+        }
+        match self.session.uid_search_live_message_id(id).await {
+            Ok(SearchAnswer::Hits(hits)) => Ok(Some(!hits.is_empty())),
+            Ok(SearchAnswer::Unknown) | Err(ChangeError::Refused { .. }) => Ok(None),
+            Err(ChangeError::Imap(e)) => Err(ImportError::Imap(e)),
+        }
+    }
+
     async fn upload(&mut self, message: FileMessage) -> Result<Uploaded, ImportError> {
         // A literal can't carry NUL (RFC 9051 §4.3): the server could
         // never take it.
@@ -259,6 +300,7 @@ impl Upload for ImapUpload<'_> {
             flagged: message.flags.flagged,
             draft: false,
             internal_date: message.date,
+            min_upload_rate: Some(MIN_UPLOAD_RATE),
         };
         match self.session.append_with(&self.name, &options, &raw).await {
             Ok(_) => Ok(Uploaded::Done),
@@ -276,17 +318,22 @@ struct JmapUpload<'s, 'a> {
 }
 
 impl Upload for JmapUpload<'_, '_> {
+    /// The store is asked: `Email/import` itself may also answer
+    /// `alreadyExists`.
+    async fn has(&mut self, _id: &str) -> Result<Option<bool>, ImportError> {
+        Ok(None)
+    }
+
     async fn upload(&mut self, message: FileMessage) -> Result<Uploaded, ImportError> {
         let (session, auth, config) = self.syncer.import_parts();
+        let mut slow = config.clone();
+        let len = u64::try_from(message.raw.len()).unwrap_or(u64::MAX);
+        slow.timeout = config
+            .timeout
+            .saturating_add(Duration::from_secs(len / MIN_UPLOAD_RATE));
         // A blob is the file's bytes exactly.
-        let blob = match mailcrane_jmap::upload(
-            session,
-            auth,
-            config,
-            message.raw,
-            "message/rfc822",
-        )
-        .await
+        let blob = match mailcrane_jmap::upload(session, auth, &slow, message.raw, "message/rfc822")
+            .await
         {
             Ok(blob) => blob,
             Err(JmapError::TooLarge) => return Ok(Uploaded::TooLarge),
@@ -311,9 +358,17 @@ impl Upload for JmapUpload<'_, '_> {
         {
             Ok(Imported::Created(_)) => Ok(Uploaded::Done),
             Ok(Imported::AlreadyExists(_)) => Ok(Uploaded::AlreadyThere),
-            // A SetError for this message (RFC 8620 §5.3).
-            Err(JmapError::Method(kind)) if kind == "tooLarge" => Ok(Uploaded::TooLarge),
-            Err(JmapError::Method(_)) => Ok(Uploaded::Refused),
+            // A SetError for this message (RFC 8620 §5.3, RFC 8621 §4.8).
+            Ok(Imported::NotCreated(kind)) => Ok(match kind.as_str() {
+                "tooLarge" => Uploaded::TooLarge,
+                // Every later message would be refused the same way.
+                "overQuota" | "rateLimit" | "forbidden" => {
+                    return Err(ImportError::Jmap(JmapError::Method(kind)))
+                }
+                _ => Uploaded::Refused,
+            }),
+            // An error for the whole call (accountReadOnly, serverFail...):
+            // stop rather than send every message to the same answer.
             Err(e) => Err(e.into()),
         }
     }
@@ -423,7 +478,8 @@ async fn run(
     watch: &dyn ImportWatch,
 ) -> Result<ImportReport, ImportStopped> {
     let mut report = ImportReport::default();
-    let mut ids: HashSet<String> = HashSet::new();
+    // Hashes of the Message-IDs sent in this run, so memory stays small.
+    let mut ids: HashSet<u64> = HashSet::new();
     let mut read = 0u64;
     let mut not_mail = 0u64;
     let mut last_progress: Option<Instant> = None;
@@ -435,6 +491,11 @@ async fn run(
         if watch.cancelled() {
             report.cancelled = true;
             break;
+        }
+        // Here, so a run of skipped messages is shown too.
+        if last_progress.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+            watch.progress(&report, items.bytes_read());
+            last_progress = Some(Instant::now());
         }
         let item = match items.next_item() {
             Ok(Some(item)) => item,
@@ -461,13 +522,13 @@ async fn run(
                 report.skipped_deleted = report.skipped_deleted.saturating_add(1);
             }
             Item::Message(message) => {
-                let id = message.message_id.clone();
-                if let Some(id) = &id {
-                    let known = match store.find_message_by_header(folder, id) {
-                        Ok(found) => found.is_some(),
-                        Err(e) => return Err(stop(e.into(), report)),
+                let id = message.message_id.as_deref().map(id_hash);
+                if let Some(id_text) = &message.message_id {
+                    let known = match known(store, folder, upload, id_text, &ids).await {
+                        Ok(known) => known,
+                        Err(e) => return Err(stop(e, report)),
                     };
-                    if known || ids.contains(id) {
+                    if known {
                         report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
                         continue;
                     }
@@ -499,10 +560,6 @@ async fn run(
                 }
             }
         }
-        if last_progress.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-            watch.progress(&report, items.bytes_read());
-            last_progress = Some(Instant::now());
-        }
     }
     // Only `.eml` files get here with nothing but non-mail: nothing was sent.
     if read > 0 && not_mail == read {
@@ -510,6 +567,39 @@ async fn run(
     }
     watch.progress(&report, items.bytes_read());
     Ok(report)
+}
+
+/// Whether a message with Message-ID `id` is already in the folder: sent
+/// earlier in this run (`sent` holds their [`id_hash`]es), on the server, or,
+/// when the server can't tell, in the store and not deleted there.
+async fn known(
+    store: &Store,
+    folder: FolderId,
+    upload: &mut impl Upload,
+    id: &str,
+    sent: &HashSet<u64>,
+) -> Result<bool, ImportError> {
+    if sent.contains(&id_hash(id)) {
+        return Ok(true);
+    }
+    if let Some(on_server) = upload.has(id).await? {
+        return Ok(on_server);
+    }
+    // The first row is a live one when there is one.
+    let Some(row) = store.find_message_by_header(folder, id)? else {
+        return Ok(false);
+    };
+    Ok(store
+        .get_message_header(row)?
+        .is_some_and(|m| !m.details.flags.deleted))
+}
+
+/// A Message-ID's hash, kept instead of the text: 200,000 IDs of up to
+/// 998 bytes would be 200 MB.
+fn id_hash(id: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What the header block says.
