@@ -683,7 +683,9 @@ class RulesViewModel
                         }
                     // The sheet may have closed while this ran: then nothing waits for the note, and a later sheet's
                     // state is its own (#2860 review).
-                    if (sheet == quickSheet && _quick.value == QuickSave.Saving) _quick.value = QuickSave.Done(note)
+                    if (_quick.value == QuickSave.Saving) {
+                        _quick.value = if (sheet == quickSheet) QuickSave.Done(note) else QuickSave.Idle
+                    }
                     reload()
                 }
         }
@@ -713,7 +715,9 @@ class RulesViewModel
         /** The quick sheet closed, or finished: a later one starts fresh (#2334). */
         fun quickClosed() {
             quickSheet++
-            _quick.value = QuickSave.Idle
+            // A save still running stays Saving (#2860 self-review): the next sheet shows it, rather than a Save
+            // that does nothing, and is Idle once it ends.
+            if (quickJob?.isActive != true) _quick.value = QuickSave.Idle
         }
 
         /** The quick sheet's save, which outlives a sheet closed while it runs (#2860 review). */

@@ -935,8 +935,9 @@ class RulesViewModelTest {
             val vm = RulesViewModel(core, FakeMailbox(), 7)
             vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
             vm.quickClosed()
+            // The next sheet shows the save still running, not a Save that does nothing (#2860 self-review).
+            assertEquals(QuickSave.Saving, vm.quick.value)
             vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
-            assertEquals(QuickSave.Idle, vm.quick.value)
             core.saveGate!!.complete(Unit)
             runCurrent()
             assertEquals(1, core.saved.size)
