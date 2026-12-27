@@ -75,7 +75,7 @@ elseif ($j -eq 'shell am kill app.mailcrane.debug') {
     # FAKE_KILL_FIRST_NOOP: the first kill does nothing (the activity had not stopped yet), a second one works.
     if (-not $env:FAKE_KILL_FAILS -and -not ($env:FAKE_KILL_FIRST_NOOP -and $n -eq 0)) { Set-Content $c 'dead' }
 }
-elseif ($j -eq 'shell run-as app.mailcrane.debug kill -9 4242') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if (-not $env:FAKE_RUNAS_FAILS) { Set-Content $c 'dead' } }
+elseif ($j -eq 'shell run-as app.mailcrane.debug kill -9 4242') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if ($env:FAKE_RUNAS_FAILS) { 'run-as: package not debuggable: app.mailcrane.debug'; exit 1 } else { Set-Content $c 'dead' } }
 elseif ($j -like 'shell monkey -p app.mailcrane.debug*') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if (-not $env:FAKE_LAUNCH_FAILS) { Set-Content $c 'running' } }
 elseif ($j -eq 'shell dumpsys window') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt'
@@ -374,8 +374,10 @@ $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; FAKE_RUNAS_F
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds the process') 'a process pidof still finds after am kill and run-as fails the step'
 # #3053: am kill spares a foreground-service process: the step kills it by pid with run-as, says so, and passes.
 $r = Run "kill-app`nrelaunch" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '10' }
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'killed by pid with run-as' -and $r.Log -match 'run-as app\.mailcrane\.debug kill -9 4242' -and $r.Log -notmatch 'force-stop') 'a process am kill spares is killed by pid with run-as, never force-stopped'
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'SIGKILL was sent by pid with run-as' -and $r.Log -match 'run-as app\.mailcrane\.debug kill -9 4242' -and $r.Log -notmatch 'force-stop') 'a process am kill spares is killed by pid with run-as, never force-stopped'
 Check (([regex]::Matches($r.Log, 'run-as')).Count -eq 1) 'run-as kill runs once'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; FAKE_RUNAS_FAILS = '1'; QA_FLOW_KILL_S = '4' }
+Check ($r.Out -match 'run-as kill failed \(run-as: package not debuggable' -and $r.Out -notmatch 'SIGKILL was sent') 'a refused run-as is reported as failed, not as a kill'
 $r = Run "kill-app" @{ FAKE_APP = 'running' }
 Check ($r.Log -notmatch 'run-as' -and $r.Out -notmatch 'run-as') 'run-as is not used when am kill worked'
 $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_FOCUS_STUCK = '1'; QA_FLOW_KILL_S = '1' }

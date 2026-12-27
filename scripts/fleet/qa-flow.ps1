@@ -335,8 +335,14 @@ function Stop-AppProcess {
             # am kill spares a process with a foreground service (the sync service). The debug package is debuggable, so
             # run-as runs `kill -9` as the app's own uid: a real process death the system restores from saved state, not a force-stop.
             $forced = $true
-            foreach ($p in ($now -split '\s+')) { if ($p -match '^\d+$') { Invoke-Adb $Serial @('shell', 'run-as', $debugPackage, 'kill', '-9', $p) | Out-Null } }
-            Write-Output "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so it was killed by pid with run-as (SIGKILL)."
+            $sent = 0; $denied = ''
+            foreach ($p in ($now -split '\s+')) {
+                if ($p -notmatch '^\d+$') { continue }
+                $k = Invoke-Adb $Serial @('shell', 'run-as', $debugPackage, 'kill', '-9', $p)
+                if ($k.Code -eq 0) { $sent++ } else { $denied = "$($k.Out)".Trim() }
+            }
+            if ($sent -gt 0) { Write-Output "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as." }
+            else { Write-Output "qa-flow: kill-app: am kill left $debugPackage running and run-as kill failed ($denied): is this the debug build?" }
         }
         elseif (-not $retried) {
             # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
