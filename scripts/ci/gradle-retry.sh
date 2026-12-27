@@ -12,9 +12,10 @@
 # download or classpath-resolution cause. The last attempt's exit code is the script's.
 #
 # A 429 (#2892): when the first attempt's log has `Received status code 429` or `Too Many Requests` and passes the
-# checks above (so no hard marker), up to 3 attempts run: the wait before attempt 2 is <wait-seconds> but at least
-# 120 s, the wait before attempt 3 is twice <wait-seconds> but at least 300 s (#3134: the nightly of 26 Dec failed three
-# times inside one 90 s rate-limit window). Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
+# checks above (so no hard marker), up to 3 attempts run: the wait before attempt 2 is <wait-seconds>, the wait before
+# attempt 3 is twice that. GRADLE_RETRY_429_FLOORS="<a>,<b>" (whole seconds) raises them to at least <a> and <b>: the
+# nightly sets 120,300 (#3134: the nightly of 26 Dec failed three times inside one 90 s rate-limit window); ci.yml's
+# 30-minute Android jobs leave it unset, so three Gradle runs still fit their timeout. Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
 # lint failure, or a different resolution error, on attempt 2 ends it. A 429 on attempt 3 ends the step with an error line that names it.
 # Every other resolution error keeps its single retry (2 attempts) after <wait-seconds> exactly. The tests stub sleep,
 # so the 429 floors cost them no time. Callers: release.yml's nightly
@@ -43,6 +44,27 @@ case "$wait_s" in
     exit 2
     ;;
 esac
+
+# The 429 floors (#3134), opt-in: a rate-limit window outlasts a 30 or 60 s wait. Checked before anything runs.
+floor2=0
+floor3=0
+if [ -n "${GRADLE_RETRY_429_FLOORS:-}" ]; then
+  floor2="${GRADLE_RETRY_429_FLOORS%%,*}"
+  floor3="${GRADLE_RETRY_429_FLOORS#*,}"
+  case "$GRADLE_RETRY_429_FLOORS,$floor2,$floor3" in
+    *,*,*,*,* | *,,* | *[!0-9,]*)
+      echo "gradle-retry.sh: GRADLE_RETRY_429_FLOORS must be <a>,<b> in whole seconds, got '$GRADLE_RETRY_429_FLOORS'" >&2
+      exit 2
+      ;;
+  esac
+  case "$GRADLE_RETRY_429_FLOORS" in
+    *,*) ;;
+    *)
+      echo "gradle-retry.sh: GRADLE_RETRY_429_FLOORS must be <a>,<b> in whole seconds, got '$GRADLE_RETRY_429_FLOORS'" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 log_dir="$(mktemp -d)"
 trap 'rm -rf "$log_dir"' EXIT
@@ -90,11 +112,11 @@ if tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
   rate_limited=1
 fi
 
-# The 429 floors (#3134): a rate-limit window outlasts a 30 or 60 s wait.
+# The 429 waits: <wait-seconds>, then twice that, each raised to its floor.
 rate_wait2=$((10#$wait_s))
-if [ "$rate_wait2" -lt 120 ]; then rate_wait2=120; fi
+if [ "$rate_wait2" -lt "$((10#$floor2))" ]; then rate_wait2=$((10#$floor2)); fi
 rate_wait3=$((10#$wait_s * 2))
-if [ "$rate_wait3" -lt 300 ]; then rate_wait3=300; fi
+if [ "$rate_wait3" -lt "$((10#$floor3))" ]; then rate_wait3=$((10#$floor3)); fi
 
 if [ "$rate_limited" -eq 1 ]; then
   echo "::warning title=Gradle resolution error::429 from the repository, retrying after $rate_wait2 s (up to 3 attempts)"
