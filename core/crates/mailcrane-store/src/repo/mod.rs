@@ -59,8 +59,8 @@ pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId, RuleValueStat}
 pub use search::SearchFilter;
 pub use server_rules::{ServerRules, ServerRulesState};
 pub use settings::{
-    is_valid_authserv_id, SignatureSetting, ACCOUNT_COLOR_COUNT, MAX_AUTHSERV_ID_LEN,
-    MAX_SIGNATURE_BYTES,
+    is_valid_authserv_id, RecipientChecksRow, SignatureSetting, ACCOUNT_COLOR_COUNT,
+    MAX_AUTHSERV_ID_LEN, MAX_OWN_DOMAINS_BYTES, MAX_REPLY_ALL_THRESHOLD, MAX_SIGNATURE_BYTES,
 };
 pub use sign_in::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
 pub use smime::{

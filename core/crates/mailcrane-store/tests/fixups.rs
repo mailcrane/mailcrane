@@ -270,7 +270,7 @@ fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
     assert!(holds_needle(&path)?, "the setup left no password to find");
 
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 86);
+    assert_eq!(store.schema_version()?, 87);
     drop(store);
 
     assert!(!holds_needle(&path)?);

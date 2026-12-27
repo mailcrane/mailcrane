@@ -242,3 +242,98 @@ impl Store {
         Ok(n > 0)
     }
 }
+
+/// Most people a Reply all can be set to ask at (#3020); the column's check.
+pub const MAX_REPLY_ALL_THRESHOLD: u32 = 1000;
+
+/// Longest own-domain list text kept, in bytes (#3020): about 200 domains.
+pub const MAX_OWN_DOMAINS_BYTES: usize = 16 * 1024;
+
+/// An account's recipient checks in Compose (#3020), as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientChecksRow {
+    /// The own-domain list as the JSON text the caller wrote, or `None`
+    /// while the user hasn't edited it (the default comes from the address).
+    pub own_domains_json: Option<String>,
+    /// Whether Compose notes recipients outside those domains.
+    pub outside_note: bool,
+    /// Reply all to this many people or more asks first; 0 never asks.
+    pub reply_all_threshold: u32,
+}
+
+impl Store {
+    /// The account's recipient checks, or `None` if it doesn't exist.
+    pub fn get_recipient_checks(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<RecipientChecksRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT own_domains, outside_note_enabled, reply_all_threshold \
+                 FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| {
+                    Ok(RecipientChecksRow {
+                        own_domains_json: r.get(0)?,
+                        outside_note: r.get::<_, i64>(1)? != 0,
+                        // The column's check keeps it in range.
+                        reply_all_threshold: u32::try_from(r.get::<_, i64>(2)?)
+                            .unwrap_or(0)
+                            .min(MAX_REPLY_ALL_THRESHOLD),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Saves the own-domain list's JSON text, or `None` to go back to the
+    /// default. Returns whether the account exists. Text longer than
+    /// [`MAX_OWN_DOMAINS_BYTES`] is refused.
+    pub fn set_own_domains_json(
+        &self,
+        account: AccountId,
+        json: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if json.is_some_and(|j| j.len() > MAX_OWN_DOMAINS_BYTES) {
+            return Err(StoreError::Invalid {
+                field: "own_domains",
+            });
+        }
+        let n = self.conn.execute(
+            "UPDATE accounts SET own_domains = ?2 WHERE id = ?1",
+            params![account.0, json],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Turns Compose's outside-recipient note on or off. Returns whether the
+    /// account exists.
+    pub fn set_outside_note(&self, account: AccountId, on: bool) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET outside_note_enabled = ?2 WHERE id = ?1",
+            params![account.0, on],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Sets how many people a Reply all reaches before it asks; 0 never asks.
+    /// Returns whether the account exists. Above
+    /// [`MAX_REPLY_ALL_THRESHOLD`] is refused.
+    pub fn set_reply_all_threshold(
+        &self,
+        account: AccountId,
+        threshold: u32,
+    ) -> Result<bool, StoreError> {
+        if threshold > MAX_REPLY_ALL_THRESHOLD {
+            return Err(StoreError::Invalid {
+                field: "reply_all_threshold",
+            });
+        }
+        let n = self.conn.execute(
+            "UPDATE accounts SET reply_all_threshold = ?2 WHERE id = ?1",
+            params![account.0, threshold],
+        )?;
+        Ok(n > 0)
+    }
+}
