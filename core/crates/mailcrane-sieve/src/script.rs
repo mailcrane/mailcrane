@@ -269,24 +269,41 @@ fn domain_tests(domains: &[&str], comparator: &str) -> Vec<String> {
 /// live wildcard. A List-Id without brackets (`List-Id: deals.shop.example.com`,
 /// which RFC 2919 §3 doesn't allow but some senders write) is the id on the
 /// device, so the second test matches the text anywhere in a value that is
-/// one id as `list_id_of` reads it: no `<`, `>` or space, and a dot (#1734).
-/// A bare value with another character outside the id's set (a tab, `é`)
-/// still matches here and not on the device: Sieve has no character
-/// classes, and such a value is rarer still.
+/// one id as `list_id_of` reads it: no ASCII character outside the id's set
+/// (a tab, a space, `<`, `@`, `(` and the rest), and a dot (#1734). A bare
+/// value with a non-ASCII character (`é`) or longer than 255 characters
+/// still matches here and not on the device: Sieve has no character classes
+/// or lengths, and such a value is rarer still. The dot test is left out
+/// when the text holds one, as a value that contains the text then does
+/// too (#1734 review: each test is repeated in later rules' guards).
 fn list_id_test(text: &str, comparator: &str) -> String {
     let id = text.trim_start_matches('<').trim_end_matches('>');
-    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=');
-    if id.is_empty() || !id.chars().all(id_char) {
+    if id.is_empty() || !id.chars().all(is_list_id_char) {
         return "false".into();
     }
     let header = "\"list-id\"";
+    let not_id: Vec<String> = std::iter::once('\t')
+        .chain((' '..='~').filter(|c| !is_list_id_char(*c)))
+        .map(|c| quote(&c.to_string()))
+        .collect();
+    let dot = if id.contains('.') {
+        String::new()
+    } else {
+        format!("header :contains{comparator} {header} \".\", ")
+    };
     format!(
         "anyof(header :matches{comparator} {header} {}, \
-         allof(not header :contains{comparator} {header} [\"<\", \">\", \" \"], \
-         header :contains{comparator} {header} \".\", header :contains{comparator} {header} {}))",
+         allof(not header :contains{comparator} {header} [{}], \
+         {dot}header :contains{comparator} {header} {}))",
         quote(&format!("*<*{id}*>*")),
+        not_id.join(", "),
         quote(id)
     )
+}
+
+/// A character `list_id_of` (mailcrane-mime) keeps in an id.
+fn is_list_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=')
 }
 
 fn condition(rule: &ScriptRule, ext: &Extensions) -> String {
@@ -522,10 +539,8 @@ mod tests {
              if header :contains \"from\" \"boss@example.org\" {{\r\n  addflag [\"\\\\Flagged\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  fileinto \"Bills\";\r\n}}\r\n\
-             elsif anyof(header :matches \"list-id\" \"*<*news.example.net*>*\", \
-             allof(not header :contains \"list-id\" [\"<\", \">\", \" \"], \
-             header :contains \"list-id\" \".\", header :contains \"list-id\" \"news.example.net\")) \
-             {{\r\n  discard;\r\n}}\r\n"
+             elsif {} {{\r\n  discard;\r\n}}\r\n",
+            list_id_want("", "news.example.net")
         );
         assert_eq!(script, want);
     }
@@ -628,10 +643,22 @@ mod tests {
 
     /// What a List-Id test for `id` compiles to, with `c` the comparator part.
     fn list_id_want(c: &str, id: &str) -> String {
+        // Tab, then every printable ASCII character `list_id_of` refuses.
+        let not_id = concat!(
+            "[\"\t\", ",
+            r##"" ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
+            r##""[", "\\", "]", "^", "`", "{", "|", "}", "~"]"##,
+        );
+        // No dot test when the id holds a dot (#1734 review).
+        let dot = if id.contains('.') {
+            String::new()
+        } else {
+            format!("header :contains{c} \"list-id\" \".\", ")
+        };
         format!(
             "anyof(header :matches{c} \"list-id\" \"*<*{id}*>*\", \
-             allof(not header :contains{c} \"list-id\" [\"<\", \">\", \" \"], \
-             header :contains{c} \"list-id\" \".\", header :contains{c} \"list-id\" \"{id}\"))"
+             allof(not header :contains{c} \"list-id\" {not_id}, \
+             {dot}header :contains{c} \"list-id\" \"{id}\"))"
         )
     }
 
@@ -680,6 +707,57 @@ mod tests {
             test_text(&list_id("<news.example.net>"), &casemap),
             bare(" :comparator \"i;unicode-casemap\"", "news.example.net")
         );
+        // #1734 review: a value `list_id_of` refuses (`news@shop.example.com`,
+        // `shop.example.com(Deals)`, a tab) holds one of the ruled-out
+        // characters, so the bare branch is false for it, as on the device.
+        let text = test_text(&list_id("shop.example"), &none);
+        let not_id = text
+            .split("not header :contains \"list-id\" [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("a key list");
+        for c in ["@", "(", ")", "\t", ";", ",", ":", "/", "<", ">", " "] {
+            assert!(not_id.contains(&quote(c)), "{c:?} not ruled out");
+        }
+        for c in ['.', '-', '_', '+', '=', 'a', '0'] {
+            assert!(!not_id.contains(&quote(&c.to_string())), "{c:?} ruled out");
+        }
+    }
+
+    /// #1734 review: each List-Id stop rule's test is repeated in the guard
+    /// of every later rule, in the flags part and the elsif chain, so the
+    /// longer bare-value test multiplies: about 650 bytes per later rule for
+    /// each List-Id stop rule ahead of it. One ahead of the 199 others the
+    /// server takes still fits, and three ahead of 100; writing each guard
+    /// once is #3112.
+    #[test]
+    fn list_id_stop_rules_ahead_of_many_others_still_fit() {
+        let stop = |i: usize| {
+            rule(
+                vec![list_id(&format!("list{i}.newsletters.example.com"))],
+                vec![Flag::Seen],
+                None,
+                true,
+            )
+        };
+        let later = |i: usize| {
+            rule(
+                vec![subject(&format!("report {i}"))],
+                vec![Flag::Flagged],
+                Some(Moving::FileInto(format!("Reports/{i}"))),
+                false,
+            )
+        };
+        for (stops, others) in [(1, 199), (3, 100)] {
+            let rules: Vec<ScriptRule> =
+                (0..stops).map(stop).chain((0..others).map(later)).collect();
+            let script = compile(&rules, &ALL).expect("fits");
+            assert!(
+                script.len() <= MAX_SCRIPT,
+                "{stops} + {others}: {} bytes",
+                script.len()
+            );
+        }
     }
 
     /// #1366: text no id can hold is `false`, never a wildcard.
