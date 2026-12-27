@@ -563,6 +563,8 @@ impl Meta {
                     primary = Some(r.id(wide)?);
                 }
                 b"grpl" => groups.extend(group_entities(bytes, *child)?),
+                // A data reference to another file names it (a path).
+                b"dinf" => in_this_file(bytes, *child)?,
                 kind if KNOWN_META.contains(&kind) || DROPPED_META.contains(&kind) => {}
                 // Protected items (`ipro`) and anything else can't be read.
                 _ => return None,
