@@ -560,7 +560,11 @@ impl SecretStore for GatedSecrets {
     fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
         None
     }
-    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), mailcrane_core::secrets::SecretError> {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
         if let Some(entered) = self.entered.lock().expect("lock").take() {
             entered.send(()).expect("test listens");
             self.release
@@ -617,7 +621,7 @@ async fn a_swap_holds_up_only_its_own_account() {
         let (other_tx, other_rx) = mpsc::channel();
         std::thread::spawn(move || {
             other_tx
-                .send(read_secret_and_kind(other, || ()))
+                .send(read_secret_and_kind(other, || 1))
                 .expect("listening");
         });
         let other_read = other_rx.recv_timeout(HANG_GUARD).is_ok();

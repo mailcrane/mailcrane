@@ -278,11 +278,11 @@ pub async fn update_password(
                 .set_jmap_signs_in_with_token(account, checked.signs_in_with_token)
                 .map_err(|_| AddAccountError::SaveFailed)?;
             put_checked_password(store, secrets, account, password).inspect_err(|_| {
-                if store
-                    .set_jmap_signs_in_with_token(account, before)
-                    .is_err()
-                {
-                    tracing::warn!(account = account.0, "couldn't put the old sign-in kind back");
+                if store.set_jmap_signs_in_with_token(account, before).is_err() {
+                    tracing::warn!(
+                        account = account.0,
+                        "couldn't put the old sign-in kind back"
+                    );
                 }
             })
         })?;

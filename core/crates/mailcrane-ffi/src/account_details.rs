@@ -228,7 +228,12 @@ mod tests {
                 "https://jmap.example.org/.well-known/jmap",
             )
             .expect("account");
-        let sign_in = |store: &Store| details_of(store, id).expect("reads").expect("exists").sign_in;
+        let sign_in = |store: &Store| {
+            details_of(store, id)
+                .expect("reads")
+                .expect("exists")
+                .sign_in
+        };
         assert_eq!(sign_in(&store), SignInKind::Password);
         store.set_jmap_signs_in_with_token(id, true).expect("kind");
         assert_eq!(sign_in(&store), SignInKind::Token);
