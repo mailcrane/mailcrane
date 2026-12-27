@@ -157,6 +157,16 @@ $r = Run @('capture', 'status')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the capture flag") 'capture status with run-as failing is an error, not off'
 Remove-Item Env:\FAKE_LS_OUT
 Remove-Item Env:\FAKE_LS_EXIT
+$env:FAKE_FORCESTOP_EXIT = '1'
+$r = Run @('capture', 'on')
+$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'flag file is written' -and $r.Out -match 'app was not stopped' -and $r.Out -match 'exit 1' -and -not ($r.Out -match 'app stopped\)')) 'capture on with a failing force-stop is refused'
+CheckRun $r ($adb[-1] -ceq 'adb disconnect 127.0.0.1:5557' -and $adb[-2] -ceq 'adb -s 127.0.0.1:5557 shell am force-stop app.mailcrane.debug') 'capture on refused after force-stop still drops the connection it made'
+$r = Run @('capture', 'off')
+$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'flag file is gone' -and $r.Out -match 'still running' -and -not ($r.Out -match 'app stopped')) 'capture off with a failing force-stop says the app still runs'
+CheckRun $r ($adb[-1] -ceq 'adb disconnect 127.0.0.1:5557' -and $adb[-3] -ceq 'adb -s 127.0.0.1:5557 shell run-as app.mailcrane.debug rm -f files/qa-capture') 'capture off refused after force-stop drops the connection, rm -f ran first'
+Remove-Item Env:\FAKE_FORCESTOP_EXIT
 foreach ($v in 'EMPTY', '0') {
     $env:FAKE_KERNEL = $v
     foreach ($a in 'on', 'off') {
