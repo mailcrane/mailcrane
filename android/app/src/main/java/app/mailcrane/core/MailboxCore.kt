@@ -145,8 +145,8 @@ interface MailboxCore {
 
     /**
      * The part of [unsearchedTextCount] (same arguments, same messages) whose text was dropped for the account's budget
-     * (#2890): older mail whose search text isn't kept on this phone (its downloaded body, if any, stays), which no background
-     * download brings back. 0 when unknown.
+     * (#2890): older mail whose search text isn't kept on this phone (its downloaded body, if any, stays), which no
+     * background download brings back. 0 when unknown.
      */
     suspend fun droppedTextCount(
         accountId: Long?,

@@ -201,7 +201,8 @@ data class SearchState(
     val unsearched: Int = 0,
     /**
      * The part of [unsearched] whose text was dropped for the account's budget (#2890): older mail whose search
-     * text isn't kept on this phone (a downloaded body stays and opens), so no background download brings it back. The rest of [unsearched] is the text still to come.
+     * text isn't kept on this phone (a downloaded body stays and opens), so no background download brings it back.
+     * The rest of [unsearched] is the text still to come.
      */
     val dropped: Int = 0,
     /**
@@ -1477,9 +1478,9 @@ fun SearchContent(
 
 /**
  * "Text of N messages hasn't been searched on this phone yet." for the results shown (#2052), with "Getting their text now."
- * while the background download is getting it, and for the text dropped for the budget "Text of M older messages isn't
- * searched on this phone, to save space." (#2890), which no download brings: each part only when it counts a message, so
- * none is counted twice. Null when every message found was searched by its text.
+ * while the background download is getting it, and for the text dropped for the budget "Text of M older messages
+ * isn't searched on this phone, to save space." (#2890), which no download brings: each part only when it counts a
+ * message, so none is counted twice. Null when every message found was searched by its text.
  */
 @Composable
 internal fun unsearchedText(state: SearchState): String? {
