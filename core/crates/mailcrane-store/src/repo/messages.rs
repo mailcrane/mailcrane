@@ -440,6 +440,24 @@ impl Store {
         uid.map(|u| narrow(u, "uid")).transpose()
     }
 
+    /// Takes `rows` off the server search's list without writing their headers
+    /// again (#3116 review): loading older mail reached them in its own turn, and
+    /// a fetch would write over flags a queued change holds back. Returns how
+    /// many were listed; unlisted rows are left as they are.
+    pub fn unmark_imap_search_rows(&self, rows: &[MessageId]) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let mut taken = 0usize;
+        {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM imap_search_rows WHERE message_id = ?1")?;
+            for row in rows {
+                taken = taken.saturating_add(stmt.execute([row.0])?);
+            }
+        }
+        tx.commit()?;
+        Ok(taken)
+    }
+
     /// The lowest UID loaded in the folder's own turn, by a sync or a load of
     /// older mail: [`Self::oldest_uid`] without the rows only a server search
     /// stored (#3116). Loading older mail pages below it, so an old search

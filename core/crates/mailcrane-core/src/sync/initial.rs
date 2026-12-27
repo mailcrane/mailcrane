@@ -612,8 +612,29 @@ impl<'a> FolderSyncer<'a> {
         // The scan passes over the stored mail above `below` first, so the
         // window cap grows by the UIDs it spans (#2681, #2694 review).
         let span = uid_span(&self.store.list_uids(folder)?);
-        let wanted = self.newest_uids(&info, below, count, span).await?;
-        self.fetch_batches(folder, &wanted).await
+        let mut wanted = self.newest_uids(&info, below, count, span).await?;
+        // Below the floor, a stored row is one a server search stored. It is
+        // taken off the search's list, not fetched again: a fetch would write
+        // over flags a queued change holds back and drop its thread (#3116
+        // review). It counts as loaded, so a page of only such rows doesn't
+        // read as the end of the folder.
+        // Their flags are read again the way a sync reads them, so a change
+        // queued here is held back. They're taken off the list only once the
+        // page has come down: taken off first, a failed fetch would leave the
+        // floor below the mail it missed, skipped for good (AGENTS.md §3).
+        let stored = self.store.message_ids_for_uids(folder, &wanted)?;
+        let have: Vec<u32> = stored.iter().map(|(uid, _)| *uid).collect();
+        wanted.retain(|uid| !have.contains(uid));
+        let ids: Vec<MessageId> = stored.into_iter().map(|(_, id)| id).collect();
+        // Best effort, as before a search: a refused flag read mustn't fail
+        // every page that reaches these rows. They're owed a re-read instead.
+        if let Err(e) = self.refresh_flags_of(folder, &have).await {
+            tracing::warn!(folder = folder.0, error = %e, "flags of search rows not refreshed");
+            self.store.owe_flags(&ids)?;
+        }
+        let fetched = self.fetch_batches(folder, &wanted).await?;
+        self.store.unmark_imap_search_rows(&ids)?;
+        Ok(fetched.saturating_add(ids.len()))
     }
 
     /// The newest `want` UIDs from `high` down to 1 that exist, newest
