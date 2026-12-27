@@ -13,6 +13,18 @@ import org.robolectric.annotation.Config
 // (`mailcrane_core::attachments`).
 class AttachmentFilesTest {
     @Test
+    fun saveAsRemovesOnlyAnEmptyDocument() =
+        kotlinx.coroutines.runBlocking {
+            // #2777 review: the picker hands back an existing file the user chose to replace; a save that wrote
+            // nothing leaves it. Only an empty document (the picker's new one) goes, and one of unknown size stays.
+            for ((size, removed) in listOf(0L to true, 12L to false, null to false)) {
+                var deleted = false
+                DocumentTarget(copier = { true }, size = { size }, delete = { deleted = true }).remove()
+                assertEquals("size $size", removed, deleted)
+            }
+        }
+
+    @Test
     fun onlyDecryptedPartsAreProtected() {
         assertTrue(isProtectedPart("pgp/1.2"))
         assertFalse(isProtectedPart("1.2"))

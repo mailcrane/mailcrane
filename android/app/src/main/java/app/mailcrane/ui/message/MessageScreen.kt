@@ -70,6 +70,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -87,6 +88,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -114,6 +116,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -137,8 +140,11 @@ import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.TrustKind
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.security.CryptoUi
+import app.mailcrane.security.DeviceAuth
+import app.mailcrane.security.PROMPT_SHOWS_WITHIN_MS
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.RuleDraft
+import app.mailcrane.settings.pgpRetryRefusedText
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.MailcraneTopBar
@@ -153,10 +159,15 @@ import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.subjectDirection
 import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -186,6 +197,11 @@ fun MessageScreen(
     onShownId: (Long) -> Unit = {},
     /** Opens folder [Long], where the message was found to have moved (#979). */
     onOpenFolder: (Long) -> Unit = {},
+    /**
+     * Opens folder [Long] of account [Long] (#1856), where a message of another account than the screen's was found
+     * to have moved.
+     */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     /**
@@ -193,9 +209,13 @@ fun MessageScreen(
      * from and name in the confirm.
      */
     accounts: List<AccountSummary> = emptyList(),
-    /** Reads another account's folders (#1786), for Move on a message of that account. */
-    foldersOf: suspend (Long) -> List<FolderSummary> = { emptyList() },
-    onCreateRule: ((String) -> Unit)? = null,
+    /**
+     * Another account's folders (#1786), for Move and the Moved-to notice of a message of that account: read, then
+     * again as they change (#1856).
+     */
+    foldersOf: (Long) -> Flow<List<FolderSummary>> = { emptyFlow() },
+    /** Create rule, from the message's sender, for the account [Long] (the message's own, #1856). */
+    onCreateRule: ((Long, String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             key = "message-$messageId",
@@ -249,13 +269,24 @@ fun MessageScreen(
     // Move offers the message's own account's folders (#1786), read for a message of another account. The list is
     // kept with its account and used only for that account's message, so another account's never shows, not even
     // for the frame before the next read starts.
-    val messageAccount = open?.message?.accountId ?: 0L
+    // The same for the Moved-to notice of a message that moved (#1856): its folder is in the message's account.
+    val failed = state as? MessageState.Failed
+    val messageAccount = open?.message?.accountId ?: failed?.account ?: 0L
     val readFolders by produceState<Pair<Long, List<FolderSummary>>?>(null, messageAccount, accountId) {
         value = null
-        if (messageAccount > 0 && messageAccount != accountId) value = messageAccount to foldersOf(messageAccount)
+        if (messageAccount > 0 && messageAccount != accountId) {
+            foldersOf(messageAccount).collect { value = messageAccount to it }
+        }
     }
     val ownFolders = foldersReadFor(messageAccount, readFolders)
-    val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
+    val messageFolders =
+        when {
+            open != null -> moveFoldersFor(open.message, accountId, folders, ownFolders)
+            failed != null -> listOfNotNull(movedToFolder(failed, accountId, folders, ownFolders))
+            else -> folders
+        }
+    // Create rule files under the message's own account (#1856).
+    val ruleAccount = open?.let { ruleAccountFor(it.message, accountId, folders, accounts) }
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
     val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
@@ -302,6 +333,10 @@ fun MessageScreen(
                 }
             MessageEffect.AttachmentCantOpen ->
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+            MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
+            MessageEffect.AttachmentKeysUnavailable, MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved,
+            is MessageEffect.AttachmentNotSaved,
+            -> snackbar.showSnackbar(resources.getString(attachmentNoticeText(effect)))
             MessageEffect.TrustFailed ->
                 snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
             is MessageEffect.OpenLink ->
@@ -344,7 +379,7 @@ fun MessageScreen(
         }
     }
     // Attachments (M2-04): open in another app (asking first for risky types) or save a copy.
-    val attachments = rememberAttachmentHandlers(viewModel, snackbar)
+    val attachments = rememberAttachmentHandlers(viewModel)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     linkPreview?.let { preview ->
         LinkPreviewDialog(
@@ -426,9 +461,12 @@ fun MessageScreen(
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = attachments.open,
         onSaveAttachment = attachments.save,
+        onUnlockBody = attachments.unlockBody,
         snackbar = snackbar,
         folders = messageFolders,
-        onOpenFolder = onOpenFolder,
+        onOpenFolder = { account, folder ->
+            if (account == null || account == accountId) onOpenFolder(folder) else onOpenAccountFolder(account, folder)
+        },
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
             onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
@@ -451,14 +489,14 @@ fun MessageScreen(
                         { viewModel.print(printLabels(resources, ready.message.date)) }
                     },
                 onCreateRule =
-                    onCreateRule?.let { create ->
+                    onCreateRule?.takeIf { ruleAccount != null }?.let { create ->
                         {
                             // The stored address, also where the header hides it for claiming another
                             // organisation by itself (#2672 review), so such mail can still be filed.
                             (state as? MessageState.Ready)?.message?.ruleSender?.let { sender ->
                                 // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
                                 if (RuleDraft.canMatchSender(sender)) {
-                                    create(sender)
+                                    ruleAccount?.let { create(it, sender) }
                                 } else {
                                     snackbarScope.launch {
                                         snackbar.showSnackbar(resources.getString(R.string.rules_sender_hidden_chars))
@@ -500,8 +538,11 @@ fun MessageContent(
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
-    /** Opens the folder the message was found to have moved to (#979). */
-    onOpenFolder: (Long) -> Unit = {},
+    /**
+     * Opens the folder the message was found to have moved to (#979): the message's account when it isn't the
+     * screen's (#1856, null when it is), and the folder.
+     */
+    onOpenFolder: (Long?, Long) -> Unit = { _, _ -> },
     /**
      * The message whose quoted text is shown, and its toggle (#1376). The screen passes its view model's, which
      * outlives the move into or out of the two-pane layout (#1603 QA). Without a toggle, it's held here.
@@ -520,6 +561,8 @@ fun MessageContent(
     invite: InviteAnswering? = null,
     /** Send and Don't send on a read receipt request (#264); null shows no banner. */
     receipt: ReceiptAnswering? = null,
+    /** The crypto banner's Unlock (#2764): null offers none. */
+    onUnlockBody: (() -> Unit)? = null,
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
@@ -595,7 +638,7 @@ fun MessageContent(
                                     }
                                 Text(stringResource(text, isolate(name)))
                                 // Opens that folder's list, never the message there (#979, #980).
-                                TextButton(onClick = { onOpenFolder(movedTo.id) }) {
+                                TextButton(onClick = { onOpenFolder(state.account, movedTo.id) }) {
                                     Text(stringResource(R.string.message_go_to_folder, isolate(name)))
                                 }
                             } else {
@@ -630,6 +673,7 @@ fun MessageContent(
                         receipt,
                         plainShown = shownPlain,
                         onShowMorePlain = showMorePlain,
+                        onUnlockBody = onUnlockBody,
                     )
             }
         }
@@ -657,6 +701,8 @@ private fun Message(
     receipt: ReceiptAnswering? = null,
     plainShown: PlainShown? = null,
     onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
+    /** The crypto banner's Unlock (#2764): null offers none. */
+    onUnlockBody: (() -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -679,6 +725,7 @@ private fun Message(
             receipt,
             plainShown = plainShown,
             onShowMorePlain = onShowMorePlain,
+            onUnlockBody = onUnlockBody,
         )
     }
 }
@@ -728,12 +775,14 @@ internal fun MessageBodyContent(
      */
     plainShown: PlainShown? = null,
     onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
+    /** The crypto banner's Unlock (#2764): null offers none. */
+    onUnlockBody: (() -> Unit)? = null,
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
     // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
-    if (CryptoUi.enabled) CryptoBanner(cryptoBannerFor(message))
+    if (CryptoUi.enabled) CryptoBanner(cryptoBannerFor(message), onUnlockBody)
     message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     receipt?.let { answering -> message.receiptRequest?.let { ReadReceiptBanner(it, answering) } }
     state.unsubscribe?.let {
@@ -840,7 +889,11 @@ internal fun Headers(
         SelectionContainer {
             Text(
                 text = message.subject.ifBlank { stringResource(R.string.message_no_subject) },
-                style = MaterialTheme.typography.headlineSmall,
+                // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
+                style =
+                    MaterialTheme.typography.headlineSmall.let { style ->
+                        subjectDirection(message.subject)?.let { style.copy(textDirection = it) } ?: style
+                    },
                 maxLines = if (expanded) Int.MAX_VALUE else COLLAPSED_SUBJECT_LINES,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.semantics { heading() },
@@ -1203,18 +1256,26 @@ private fun PlainBody(
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     // One Text per piece (#2250): one Text holding a long unbroken line froze the app while it was laid out.
-    val chunks = remember(text) { chunkPlain(text) }
+    // Each block of lines takes the direction of its first strong character, so a hard-wrapped right-to-left
+    // paragraph doesn't flip at a line that starts with a Latin word (#1867): a block whose lines would disagree is a
+    // piece of its own, laid out in the block's direction.
+    val cut = remember(text) { plainPieces(text) }
+    val chunks = cut.pieces
+    val directions = cut.directions
     if (chunks.size <= 1) {
         // An ordinary body is one piece and renders exactly as before, one Text tagged [tag].
         SelectionContainer {
             val annotated = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
             // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest
             // line's (#1859 QA).
-            PlainText(annotated, TextDirection.Content, Modifier.fillMaxWidth().padding(16.dp).testTag(tag))
+            PlainText(
+                annotated,
+                textDirection(directions.firstOrNull()),
+                Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
+            )
         }
         return
     }
-    val directions = remember(chunks) { continuedDirections(chunks) }
     // Links are found in the whole text once and each piece takes its slice, so a link a cut runs through is
     // tappable in both pieces and opens the whole URL, not the half in one piece.
     val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
@@ -1235,15 +1296,9 @@ private fun PlainBody(
                             remember(annotatedText, i) {
                                 annotatedText.subSequence(starts[i], starts[i] + chunks[i].length)
                             }
-                        val direction =
-                            when (directions[i]) {
-                                true -> TextDirection.Rtl
-                                false -> TextDirection.Ltr
-                                null -> TextDirection.Content
-                            }
                         PlainText(
                             annotated,
-                            direction,
+                            textDirection(directions[i]),
                             Modifier.testTag("$tag-$i").fillMaxWidth(),
                             dropTrailingBreak = true,
                         )
@@ -1266,6 +1321,14 @@ private fun PlainBody(
     }
 }
 
+/** A piece's direction from [plainPieces]: right to left, left to right, or each paragraph its own (null). */
+private fun textDirection(rtl: Boolean?): TextDirection =
+    when (rtl) {
+        true -> TextDirection.Rtl
+        false -> TextDirection.Ltr
+        null -> TextDirection.Content
+    }
+
 /** [text] as a plain body shows it: with its links made tappable unless [links] is false (#667). */
 private fun plainAnnotated(
     text: String,
@@ -1284,9 +1347,9 @@ private fun plainAnnotated(
 /**
  * One Text of a plain body, with [modifier]. [direction] is [TextDirection.Content], so each paragraph takes its
  * direction from its own first strong character, not the device's (#1344), unless the Text continues a paragraph cut
- * in pieces (#2250). With [dropTrailingBreak], a piece that ends with its paragraph's line
- * break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the empty line a trailing
- * break adds: the next piece starts on the next line anyway.
+ * in pieces (#2250) or is a block of lines that would disagree (#1867). With [dropTrailingBreak], a piece that ends
+ * with its paragraph's line break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the
+ * empty line a trailing break adds: the next piece starts on the next line anyway.
  */
 @Composable
 private fun PlainText(
@@ -1874,20 +1937,18 @@ internal fun DeleteThisForGoodDialog(
 internal class AttachmentHandlers(
     val open: (AttachmentInfo) -> Unit,
     val save: (AttachmentInfo) -> Unit,
+    /** The crypto banner's Unlock (#2764). */
+    val unlockBody: () -> Unit,
 )
 
 /**
  * The attachment handling of [viewModel]'s message, shared by the reader and a conversation's expanded messages
- * (#1383): the save-as picker, and the "Open this file?" dialog for risky types, which this composes.
+ * (#1383): the save-as picker, the "Open this file?" dialog for risky types, and the screen-lock prompt for an
+ * encrypted part (#2764), which this composes.
  */
 @Composable
-internal fun rememberAttachmentHandlers(
-    viewModel: MessageViewModel,
-    snackbar: SnackbarHostState,
-): AttachmentHandlers {
+internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): AttachmentHandlers {
     val context = LocalContext.current
-    val resources = LocalResources.current
-    val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
@@ -1897,15 +1958,16 @@ internal fun rememberAttachmentHandlers(
             val a = saving
             saving = null
             if (uri != null && a != null) {
-                scope.launch {
-                    val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
-                    val ok = file != null && copyToDocument(context, file, uri)
-                    snackbar.showSnackbar(
-                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
-                    )
-                }
+                // The view model writes and copies it, asking for the screen lock first if its key needs it, and
+                // removes the picked document when nothing was written (#2764).
+                viewModel.saveAttachment(
+                    a,
+                    attachmentCacheDir(context),
+                    DocumentTarget(context.applicationContext, uri),
+                )
             }
         }
+    UnlockPrompt(viewModel)
     // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
     val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
     pendingOpen?.let { pending ->
@@ -1942,8 +2004,112 @@ internal fun rememberAttachmentHandlers(
             saving = a
             createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
         },
+        unlockBody = viewModel::unlockBody,
     )
 }
+
+/**
+ * The system's screen-lock prompt for [viewModel]'s [unlock][MessageViewModel.unlock] (#2764), as the key settings
+ * show it: once per request, a rotation included, with the app lock held off while it's up. No screen lock, or no
+ * activity to show it in, answers at once.
+ */
+@Composable
+private fun UnlockPrompt(viewModel: MessageViewModel) {
+    val context = LocalContext.current
+    val title = stringResource(R.string.pgp_unlock_title)
+    val request by viewModel.unlock.collectAsStateWithLifecycle()
+    val window = LocalWindowInfo.current
+    LaunchedEffect(request) {
+        val seq = request?.seq ?: return@LaunchedEffect
+        val activity = context as? FragmentActivity
+        // Every real answer goes to the view model, even one after the stand-in cancel below: it counts the first,
+        // and a late success still retries (#2777 review). The view model ends the app lock's pause, once per prompt.
+        val answer: (Boolean) -> Unit = { ok -> viewModel.unlockDone(seq, ok) }
+        val shown =
+            when {
+                // Shown before a rotation: the prompt is still up, and its answer comes here (#2764 review). One gone
+                // without an answer reaching us counts as a cancel, so no request or app-lock pause is left behind.
+                !viewModel.firstShow(seq) ->
+                    if (activity != null && DeviceAuth.showing(activity)) {
+                        DeviceAuth.listen(activity, answer)
+                    } else {
+                        // No answer can come for it any more: a cancel, which removes a Save as's document at once.
+                        answer(false)
+                        null
+                    }
+                activity == null || !DeviceAuth.available(context) -> {
+                    viewModel.unlockUnavailable(seq)
+                    null
+                }
+                // Another message's prompt is up (a conversation's other card, #2777 review): a second one would take
+                // its answer, so this one isn't shown, and the screen says to finish that one first.
+                DeviceAuth.showing(activity) -> {
+                    viewModel.unlockRefused(seq)
+                    null
+                }
+                else -> {
+                    viewModel.promptShown(seq)
+                    DeviceAuth.prompt(activity, title, answer)
+                }
+            }
+        // A prompt closed with no answer reaching us (Back on the system PIN screen, #2777 QA) counts as a cancel, so
+        // the notice shows and the tap works again; the library is told to cancel it too (#2777 review). An answer
+        // that did come changes the request and ends this first.
+        if (shown != null) {
+            val tookFocus = awaitPromptClosed(snapshotFlow { window.isWindowFocused })
+            // One that never took the focus may still show late: it isn't cancelled, its answer still counts, and the
+            // app lock stays held off until that answer (#2777 review).
+            if (viewModel.unlockClosed(seq, seen = tookFocus) && tookFocus) DeviceAuth.cancel(shown)
+        }
+    }
+}
+
+/** How long the screen keeps its focus back before a prompt counts as closed with no answer (#2777 QA). */
+internal const val PROMPT_CLOSED_AFTER_MS = 1_500L
+
+/**
+ * Returns once the system prompt has closed (#2777 QA): true once the window lost its focus to it, got it back and
+ * kept it for [settleMs]. A focus back only for a moment, as when the fingerprint dialog hands over to the PIN screen,
+ * doesn't count. A focus back for good while the prompt is still up (the app's half of a split screen) does: the
+ * screen then cancels the prompt, and an answer that still comes counts. False when the window is still focused after
+ * [showsWithinMs]: the prompt never took it (#2777 review). A window without focus when the prompt was asked for waits
+ * for it.
+ */
+internal suspend fun awaitPromptClosed(
+    focused: Flow<Boolean>,
+    settleMs: Long = PROMPT_CLOSED_AFTER_MS,
+    showsWithinMs: Long = PROMPT_SHOWS_WITHIN_MS,
+): Boolean {
+    if (withTimeoutOrNull(showsWithinMs) { focused.first { !it } } == null) return false
+    while (true) {
+        focused.first { it }
+        if (withTimeoutOrNull(settleMs) { focused.first { !it } } == null) return true
+    }
+}
+
+/**
+ * What the reader and a conversation's cards say for Save as's and the screen lock's notices (#2764): one of
+ * [MessageEffect.AttachmentNeedsUnlock], [MessageEffect.StillLocked], [MessageEffect.ScreenLockMissing],
+ * [MessageEffect.AttachmentKeysUnavailable], [MessageEffect.UnlockBusy],
+ * [MessageEffect.AttachmentSaved] or [MessageEffect.AttachmentNotSaved].
+ */
+internal fun attachmentNoticeText(effect: MessageEffect): Int =
+    when (effect) {
+        MessageEffect.AttachmentNeedsUnlock -> R.string.attachment_needs_unlock_open
+        MessageEffect.StillLocked -> pgpRetryRefusedText()
+        MessageEffect.ScreenLockMissing -> R.string.app_lock_no_credential
+        MessageEffect.AttachmentKeysUnavailable -> R.string.pgp_failure_keys_unavailable
+        MessageEffect.UnlockBusy -> R.string.unlock_busy
+        MessageEffect.AttachmentSaved -> R.string.attachment_saved
+        is MessageEffect.AttachmentNotSaved ->
+            when (effect.reason) {
+                SaveRefusal.FAILED -> R.string.attachment_cant_save
+                SaveRefusal.NEEDS_UNLOCK -> R.string.attachment_needs_unlock_save
+                SaveRefusal.NO_SCREEN_LOCK -> R.string.app_lock_no_credential
+                SaveRefusal.KEYS_UNAVAILABLE -> R.string.pgp_failure_keys_unavailable
+            }
+        else -> error("Not an attachment notice: $effect")
+    }
 
 /** What a refused action says (#1383: the reader and a conversation's expanded messages). */
 internal fun actionRefusalText(reason: ActionRefusal): Int =

@@ -1,7 +1,8 @@
 name: self-review
 
 # Fails a ready fleet pull request whose body has no line of its own in exactly
-# the form "Self-review: done (<n> findings, <m> fixed)" (#1200). merge.ps1
+# the form "Self-review: done (medium, <n> findings, <m> fixed)" (#1200; the level
+# may be any of the /code-review ones or left out, #1615). merge.ps1
 # refuses such a PR at merge time (#981), and three cleared, green PRs cost a
 # round trip each on 30 Nov; this check says so as soon as the PR is ready.
 # Drafts, PRs without the `fleet` label, docs-only PRs and Renovate's pass.

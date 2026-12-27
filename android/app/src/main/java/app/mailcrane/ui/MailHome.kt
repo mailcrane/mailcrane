@@ -12,6 +12,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -52,7 +53,7 @@ import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.compose.nextLeftOutcome
-import app.mailcrane.ui.compose.shareTextCutNote
+import app.mailcrane.ui.compose.shareNotes
 import app.mailcrane.ui.compose.shareToOpen
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.InviteOutcome
@@ -75,6 +76,8 @@ fun MailHome(
     accountId: Long,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onSwitchAccount: (Long) -> Unit = {},
+    /** Opens folder [Long] of account [Long] (#1856), for "Go to" on a message of another account. */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onAddAccount: () -> Unit = {},
     onRemoveAccount: (Long) -> Unit = {},
     onAccountsChanged: () -> Unit = {},
@@ -164,7 +167,7 @@ fun MailHome(
         val share = shareToOpen(shareRequest, composing) ?: return@LaunchedEffect
         openCompose(newPrefill = share)
         // Said on the snackbar that shows over Compose, like Undo's notes.
-        if (share.textCut) undoNotes.value += shareTextCutNote(resources)
+        undoNotes.value += shareNotes(share, resources)
         opened()
     }
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
@@ -261,6 +264,7 @@ fun MailHome(
                     accountId = accountId,
                     accounts = accounts,
                     onSwitchAccount = onSwitchAccount,
+                    onOpenAccountFolder = onOpenAccountFolder,
                     onAddAccount = onAddAccount,
                     onRemoveAccount = onRemoveAccount,
                     onAccountsChanged = onAccountsChanged,
@@ -281,7 +285,7 @@ fun MailHome(
                     },
                     onComposeTo = {
                         // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
-                        if (openCompose(newPrefill = it) && it.textCut) undoNotes.value += shareTextCutNote(resources)
+                        if (openCompose(newPrefill = it)) undoNotes.value += shareNotes(it, resources)
                     },
                     composeFabModifier = shared,
                     notice = notice,
@@ -290,6 +294,7 @@ fun MailHome(
             },
         )
         // Just above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
+        // navigationBarsPadding first: imePadding then pads only what the keyboard adds beyond the bar (#1982).
         UndoSendSnackbarHost(
             snackbar = undoSnackbar,
             offer = undoable,
@@ -297,6 +302,7 @@ fun MailHome(
             modifier =
                 Modifier
                     .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
                     .imePadding()
                     .padding(bottom = if (composing) 8.dp else 88.dp),
         )
