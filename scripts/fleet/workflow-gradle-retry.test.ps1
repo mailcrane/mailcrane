@@ -26,10 +26,10 @@ $text = [IO.File]::ReadAllText((Join-Path $root '.github/workflows/release.yml')
 $m = [regex]::Match($text, '(?ms)^      - name: Build the unsigned release APK and AAB\s*$(.*?)(?=^      - name: |\z)')
 Check $m.Success 'release.yml has the step "Build the unsigned release APK and AAB"'
 $step = $m.Groups[1].Value
-$retryCall = [regex]::Matches($step, '(?m)^(\s*)(bash )?(\.\./)?scripts/ci/gradle-retry\.sh\b.*$')
+$retryCall = [regex]::Matches($step, '(?m)^(\s*)(GRADLE_RETRY_429_FLOORS=\S+ )?(bash )?(\.\./)?scripts/ci/gradle-retry\.sh\b.*$')
 $retryCall = @($retryCall | Where-Object { $_.Value -match 'gradle-retry\.sh' })
 Check ($retryCall.Count -eq 1) 'the step calls scripts/ci/gradle-retry.sh exactly once'
-Check ($step -match '(?m)^\s*if \[ "\$NIGHTLY" = true \]; then\s*\n\s*bash \.\./scripts/ci/gradle-retry\.sh \d+ -- \./gradlew ') 'the retry is called only inside "if NIGHTLY = true"'
+Check ($step -match '(?m)^\s*if \[ "\$NIGHTLY" = true \]; then\s*\n\s*GRADLE_RETRY_429_FLOORS=120,300 bash \.\./scripts/ci/gradle-retry\.sh \d+ -- \./gradlew ') 'the retry is called only inside "if NIGHTLY = true", with the 429 floors (#3134)'
 Check ($step -match '(?m)^\s*else\s*\n\s*\./gradlew --no-daemon "\$\{crypto_ui\[@\]\}" assembleRelease bundleRelease checkFreeDependencies\s*\n\s*fi') 'the non-nightly path runs ./gradlew directly, once'
 Check ($step -match 'crypto_ui=\(-PmailcraneNightlyCryptoUi=true\)') 'the crypto_ui flag is unchanged'
 Check ([regex]::Matches($step, 'assembleRelease bundleRelease checkFreeDependencies').Count -eq 2) 'the three Gradle tasks appear on both paths'
@@ -38,7 +38,7 @@ Check ($step -notmatch 'continue-on-error') 'the step has no continue-on-error'
 # The nightly's first Gradle run is the cargo xtask ci step (run 50989670540 failed there): it retries too, in
 # the nightly only; and ci.yml's pick step runs this test for a change to the script alone (#1988).
 $x = [regex]::Match($text, '(?ms)^      - name: cargo xtask ci\s*$(.*?)(?=^      - name: |^      # |\z)')
-Check ($x.Success -and $x.Groups[1].Value -match 'if \[ "\$NIGHTLY" = true \]; then\s*\n\s*bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict\s*\n\s*else\s*\n\s*cargo xtask ci --strict\s*\n\s*fi') 'the cargo xtask ci step retries only in the nightly'
+Check ($x.Success -and $x.Groups[1].Value -match 'if \[ "\$NIGHTLY" = true \]; then\s*\n\s*rc=0\s*\n\s*cargo xtask ci --strict --skip android \|\| rc=\$\?\s*\n\s*GRADLE_RETRY_429_FLOORS=120,300 bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android \|\| rc=\$\?\s*\n\s*exit "\$rc"\s*\n\s*else\s*\n\s*cargo xtask ci --strict\s*\n\s*fi') 'the cargo xtask ci step retries only in the nightly, and only its android step (#3134)'
 $ci = [IO.File]::ReadAllText((Join-Path $root '.github/workflows/ci.yml')) -replace "`r", ''
 $iRetry = $ci.IndexOf('scripts/ci/gradle-retry.sh) other=true; fleet_reads=true ;;')
 $iGlob = $ci.IndexOf('scripts/*.md | scripts/*.ps1 | scripts/*.sh')
@@ -111,7 +111,7 @@ exit 0
     [IO.File]::WriteAllText("$tmp/bin/sleep", ('#!/bin/sh' + "`n" + 'echo "$1" >> "$FIX/slept"' + "`n"))
     $plugin = "FAILURE: Build failed with an exception.`n* What went wrong:`nPlugin [id: 'org.jetbrains.kotlin.plugin.compose', version: '2.4.21'] was not found in any of the following sources:`n"
     $kotlin = "e: file:///work/android/app/src/main/kotlin/app/mailcrane/Foo.kt:3:5 Unresolved reference: Bar`n"
-    function Run-Retry([string] $Name, [string[]] $Outs, [int[]] $Codes, [string] $WaitArg = '0', [switch] $NoWait) {
+    function Run-Retry([string] $Name, [string[]] $Outs, [int[]] $Codes, [string] $WaitArg = '0', [switch] $NoWait, [string] $Floors = '') {
         $fix = "$tmp/$Name"
         $null = New-Item -ItemType Directory -Path $fix -Force
         for ($i = 0; $i -lt $Outs.Count; $i++) {
@@ -119,7 +119,8 @@ exit 0
             [IO.File]::WriteAllText("$fix/code$($i + 1)", "$($Codes[$i])")
         }
         $waitPart = if ($NoWait) { '' } else { "$WaitArg " }
-        $sh = "export FIX='$(ToBash $fix)' PATH='$(ToBash $tmp)/bin':`$PATH`nbash '$scriptPath' ${waitPart}-- '$(ToBash $tmp)/gradlew' --no-daemon assembleRelease`n"
+        $floorPart = if ($Floors) { "export GRADLE_RETRY_429_FLOORS='$Floors'`n" } else { '' }
+        $sh = "${floorPart}export FIX='$(ToBash $fix)' PATH='$(ToBash $tmp)/bin':`$PATH`nbash '$scriptPath' ${waitPart}-- '$(ToBash $tmp)/gradlew' --no-daemon assembleRelease`n"
         [IO.File]::WriteAllText("$fix/run.sh", ($sh -replace "`r", ''))
         $old = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -167,9 +168,22 @@ exit 0
     $r = Run-Retry 'status429-always' @($r429, $r429, $r429, $r429) @(1, 1, 1, 7)
     Check ($r.Code -eq 1 -and $r.Count -eq 3) "a 429 every time: three runs, no fourth, the third run's exit code (got $($r.Code), $($r.Count))"
     Check ($r.Out -match '429 from the repository, retrying after 0 s' -and $r.Out -match '429 again, retrying after 0 s') 'a 429 prints its own two warnings'
-    $r = Run-Retry 'status429-waits' @($r429, $r429, $r429) @(1, 1, 5) '10'
+    $r = Run-Retry 'status429-plain' @($r429, $r429, $r429) @(1, 1, 5) '10'
+    $slept = @((Get-Content "$tmp/status429-plain/slept") | ForEach-Object { $_.Trim() })
+    Check ($slept.Count -eq 2 -and $slept[0] -eq '10' -and $slept[1] -eq '20') "with no floors set, the waits are N then 2N (got $($slept -join ','))"
+    $r = Run-Retry 'status429-waits' @($r429, $r429, $r429) @(1, 1, 5) '10' -Floors '120,300'
     $slept = @((Get-Content "$tmp/status429-waits/slept") | ForEach-Object { $_.Trim() })
-    Check ($r.Code -eq 5 -and $slept.Count -eq 2 -and $slept[0] -eq '10' -and $slept[1] -eq '20') "the waits are N then 2N, passed in (got $($slept -join ','))"
+    Check ($r.Code -eq 5 -and $slept.Count -eq 2 -and $slept[0] -eq '120' -and $slept[1] -eq '300') "with the nightly's floors, a 429 waits at least 120 s, then at least 300 s (#3134; got $($slept -join ','))"
+    Check ($r.Out -match '::error title=Gradle resolution error::429 from the repository on all three attempts') 'a 429 on the last attempt is named in the error line'
+    $r = Run-Retry 'status429-long' @($r429, $r429, $r429) @(1, 1, 1) '200' -Floors '120,300'
+    $slept = @((Get-Content "$tmp/status429-long/slept") | ForEach-Object { $_.Trim() })
+    Check ($slept.Count -eq 2 -and $slept[0] -eq '200' -and $slept[1] -eq '400') "a wait above the floors is kept: N then 2N (got $($slept -join ','))"
+    $r = Run-Retry 'non429-wait' @($plugin, "ok`n") @(1, 0) '10' -Floors '120,300'
+    Check ((Get-Content "$tmp/non429-wait/slept" -Raw).Trim() -eq '10') 'a resolution error that is not a 429 keeps the wait it is given'
+    $r = Run-Retry 'floors-bad' @("ok`n") @(0) '0' -Floors '120'
+    Check ($r.Code -eq 2 -and $r.Count -eq 0) 'floors without a comma are refused before anything runs'
+    $r = Run-Retry 'status429-last-kotlin' @($r429, $r429, $kotlin) @(1, 1, 1)
+    Check ($r.Code -eq 1 -and $r.Out -notmatch '::error title=Gradle resolution error::429') 'a real failure on the last attempt is not reported as a 429'
     $r = Run-Retry 'status429-third-ok' @($r429, $r429, "BUILD SUCCESSFUL`n") @(1, 1, 0)
     Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a 429 on attempt 2 followed by success on attempt 3: exit 0, three runs'
     $r = Run-Retry 'status429-then-kotlin' @($r429, $kotlin) @(1, 1)
