@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
@@ -16,7 +15,6 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.Density
@@ -196,7 +194,7 @@ class AccountLabelRowTest {
         showRow(MailboxDensity.COMFORTABLE)
         assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
         assertEquals(
-            listOf("Dev Mail 2 · 4", "${lri("test2@example.org")} · ${fsi("Shall we meet at noon?")}"),
+            listOf("Dev Mail 2 · 4", lri("test2@example.org"), "·", "Shall we meet at noon?"),
             rowLinesShown(),
         )
     }
@@ -267,11 +265,11 @@ class AccountLabelRowTest {
     }
 
     /**
-     * How the address's part of the preview line, "[address] ·" (#1824), is laid out: its paragraph direction, and
-     * the direction of the address in it.
+     * How the address on the preview line, drawn apart from the preview (#1824), is laid out: its paragraph
+     * direction, and the direction of the address in it.
      */
     private fun accountLayout(address: String): Pair<ResolvedTextDirection, ResolvedTextDirection> {
-        val layout = textLayout("${lri(address)} ·")
+        val layout = textLayout(lri(address))
         // An offset inside the address: past the LRI, on its first letter.
         return layout.getParagraphDirection(1) to layout.getBidiRunDirection(1)
     }
@@ -280,12 +278,11 @@ class AccountLabelRowTest {
     @Config(qualifiers = "ar")
     fun inAnRtlLayoutTheAddressStaysLeftToRight() {
         showRow(MailboxDensity.COMFORTABLE)
-        // The preview line leads with the address in an LTR isolate (#1728).
-        val preview = rowLinesShown()[1]
-        assertEquals("${lri("test2@example.org")} · ${fsi("Shall we meet at noon?")}", preview)
-        // Laid out right to left, as the layout is, with the address itself left to right; the preview beside it
-        // is a paragraph of its own, in its own direction (#1824).
-        assertEquals(ResolvedTextDirection.Rtl to ResolvedTextDirection.Ltr, accountLayout("test2@example.org"))
+        // The preview line leads with the address in an LTR isolate (#1728), drawn apart from the preview (#1824).
+        assertEquals(lri("test2@example.org"), rowLinesShown()[1])
+        // Laid out left to right, the address and the preview each a paragraph of its own, in its own direction:
+        // the row puts the address on the layout's start side (#1824).
+        assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, accountLayout("test2@example.org"))
         assertEquals(ResolvedTextDirection.Ltr, textLayout("Shall we meet at noon?").getParagraphDirection(0))
     }
 
@@ -306,11 +303,9 @@ class AccountLabelRowTest {
     @Test
     fun anRtlPreviewKeepsTheAddressOnTheStartSideOfAnLtrRow() {
         showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "שלום"))
-        val preview = rowLinesShown()[1]
-        assertEquals("${lri("test2@example.org")} · ${fsi("שלום")}", preview)
-        // An LTR line with the address left to right. This pins the output, not the forced direction: with the
-        // address isolated, first-strong detection would also fall back to the LTR layout (#1761 self-review). The
-        // preview is a paragraph of its own, right to left (#1824).
+        assertEquals(listOf(lri("test2@example.org"), "·", "שלום"), rowLinesShown().drop(1))
+        // The address left to right, and the preview a paragraph of its own, right to left (#1824); the row puts
+        // the address on the layout's start side, so it stays left in an LTR layout.
         assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, accountLayout("test2@example.org"))
         assertEquals(ResolvedTextDirection.Rtl, textLayout("שלום").getParagraphDirection(0))
     }
@@ -345,16 +340,30 @@ class AccountLabelRowTest {
     }
 
     @Test
-    fun theAccountPartIsTheTemplateUpToThePreview() {
-        val style = SpanStyle(color = Color.Red)
-        val part = accountPartOf("%1\$s · %2\$s", lri("a@example.org"), style)!!
-        assertEquals("${lri("a@example.org")} ·", part.text)
-        val spans = part.spanStyles.map { it.start to it.end }
-        assertEquals(listOf(0 to lri("a@example.org").length), spans)
-        // A template that puts the address after the preview, or text after it, keeps the line whole.
-        assertNull(accountPartOf("%2\$s · %1\$s", "a", style))
-        assertNull(accountPartOf("%1\$s: %2\$s.", "a", style))
-        assertNull(accountPartOf("%1\$s · %2\$s", null, style))
+    fun theSeparatorIsWhatTheTemplatePutsBetweenTheAddressAndThePreview() {
+        assertEquals("·", previewSeparatorOf("%1\$s · %2\$s"))
+        assertEquals("50%", previewSeparatorOf("%1\$s 50%% %2\$s"))
+        // A template that puts the address after the preview, text around them, or another format keeps the line
+        // whole.
+        assertNull(previewSeparatorOf("%2\$s · %1\$s"))
+        assertNull(previewSeparatorOf("%1\$s: %2\$s."))
+        assertNull(previewSeparatorOf("De %1\$s · %2\$s"))
+        assertNull(previewSeparatorOf("%1\$s %d %2\$s"))
+    }
+
+    @Test
+    @Config(qualifiers = "ar-w411dp-h891dp", fontScale = 2.0f)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun inAnRtlLayoutALongAddressAtLargeTextLeavesRoomForThePreview() {
+        // #1824 self-review: the address is capped and cut in the middle, so it stays on screen and the preview
+        // keeps part of the line.
+        val long = "averyveryverylongaccountname@subdomain.example.org"
+        showRow(MailboxDensity.COMFORTABLE, accountLabel = long)
+        val row = compose.onNodeWithTag("row").fetchSemanticsNode().boundsInRoot
+        val address = compose.onNode(hasText(lri(long)), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue("address $address, row $row", address.left >= row.left && address.right <= row.right)
+        val preview = textLayout("Shall we meet at noon?")
+        assertTrue("no preview drawn", preview.getLineEnd(0, visibleEnd = true) > 0)
     }
 
     @Test

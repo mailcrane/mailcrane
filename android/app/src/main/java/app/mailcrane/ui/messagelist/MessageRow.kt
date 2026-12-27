@@ -199,18 +199,22 @@ fun MessageRow(
                     }
                 }
         }
-    // The address's part of the preview line ("test2@example.org ·"), drawn apart from the preview (#1824): one
-    // line that mixes the layout's direction with the preview's lost the start of a long LTR preview in an RTL
-    // layout off the screen's edge, as the cut was worked out for the line's order, not the preview's. Apart, the
-    // preview is a paragraph in its own direction, cut at its own end. Null when the template doesn't end with the
-    // preview (or puts the address after it): that line is drawn whole, as before.
-    val accountPart =
-        remember(accountAndPreview, account, accountTemplate, accountStyle) {
-            accountPartOf(accountTemplate, account.takeIf { accountAndPreview != null }, accountStyle)
-        }
-    // The preview drawn beside it: a paragraph of its own takes its direction from its first strong letter, which
-    // an isolate around it would hide, so it has none, and no bidi controls of its own either.
+    // The address, the template's separator and the preview, drawn as three Texts (#1824): one line that mixed the
+    // layout's direction with the preview's lost the start of a long LTR preview in an RTL layout off the screen's
+    // edge, as the cut was worked out for the line's order, not the preview's. Apart, each is a paragraph in its
+    // own direction, cut at its own end. Null when the template doesn't run address, separator, preview: that line
+    // is drawn whole, as before.
+    val previewSeparator =
+        remember(accountTemplate) { previewSeparatorOf(accountTemplate) }.takeIf { accountAndPreview != null }
+    // The preview drawn apart: a paragraph of its own takes its direction from its first strong letter, which an
+    // isolate around it would hide, so it has none, and no bidi controls of its own either.
     val plainSnippet = remember(message.snippet) { withoutBidiControls(message.snippet) }
+    val drawnPreviewLines =
+        if (previewSeparator != null && account != null) {
+            listOf(account, previewSeparator, plainSnippet).filter { it.isNotEmpty() }
+        } else {
+            listOfNotNull(previewLine?.text)
+        }
     // Markers grow with the text, so they stay readable and aligned at large font sizes.
     val density = LocalDensity.current
     val iconSize = with(density) { 16.sp.toDp() }
@@ -242,7 +246,7 @@ fun MessageRow(
                             selecting -> RowLeading.CHECKBOX
                             else -> RowLeading.UNREAD_DOT
                         }
-                    rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
+                    rowLines = listOfNotNull(subjectLine.text, subjectAccount) + drawnPreviewLines
                     star?.let { drawnIcon = it }
                     priorityMark?.let { rowPriority = it }
                 }.then(
@@ -344,7 +348,7 @@ fun MessageRow(
                     // Cut in the middle, so both the mailbox and the domain stay readable (#1420).
                     Text(
                         text = subjectAccount,
-                        modifier = Modifier.padding(start = 6.dp).widthIn(max = COMPACT_ACCOUNT_MAX),
+                        modifier = Modifier.padding(start = 6.dp).widthIn(max = ACCOUNT_MAX_WIDTH),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
                         maxLines = 1,
@@ -389,17 +393,25 @@ fun MessageRow(
                     )
                 }
             }
-            if (previewLine != null && accountPart != null) {
-                // The address first, on the layout's start side, then the preview in what's left, each cut at its
-                // own end: a long address at large text leaves the preview no room, never adds a line (#1824).
+            if (previewLine != null && previewSeparator != null && account != null) {
+                // The address on the layout's start side, capped and cut in the middle as in a compact row, so the
+                // preview always keeps most of the line; then the preview in what's left, cut at its own end
+                // (#1824). Each Text has one direction, so neither loses its start off the edge.
                 Row(Modifier.fillMaxWidth()) {
                     Text(
-                        text = accountPart,
-                        modifier = Modifier.alignByBaseline().padding(end = 4.dp),
-                        style = MaterialTheme.typography.bodySmall.copy(textDirection = previewDirection),
+                        text = account,
+                        modifier = Modifier.alignByBaseline().widthIn(max = ACCOUNT_MAX_WIDTH),
+                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
                         color = colors.onSurfaceVariant,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        overflow = TextOverflow.MiddleEllipsis,
+                    )
+                    Text(
+                        text = previewSeparator,
+                        modifier = Modifier.alignByBaseline().padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
                     )
                     Text(
                         text = plainSnippet,
@@ -517,8 +529,11 @@ private val CORNER_DOT = 10.dp
 private val CORNER_DOT_RING = 14.dp
 private val CORNER_DOT_OFFSET = 4.dp
 
-/** The widest a compact row's account address gets, so the subject beside it keeps most of the line (#1420). */
-private val COMPACT_ACCOUNT_MAX = 120.dp
+/**
+ * The widest a row's account address gets beside the subject or the preview, so that keeps most of the line (#1420,
+ * #1824).
+ */
+private val ACCOUNT_MAX_WIDTH = 120.dp
 
 /** Which date a row shows: the list's short one, or a conversation's with the time (#399). */
 enum class RowDateStyle { LIST, CONVERSATION }
@@ -701,23 +716,16 @@ internal fun formatConversationDate(
     }
 
 /**
- * The part of [template] ("%1$s · %2$s") before the preview, with [account] in it in [style] and no trailing
- * space (#1824): null without an account, or when the template doesn't end with the preview or puts the address
- * after it.
+ * What [template] ("%1$s · %2$s") puts between the address and the preview, trimmed ("·"), for a row that draws
+ * them apart (#1824): null unless the template is the address, that separator and the preview, in that order.
  */
-internal fun accountPartOf(
-    template: String,
-    account: String?,
-    style: SpanStyle,
-): AnnotatedString? {
-    if (account == null) return null
-    val previewAt = template.indexOf("%2\$s")
-    val accountAt = template.indexOf("%1\$s")
-    if (previewAt < 0 || previewAt + "%2\$s".length != template.length || accountAt !in 0 until previewAt) return null
-    val before = String.format(Locale.ROOT, template.substring(0, accountAt))
-    val part = String.format(Locale.ROOT, template.substring(0, previewAt), account).trimEnd()
-    return buildAnnotatedString {
-        append(part)
-        addStyle(style, before.length, before.length + account.length)
-    }
+internal fun previewSeparatorOf(template: String): String? {
+    val account = "%1\$s"
+    val preview = "%2\$s"
+    if (!template.startsWith(account) || !template.endsWith(preview)) return null
+    if (template.length < account.length + preview.length) return null
+    val between = template.substring(account.length, template.length - preview.length)
+    // A literal "%" in the separator is written "%%"; any other format would need arguments it doesn't get.
+    if (between.replace("%%", "").contains('%')) return null
+    return between.replace("%%", "%").trim()
 }
