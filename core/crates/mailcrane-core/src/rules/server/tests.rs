@@ -1084,9 +1084,9 @@ async fn no_rules_means_no_script() {
     assert!(server.scripts().is_empty() && server.active().is_none());
 }
 
-/// #1366: a List-Id rule compiles to a new test, so an app update changes
-/// the script's hash and the next due sync uploads it again, without any
-/// edit to the rule. Until then the server runs the old test, so the
+/// #1366, #1734: a List-Id rule compiles to a new test, so an app update
+/// changes the script's hash and the next due sync uploads it again, without
+/// any edit to the rule. Until then the server runs the old test, so the
 /// device runs the rule.
 #[tokio::test]
 async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
@@ -1106,15 +1106,11 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
     let on = || on_server(&f.store, f.account).expect("ids");
     assert_eq!(on(), HashSet::from([id]));
     let script = server.scripts()[SCRIPT_NAME].clone();
-    assert!(
-        script.contains("header :matches \"list-id\" \"*<*shop.example*>*\""),
-        "{script}"
-    );
-    // The script an older version uploaded for the same rule.
-    let old = script.replace(
-        "header :matches \"list-id\" \"*<*shop.example*>*\"",
-        "header :contains \"list-id\" \"<shop.example>\"",
-    );
+    let test = "anyof(header :matches \"list-id\" \"*<*shop.example*>*\", \
+                allof(not header :contains \"list-id\" \"<\", header :contains \"list-id\" \"shop.example\"))";
+    assert!(script.contains(test), "{script}");
+    // The script an older version (before #1734) uploaded for the same rule.
+    let old = script.replace(test, "header :matches \"list-id\" \"*<*shop.example*>*\"");
     let mut state = f
         .store
         .server_rules(f.account)

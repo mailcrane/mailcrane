@@ -3,7 +3,8 @@
 //! The rules keep their local meaning (M4-09):
 //!
 //! - they run in order; a rule's text tests are "contains", ignoring case
-//!   (a List-Id test looks only inside the id's angle brackets, #1366);
+//!   (a List-Id test looks only inside the id's angle brackets, #1366, or
+//!   in the whole value when it has none, #1734);
 //! - flag actions (mark read, flag) add up;
 //! - of the moving actions (move, archive, delete) the first matching rule's
 //!   wins;
@@ -265,19 +266,24 @@ fn domain_tests(domains: &[&str], comparator: &str) -> Vec<String> {
 /// gives `*`, `?` and `\` a meaning, and an id holds only
 /// `[A-Za-z0-9._+=-]` (`list_id_of` in mailcrane-mime): text with any other
 /// character can't match on the device either, so it is `false`, never a
-/// live wildcard. A List-Id without brackets matches nowhere once the rule
-/// is on the server: the server needs the brackets, as the old
-/// `:contains "<id>"` did, and the device skips a rule the server runs
-/// (#1734).
+/// live wildcard. A List-Id without brackets (`List-Id: deals.shop.example.com`,
+/// which RFC 2919 §3 doesn't allow but some senders write) is the id on the
+/// device, so the second test matches the text anywhere in a value that holds
+/// no `<` (#1734). The device also wants that bare value to be one id (no
+/// space, at least one dot); Sieve can't say so, so a bare value the device
+/// refuses can still match here.
 fn list_id_test(text: &str, comparator: &str) -> String {
     let id = text.trim_start_matches('<').trim_end_matches('>');
     let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=');
     if id.is_empty() || !id.chars().all(id_char) {
         return "false".into();
     }
+    let header = "\"list-id\"";
     format!(
-        "header :matches{comparator} \"list-id\" {}",
-        quote(&format!("*<*{id}*>*"))
+        "anyof(header :matches{comparator} {header} {}, \
+         allof(not header :contains{comparator} {header} \"<\", header :contains{comparator} {header} {}))",
+        quote(&format!("*<*{id}*>*")),
+        quote(id)
     )
 }
 
@@ -514,7 +520,9 @@ mod tests {
              if header :contains \"from\" \"boss@example.org\" {{\r\n  addflag [\"\\\\Flagged\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  fileinto \"Bills\";\r\n}}\r\n\
-             elsif header :matches \"list-id\" \"*<*news.example.net*>*\" {{\r\n  discard;\r\n}}\r\n"
+             elsif anyof(header :matches \"list-id\" \"*<*news.example.net*>*\", \
+             allof(not header :contains \"list-id\" \"<\", header :contains \"list-id\" \"news.example.net\")) \
+             {{\r\n  discard;\r\n}}\r\n"
         );
         assert_eq!(script, want);
     }
@@ -615,23 +623,29 @@ mod tests {
         }
     }
 
+    /// What a List-Id test for `id` compiles to, with `c` the comparator part.
+    fn list_id_want(c: &str, id: &str) -> String {
+        format!(
+            "anyof(header :matches{c} \"list-id\" \"*<*{id}*>*\", \
+             allof(not header :contains{c} \"list-id\" \"<\", header :contains{c} \"list-id\" \"{id}\"))"
+        )
+    }
+
     /// #1366: a List-Id test is "contains" inside the brackets, written
-    /// from RFC 5228 §2.7.1.
+    /// from RFC 5228 §2.7.1; the id is the text without `<>` or spaces.
     #[test]
     fn a_list_id_test_matches_inside_the_brackets() {
         let none = Extensions::default();
-        for (text, want) in [
-            ("qalist", "header :matches \"list-id\" \"*<*qalist*>*\""),
-            (
-                "<news.example.net>",
-                "header :matches \"list-id\" \"*<*news.example.net*>*\"",
-            ),
-            (
-                " a-b_c+d=e.NET ",
-                "header :matches \"list-id\" \"*<*a-b_c+d=e.NET*>*\"",
-            ),
+        for (text, id) in [
+            ("qalist", "qalist"),
+            ("<news.example.net>", "news.example.net"),
+            (" a-b_c+d=e.NET ", "a-b_c+d=e.NET"),
         ] {
-            assert_eq!(test_text(&list_id(text), &none), want, "{text:?}");
+            assert_eq!(
+                test_text(&list_id(text), &none),
+                list_id_want("", id),
+                "{text:?}"
+            );
         }
         let casemap = Extensions {
             unicode_casemap: true,
@@ -639,7 +653,28 @@ mod tests {
         };
         assert_eq!(
             test_text(&list_id("qalist"), &casemap),
-            "header :matches :comparator \"i;unicode-casemap\" \"list-id\" \"*<*qalist*>*\""
+            list_id_want(" :comparator \"i;unicode-casemap\"", "qalist")
+        );
+    }
+
+    /// #1734: a List-Id written without brackets (`List-Id: deals.shop.example.com`,
+    /// which RFC 2919 §3 doesn't allow) is the id on the device (`list_id_of`), so
+    /// on the server too the text may be anywhere in a value that holds no `<`.
+    #[test]
+    fn a_list_id_test_also_matches_a_value_without_brackets() {
+        let bare = list_id_want;
+        let none = Extensions::default();
+        assert_eq!(
+            test_text(&list_id("shop.example"), &none),
+            bare("", "shop.example")
+        );
+        let casemap = Extensions {
+            unicode_casemap: true,
+            ..ALL
+        };
+        assert_eq!(
+            test_text(&list_id("<news.example.net>"), &casemap),
+            bare(" :comparator \"i;unicode-casemap\"", "news.example.net")
         );
     }
 
