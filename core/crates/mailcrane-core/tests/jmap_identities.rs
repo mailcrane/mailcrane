@@ -367,6 +367,9 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              DROP TABLE imap_search_rows;
              DROP TRIGGER gone_copies_remember;
              DROP TABLE gone_copies;
+             ALTER TABLE accounts DROP COLUMN own_domains;
+             ALTER TABLE accounts DROP COLUMN outside_note_enabled;
+             ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              ALTER TABLE drafts DROP COLUMN security_chosen;

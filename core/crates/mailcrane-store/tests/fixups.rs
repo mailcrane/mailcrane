@@ -265,6 +265,9 @@ fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
          DROP TABLE one_time_fixup_failures;
          DROP TRIGGER gone_copies_remember;
          DROP TABLE gone_copies;
+         ALTER TABLE accounts DROP COLUMN own_domains;
+         ALTER TABLE accounts DROP COLUMN outside_note_enabled;
+         ALTER TABLE accounts DROP COLUMN reply_all_threshold;
          PRAGMA user_version = 84;",
     )?;
     assert!(holds_needle(&path)?, "the setup left no password to find");

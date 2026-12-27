@@ -874,6 +874,9 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
              DROP TABLE imap_search_rows;
              DROP TRIGGER gone_copies_remember;
              DROP TABLE gone_copies;
+             ALTER TABLE accounts DROP COLUMN own_domains;
+             ALTER TABLE accounts DROP COLUMN outside_note_enabled;
+             ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
@@ -1236,6 +1239,9 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
              DROP TABLE imap_search_rows;
              DROP TRIGGER gone_copies_remember;
              DROP TABLE gone_copies;
+             ALTER TABLE accounts DROP COLUMN own_domains;
+             ALTER TABLE accounts DROP COLUMN outside_note_enabled;
+             ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
