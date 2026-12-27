@@ -46,7 +46,7 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                `am kill app.mailcrane.debug` (sent once more if the process survives; that package only, fixed in the script: no argument, and
                                nothing from the flow file reaches it), then polls `pidof` until the process is gone.
                                `am kill` spares a process with a foreground service (#3053): if it is still there after half
-                               the timeout, the step runs `run-as app.mailcrane.debug kill -9 <pid>` (the debug build is
+                               the timeout (once, after it, when a slow adb used the window up), the step runs `run-as app.mailcrane.debug kill -9 <pid>` (the debug build is
                                debuggable; emulator only) and prints which way it went. That is a real process death, not
                                force-stop, so relaunch restores saved state. Fails when it is still there after 10 s
                                (QA_FLOW_KILL_S for tests). HOME comes first. Saved state stays on disk.
@@ -321,7 +321,8 @@ function Send-RunAsKill([string] $Pids) {
         if ($k.Code -eq 0) { $sent++ } else { $denied = "$($k.Out)".Trim() }
     }
     if ($sent -gt 0) { Write-Host "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as."; return '' }
-    return "; run-as kill failed ($denied): is this the debug build?"
+    $hint = if ($denied -match 'debuggable|package|not found|unknown') { ': is this the debug build?' } else { '' }
+    return "; run-as kill failed ($denied)$hint"
 }
 function Stop-AppProcess {
     Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_HOME')
