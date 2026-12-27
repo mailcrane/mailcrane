@@ -259,4 +259,6 @@
     <string name="settings_attachment_reminder_summary">Ask before sending when the message mentions an attachment but has none</string>
     <!-- #3019: other words Settings search finds the reminder by, comma-separated as the other search_syn_ strings. -->
     <string name="search_syn_attachment_reminder">attachment, file, forgot, missing attachment</string>
+    <!-- Account page, Sign-in row: a JMAP account that signs in with an app token (#1854). -->
+    <string name="account_page_sign_in_token">Signs in with an app token</string>
 </resources>

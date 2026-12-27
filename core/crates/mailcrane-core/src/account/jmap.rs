@@ -36,26 +36,42 @@ pub fn looks_like_token(secret: &str) -> bool {
     TOKEN_PREFIXES.iter().any(|p| secret.starts_with(p))
 }
 
-/// Held for reading while a JMAP request reads an account's secret and how
-/// it signs in, and for writing while Update password changes both (#1194
-/// self-review): otherwise a sync could pair a new token with the old
-/// password kind, be refused, and sign the account out again. Both sides
-/// only read or write local storage under it, never the network.
-static SECRET_SWAP: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// One lock per account, held for reading while a JMAP request reads the
+/// account's secret and how it signs in, and for writing while Update
+/// password changes both (#1194 self-review): otherwise a sync could pair a
+/// new token with the old password kind, be refused, and sign the account
+/// out again. Keyed by account (#1854), so a swap on one account never holds
+/// up another's reads. Both sides only read or write local storage under it,
+/// never the network.
+static SECRET_SWAPS: std::sync::Mutex<
+    std::collections::BTreeMap<AccountId, std::sync::Arc<std::sync::RwLock<()>>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Runs `read`, which reads a JMAP account's secret and its kind, so that it
-/// sees both from before or both from after an Update password.
-pub fn read_secret_and_kind<T>(read: impl FnOnce() -> T) -> T {
-    let _guard = SECRET_SWAP
+/// `account`'s lock in [`SECRET_SWAPS`]. Locks no one holds are dropped on
+/// the way, so the map only keeps those in use.
+fn secret_swap(account: AccountId) -> std::sync::Arc<std::sync::RwLock<()>> {
+    let mut locks = SECRET_SWAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    std::sync::Arc::clone(locks.entry(account).or_default())
+}
+
+/// Runs `read`, which reads JMAP account `account`'s secret and its kind, so
+/// that it sees both from before or both from after an Update password.
+pub fn read_secret_and_kind<T>(account: AccountId, read: impl FnOnce() -> T) -> T {
+    let lock = secret_swap(account);
+    let _guard = lock
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     read()
 }
 
-/// Runs `swap`, which changes a JMAP account's secret and its kind, with
-/// no [`read_secret_and_kind`] between its writes.
-pub(crate) fn swap_secret_and_kind<T>(swap: impl FnOnce() -> T) -> T {
-    let _guard = SECRET_SWAP
+/// Runs `swap`, which changes JMAP account `account`'s secret and its kind,
+/// with no [`read_secret_and_kind`] for that account between its writes.
+pub(crate) fn swap_secret_and_kind<T>(account: AccountId, swap: impl FnOnce() -> T) -> T {
+    let lock = secret_swap(account);
+    let _guard = lock
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     swap()

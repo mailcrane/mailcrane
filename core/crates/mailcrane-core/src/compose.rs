@@ -960,7 +960,7 @@ pub(crate) fn send_settings(
     // (#1601); only no password at all is "missing" (#1493).
     // The secret and how it signs in, from the same side of an Update
     // password (#1194 self-review).
-    let (password, token) = crate::account::jmap::read_secret_and_kind(|| {
+    let (password, token) = crate::account::jmap::read_secret_and_kind(account_id, || {
         let password = secrets
             .get(&SecretKey::account_password(account_id.0))
             .map_err(|e| match e {
