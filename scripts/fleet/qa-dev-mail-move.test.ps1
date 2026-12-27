@@ -35,7 +35,8 @@ exit 0
 # each change. Every command after LOGIN goes to sent.txt as it came. LOGIN takes test@ and test2@example.org with the
 # password as atoms. SELECT and the target of MOVE and COPY must be a quoted folder that exists (INBOX in any case),
 # or NO [NONEXISTENT]. UID SEARCH SUBJECT "<text>" matches a subject holding the text, any case. FAKE_NOMOVE=1: UID MOVE
-# answers BAD. FAKE_NOSEARCH=1: UID SEARCH answers NO.
+# answers BAD. FAKE_NOSEARCH=1: UID SEARCH answers NO. CAPABILITY names UIDPLUS unless FAKE_NOUIDPLUS=1.
+# FAKE_NOEXPUNGE=1: UID EXPUNGE answers NO.
 Set-Content -LiteralPath (Join-Path $dir 'server.ps1') -Encoding utf8 -Value @'
 param([int] $Port, [string] $Dir, [string] $Pfx)
 $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($Pfx, 'x')
@@ -80,6 +81,7 @@ while ($true) {
                 if ($tok.Count -eq 2 -and $tok[0] -cmatch '^test2?@example\.org$' -and $tok[1] -ceq 'password') { $user = $tok[0]; Send $s "$tag OK LOGIN completed`r`n" }
                 else { Send $s "$tag NO authentication failed`r`n" }
             }
+            elseif ($cmd -eq 'CAPABILITY') { Send $s "* CAPABILITY IMAP4rev1$(if (-not $env:FAKE_NOUIDPLUS) { ' UIDPLUS' })`r`n$tag OK CAPABILITY completed`r`n" }
             elseif ($cmd -eq 'SELECT') {
                 $q = [regex]::Match([string]$rest, '^"(.*)"$')
                 $f = if ($q.Success) { Find-Folder $user $q.Groups[1].Value } else { $null }
@@ -118,6 +120,8 @@ while ($true) {
                     }
                 }
                 elseif ($sub -eq 'STORE' -and $m.Groups['rest'].Value -ceq '+FLAGS.SILENT (\Deleted)') { foreach ($x in $inSet) { $x.Deleted = $true }; Save-State; Send $s "$tag OK STORE completed`r`n" }
+                elseif ($sub -eq 'STORE' -and $m.Groups['rest'].Value -ceq '-FLAGS.SILENT (\Deleted)') { foreach ($x in $inSet) { $x.Deleted = $false }; Save-State; Send $s "$tag OK STORE completed`r`n" }
+                elseif ($sub -eq 'EXPUNGE' -and $env:FAKE_NOEXPUNGE) { Send $s "$tag NO [CANNOT] not today`r`n" }
                 elseif ($sub -eq 'EXPUNGE' -and $args2 -match '^[0-9,]+$') {
                     $set = @($args2 -split ',' | ForEach-Object { [int]$_ })
                     foreach ($x in @($msgs | Where-Object { $_.User -ceq $user -and $_.Folder -ceq $sel -and $_.Deleted -and $set -contains $_.Uid })) { $null = $msgs.Remove($x) }
@@ -216,6 +220,7 @@ try {
         @{ n = 'no arguments'; a = @(); m = 'Subject is required' },
         @{ n = 'no -From'; a = @('-Subject', 'x', '-To', 'Archive'); m = 'From is required' },
         @{ n = 'no -To'; a = @('-Subject', 'x', '-From', 'INBOX'); m = 'To is required' },
+        @{ n = 'a -Subject of only spaces'; a = @('-Subject', '   ', '-From', 'INBOX', '-To', 'Archive'); m = 'something other than spaces' },
         @{ n = 'an empty -Subject'; a = @('-Subject', '""', '-From', 'INBOX', '-To', 'Archive'); m = 'Subject must not be empty' },
         @{ n = 'an empty -From'; a = @('-Subject', 'x', '-From', '""', '-To', 'Archive'); m = 'From must not be empty' },
         @{ n = 'an empty -To'; a = @('-Subject', 'x', '-From', 'INBOX', '-To', '""'); m = 'To must not be empty' },
@@ -292,12 +297,25 @@ try {
     $env:FAKE_NOMOVE = '1'
     Start-Server
     $r = Invoke-Move @('-Subject', 'REPORT', '-From', 'INBOX', '-To', '   ')
-    $want = @('SELECT "INBOX"', 'UID SEARCH SUBJECT "REPORT"', 'UID MOVE 1,3 "   "', 'UID COPY 1,3 "   "', 'UID STORE 1,3 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 1,3')
+    $want = @('SELECT "INBOX"', 'UID SEARCH SUBJECT "REPORT"', 'UID MOVE 1,3 "   "', 'CAPABILITY', 'UID COPY 1,3 "   "', 'UID STORE 1,3 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 1,3')
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match "moved 2 message\(s\) from 'INBOX' to '   '" -and (Test-Sent $want)) 'MOVE gets BAD: UID COPY, UID STORE +FLAGS.SILENT (\Deleted), UID EXPUNGE, in that order'
     Check ((Get-Folder 'Quarterly report') -ceq '   ' -and (Get-Folder 'Re: quarterly REPORT') -ceq '   ' -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'after the fallback the two are in the new folder only, the other stayed'
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Nowhere')
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match "refused the copy to 'Nowhere'" -and @(Get-Sent | Where-Object { $_ -match 'STORE|EXPUNGE' }).Count -eq 0 -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'fallback COPY gets NO: exit 1, no STORE or EXPUNGE, nothing lost'
-    Remove-Item Env:\FAKE_NOMOVE
+    # ---- the expunge fails: the flag comes off again, the originals stay
+    $env:FAKE_NOEXPUNGE = '1'
+    Start-Server
+    $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Archive')
+    $want = @('SELECT "INBOX"', 'UID SEARCH SUBJECT "Lunch"', 'UID MOVE 2 "Archive"', 'CAPABILITY', 'UID COPY 2 "Archive"', 'UID STORE 2 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 2', 'UID STORE 2 -FLAGS.SILENT (\Deleted)')
+    $orig = @(Get-State | Where-Object { $_ -ceq 'test@example.org|2|INBOX|Lunch on Friday|False' })
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'refused to expunge' -and $r.Out -match 'unflagged' -and $r.Out -match 'by hand' -and (Test-Sent $want) -and $orig.Count -eq 1) 'the expunge gets NO: exit 1, the \Deleted flag taken back off, the copies named'
+    Remove-Item Env:\FAKE_NOEXPUNGE
+    # ---- no MOVE and no UIDPLUS: nothing copied
+    $env:FAKE_NOUIDPLUS = '1'
+    Start-Server
+    $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Archive')
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'neither MOVE nor UIDPLUS' -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH SUBJECT "Lunch"', 'UID MOVE 2 "Archive"', 'CAPABILITY')) -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'no MOVE and no UIDPLUS: exit 1, no COPY, nothing changed'
+    Remove-Item Env:\FAKE_NOMOVE, Env:\FAKE_NOUIDPLUS
 
     # ---- the server says NO to the search; an account it does not know
     $env:FAKE_NOSEARCH = '1'
@@ -311,7 +329,7 @@ try {
 }
 finally {
     if ($serverProc) { Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue }
-    Remove-Item Env:\QA_EMU, Env:\QA_DEVMAIL_PORT, Env:\QA_DEVMAIL_CA, Env:\FAKE_EMU_DOWN, Env:\FAKE_NOMOVE, Env:\FAKE_NOSEARCH -ErrorAction SilentlyContinue
+    Remove-Item Env:\QA_EMU, Env:\QA_DEVMAIL_PORT, Env:\QA_DEVMAIL_CA, Env:\FAKE_EMU_DOWN, Env:\FAKE_NOMOVE, Env:\FAKE_NOSEARCH, Env:\FAKE_NOUIDPLUS, Env:\FAKE_NOEXPUNGE -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 200
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
