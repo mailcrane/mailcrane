@@ -619,6 +619,7 @@ class ComposeViewModel
         private val deviceContacts: DeviceContacts = NoDeviceContacts,
         private val clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
         private val debugTools: DebugTools = NoDebugTools,
+        private val leftResults: ComposeLeftResults = ComposeLeftResults(),
     ) : ViewModel() {
         private var suggesting: Job? = null
 
@@ -704,6 +705,13 @@ class ComposeViewModel
         ) {
             // A screen still fading out after its message closed may start it again as its arguments clear (#1981):
             // that would pick a sender, and a signature, for the next message before it is opened.
+            // The screen of a message [screenGone] ended came back (a home kept behind Add account, #2853
+            // self-review): it closes, as its message is over, rather than showing a blank Compose with no sender.
+            if (session != null && session == goneSession) {
+                goneSession = null
+                _state.update { it.copy(result = ComposeResult.Closed) }
+                return
+            }
             if (session != null && session == closedSession) return
             // The screen of the message on screen left without closing it (#1989): an account switch, the app lock or
             // a store re-open dropped it, so reset() never ran. That message is kept as a draft of its own account,
@@ -1184,6 +1192,24 @@ class ComposeViewModel
             }
 
         /**
+         * The screen of [session] left for good, not for a rotation, without closing its message (#2853 review): an
+         * account switch or the app lock removed it. A message being sent, or sent with its result not yet handled,
+         * ends now, so its outcome reaches [leftResults] when the send ends, not at the next Compose's [start], after
+         * its Undo window. A message still being written is left to [start] (#1989): a home kept while Add account
+         * is in front gives the same session back, and its message stays open.
+         */
+        fun screenGone(session: Long) {
+            if (session != startedSession || session == closedSession) return
+            val s = _state.value
+            if (!s.sending && s.result == null) return
+            finishLeft()
+            goneSession = session
+        }
+
+        /** The session [screenGone] ended: its screen coming back closes (#2853 self-review). */
+        private var goneSession: Long? = null
+
+        /**
          * Ends the message on screen when its screen left without closing it (#1989): what was typed is saved as a
          * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
          * waiting for the save. A message emptied has its draft deleted, as on Close. Nothing is kept of a reply or
@@ -1208,6 +1234,8 @@ class ComposeViewModel
             // Pushed once the draft's move or delete is queued (#1554 review), not at reset().
             val moved = movedOff.toList().also { movedOff.clear() }
             if (draft != null || emptied) leftDraftIds[generation] = s.draftId
+            // A send that ended just as the screen left, before it handled the result (#1997): said by the host.
+            s.result?.takeIf { it.isSendOutcome() }?.let(leftResults::post)
             reset()
             // Read under the lock: a save of that message still running stored its draft here.
             when {
@@ -1264,7 +1292,8 @@ class ComposeViewModel
 
         /**
          * True when the screen left while [draft] was being sent (#1989): its outcome is not the next message's, so it
-         * is not shown, and a failed send is kept as that message's draft rather than lost.
+         * is not shown on it but handed to [leftResults] (#1997), and a failed send is kept as that message's draft
+         * rather than lost.
          */
         private fun leftDuringSend(
             opening: Long,
@@ -1272,10 +1301,13 @@ class ComposeViewModel
             draft: ComposeDraft,
             draftId: Long?,
             moved: List<Long>,
+            outcome: ComposeResult? = null,
         ): Boolean {
             if (opening == messageGeneration) return false
             // Not into a draft the next message has open (#1998 self-review): that one is kept as a new draft.
             if (failed) keepLeft(draft, moved) { draftId?.takeIf { it != _state.value.draftId } }
+            // Said by the host, which outlives the screen that left (#1997).
+            if (!failed) outcome?.let(leftResults::post)
             return true
         }
 
@@ -2291,7 +2323,11 @@ class ComposeViewModel
                     committed.draftId?.let { deleteAfterSaves(it) }
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
                 }
-                if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved)) return@launch
+                val sentResult =
+                    outcome.getOrNull()?.toComposeResult()
+                if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved, sentResult)) {
+                    return@launch
+                }
                 if (outcome.isFailure) {
                     // Still this message's: the next close pushes them.
                     movedOff += moved
@@ -2301,7 +2337,7 @@ class ComposeViewModel
                         onSuccess = {
                             s.copy(
                                 sending = false,
-                                result = it.toComposeResult(),
+                                result = sentResult,
                             )
                         },
                         onFailure = { e -> s.withFailure(e) },
@@ -2355,8 +2391,9 @@ class ComposeViewModel
                     core.scheduleMessage(draft, sendAt)
                     committed.draftId?.let { deleteAfterSaves(it) }
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
-                    if (leftDuringSend(opening, false, draft, committed.draftId, moved)) return@launch
-                    _state.update { it.copy(sending = false, result = ComposeResult.Scheduled(sendAt)) }
+                    val scheduled = ComposeResult.Scheduled(sendAt)
+                    if (leftDuringSend(opening, false, draft, committed.draftId, moved, scheduled)) return@launch
+                    _state.update { it.copy(sending = false, result = scheduled) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -2406,8 +2443,9 @@ class ComposeViewModel
                 val id = core.enqueueWithDelay(draft, delay, draftId)
                 draftId?.let { deleteAfterSaves(it) }
                 pushAll(moved, draft.accountId.takeIf { draftId != null })
-                if (leftDuringSend(opening, false, draft, draftId, moved)) return
-                _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
+                val undoable = ComposeResult.Undoable(id, delay, sentAt)
+                if (leftDuringSend(opening, false, draft, draftId, moved, undoable)) return
+                _state.update { it.copy(sending = false, result = undoable) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
