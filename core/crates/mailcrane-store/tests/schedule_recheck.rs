@@ -129,6 +129,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;
@@ -137,6 +138,11 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          ALTER TABLE drafts DROP COLUMN upload_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_version;
          ALTER TABLE drafts DROP COLUMN upload_hashes;
+             DROP TABLE one_time_fixups;
+             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -153,13 +159,21 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE drafts DROP COLUMN security_chosen;
          ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
+         ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+         DROP INDEX idx_messages_text_bytes;
+         ALTER TABLE messages DROP COLUMN text_dropped;
+         ALTER TABLE messages DROP COLUMN text_bytes;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 74);
+    assert_eq!(store.schema_version()?, 82);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -186,6 +200,7 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;
@@ -194,6 +209,11 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
          ALTER TABLE drafts DROP COLUMN upload_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_version;
          ALTER TABLE drafts DROP COLUMN upload_hashes;
+             DROP TABLE one_time_fixups;
+             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -210,8 +230,16 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE drafts DROP COLUMN security_chosen;
          ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
+         ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+         DROP INDEX idx_messages_text_bytes;
+         ALTER TABLE messages DROP COLUMN text_dropped;
+         ALTER TABLE messages DROP COLUMN text_bytes;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 58;",
     )?;
@@ -331,5 +359,78 @@ fn ending_the_look_ignores_what_is_left_undecided() -> R {
     assert_eq!(store.schedule_recheck(a)?, (Some(NOW + 300), 1));
     store.end_schedule_recheck(a)?;
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
+    Ok(())
+}
+
+/// A message queued now, due at `not_before`.
+fn queued(
+    store: &Store,
+    account: AccountId,
+    n: u32,
+    not_before: i64,
+) -> Result<OutboxId, Box<dyn std::error::Error>> {
+    Ok(store.insert_outbox(
+        &NewOutboxMessage {
+            account_id: account,
+            raw: b"Subject: Hi\r\n\r\nHello\r\n".to_vec(),
+            envelope_from: "ann@example.org".into(),
+            envelope_to: vec!["bob@example.net".into()],
+            message_id_header: format!("q{n}@example.org"),
+            fields: DraftFields {
+                subject: "Hi".into(),
+                ..Default::default()
+            },
+            not_before,
+            scheduled: false,
+            draft_message_id: None,
+            draft_server_copy: None,
+        },
+        NOW,
+    )?)
+}
+
+/// #2874 review: a message held for a sign-in at the upgrade to 0077, and
+/// the account's other due messages the send pass stopped before, start
+/// their give-up day at the last hold, not when they were queued. Another
+/// account's, and one due later, keep theirs.
+#[test]
+fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let held_at = NOW + 2 * 24 * 3600;
+    let (held, waiting, later, other) = {
+        let store = Store::open(&path)?;
+        let ann = account(&store, "ann@example.org")?;
+        let bob = account(&store, "bob@example.org")?;
+        let held = queued(&store, ann, 1, 0)?;
+        store.outbox_retry_at(held, 0, held_at + 900, "sign_in_again")?;
+        let waiting = queued(&store, ann, 2, 0)?;
+        let later = queued(&store, ann, 3, AT)?;
+        let other = queued(&store, bob, 4, 0)?;
+        (held, waiting, later, other)
+    };
+    Connection::open(&path)?.execute_batch(
+        "DROP TRIGGER IF EXISTS drafts_upload_leftover;
+         ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
+         ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+         DROP INDEX idx_messages_text_bytes;
+         ALTER TABLE messages DROP COLUMN text_dropped;
+         ALTER TABLE messages DROP COLUMN text_bytes;
+         DROP TABLE one_time_fixups;
+         ALTER TABLE drafts DROP COLUMN keep_photo_details;
+         ALTER TABLE outbox DROP COLUMN keep_photo_details;
+         ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
+         DROP TABLE templates;
+         PRAGMA user_version = 76;",
+    )?;
+    let store = Store::open(&path)?;
+    let from = |id| -> Result<i64, Box<dyn std::error::Error>> {
+        Ok(store.get_outbox(id)?.ok_or("kept")?.give_up_from)
+    };
+    assert_eq!(from(held)?, held_at, "the held one");
+    assert_eq!(from(waiting)?, held_at, "one the pass stopped before");
+    assert_eq!(from(later)?, AT, "one due later keeps its time");
+    assert_eq!(from(other)?, NOW, "another account's");
     Ok(())
 }

@@ -393,7 +393,8 @@ noon?\r\n";
     assert!(
         forward
             .body_text
-            .contains("\nFrom: \"Ana To: boss@example.org\" <ana@example.net>\n"),
+            // The name claims boss@example.org, so only the address is quoted (#2864).
+            .contains("\nFrom: ana@example.net\n"),
         "{}",
         forward.body_text
     );
@@ -557,4 +558,336 @@ fn an_address_with_nothing_hidden_is_written_as_before() {
     let own = format_own_entry(&addr(Some("שלום\u{200f}"), "s@example.org"));
     assert_eq!(own, "\"שלום\u{200f}\" <s@example.org>");
     assert!(mailcrane_mime::parse_address_list(&own).is_ok(), "{own}");
+}
+
+/// #2723: a name that claims another organisation than its address is left
+/// off the entry a reply builds, as the reader's rows leave it off; the
+/// address, and so the recipient, is the stored one.
+#[test]
+fn a_reply_all_entry_loses_a_look_alike_name_and_keeps_its_address() {
+    let mut o = original();
+    o.cc = vec![
+        addr(Some("YourBank.Example."), "y@attacker.example"),
+        addr(Some("ceo@example.com"), "z@attacker.example"),
+        addr(Some("Ann Lee"), "ann@example.com"),
+        addr(Some("Example Corp"), "a@example.com"),
+        addr(Some("b@example.com"), "b@example.com"),
+    ];
+    let all = draft(&o, ReplyKind::ReplyAll);
+    assert_eq!(
+        all.cc,
+        [
+            "y@attacker.example",
+            "z@attacker.example",
+            "Ann Lee <ann@example.com>",
+            "Example Corp <a@example.com>",
+            "\"b@example.com\" <b@example.com>",
+        ]
+    );
+    // No recipient dropped or changed: the same addresses, in the same order.
+    assert_eq!(all.cc.len(), o.cc.len());
+}
+
+/// #2723: a look-alike in the To of a reply-all or a plain reply (the sender
+/// or the Reply-To) goes the same way.
+#[test]
+fn a_reply_and_a_reply_all_to_drop_a_look_alike_name_too() {
+    let mut o = original();
+    o.from = vec![addr(
+        Some("security@yourbank.example"),
+        "x@attacker.example",
+    )];
+    o.to = vec![
+        addr(Some("Me"), OWN),
+        addr(Some("ceo@example.com"), "z@attacker.example"),
+    ];
+    assert_eq!(draft(&o, ReplyKind::Reply).to, ["x@attacker.example"]);
+    assert_eq!(
+        draft(&o, ReplyKind::ReplyAll).to,
+        ["x@attacker.example", "z@attacker.example"]
+    );
+    o.reply_to = vec![addr(Some("YourBank.Example."), "r@attacker.example")];
+    assert_eq!(draft(&o, ReplyKind::Reply).to, ["r@attacker.example"]);
+}
+
+/// #2723: a name with bidi controls, or padded with them past the check's
+/// cap, is read as it shows; an address with nothing to back a claim is not
+/// one a name can claim.
+#[test]
+fn a_look_alike_name_hidden_behind_controls_or_padding_is_dropped() {
+    let mut o = original();
+    let padded = format!("{}ceo@example.com", "\u{202A}".repeat(5000));
+    o.cc = vec![
+        addr(Some(&padded), "p@attacker.example"),
+        addr(Some("\u{202E}moc.elpmaxe@oec"), "q@attacker.example"),
+        addr(Some("security@yourbank.example"), ""),
+        addr(Some("Dana \u{202E}Lee"), "dana@example.com"),
+    ];
+    let all = draft(&o, ReplyKind::ReplyAll);
+    // The address-less entry has no recipient and is left out as before.
+    assert_eq!(all.cc.len(), 3);
+    assert_eq!(all.cc[0], "p@attacker.example");
+    assert_eq!(all.cc[1], "q@attacker.example");
+    assert!(all.cc[2].ends_with("<dana@example.com>"));
+}
+
+/// #2723 review: a name padded with spaces, NBSP or combining marks past the check's cap, in front of or in
+/// the middle of the claim, is dropped from the reply's entries (the chip and the sent Cc) as the reader's row is.
+#[test]
+fn a_look_alike_name_padded_with_blanks_or_marks_is_dropped() {
+    let mut o = original();
+    let names = [
+        format!("{}ceo@example.com", " ".repeat(5000)),
+        format!("{}ceo@example.com", "\u{A0}".repeat(5000)),
+        format!("Ann{}ceo@example.com", " ".repeat(5000)),
+        format!("{}ceo@example.com", "\u{301}".repeat(5000)),
+        format!("{}security@yourbank.example", "\u{301} ".repeat(3000)),
+        format!("{}ceo@example.com", "\u{3164}".repeat(5000)),
+    ];
+    o.cc = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| addr(Some(n), &format!("p{i}@attacker.example")))
+        .collect();
+    let all = draft(&o, ReplyKind::ReplyAll);
+    let want: Vec<String> = (0..names.len())
+        .map(|i| format!("p{i}@attacker.example"))
+        .collect();
+    assert_eq!(all.cc, want);
+    // A plain reply to a padded sender or Reply-To too.
+    o.reply_to = vec![addr(Some(&names[1]), "r@attacker.example")];
+    assert_eq!(draft(&o, ReplyKind::Reply).to, ["r@attacker.example"]);
+}
+
+/// #2864: a forward's quoted From, To and Cc write the bare address for an
+/// entry whose name claims another address or organisation, entry by entry;
+/// honest names, the sender's own address in another case and a plain
+/// address stay as written.
+#[test]
+fn a_forwards_quoted_headers_drop_a_look_alike_name() {
+    let mut o = original();
+    o.from = vec![addr(Some("ceo@bank.example"), "x@evil.example")];
+    o.to = vec![
+        addr(Some("Ana Lima"), "ana@example.com"),
+        addr(Some("security@yourbank.example"), "y@attacker.example"),
+        addr(Some("X@Evil.Example"), "x@evil.example"),
+    ];
+    o.cc = vec![
+        addr(Some("YourBank.Example."), "z@attacker.example"),
+        addr(None, "plain@example.com"),
+    ];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(body.contains("\nFrom: x@evil.example\n"), "{body}");
+    assert!(
+        body.contains(
+            "\nTo: Ana Lima <ana@example.com>, y@attacker.example, \"X@Evil.Example\" <x@evil.example>\n"
+        ) || body.contains(
+            "\nTo: Ana Lima <ana@example.com>, y@attacker.example, X@Evil.Example <x@evil.example>\n"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nCc: z@attacker.example, plain@example.com\n"),
+        "{body}"
+    );
+}
+
+/// #3054: an address that claims another organisation by itself is quoted
+/// as the reader and its printout show it, only its real domain, entry by
+/// entry; a kept honest name stays with it, as the printout keeps it, and an
+/// honest entry in the same list is untouched. The expected lines are the
+/// reader's answers for these inputs (`reader_addr`: `attacker.example`).
+#[test]
+fn a_forwards_quoted_headers_show_only_the_real_domain_of_a_claiming_address() {
+    let mut o = original();
+    o.from = vec![addr(
+        Some("Security"),
+        "security@yourbank.example@attacker.example",
+    )];
+    o.to = vec![
+        addr(Some("Ana Lima"), "ana@example.com"),
+        addr(None, "x@yourbank.example@attacker.example"),
+    ];
+    o.cc = vec![
+        addr(Some("Bob"), "bob@yourbank.example@attacker.example"),
+        addr(None, "plain@example.com"),
+    ];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(
+        body.contains("\nFrom: Security <attacker.example>\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nTo: Ana Lima <ana@example.com>, attacker.example\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nCc: Bob <attacker.example>, plain@example.com\n"),
+        "{body}"
+    );
+    assert!(!body.contains("yourbank"), "{body}");
+    // One line each, no header added by the rewrite.
+    for header in ["From: ", "To: ", "Cc: "] {
+        assert_eq!(
+            body.lines().filter(|l| l.starts_with(header)).count(),
+            1,
+            "{body}"
+        );
+    }
+}
+
+/// #3054: a bare claim (`yourbank.example`, no `@`) has no organisation, so
+/// the reader shows nothing for it and the forward leaves the entry out; a
+/// list left empty prints its header with nothing after it, as an empty
+/// list always has. An entry stored with no address keeps its name.
+#[test]
+fn a_forwards_quoted_headers_drop_a_bare_claim() {
+    let mut o = original();
+    o.from = vec![addr(None, "yourbank.example")];
+    o.to = vec![
+        addr(None, "yourbank.example"),
+        addr(Some("Ana Lima"), "ana@example.com"),
+    ];
+    o.cc = vec![addr(None, "yourbank.example@")];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(body.contains("\nFrom: \n"), "{body}");
+    assert!(
+        body.contains("\nTo: Ana Lima <ana@example.com>\n"),
+        "{body}"
+    );
+    assert!(body.contains("\nCc: \n"), "{body}");
+    assert!(!body.contains("yourbank"), "{body}");
+    // A kept name with a bare claim: the name alone, as the reader shows it
+    // (self-review), never `Bob <>`.
+    o.from = vec![addr(Some("Bob"), "yourbank.example")];
+    o.cc = vec![
+        addr(Some("Bob"), "yourbank.example"),
+        addr(None, "plain@example.com"),
+    ];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(body.contains("\nFrom: Bob\n"), "{body}");
+    assert!(body.contains("\nCc: Bob, plain@example.com\n"), "{body}");
+    assert!(!body.contains("yourbank"), "{body}");
+}
+
+/// #3059 review: a kept name left alone by a bare claim is still one entry
+/// of the comma-joined line: one with a special (RFC 5322 §3.2.3) is quoted.
+#[test]
+fn a_forwards_name_alone_with_a_comma_stays_one_entry() {
+    let mut o = original();
+    o.cc = vec![
+        addr(Some("Carol, C."), "yourbank.example"),
+        addr(Some("Dan \"D\" Doe"), "yourbank.example"),
+        addr(Some("Eve"), "yourbank.example"),
+        addr(None, "plain@example.com"),
+    ];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(
+        body.contains("\nCc: \"Carol, C.\", \"Dan \\\"D\\\" Doe\", Eve, plain@example.com\n"),
+        "{body}"
+    );
+}
+
+/// #3054: what isn't a claim of another organisation stays as written: a
+/// quoted local part holding an `@` and an address that claims its own
+/// domain.
+#[test]
+fn a_forwards_quoted_headers_keep_an_honest_quoted_local_part() {
+    let mut o = original();
+    o.from = vec![addr(None, "\"a@b\"@evil.example")];
+    o.to = vec![addr(None, "x@attacker.example@attacker.example")];
+    o.cc = vec![];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(body.contains("\nFrom: \"a@b\"@evil.example\n"), "{body}");
+    assert!(
+        body.contains("\nTo: x@attacker.example@attacker.example\n"),
+        "{body}"
+    );
+}
+
+/// #3054: the forward and the reader answer from one rule
+/// ([`crate::phishing::shown_address`]), so a padded or hidden claim, the
+/// fullwidth and small `@` included, is quoted as the reader shows it, never
+/// with the claim, and a line separator in it can't start a header line.
+#[test]
+fn a_forwards_quoted_addresses_follow_the_readers_rule() {
+    let padded = format!("x@yourbank.example@attacker.example{}", " ".repeat(5000));
+    let cases = [
+        "x@yourbank.example@attacker.example\u{AD}",
+        "  x@yourbank.example@attacker.example  ",
+        padded.as_str(),
+        "x\u{FF20}yourbank.example@attacker.example",
+        "x\u{FE6B}yourbank.example@attacker.example",
+        "x@YourBank.Example@Attacker.Example",
+        "x@yourbank.example@attacker.example\u{2028}To: y@evil.example",
+        "yourbank.example",
+        "ana@example.com",
+    ];
+    for email in cases {
+        let mut o = original();
+        o.from = vec![addr(None, email)];
+        o.cc = vec![];
+        let body = draft(&o, ReplyKind::Forward).body_text;
+        let shown = crate::phishing::shown_address(email);
+        let want = format_entry(&addr(None, &shown));
+        let want = mailcrane_mime::line_chars(&want);
+        assert!(
+            body.contains(&format!("\nFrom: {want}\n")),
+            "{email:?}: {body}"
+        );
+        assert!(
+            !body.to_lowercase().contains("yourbank.example@"),
+            "{email:?}: {body}"
+        );
+        assert_eq!(
+            body.lines().filter(|l| l.starts_with("To: ")).count(),
+            1,
+            "{email:?}: {body}"
+        );
+    }
+}
+
+/// #3054: hundreds of claiming entries are rewritten one by one without a
+/// slowdown, every one to its real domain.
+#[test]
+fn a_forwards_quoted_headers_rewrite_a_long_list() {
+    let mut o = original();
+    o.to = (0..500)
+        .map(|i| addr(None, &format!("u{i}@yourbank.example@attacker{i}.example")))
+        .collect();
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    let to = body.lines().find(|l| l.starts_with("To: ")).unwrap();
+    assert_eq!(to.matches(", ").count(), 499, "{to}");
+    assert!(to.contains("attacker499.example"), "{to}");
+    assert!(!to.contains("yourbank"), "{to}");
+}
+
+/// #2864: the padding that evades a reply's check (#2863) does not evade the
+/// forward's either, and a separator in a kept name is still stripped (#2556).
+#[test]
+fn a_forwards_quoted_headers_drop_a_padded_look_alike_name() {
+    let mut o = original();
+    let names = [
+        format!("{}ceo@example.com", " ".repeat(5000)),
+        format!("{}ceo@example.com", "\u{A0}".repeat(5000)),
+        format!("{}ceo@example.com", "\u{301}".repeat(5000)),
+        format!("{}ceo@example.com", "\u{3164}".repeat(5000)),
+    ];
+    o.from = vec![addr(Some(&names[0]), "p0@attacker.example")];
+    o.to = names[1..]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| addr(Some(n), &format!("p{}@attacker.example", i + 1)))
+        .collect();
+    o.cc = vec![addr(Some("Dana\u{2028}Lee"), "dana@example.com")];
+    let body = draft(&o, ReplyKind::Forward).body_text;
+    assert!(body.contains("\nFrom: p0@attacker.example\n"), "{body}");
+    assert!(
+        body.contains("\nTo: p1@attacker.example, p2@attacker.example, p3@attacker.example\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nCc: Dana Lee <dana@example.com>\n"),
+        "{body}"
+    );
 }

@@ -108,6 +108,8 @@ jobs:
       - uses: ./.github/actions/android-setup
         with:
           cache-key: record-goldens
+          # Runs part of the build only: its Gradle entry would be the newest on main and starve the lint and test jobs (#2784).
+          save-gradle-home: "false"
 
       - name: Record the goldens
         if: ${{ !inputs.compare }}

@@ -106,13 +106,12 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 /// - Once the server has accepted a hold, recording it is tried up to
 ///   [`RECORD_PAUSES`]` + 1` times (#1978). If every try fails, the error is
 ///   returned and the message stays `sending` and undecided, which the next
-///   recovery takes for a cut-off hand-over and gives to the device: the
-///   FFI ([`decide_scheduled_marking`]'s `unrecorded`) keeps it from
-///   recovery and records it on a later pass, but a process killed between
-///   the server's accept and the write still gives at most one extra copy,
-///   never a lost one. This function itself passes no `unrecorded`, so a
-///   caller of it (or of [`super::send_due`]) that runs recovery later can
-///   still send such a message twice: only the FFI tracks them.
+///   recovery takes for a cut-off hand-over and gives to the device: a
+///   process killed between the server's accept and the write still gives
+///   at most one extra copy, never a lost one. Core keeps it
+///   ([`super::is_unrecorded`], #2001) for every caller: recovery run later
+///   in the process leaves it alone, and the next [`super::send_pass`] (or
+///   [`super::send_due`]) records it.
 /// - A recovery run beside the pass that `mark` didn't keep out (core's own
 ///   callers pass none) may give a message to the device mid-hand-over:
 ///   the record takes it back while nothing has tried it since, so only a
@@ -126,16 +125,7 @@ pub async fn decide_scheduled(
     options: &SendOptions,
     now: i64,
 ) -> Result<(), StoreError> {
-    decide_scheduled_marking(
-        store,
-        secrets,
-        account,
-        options,
-        now,
-        &|_| (),
-        &|_, _, _| (),
-    )
-    .await
+    decide_scheduled_marking(store, secrets, account, options, now, &|_| ()).await
 }
 
 /// The pauses between tries of recording a hold the server accepted
@@ -152,11 +142,11 @@ pub const RECORD_PAUSES: [Duration; 2] = [Duration::from_millis(100), Duration::
 /// the device while the server takes it.
 ///
 /// When the server accepted a hold but every try to record it failed
-/// (#1978), `unrecorded` gets the message, the recipients the server
-/// refused and the hand-over time, while `mark`'s value is still held, and
-/// the store error is returned. The FFI keeps them, so recovery doesn't
-/// hand the message to the device, and records them later with
-/// [`record_held`].
+/// (#1978), the message, the recipients the server refused and the
+/// hand-over time are kept ([`super::is_unrecorded`], #2001) while `mark`'s
+/// value is still held, and the store error is returned. Recovery then
+/// doesn't hand the message to the device, and the next pass records it
+/// ([`super::record_unrecorded`]) with [`record_held`].
 pub async fn decide_scheduled_marking<G>(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -164,7 +154,6 @@ pub async fn decide_scheduled_marking<G>(
     options: &SendOptions,
     now: i64,
     mark: &dyn Fn(OutboxId) -> G,
-    unrecorded: &dyn Fn(&OutboxMessage, &[String], i64),
 ) -> Result<(), StoreError> {
     let mut undecided = Vec::new();
     for message in store.undecided_scheduled(account)? {
@@ -197,6 +186,8 @@ pub async fn decide_scheduled_marking<G>(
     if store.needs_sign_in_for(account, SignInScope::Sending)? {
         return Ok(());
     }
+    // Before the credential is read, even if it is refreshed (#1873).
+    let epoch = store.sign_in_epoch(account);
     let (config, auth) = match smtp_settings(store, secrets, account, options) {
         Ok(settings) => settings,
         // It may work next pass: an OAuth token that couldn't be refreshed
@@ -205,10 +196,15 @@ pub async fn decide_scheduled_marking<G>(
         // sign-out, as a hand-over's 535 is below, and left undecided until
         // the user signs in again (#1940 review).
         Err(SendError::SignInAgain) => {
-            tracing::info!("scheduled messages wait for the user to sign in again");
-            crate::account::stored::record_send_sign_out(store, account);
-            // No early look while signed out; signing in starts afresh.
-            reset_failures(store, account);
+            if crate::account::stored::record_send_sign_out(store, account, epoch) {
+                tracing::info!("scheduled messages wait for the user to sign in again");
+                // No early look while signed out; signing in starts afresh.
+                reset_failures(store, account);
+            } else {
+                // Signed in again since the credential was read (#1873):
+                // look again soon, with the new one.
+                note_recheck(store, account, now);
+            }
             return Ok(());
         }
         Err(error) if is_temporary(&error) || error == SendError::Storage => {
@@ -312,7 +308,12 @@ pub async fn decide_scheduled_marking<G>(
                             account = account.0,
                             "couldn't record a hold the server accepted"
                         );
-                        unrecorded(message, &report.rejected, now);
+                        super::unrecorded::keep_held(
+                            store.cache_scope(),
+                            message,
+                            &report.rejected,
+                            now,
+                        );
                         // The rest wait for the next pass: the store is
                         // failing, so their holds couldn't be recorded either.
                         return Err(error);
@@ -331,7 +332,13 @@ pub async fn decide_scheduled_marking<G>(
                     code,
                     "a scheduled hand-over needs the user to sign in again"
                 );
-                crate::account::stored::record_send_sign_out(store, account);
+                let recorded = crate::account::stored::record_send_sign_out(store, account, epoch);
+                if !recorded {
+                    // Signed in again since the credential was read (#1873):
+                    // the message stays undecided, and a look comes soon.
+                    // Noted first, so a failed requeue can't skip it.
+                    note_recheck(store, account, now);
+                }
                 store.requeue_interrupted(message.id, message.not_before)?;
                 // The probe's answer already started the count again.
                 return Ok(());

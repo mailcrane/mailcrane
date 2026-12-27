@@ -41,6 +41,12 @@ interface MailcraneCore {
     /** Whether [email] is a gmail.com or googlemail.com address, so setup offers Sign in with Google (M3-02). */
     fun isGmailAddress(email: String): Boolean = false
 
+    /**
+     * What is wrong with the sender [name], or null when a save would keep it (#1839): the core's check, the one
+     * [addAccountGoogle] makes after the sign-in, asked before the browser opens.
+     */
+    fun checkSenderName(name: String): FieldProblem? = null
+
     /** Google's OAuth settings for [app.mailcrane.oauth.OAuthSignIn]. @throws OAuthFailure */
     fun googleOAuthProvider(): OAuthProviderConfig = throw OAuthFailure.InvalidProvider()
 
@@ -130,6 +136,8 @@ class UniffiMailcraneCore(
         app.mailcrane.core.discoverJmap(email, dns)
 
     override fun isGmailAddress(email: String): Boolean = app.mailcrane.core.isGmailAddress(email)
+
+    override fun checkSenderName(name: String): FieldProblem? = app.mailcrane.core.checkSenderName(name)
 
     override fun googleOAuthProvider(): OAuthProviderConfig = app.mailcrane.core.googleOauthProvider()
 

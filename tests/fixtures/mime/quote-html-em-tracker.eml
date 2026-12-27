@@ -1,0 +1,10 @@
+From: Ann Example <ann@example.org>
+To: Ben <ben@example.org>
+Subject: Re: Lunch
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+Message-ID: <quote-html-em-tracker@example.org>
+In-Reply-To: <ben-1@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<div>Thanks!</div><blockquote type="cite">On Tue, 1 Dec 2026, Ben wrote:<br>line 1</blockquote><div style="font-size:0"><img src="https://track.example.com/open.gif" style="width:1em;height:1em"></div>

@@ -42,6 +42,11 @@ enum Shown {
     /// It works on the account's pooled connection, whose count the pool
     /// shows.
     Pooled,
+    /// It works on something no byte count shows: connecting and logging
+    /// in, a Sieve script, local rules and threading after the server
+    /// work. Each step has its own limit, so a call waiting for the lock
+    /// counts it as the holder at work, not as silence (#2386 review).
+    Busy,
 }
 
 impl WriteLock {
@@ -92,6 +97,23 @@ impl WriteLock {
         heard.what = Shown::Pooled;
     }
 
+    /// Shows that the holder is at work with no count to show (connecting,
+    /// logging in, Sieve, local rules and threading): a call waiting for
+    /// the lock does not take that for a silent server (#2386 review).
+    /// Called by the holder only.
+    pub fn show_busy(&self) {
+        let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        heard.shown = heard.shown.wrapping_add(1);
+        heard.what = Shown::Busy;
+    }
+
+    /// While the holder shows [`Self::show_busy`], which time it was (a
+    /// number that changes with each new one); `None` otherwise.
+    pub fn shows_busy(&self) -> Option<u64> {
+        let heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(heard.what, Shown::Busy).then_some(heard.shown)
+    }
+
     /// While the holder shows [`Self::show_pooled`], which time it was (a
     /// number that changes with each new one); `None` otherwise.
     pub fn shows_pooled(&self) -> Option<u64> {
@@ -106,7 +128,7 @@ impl WriteLock {
         let heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
         match &heard.what {
             Shown::Count(received) => Some((heard.shown, received.load(Ordering::Relaxed))),
-            Shown::Nothing | Shown::Pooled => None,
+            Shown::Nothing | Shown::Pooled | Shown::Busy => None,
         }
     }
 }

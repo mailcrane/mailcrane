@@ -18,10 +18,11 @@ use mailcrane_mime::{
     TransferEncoding,
 };
 use mailcrane_smtp::{Envelope, SmtpAuth, SmtpConfig, SmtpError, SmtpSecurity};
-use mailcrane_store::{AccountId, Security, Store};
+use mailcrane_store::{AccountId, Security, SignInEpoch, Store};
 
 use crate::secrets::{SecretKey, SecretStore};
 
+pub mod attachment_hint;
 pub mod identity;
 pub(crate) mod reply;
 pub mod signature;
@@ -64,8 +65,17 @@ pub struct ComposeDraft {
     /// Ask for a read receipt (#264): sent with `Disposition-Notification-To`
     /// naming its From (RFC 8098 §2.1). A reply or forward starts without.
     pub request_read_receipt: bool,
-    /// Whether to sign or encrypt it with OpenPGP (#527).
-    pub security: ComposeSecurity,
+    /// Send attached photos as they are (#3013). `false`, the default and
+    /// how a reply or forward starts, removes their location, camera and
+    /// owner details from every copy that leaves the device
+    /// ([`mailcrane_mime::strip_photo_details`]); the user's files and the
+    /// local draft keep them.
+    pub keep_photo_details: bool,
+    /// Whether to sign or encrypt it, and with which scheme (#527, #668).
+    /// `None` is no choice made yet, which compose may fill from the
+    /// recipients' keys; `Some` with both off is a deliberate "off" that
+    /// stays off (#2492). Sending reads both as plain ([`Self::protection`]).
+    pub security: Option<ComposeSecurity>,
     /// The JMAP identity to send as (#1661, RFC 8621 §6): From, Reply-To
     /// and Bcc come from it, and the submission names it. `None`, and for
     /// IMAP accounts always: the account's own address.
@@ -90,6 +100,14 @@ pub struct ComposeSecurity {
     /// Which scheme signs and encrypts it (#668): kept with the draft, chosen by the user or
     /// by `crate::smime::choose_scheme`.
     pub scheme: Scheme,
+}
+
+impl ComposeDraft {
+    /// The protection sending applies: the choice, or none when there is no
+    /// choice (#2492), which sends plain as an all-off choice does.
+    pub fn protection(&self) -> ComposeSecurity {
+        self.security.unwrap_or_default()
+    }
 }
 
 impl ComposeSecurity {
@@ -321,6 +339,8 @@ pub struct PreparedSend {
     /// Whether a JMAP server files it in Sent (RFC 8621 §7.5
     /// onSuccessUpdateEmail): not a read receipt (#264).
     file_in_sent: bool,
+    /// The account's sign-in it read its credential under (#1873).
+    epoch: SignInEpoch,
 }
 
 /// The Bcc copies earlier attempts finished with (#1537 review): a retry
@@ -339,6 +359,9 @@ pub(crate) struct CopiesBefore {
 #[derive(Debug)]
 pub struct SendAttempt {
     pub result: Result<SendReport, SendError>,
+    /// The account's sign-in the send's credential was read under (#1873):
+    /// [`settle_sign_out`] records a rejection only if it still holds.
+    pub epoch: SignInEpoch,
     /// Positions of the Bcc copies accepted.
     pub bcc_sent: Vec<u32>,
     /// Positions of the Bcc copies whose address was refused for good
@@ -348,9 +371,10 @@ pub struct SendAttempt {
 
 impl SendAttempt {
     /// An attempt that failed before anything was handed over.
-    pub fn failed(error: SendError) -> Self {
+    pub fn failed(error: SendError, epoch: SignInEpoch) -> Self {
         Self {
             result: Err(error),
+            epoch,
             bcc_sent: Vec::new(),
             bcc_refused: Vec::new(),
         }
@@ -470,8 +494,28 @@ fn sent_as_own(
 }
 
 /// The draft's own attachments, then the forwarded message's that the user
-/// didn't remove (#1349).
+/// didn't remove (#1349): every file that's sent, so photos lose their
+/// details here (#3013), before the message is built, signed or encrypted.
+/// One that can't be read, or isn't a photo, goes as it is.
 fn all_attachments(
+    store: &Store,
+    draft: &ComposeDraft,
+) -> Result<Vec<mailcrane_mime::OutgoingAttachment>, SendError> {
+    let mut out = own_and_forwarded(store, draft)?;
+    if !draft.keep_photo_details {
+        for file in &mut out {
+            if let mailcrane_mime::Stripped::Removed(bytes) =
+                mailcrane_mime::strip_photo_details(&file.bytes)
+            {
+                file.bytes = bytes;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files [`all_attachments`] sends, as they were attached.
+fn own_and_forwarded(
     store: &Store,
     draft: &ComposeDraft,
 ) -> Result<Vec<mailcrane_mime::OutgoingAttachment>, SendError> {
@@ -661,10 +705,10 @@ pub(crate) fn build_protected(
 ) -> Result<ProtectedBuild, SendError> {
     let (message, envelope, message_id, identity_id) = outgoing(store, draft, None)?;
     let mut security = crate::pgp::Security {
-        sign: draft.security.sign,
-        encrypt: draft.security.encrypt,
+        sign: draft.protection().sign,
+        encrypt: draft.protection().encrypt,
     };
-    let protect = |security| match draft.security.scheme {
+    let protect = |security| match draft.protection().scheme {
         Scheme::OpenPgp => {
             crate::pgp::protect(store, kw, draft.account_id, &message, security, now)
                 .map_err(protect_error)
@@ -675,7 +719,9 @@ pub(crate) fn build_protected(
         }
     };
     let mut protected = protect(security);
-    if draft.security.allow_unencrypted && matches!(protected, Err(SendError::MissingKeys { .. })) {
+    if draft.protection().allow_unencrypted
+        && matches!(protected, Err(SendError::MissingKeys { .. }))
+    {
         security.encrypt = false;
         protected = protect(security);
     }
@@ -826,8 +872,14 @@ pub(crate) fn smtp_settings(
 }
 
 /// A built message with its server and credentials, ready to send.
-pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8>) -> PreparedSend {
+pub(crate) fn prepared(
+    transport: Transport,
+    envelope: Envelope,
+    message: Vec<u8>,
+    epoch: SignInEpoch,
+) -> PreparedSend {
     PreparedSend {
+        epoch,
         transport,
         envelope,
         message,
@@ -839,6 +891,12 @@ pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8
 }
 
 impl PreparedSend {
+    /// The sign-in its credential was read under (#1873): hand it to
+    /// [`settle_sign_out`] if the server rejects the credential.
+    pub fn sign_in_epoch(&self) -> SignInEpoch {
+        self.epoch
+    }
+
     /// Adds the Bcc copies still to send (#527), and what earlier attempts
     /// did with the others.
     pub(crate) fn with_bcc(
@@ -937,12 +995,14 @@ pub fn prepare_send(
 ) -> Result<PreparedSend, SendError> {
     // A signed or encrypted message goes through the outbox, which unlocks
     // the user's key and keeps no plaintext (#527).
-    if draft.security.any() {
+    if draft.protection().any() {
         return Err(SendError::Internal);
     }
+    // Before the credential is read, even if it is refreshed (#1873).
+    let epoch = store.sign_in_epoch(draft.account_id);
     let built = build_for_sending(store, draft)?;
     let transport = send_settings(store, secrets, draft.account_id, options)?;
-    Ok(prepared(transport, built.envelope, built.raw).with_identity(built.identity_id))
+    Ok(prepared(transport, built.envelope, built.raw, epoch).with_identity(built.identity_id))
 }
 
 /// Sends a prepared message.
@@ -966,6 +1026,7 @@ pub async fn send_prepared_attempt(
 ) -> SendAttempt {
     let mut bcc_sent = Vec::new();
     let mut bcc_refused = Vec::new();
+    let epoch = prepared.epoch;
     let CopiesBefore {
         delivered: delivered_before,
         refused: mut rejected,
@@ -1008,6 +1069,7 @@ pub async fn send_prepared_attempt(
             Err(error) => {
                 return SendAttempt {
                     result: Err(error),
+                    epoch,
                     bcc_sent,
                     bcc_refused,
                 }
@@ -1062,6 +1124,7 @@ pub async fn send_prepared_attempt(
     };
     SendAttempt {
         result,
+        epoch,
         bcc_sent,
         bcc_refused,
     }
@@ -1120,12 +1183,37 @@ pub async fn send(
     options: &SendOptions,
 ) -> Result<SendReport, SendError> {
     let prepared = prepare_send(store, secrets, draft, options)?;
-    let result = send_prepared(prepared).await;
-    if matches!(result, Err(SendError::SignInAgain)) {
-        // The server rejected the credentials (#867 review): no more logins.
-        crate::account::stored::record_send_sign_out(store, draft.account_id);
+    let epoch = prepared.sign_in_epoch();
+    send_prepared(prepared)
+        .await
+        // The server rejected the credentials (#867 review): no more
+        // logins, unless the user signed in again meanwhile (#1873).
+        .map_err(|e| settle_sign_out(store, draft.account_id, epoch, e))
+}
+
+/// What a send's `error` is once [`SendError::SignInAgain`] has been
+/// recorded for `account` (#1873): the error itself when the sign-out was
+/// recorded; [`SendError::CannotConnect`], a temporary one, when the user
+/// signed in again since the send read its credential (the rejection was
+/// of the old one, so the next try sends the new, as
+/// [`crate::account::stored::REPLACED_CREDENTIAL`] does for a sync); and
+/// [`SendError::AccountNotFound`] when the account is gone. Any other
+/// error is returned as it is.
+pub fn settle_sign_out(
+    store: &Store,
+    account: AccountId,
+    epoch: SignInEpoch,
+    error: SendError,
+) -> SendError {
+    if !matches!(error, SendError::SignInAgain)
+        || crate::account::stored::record_send_sign_out(store, account, epoch)
+    {
+        return error;
     }
-    result
+    match store.get_account(account) {
+        Ok(None) => SendError::AccountNotFound,
+        _ => SendError::CannotConnect,
+    }
 }
 
 /// A JMAP account's session and credentials, for [`send_jmap`].
@@ -1282,6 +1370,7 @@ mod tests {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id: AccountId(1),
             to: v(to),
             cc: v(cc),

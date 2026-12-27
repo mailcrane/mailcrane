@@ -72,11 +72,16 @@ private class FakeFolders(
     /** The origin folder each conversation read was asked with (#2150). */
     val threadOriginsAsked = mutableListOf<Long?>()
 
+    /** The ids each conversation read was asked to keep (#2905). */
+    val threadKeepsAsked = mutableListOf<List<Long>>()
+
     override suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long?,
+        keep: List<Long>,
     ): List<MessageSummary> {
         threadOriginsAsked += originFolderId
+        threadKeepsAsked += keep
         return threadMessages
     }
 
@@ -101,13 +106,21 @@ private class FakeFolders(
     var other: List<FolderSummary> = emptyList()
     var otherFailures = 0
 
+    /** Holds the next read of [other] open, with what it found, until completed. */
+    var otherGate: CompletableDeferred<Unit>? = null
+
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
         if (accountId == OTHER_ACCOUNT) {
             if (otherFailures > 0) {
                 otherFailures--
                 throw SyncFailure.Failed(SyncErrorKind.NETWORK)
             }
-            return other
+            val read = other
+            otherGate?.let {
+                otherGate = null
+                it.await()
+            }
+            return read
         }
         assertEquals(ACCOUNT, accountId)
         listFailure?.let { throw SyncFailure.Failed(it) }
@@ -180,6 +193,24 @@ class FolderDrawerViewModelTest {
             assertEquals(listOf(listOf(folder(20, "INBOX", FolderRole.INBOX))), seen)
             core.other = listOf(folder(20, "INBOX", FolderRole.INBOX), folder(21, "Lists"))
             core.events.emit(CoreEvent.MessagesChanged(INBOX.id))
+            assertEquals(listOf(folder(20, "INBOX", FolderRole.INBOX), folder(21, "Lists")), seen.last())
+            job.cancel()
+        }
+
+    @Test
+    fun anEventDuringTheFirstReadOfAnotherAccountsFoldersIsNotLost() =
+        runTest {
+            // Review of #2844: a sync of B stores a folder, and its event fires while the first read is still running.
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.other = listOf(folder(20, "INBOX", FolderRole.INBOX))
+            val gate = CompletableDeferred<Unit>()
+            core.otherGate = gate
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            val seen = mutableListOf<List<FolderSummary>>()
+            val job = launch(UnconfinedTestDispatcher(testScheduler)) { vm.foldersFlow(OTHER_ACCOUNT).toList(seen) }
+            core.other = listOf(folder(20, "INBOX", FolderRole.INBOX), folder(21, "Lists"))
+            core.events.emit(CoreEvent.MessagesChanged(INBOX.id))
+            gate.complete(Unit)
             assertEquals(listOf(folder(20, "INBOX", FolderRole.INBOX), folder(21, "Lists")), seen.last())
             job.cancel()
         }
@@ -425,6 +456,8 @@ class FolderDrawerViewModelTest {
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             assertEquals(listOf(5L, 6L), vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 20L, 6L)), listOf(5L, 6L)))
             assertTrue("a conversation is read whole, not asked about", core.stillListedAsked.isEmpty())
+            // #2905: read keeping the neighbours, so one just read is there in a read at the cap.
+            assertEquals(listOf(listOf(5L, 6L)), core.threadKeepsAsked)
         }
 
     @Test

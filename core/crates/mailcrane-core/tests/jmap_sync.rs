@@ -419,6 +419,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -497,6 +498,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["Bob Example <bob@example.net>".into()],
         cc: vec![],
@@ -573,6 +575,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: other,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -736,6 +739,7 @@ impl Sender {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id: self.account,
             to: vec!["bob@example.net".into()],
             cc: vec![],
@@ -1744,6 +1748,88 @@ async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &s
     )
     .await;
     assert!(updated.is_ok(), "{stored}: {updated:?}");
+}
+
+/// #2577: a URL saved before #2570 with a token in its query (and one in its
+/// fragment) is read without the token: the server is never sent it, and the
+/// other parameter goes through byte for byte. A server that rejects the
+/// credentials on the cleaned URL answers 401, which the password check
+/// reports as a rejected password, the same as for any account; one that
+/// accepts it is not marked.
+#[tokio::test]
+async fn a_saved_token_in_the_session_url_is_never_sent() {
+    use mailcrane_core::account::setup::{AddAccountError, Protocol, SetupOptions};
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "new-s3cret")
+        .start()
+        .await
+        .expect("server");
+    let stored = format!(
+        "{}/jmap/session?account=1&access_token=old-tok&Token=t2#api_key=frag",
+        server.base_url()
+    );
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &stored,
+        )
+        .expect("account");
+    let secrets = MemorySecretStore::new();
+    let options = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    let wrong = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("old-guess".into()),
+        &options,
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong,
+            Err(AddAccountError::AuthFailed {
+                server: Protocol::Imap
+            })
+        ),
+        "{wrong:?}"
+    );
+    let right = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("new-s3cret".into()),
+        &options,
+    )
+    .await;
+    assert!(right.is_ok(), "{right:?}");
+    let sent = server.requests().await;
+    assert!(!sent.is_empty());
+    for request in &sent {
+        // The literal text the server saw: no token, the other parameter
+        // as stored.
+        assert!(
+            request.query.is_empty() || request.query == "account=1",
+            "{request:?}"
+        );
+    }
+    assert!(sent.iter().any(|r| r.query == "account=1"), "{sent:?}");
 }
 
 #[tokio::test]
@@ -3515,12 +3601,12 @@ async fn an_encrypted_message_to_bcc_only_still_has_a_sent_copy() {
     let draft = mailcrane_core::compose::ComposeDraft {
         to: vec![],
         bcc: vec!["bob@example.net".into()],
-        security: ComposeSecurity {
+        security: Some(ComposeSecurity {
             sign: false,
             encrypt: true,
             allow_unencrypted: false,
             scheme: Default::default(),
-        },
+        }),
         ..s.draft("Bcc only")
     };
     let id =
@@ -4723,6 +4809,109 @@ async fn text_cut_at_the_value_cap_is_left_to_the_download() {
     assert!(text_found(&s.store, inbox, "quokka").is_empty());
     assert_eq!(unsearched(&s.store, inbox), 0);
     assert_eq!(downloads(&s).await, 0);
+}
+
+/// Four emails with a word of their own each, one `Email/get` apiece.
+async fn four_text_calls() -> (Setup, FolderId) {
+    let words = ["aardvark", "bonobo", "caracal", "dingo"];
+    let emails = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            email_raw(
+                &format!("c{i}"),
+                &format!("From: ana@example.org\r\nSubject: S{i}\r\n\r\n{w}\r\n"),
+            )
+        })
+        .collect();
+    let (s, inbox) = text_setup(emails).await;
+    s.server.set_max_objects_in_get(1);
+    (s, inbox)
+}
+
+/// #2458: the calls of one text batch go over one connection, not one
+/// connection each (a TCP and TLS handshake per call before).
+#[tokio::test]
+async fn a_text_batch_reads_all_its_calls_over_one_connection() {
+    use mailcrane_core::sync::text_index::candidates;
+    let (s, inbox) = four_text_calls().await;
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    assert_eq!(todo.len(), 4);
+    let before = s.server.connections_accepted();
+    let outcome = j.text_batch(&todo).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+    let calls = s
+        .server
+        .api_bodies()
+        .iter()
+        .filter(|b| b.contains("fetchTextBodyValues"))
+        .count();
+    assert_eq!(calls, 4);
+    assert_eq!(s.server.connections_accepted() - before, 1);
+    for word in ["aardvark", "bonobo", "caracal", "dingo"] {
+        assert_eq!(text_found(&s.store, inbox, word).len(), 1, "{word}");
+    }
+}
+
+/// #2458: the hook runs before every call after the first, and a batch it
+/// lets through reads what a batch without it reads.
+#[tokio::test]
+async fn the_text_batch_hook_runs_before_each_call_after_the_first() {
+    use mailcrane_core::sync::text_index::candidates;
+    let (s, inbox) = four_text_calls().await;
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let asked_when_called = std::cell::RefCell::new(Vec::new());
+    let calls = || {
+        s.server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("fetchTextBodyValues"))
+            .count()
+    };
+    let outcome = j
+        .text_batch_between(&todo, &mut async || {
+            asked_when_called.borrow_mut().push(calls());
+            true
+        })
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+    assert_eq!(*asked_when_called.borrow(), [1, 2, 3]);
+}
+
+/// #2458: a hook that says stop ends the batch cleanly: the rows already
+/// read are written, the others keep no state and aren't counted as tried
+/// (so a later batch asks for them), and no error is reported.
+#[tokio::test]
+async fn a_stop_at_the_hook_ends_the_text_batch_cleanly() {
+    use mailcrane_core::sync::text_index::candidates;
+    let (s, inbox) = four_text_calls().await;
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let mut allowed = 1;
+    let outcome = j
+        .text_batch_between(&todo, &mut async || {
+            let go = allowed > 0;
+            allowed -= 1;
+            go
+        })
+        .await
+        .expect("a stop is no error");
+    // Two calls were made: the first, and the one the hook let through.
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert_eq!(unsearched(&s.store, inbox), 2);
+    let calls = s
+        .server
+        .api_bodies()
+        .iter()
+        .filter(|b| b.contains("fetchTextBodyValues"))
+        .count();
+    assert_eq!(calls, 2);
+    // A later pass finishes the rest, and never asks for the first two.
+    assert_eq!(index_text(&s, inbox).await, 2);
+    assert_eq!(unsearched(&s.store, inbox), 0);
 }
 
 #[tokio::test]
@@ -5958,4 +6147,47 @@ async fn a_start_over_clears_the_debt_and_keeps_the_mail() {
     assert_eq!(owed(&s, inbox), 0);
     j.sync_folder(inbox).await.expect("next sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+}
+
+/// #3013: over JMAP the message stored and submitted carries the photo
+/// without its details too; the strip is before the protocols split.
+#[tokio::test]
+async fn strip_photo_details_from_a_jmap_send() {
+    let s = sender(&[], &[]).await;
+    let path = format!(
+        "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let original = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut draft = s.draft("Photo");
+    draft.attachments.push(mailcrane_mime::OutgoingAttachment {
+        filename: "beach.jpg".into(),
+        mime_type: "image/jpeg".into(),
+        bytes: original,
+    });
+    mailcrane_core::compose::send(&s.store, &s.secrets, &draft, &s.options())
+        .await
+        .expect("sent");
+    let submissions = s.server.submissions();
+    assert_eq!(submissions.len(), 1);
+    let raw = s
+        .server
+        .email_raw(&submissions[0].email_id)
+        .expect("the message on the server");
+    let files = mailcrane_mime::attachments_of(&raw).expect("parse");
+    assert_eq!(files.len(), 1);
+    for detail in [
+        "ExampleCam",
+        "Ann Example",
+        "owner@example.org",
+        "12.345678",
+    ] {
+        assert!(
+            !files[0]
+                .bytes
+                .windows(detail.len())
+                .any(|w| w == detail.as_bytes()),
+            "{detail} reached the server"
+        );
+    }
 }

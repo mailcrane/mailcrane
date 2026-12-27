@@ -34,6 +34,7 @@ class GatedAppSettings(
     override val cleanLinks: Flow<Boolean> = gated(stored.cleanLinks)
     override val confirmLinks: Flow<Boolean> = gated(stored.confirmLinks)
     override val undoSendSeconds: Flow<Int> = gated(stored.undoSendSeconds)
+    override val attachmentReminder: Flow<Boolean> = gated(stored.attachmentReminder)
     override val themeMode: Flow<ThemeMode> = gated(stored.themeMode)
     override val dynamicColor: Flow<Boolean> = gated(stored.dynamicColor)
     override val darkMessageBodies: Flow<Boolean> = gated(stored.darkMessageBodies)

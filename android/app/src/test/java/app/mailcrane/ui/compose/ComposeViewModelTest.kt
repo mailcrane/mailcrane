@@ -19,6 +19,7 @@ import app.mailcrane.core.ForwardedFile
 import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.Priority
+import app.mailcrane.core.QueuedReason
 import app.mailcrane.core.RecipientEntry
 import app.mailcrane.core.RecipientError
 import app.mailcrane.core.RecipientField
@@ -37,6 +38,7 @@ import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.messagelist.TestUndoClock
+import app.mailcrane.ui.queuedNotice
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.withoutBidiControls
 import kotlinx.coroutines.CompletableDeferred
@@ -366,6 +368,19 @@ class ComposeViewModelTest {
         ): List<ForwardedFile>? {
             forwardedReads += own.map { it.filename }
             return forwarded(own)
+        }
+
+        /** What [forgotAttachment] answers (#3019), and the drafts it was asked about. */
+        var forgot: (ComposeDraft) -> Boolean = { false }
+        val forgotAsked = mutableListOf<ComposeDraft>()
+
+        /** When set, [forgotAttachment] waits for it: a slow check (#3019 review). */
+        var forgotGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun forgotAttachment(draft: ComposeDraft): Boolean {
+            forgotAsked += draft
+            forgotGate?.await()
+            return forgot(draft)
         }
     }
 
@@ -3399,6 +3414,22 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aMessageQueuedByALockedSecretStoreSaysSo() {
+        // #2928: the core says why it's queued; only the lock gets its own result and notice.
+        val core =
+            FakeCore().apply {
+                outcome = { SendResult(emptyList(), queued = true, queuedReason = QueuedReason.SECRETS_UNAVAILABLE) }
+            }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeResult.QueuedLocked, vm.state.value.result)
+        assertEquals(R.string.compose_queued_locked, queuedNotice(ComposeResult.QueuedLocked))
+        assertEquals(R.string.compose_queued, queuedNotice(ComposeResult.Queued))
+        assertEquals(null, queuedNotice(ComposeResult.Sent(emptyList())))
+    }
+
+    @Test
     fun withUndoSendTheMessageWaitsAndCanBeTakenBack() {
         val clock = TestUndoClock(1_000)
         // The outbox's wait starts inside the call: a slow one mustn't push the deadline later.
@@ -3925,6 +3956,39 @@ class ComposeViewModelTest {
         val refused = listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.TOO_MANY))
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(refused = refused))
         assertEquals(refused, vm.state.value.attachNotice)
+    }
+
+    @Test
+    fun aSharesLeftOutLinksAreCountedInTheNoticeUntilDismissed() {
+        // #1956: 9 links never reached Compose; the notice says so, with or without a refused file of its own.
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(9, vm.state.value.attachDropped)
+        assertNull(vm.state.value.attachNotice)
+        // A rotation starts the same share again: the count is the same, not added again.
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.dismissAttachNotice()
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aShareWithNothingLeftOutHasNoCount() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared)
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aLaterPickReplacesTheLeftOutCountWithTheNotice() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.filesPicked(listOf("content://picker/1"))
+        vm.pickedFilesRead(vm.state.value.pickedFiles!!, picked(pickedFile()))
+        assertEquals(0, vm.state.value.attachDropped)
     }
 
     @Test

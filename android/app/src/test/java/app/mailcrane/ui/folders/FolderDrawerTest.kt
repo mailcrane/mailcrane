@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.FolderRole
@@ -133,6 +135,42 @@ class FolderDrawerTest {
         // The visible label and badge are silent, so nothing is read twice.
         compose.onNodeWithText("Inbox", substring = true, useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("999+", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun aFolderWhoseNameShowsNothingIsAnUnnamedFolder() {
+        // #2871: a JMAP mailbox named "" showed as a blank row. The core leaves the name empty; a standard folder
+        // keeps its translated name.
+        val res = ApplicationProvider.getApplicationContext<Application>().resources
+        val unnamed = res.getString(R.string.folder_unnamed)
+        val blank =
+            listOf(
+                FolderSummary(id = 1, displayName = "", role = FolderRole.INBOX, depth = 0u, unreadCount = 1u),
+                FolderSummary(id = 5, displayName = "", role = null, depth = 0u, unreadCount = 1u),
+                FolderSummary(id = 6, displayName = "   ", role = null, depth = 1u, unreadCount = 1u),
+            )
+        compose.setContent {
+            MailcraneTheme { FolderDrawer(folders = blank, selectedFolderId = 1, onSelect = {}) }
+        }
+        val inbox = res.getString(R.string.folder_inbox)
+        compose.onNodeWithContentDescription("\u2068$inbox\u2069, 1 unread").assertExists()
+        compose.onAllNodesWithContentDescription("\u2068$unnamed\u2069, 1 unread").assertCountEquals(2)
+        assertEquals(inbox, folderName(blank[0], res))
+        assertEquals(unnamed, folderName(blank[1], res))
+        assertEquals(unnamed, folderName(blank[2], res))
+    }
+
+    @Test
+    fun blankSiblingsThatReadAlikeAreShownNumbered() {
+        // #2757: the core leaves both names empty and numbers them, so the rows differ in the app's own language.
+        val res = ApplicationProvider.getApplicationContext<Application>().resources
+        val first =
+            FolderSummary(id = 5, displayName = "", role = null, depth = 0u, unreadCount = 0u, unnamedNumber = 1u)
+        val second = first.copy(id = 6, unnamedNumber = 2u)
+        assertEquals("Unnamed folder 1", folderName(first, res))
+        assertEquals("Unnamed folder 2", folderName(second, res))
+        // A folder with a name keeps it, whatever the number.
+        assertEquals("Work", folderName(first.copy(displayName = "Work"), res))
     }
 
     @Test

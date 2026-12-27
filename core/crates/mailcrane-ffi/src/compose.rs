@@ -237,6 +237,12 @@ pub struct ComposeDraft {
     /// sends from the account's address. Kept on a saved draft.
     #[uniffi(default = None)]
     pub identity: Option<crate::identities::ComposeIdentity>,
+    /// Send attached photos as they are (#3013). `false` removes their
+    /// location, camera and owner details from every copy sent or saved to
+    /// the server; the user's files and the draft on this device keep them.
+    /// Kept on a saved draft. Last, so positional constructors still work.
+    #[uniffi(default = false)]
+    pub keep_photo_details: bool,
 }
 
 /// The signing and encryption choices for a message being sent (#527, #668).
@@ -407,6 +413,37 @@ pub fn rich_to_plain(doc: RichDoc) -> String {
     mailcrane_mime::richtext::to_plain(&doc.into())
 }
 
+/// Whether sending a file removes details from it (#3013), for the note next
+/// to an attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PhotoDetails {
+    /// A photo with location, camera or owner details, which sending
+    /// removes unless the draft keeps them.
+    Has,
+    /// Nothing to remove: a photo without them, or not a photo.
+    Clean,
+    /// It looks like a photo but couldn't be checked (damaged, or HEIC,
+    /// HEIF and AVIF for now: #3024). It's sent as it is.
+    Unreadable,
+}
+
+impl From<mailcrane_mime::PhotoDetails> for PhotoDetails {
+    fn from(d: mailcrane_mime::PhotoDetails) -> Self {
+        match d {
+            mailcrane_mime::PhotoDetails::Has => Self::Has,
+            mailcrane_mime::PhotoDetails::Clean => Self::Clean,
+            mailcrane_mime::PhotoDetails::Unreadable => Self::Unreadable,
+        }
+    }
+}
+
+/// Whether sending `bytes` as an attachment removes location, camera and
+/// owner details from them (#3013). From the bytes alone, never the name.
+#[uniffi::export]
+pub fn photo_details_status(bytes: Vec<u8>) -> PhotoDetails {
+    mailcrane_mime::photo_details_status(&bytes).into()
+}
+
 /// A file attached in compose.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ComposeAttachment {
@@ -450,7 +487,8 @@ impl From<ComposeDraft> for core::ComposeDraft {
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             request_read_receipt: d.request_read_receipt,
-            security: d.security.map(Into::into).unwrap_or_default(),
+            keep_photo_details: d.keep_photo_details,
+            security: d.security.map(Into::into),
             identity: d.identity.map(Into::into),
         }
     }
@@ -482,8 +520,9 @@ impl From<core::ComposeDraft> for ComposeDraft {
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             request_read_receipt: d.request_read_receipt,
-            security: d.security.any().then(|| d.security.into()),
+            security: d.security.map(Into::into),
             identity: d.identity.map(Into::into),
+            keep_photo_details: d.keep_photo_details,
         }
     }
 }
@@ -574,6 +613,27 @@ impl std::fmt::Debug for ForwardedFile {
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether compose asks "Forgot the attachment?" before sending `draft`
+/// (#3019): its subject or its own body text (not a quote, signature or
+/// forwarded message) mentions a file, and it carries none, of its own or
+/// kept from a forward's original. The database is read only for a forward
+/// whose text mentions a file. False when it can't be read: the question is
+/// a reminder, never a reason not to send. Works offline.
+#[uniffi::export]
+pub fn compose_forgot_attachment(db_path: String, draft: ComposeDraft) -> bool {
+    let draft: core::ComposeDraft = draft.into();
+    if !core::attachment_hint::mentions_attachment(&draft) {
+        return false;
+    }
+    if draft.forward_attachments_of.is_none() {
+        return draft.attachments.is_empty();
+    }
+    let Ok(store) = Store::open(&db_path) else {
+        return false;
+    };
+    core::attachment_hint::forgot_attachment(&store, &draft).unwrap_or(false)
 }
 
 /// The files a forward of `message_id` carries along (#1349), for compose to
@@ -676,6 +736,20 @@ pub struct SendResult {
     /// (#1537 review).
     #[uniffi(default = false)]
     pub partly_failed: bool,
+    /// Why it's queued, when that isn't the usual "try again later"
+    /// (#2928). Set only by `send_via_outbox`, and only with `queued`;
+    /// `None` everywhere else.
+    #[uniffi(default = None)]
+    pub queued_reason: Option<QueuedReason>,
+}
+
+/// Why a send was queued rather than sent (#2928), when the person should
+/// hear something other than "it goes when you're back online".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum QueuedReason {
+    /// The secret store couldn't be read just then (#1601): the account's
+    /// sign-in couldn't be read, so nothing connected. The outbox tries again.
+    SecretsUnavailable,
 }
 
 /// Why the message was not sent. Nothing was sent in any of these cases.
@@ -814,14 +888,19 @@ async fn send_with(
     let account = mailcrane_store::AccountId(draft.account_id);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     let prepared = prepare(db_path, secrets, draft, options)?;
+    let epoch = prepared.sign_in_epoch();
     let report = match core::send_prepared(prepared).await {
         Ok(report) => report,
         Err(core::SendError::SignInAgain) => {
-            // Record it, so no further login is tried (#867 review).
-            if let Ok(store) = Store::open(db_path) {
-                mailcrane_core::account::stored::record_send_sign_out(&store, account);
-            }
-            return Err(core::SendError::SignInAgain.into());
+            // Record it, so no further login is tried (#867 review), unless
+            // the user signed in again since the credential was read (#1873).
+            let error = match Store::open(db_path) {
+                Ok(store) => {
+                    core::settle_sign_out(&store, account, epoch, core::SendError::SignInAgain)
+                }
+                Err(_) => core::SendError::SignInAgain,
+            };
+            return Err(error.into());
         }
         Err(e) => return Err(e.into()),
     };
@@ -829,6 +908,7 @@ async fn send_with(
         rejected: report.rejected,
         queued: false,
         partly_failed: false,
+        queued_reason: None,
     })
 }
 
@@ -1078,7 +1158,7 @@ mod smime_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mailcrane_core::secrets::{Secret, SecretKey};
+    use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
     use mailcrane_store::{NewAccount, Security};
 
     /// Only a hang guard: a busy machine (a Gradle build, disk or memory
@@ -1086,11 +1166,31 @@ mod tests {
     /// would fail the test for that alone (#409, as in #362).
     const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
+    #[test]
+    fn photo_details_status_reads_the_bytes() {
+        // #3013: from the bytes alone, for the note next to an attachment.
+        let path = format!(
+            "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let photo = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(photo_details_status(photo.clone()), PhotoDetails::Has);
+        assert_eq!(
+            photo_details_status(b"%PDF-1.7".to_vec()),
+            PhotoDetails::Clean
+        );
+        assert_eq!(
+            photo_details_status(photo[..20].to_vec()),
+            PhotoDetails::Unreadable
+        );
+    }
+
     fn draft(account_id: i64) -> ComposeDraft {
         ComposeDraft {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
             cc: vec![],
@@ -1121,6 +1221,39 @@ mod tests {
         };
         let back = ComposeDraft::from(core::ComposeDraft::from(d));
         assert_eq!(back.identity, Some(chosen));
+    }
+
+    /// #3019: a mention with nothing attached asks; a file, no mention, or
+    /// only a quoted mention doesn't. No database is needed for these.
+    #[test]
+    fn forgot_attachment_asks_only_for_an_own_mention_without_a_file() {
+        let no_db = String::from("/nonexistent/mailcrane-test.db");
+        let mention = ComposeDraft {
+            body_text: "Hi, I attached the report.".into(),
+            ..draft(1)
+        };
+        assert!(compose_forgot_attachment(no_db.clone(), mention.clone()));
+        let with_file = ComposeDraft {
+            attachments: vec![ComposeAttachment {
+                filename: "report.pdf".into(),
+                mime_type: "application/pdf".into(),
+                bytes: b"%PDF".to_vec(),
+            }],
+            ..mention.clone()
+        };
+        assert!(!compose_forgot_attachment(no_db.clone(), with_file));
+        assert!(!compose_forgot_attachment(no_db.clone(), draft(1)));
+        let quoted = ComposeDraft {
+            body_text: "Thanks!\n\nOn Tue, Ann wrote:\n> I attached it.\n".into(),
+            ..draft(1)
+        };
+        assert!(!compose_forgot_attachment(no_db.clone(), quoted));
+        // A forward whose database can't be read never blocks a send.
+        let forward = ComposeDraft {
+            forward_attachments_of: Some(7),
+            ..mention
+        };
+        assert!(!compose_forgot_attachment(no_db, forward));
     }
 
     #[test]
@@ -1251,6 +1384,101 @@ mod tests {
             msgs[0].envelope_to,
             vec!["bob@example.net", "carol@example.com"]
         );
+    }
+
+    /// Signs the user in again as the password is read (#1873).
+    struct SignsInOnRead<'a> {
+        inner: &'a mailcrane_testkit::MemorySecretStore,
+        db: String,
+        account: mailcrane_store::AccountId,
+    }
+
+    impl SecretStore for SignsInOnRead<'_> {
+        fn put(
+            &self,
+            key: &SecretKey,
+            value: &Secret,
+        ) -> Result<(), mailcrane_core::secrets::SecretError> {
+            self.inner.put(key, value)
+        }
+        fn get(
+            &self,
+            key: &SecretKey,
+        ) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+            let got = self.inner.get(key);
+            if let Ok(store) = Store::open(&self.db) {
+                store.clear_sign_in_needed(self.account).expect("signed in");
+            }
+            got
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+            self.inner.delete(key)
+        }
+        fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+            None
+        }
+    }
+
+    /// #1873: a 535 for a password the user has replaced since it was read
+    /// is a temporary failure and signs nothing out; the same 535 with no
+    /// sign-in in between is recorded.
+    #[tokio::test]
+    async fn a_rejection_after_signing_in_again_is_not_recorded() {
+        let smtp = mailcrane_testkit::FakeSmtp::builder()
+            .fault(mailcrane_testkit::Fault::RejectLogin)
+            .start()
+            .await
+            .expect("fake smtp");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("m.sqlite").to_string_lossy().into_owned();
+        let id = Store::open(&db_path)
+            .expect("open")
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: "ann@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: smtp.addr().port(),
+                smtp_security: Security::Tls,
+                username: "ann@example.org".into(),
+            })
+            .expect("account");
+        let inner = mailcrane_testkit::MemorySecretStore::new();
+        inner
+            .put(
+                &SecretKey::account_password(id.0),
+                &Secret::from_string("s3cret-value".into()),
+            )
+            .expect("password");
+        let options = core::SendOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![smtp.root_cert_der().to_vec()],
+        };
+        let signed_out = |db: &str| {
+            Store::open(db)
+                .expect("store")
+                .needs_sign_in_for(id, mailcrane_store::SignInScope::Sending)
+                .expect("read")
+        };
+
+        let racing = SignsInOnRead {
+            inner: &inner,
+            db: db_path.clone(),
+            account: id,
+        };
+        let got = send_with(&db_path, &racing, draft(id.0), &options).await;
+        assert!(
+            matches!(got, Err(SendFailure::CannotConnect)),
+            "temporary, not SignInAgain: {:?}",
+            got.map(|_| ())
+        );
+        assert!(!signed_out(&db_path));
+
+        let got = send_with(&db_path, &inner, draft(id.0), &options).await;
+        assert!(matches!(got, Err(SendFailure::SignInAgain)));
+        assert!(signed_out(&db_path));
     }
 
     #[tokio::test]

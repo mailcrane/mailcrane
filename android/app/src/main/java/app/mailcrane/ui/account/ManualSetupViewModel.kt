@@ -303,6 +303,12 @@ class ManualSetupViewModel
                 _state.update { it.copy(fieldErrors = mapOf(Field.EMAIL to FieldProblem.MALFORMED_EMAIL)) }
                 return null
             }
+            // The name is checked before the browser opens (#1839), not after the whole sign-in.
+            val nameProblem = core.checkSenderName(current.displayName.trim())
+            if (nameProblem != null) {
+                _state.update { it.copy(error = null, fieldErrors = mapOf(Field.DISPLAY_NAME to nameProblem)) }
+                return null
+            }
             val provider =
                 try {
                     core.googleOAuthProvider()

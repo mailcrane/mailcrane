@@ -407,6 +407,25 @@ pub(crate) async fn attach_with(
             &in_use,
         )
         .await;
+    // A write that failed drops the sign-in's token, live when another
+    // sign-in at the provider waits (the cache can't tell the sweep): kept
+    // for a later one to revoke, as a removal's is (#2525). Not when a
+    // stored account may hold the grant: nothing would revoke it then.
+    if let (Err(e), Some(refresh), Some(provider)) = (&saved, &refresh, &provider) {
+        if !matches!(e, core::OAuthError::Network)
+            && provider.revocation_endpoint.is_some()
+            && sign_ins_waiting_at(&finished.server)
+            && !stored_in_use()
+        {
+            defer_revoke(
+                provider,
+                provider_id,
+                &[mailcrane_core::secrets::Secret::from_string(
+                    refresh.to_string(),
+                )],
+            );
+        }
+    }
     if let Err(core::OAuthError::Network) = saved {
         // The refresh it waited for never ended: the sign-in can be used
         // again, rather than done again in the browser.
@@ -450,16 +469,15 @@ fn unattached(finished: &Finished, how: &crate::account::Revocation) -> Unattach
 /// account signs in at that provider id (each id checked on its own, even
 /// at a shared token endpoint, #2482 self-review), or a sign-in there is
 /// under way ([`sign_in_waiting`]). Counted as under way from before that
-/// check. What is skipped is put back with the expired sign-ins when
-/// `keep_skipped`, for a later sweep once the grant is free (or the
-/// database reads again), within the cap `sessions` keeps; otherwise it is
-/// dropped unrevoked. The sessions are never locked across a revoke.
+/// check. What is skipped is put back with the expired sign-ins, for a
+/// later sweep once the grant is free (or the database reads again), within
+/// the cap `sessions` keeps (#2525). The sessions are never locked across a
+/// revoke.
 /// Returns the revoking threads: only tests wait for them.
 fn revoke_unattached(
     entries: Vec<Finished>,
     how: &crate::account::Revocation,
     stored_in_use: &dyn Fn(&str) -> bool,
-    keep_skipped: bool,
 ) -> Vec<std::thread::JoinHandle<()>> {
     // (server, provider id) → its provider and the sign-ins to revoke there
     let mut by_provider: HashMap<(String, String), (OAuthProvider, Vec<Finished>)> = HashMap::new();
@@ -479,9 +497,7 @@ fn revoke_unattached(
         let revoking = core::Revoking::start(&provider);
         if stored_in_use(&provider_id) || sign_ins_waiting_at(&server) {
             tracing::info!("unused sign-in's token not revoked: grant may be in use");
-            if keep_skipped {
-                sessions().expired.extend(group);
-            }
+            sessions().expired.extend(group);
             continue;
         }
         // Moved out, not copied: `Tokens` wipes what is left.
@@ -530,7 +546,9 @@ pub(crate) fn discard_finished(
         tracing::info!("refused sign-in's token not revoked: grant may be in use");
         return Vec::new();
     }
-    revoke_unattached(vec![finished], how, stored_in_use, false)
+    // A skipped token is kept for a later sweep, as an expired one is: a
+    // sign-in at the same provider may be waiting now and be gone then (#2525).
+    revoke_unattached(vec![finished], how, stored_in_use)
 }
 
 /// Revokes the refresh tokens of finished sign-ins no account kept within
@@ -571,7 +589,48 @@ pub(crate) fn revoke_expired(
             })
             .collect()
     };
-    revoke_unattached(ours, how, stored_in_use, true)
+    revoke_unattached(ours, how, stored_in_use)
+}
+
+/// Keeps the refresh `tokens` of an account removed while a sign-in at its
+/// provider waited (#2525), for [`revoke_expired`] to revoke once nothing
+/// waits there: the removal revoked nothing then, as that sign-in may hold
+/// the same grant (#2437), and nothing else would revoke them. They are
+/// kept as unused sign-ins are, in memory only (`Tokens` wipes them when
+/// dropped, and nothing is written to disk), and dropped unrevoked at twice
+/// [`FINISHED_FOR`] if no sweep can revoke them, or whenever a stored
+/// account holds the grant by then (`revoke_unattached`). If the process
+/// ends first, nothing is revoked, as for those. A token already kept is
+/// not kept twice.
+pub(crate) fn defer_revoke(
+    provider: &OAuthProvider,
+    provider_id: &str,
+    tokens: &[mailcrane_core::secrets::Secret],
+) {
+    let mut s = sessions();
+    for token in tokens {
+        let Ok(refresh) = std::str::from_utf8(token.expose()) else {
+            continue;
+        };
+        // At this provider only: a token string is unique per provider.
+        let server = provider.token_endpoint.as_str();
+        if s.expired
+            .iter()
+            .any(|f| f.server == server && f.tokens.refresh_token.as_deref() == Some(refresh))
+        {
+            continue;
+        }
+        s.expired.push(Finished {
+            tokens: Tokens {
+                access_token: String::new(),
+                expires_in: None,
+                refresh_token: Some(refresh.to_owned()),
+            },
+            at: Instant::now(),
+            server: server.to_owned(),
+            provider: provider_id.to_owned(),
+        });
+    }
 }
 
 /// Whether a sign-in at `provider` is under way (#2413 review): started and

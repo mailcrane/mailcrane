@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -141,11 +143,15 @@ class FolderDrawerViewModel
         ): List<Long> =
             try {
                 when {
-                    // The folder it was opened from: a Trash or Spam conversation reads that folder's (#2150).
+                    // The folder it was opened from: a Trash or Spam conversation reads that folder's (#2150). The
+                    // candidates are kept, so an older one just read is still there in a read at the cap (#2905).
                     origin.threadId != null ->
                         core
-                            .listThreadMessages(origin.threadId, origin.folderId.takeIf { it != UNIFIED_FOLDER_ID })
-                            .map { it.id }
+                            .listThreadMessages(
+                                origin.threadId,
+                                origin.folderId.takeIf { it != UNIFIED_FOLDER_ID },
+                                candidates,
+                            ).map { it.id }
                     origin.folderId == UNIFIED_FOLDER_ID -> core.stillListed(null, candidates)
                     else -> core.stillListed(origin.folderId, candidates)
                 }
@@ -200,13 +206,15 @@ class FolderDrawerViewModel
          * account's folders.
          */
         fun foldersFlow(accountId: Long): Flow<List<FolderSummary>> =
-            flow {
-                readFolders(accountId)?.let { emit(it) }
-                core.events
-                    .filter { it !is CoreEvent.SyncError }
-                    .conflate()
-                    .collect { readFolders(accountId)?.let { folders -> emit(folders) } }
-            }.distinctUntilChanged()
+            // Subscribed before the first read (review of #2844): an event sent while that read runs is kept, and
+            // starts one more read, rather than being lost until the next unrelated event.
+            core.events
+                .filter { it !is CoreEvent.SyncError }
+                .map { }
+                .onStart { emit(Unit) }
+                .conflate()
+                .mapNotNull { readFolders(accountId) }
+                .distinctUntilChanged()
 
         private suspend fun readFolders(accountId: Long): List<FolderSummary>? =
             try {

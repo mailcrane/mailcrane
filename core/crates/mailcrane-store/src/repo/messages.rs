@@ -1,3 +1,4 @@
+use super::text_budget::set_text_bytes;
 use super::{narrow, unread_moving_into, woken_rows, HAS_QUEUED_OP};
 use crate::{
     BodyFiles, BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewMessageHeader,
@@ -245,7 +246,14 @@ impl Store {
     }
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
-    /// cached-body state is kept. A row still without a body takes the one
+    /// cached-body state is kept, and so are a downloaded body's paperclip
+    /// and snippet (#1726): the server's guess from the header doesn't undo
+    /// what the body settled. After "forget downloaded bodies" the paperclip
+    /// holds only while the body's attachment rows are there (it keeps them,
+    /// #1438); a body that stored none gets the header's guess back. The
+    /// snippet then follows a non-empty server snippet (JMAP's preview); an
+    /// empty one (IMAP's) never blanks a stored one. The size stays the
+    /// server's. A row still without a body takes the one
     /// kept for it when its message was moved into the folder (#1457). The
     /// header's attachment names go to the search index unless the body's
     /// own attachment list is there (#1441).
@@ -274,7 +282,11 @@ impl Store {
                seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered, \
                draft = excluded.draft, deleted = excluded.deleted, \
                keywords_json = excluded.keywords_json, \
-               has_attachments = excluded.has_attachments, snippet = excluded.snippet \
+               has_attachments = CASE WHEN messages.body_state = 'fetched' \
+                 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id) \
+                 THEN messages.has_attachments ELSE excluded.has_attachments END, \
+               snippet = CASE WHEN messages.body_state = 'fetched' OR excluded.snippet = '' \
+                 THEN messages.snippet ELSE excluded.snippet END \
              RETURNING id, body_state = 'none'",
             params![
                 m.folder_id.0,
@@ -673,7 +685,8 @@ impl Store {
         )?;
         let n = tx.execute(
             &format!(
-                "UPDATE messages SET body_state = 'none', text_state = 0 WHERE id IN ({chosen})"
+                "UPDATE messages SET body_state = 'none', text_state = 0, text_bytes = 0, \
+                 text_dropped = 0 WHERE id IN ({chosen})"
             ),
             params![folder],
         )?;
@@ -688,7 +701,10 @@ impl Store {
             params![folder],
         )?;
         tx.execute(
-            &format!("UPDATE messages SET text_state = 0 WHERE id IN ({parts})"),
+            &format!(
+                "UPDATE messages SET text_state = 0, text_bytes = 0, text_dropped = 0 \
+                 WHERE id IN ({parts})"
+            ),
             params![folder],
         )?;
         // Bodies kept for moved messages go too (#1457), or a later sync would
@@ -805,6 +821,7 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, body.body_text],
         )?;
+        set_text_bytes(&tx, id, body.body_text.len())?;
         tx.commit()?;
         Ok(true)
     }
@@ -877,6 +894,12 @@ impl Store {
             tx.execute(
                 "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1                  AND EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?1)",
                 params![id.0, text],
+            )?;
+            // Only a body that is still stored gets its text back.
+            tx.execute(
+                "UPDATE messages SET text_bytes = ?2, text_dropped = 0 WHERE id = ?1 \
+                 AND EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?1)",
+                params![id.0, i64::try_from(text.len()).unwrap_or(i64::MAX)],
             )?;
         }
         tx.execute(
@@ -969,6 +992,11 @@ fn copy_moved_body(
     conn.execute(
         "UPDATE messages_fts SET body_text = (SELECT body_text FROM moved_bodies WHERE id = ?2) \
          WHERE rowid = ?1",
+        params![id.0, stash],
+    )?;
+    conn.execute(
+        "UPDATE messages SET text_dropped = 0, text_bytes = coalesce((SELECT \
+         length(CAST(body_text AS BLOB)) FROM moved_bodies WHERE id = ?2), 0) WHERE id = ?1",
         params![id.0, stash],
     )?;
     index_attachment_names(conn, id)?;

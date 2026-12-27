@@ -110,7 +110,7 @@ class FolderRefreshWorker(
         val folderId = inputData.getLong(KEY_FOLDER, -1L)
         if (folderId < 0) return Result.success()
         val deps = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java)
-        return refreshFolder(folderId) { deps.mailbox().syncFolder(it) }
+        return refreshFolder(folderId) { deps.mailbox().syncFolderInBackground(it) }
     }
 
     companion object {

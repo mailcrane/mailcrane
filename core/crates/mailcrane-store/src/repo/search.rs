@@ -3,6 +3,7 @@
 
 use super::messages::{from_row, one_copy_each, COLS};
 use super::narrow;
+use super::text_budget::set_text_bytes;
 use crate::{
     AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, RowIdentity, Store,
     StoreError, TextState,
@@ -94,10 +95,15 @@ impl Store {
     /// Indexes a message's body text for search (plain text, or text from
     /// its HTML). Returns whether the message exists.
     pub fn index_body_text(&self, id: MessageId, text: &str) -> Result<bool, StoreError> {
-        let n = self.conn.execute(
+        let tx = self.write_tx()?;
+        let n = tx.execute(
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        if n > 0 {
+            set_text_bytes(&tx, id, text.len())?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -130,6 +136,7 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        set_text_bytes(&tx, id, text.len())?;
         tx.commit()?;
         Ok(true)
     }
@@ -188,13 +195,15 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, text],
         )?;
+        set_text_bytes(&tx, id, text.len())?;
         tx.commit()?;
         Ok(true)
     }
 
     /// How many messages [`Store::search_messages`] would search with
     /// `filter` without their text (#2052): no body downloaded and no text
-    /// indexed ([`TextState::NotSearched`]), of accounts with a server. Every
+    /// indexed ([`TextState::NotSearched`]), or text dropped for the
+    /// account's budget (`text_dropped`, #2124), of accounts with a server. Every
     /// field of `filter` but `limit` narrows the count as it narrows a
     /// search. `fts` should hold only terms on the header columns
     /// (`from_text`, `to_text`, `subject`), which every message has indexed:
@@ -203,8 +212,42 @@ impl Store {
     /// counts once, as a search lists it once, and not at all when the text
     /// of one of its copies there is searched.
     pub fn count_unsearched_text(&self, filter: &SearchFilter) -> Result<u64, StoreError> {
+        self.count_unsearched(filter, None)
+    }
+
+    /// Like [`Store::count_unsearched_text`], but counts only the rows stored
+    /// in `counted` (a folder inside the scope of `filter`), and counts each
+    /// of them (#2144): a message whose other copy is unsearched too is
+    /// counted here, as indexing this copy takes it off the search's count.
+    /// A copy whose text is searched, in any folder of the scope of `filter`
+    /// (the account, or every account), still leaves the message out.
+    pub fn count_unsearched_text_in(
+        &self,
+        filter: &SearchFilter,
+        counted: FolderId,
+    ) -> Result<u64, StoreError> {
+        self.count_unsearched(filter, Some(counted))
+    }
+
+    fn count_unsearched(
+        &self,
+        filter: &SearchFilter,
+        counted: Option<FolderId>,
+    ) -> Result<u64, StoreError> {
         let mut args: Vec<Value> = Vec::new();
         let conditions = conditions(filter, &mut args);
+        let only_folder = match counted {
+            Some(folder) => {
+                args.push(Value::Integer(folder.0));
+                format!(" AND m.folder_id = ?{}", args.len())
+            }
+            None => String::new(),
+        };
+        let tie_break = if counted.is_some() {
+            ""
+        } else {
+            " OR c.id < m.id"
+        };
         // Copies share their headers, so the match narrows `m` alone.
         let matched = match &filter.fts {
             Some(fts) => {
@@ -222,14 +265,15 @@ impl Store {
         let sql = format!(
             "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
              JOIN accounts a ON a.id = f.account_id \
-             WHERE m.body_state = 'none' AND m.text_state = 0 AND a.local_only = 0 \
-             AND m.hidden = 0 AND m.deleted = 0{outer}{matched} \
+             WHERE ((m.body_state = 'none' AND m.text_state = 0) OR m.text_dropped = 1) \
+             AND a.local_only = 0 \
+             AND m.hidden = 0 AND m.deleted = 0{outer}{matched}{only_folder} \
              AND NOT EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
                WHERE m.message_id_header IS NOT NULL \
                AND c.message_id_header = m.message_id_header AND cf.account_id = f.account_id \
                AND c.date = m.date AND c.size = m.size AND c.id <> m.id \
                AND c.hidden = 0 AND c.deleted = 0{inner} \
-               AND (c.body_state <> 'none' OR c.text_state <> 0 OR c.id < m.id))",
+               AND (((c.body_state <> 'none' OR c.text_state <> 0) AND c.text_dropped = 0){tie_break}))",
             outer = on_rows(&conditions, "m", "f"),
             inner = on_rows(&conditions, "c", "cf"),
         );
@@ -347,7 +391,8 @@ fn conditions(filter: &SearchFilter, args: &mut Vec<Value>) -> String {
             &mut sql,
             " AND {F}.account_id IN (SELECT id FROM accounts WHERE \
              lower(email) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
-             lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
+             lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
+             lower(shown_name(display_name)) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
             Value::Text(like_literal(name)),
         );
     }

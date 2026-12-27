@@ -17,6 +17,12 @@ use tokio::net::TcpStream;
 /// the runtime, so a command timeout around it can fire (#1395).
 pub(crate) const SKIP_YIELD_LINES: usize = 4096;
 
+/// How many times `max_command_bytes` the short lines of one read-past may
+/// add up to (#1917): 2 GiB with the default limit, so a reply of small lines
+/// far over the budget is still read past in step, and an endless run of them
+/// still ends well before the command timeout.
+pub(crate) const SHORT_LINES_FACTOR: usize = 16;
+
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -219,6 +225,9 @@ impl Connection {
 
     async fn read_response_inner(&mut self) -> Result<Response, ImapError> {
         loop {
+            if self.flags_line_over_cap() {
+                self.cut_flags_line().await?;
+            }
             let framed =
                 frame_resume(&self.buf, &self.active, &mut self.scan).map_err(map_parse)?;
             if let Some(end) = framed {
@@ -241,6 +250,94 @@ impl Connection {
             }
             self.fill().await?;
         }
+    }
+
+    /// Whether the response at the front of the buffer starts with a
+    /// `* FLAGS` or `* OK [PERMANENTFLAGS` line that has reached the line
+    /// cap without its LF (#1795), so the framer would refuse it.
+    fn flags_line_over_cap(&self) -> bool {
+        let max = self.active.max_line;
+        self.buf.len() >= max
+            && is_flags_line(&self.buf)
+            && !self
+                .buf
+                .get(..max)
+                .is_some_and(|head| head.contains(&b'\n'))
+    }
+
+    /// Reads the rest of the over-long flags line at the front of the
+    /// buffer (up to [`LONG_LINE_MAX`] bytes, all counted against the
+    /// command's budget) and replaces it with a shorter one that keeps
+    /// the flags listed in its first `max_line` bytes and ends the list
+    /// there (#1795). The keywords of both lines are only ever looked up
+    /// by name, so a cut list is a shorter list. For `PERMANENTFLAGS` the
+    /// whole line is read for `\*` and the five colour keywords, and those
+    /// listed past the cut are added to the shorter line (Dovecot lists
+    /// `\*` last), so the answer about keywords is the server's. A line that ends in a literal, or has no flag in its
+    /// first `max_line` bytes, is [`ImapError::Protocol`]: a flag list has
+    /// no literal, and the bytes that follow could not be framed.
+    async fn cut_flags_line(&mut self) -> Result<(), ImapError> {
+        let max = self.active.max_line;
+        let lf = loop {
+            if let Some(lf) = self.buf.iter().position(|&b| b == b'\n') {
+                break lf;
+            }
+            if self.buf.len() > LONG_LINE_MAX {
+                return Err(ImapError::LineTooLong);
+            }
+            if self.budget.is_some_and(|left| self.buf.len() > left) {
+                return Err(ImapError::ResponseTooLarge);
+            }
+            self.fill().await?;
+        };
+        if lf > LONG_LINE_MAX {
+            return Err(ImapError::LineTooLong);
+        }
+        let line = self.buf.get(..lf).unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if literal_suffix(line).is_some() {
+            return Err(ImapError::Protocol);
+        }
+        let permanent = line
+            .get(2..4)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"OK"));
+        // Room for the closing `)]` and the line end, and for the keywords found past the cut
+        // ([`PERMANENT_KEEP`]).
+        let room = if permanent {
+            PERMANENT_KEEP.min(max / 2) + 4
+        } else {
+            4
+        };
+        let head = line.get(..max.saturating_sub(room)).unwrap_or_default();
+        let from = head
+            .iter()
+            .position(|&b| b == b'(')
+            .ok_or(ImapError::Protocol)?;
+        let cut = match head.iter().skip(from).position(|&b| b == b')') {
+            Some(close) => from.saturating_add(close),
+            // The cap falls at the end of a word: all of it is kept.
+            None if matches!(line.get(head.len()), Some(b' ' | b')')) => head.len(),
+            None => head
+                .iter()
+                .rposition(|&b| b == b' ')
+                .filter(|&space| space > from)
+                .ok_or(ImapError::Protocol)?,
+        };
+        let mut kept = head.get(..cut).unwrap_or_default().to_vec();
+        if permanent {
+            // Dovecot lists `\*` last: past the cut, but the whole line is in the buffer (#1795 review).
+            kept.extend(permanent_keepers(
+                line.get(cut..).unwrap_or_default(),
+                kept.as_slice(),
+            ));
+        }
+        kept.extend_from_slice(if permanent { b")]\r\n" } else { b")\r\n" });
+        // The line counts whole against the budget, as one read past does.
+        let whole = lf.saturating_add(1);
+        self.spend(whole.saturating_sub(kept.len()))?;
+        self.buf.splice(..whole, kept);
+        self.scan = FrameScan::default();
+        Ok(())
     }
 
     /// Keeps [`Connection::known_exists`] in step with `u` (#2341 review).
@@ -298,8 +395,14 @@ impl Connection {
     /// command timeout can fire even when everything is already buffered.
     /// A timeout leaves the read part in the buffer, which does no harm: it
     /// poisons the connection, so the buffer is never read again. How much
-    /// it reads isn't capped: the bodies a command refused are read past so
-    /// the session goes on (#1285 review), and the timeout bounds the time.
+    /// it reads isn't capped for literals: the bodies a command refused are
+    /// read past so the session goes on (#1285 review), and the timeout
+    /// bounds the time. Short lines are capped: together they may add up to
+    /// [`SHORT_LINES_FACTOR`] times `max_command_bytes` (a count of their
+    /// own, not the command's budget the answer ran out of), then it is
+    /// [`ImapError::ResponseTooLarge`] with the connection poisoned (#1917).
+    /// That is far past any real reply, such as a QRESYNC SELECT of a huge
+    /// folder, which is still read past in step.
     /// A FETCH line of `max_line` bytes or more (as in `frame_resume`), such
     /// as an ENVELOPE with thousands of addresses (#1751), is read past
     /// too, up to [`LONG_LINE_MAX`] bytes, keeping only its last bytes for a literal that may end it; its
@@ -351,6 +454,13 @@ impl Connection {
         // How much news was read past.
         let mut news = 0usize;
         let known = self.known_exists;
+        // What short lines may add up to (#1917): the skip restarts at the
+        // front of the answer, so what the framer read is read again, and a
+        // real reply may go on well past the budget it ran out of.
+        let mut short_left = self
+            .limits
+            .max_command_bytes
+            .saturating_mul(SHORT_LINES_FACTOR);
         loop {
             let rest = self.buf.get(pos..).unwrap_or_default();
             if literal > 0 {
@@ -474,6 +584,16 @@ impl Connection {
                     }
                 }
             }
+            // A short line counts too, so an endless run of them (`a {0}`
+            // over and over) ends at `SHORT_LINES_FACTOR` times
+            // `max_command_bytes`, not at the command timeout (#1917). They count against a budget of
+            // their own: the command's is what the answer just ran out of,
+            // and an over-budget answer of small lines must still be read
+            // past in step. The bytes of a literal still count only in a
+            // response with an over-long line.
+            short_left = short_left
+                .checked_sub(next.saturating_sub(pos))
+                .ok_or(ImapError::ResponseTooLarge)?;
             pos = next;
             lines = lines.wrapping_add(1);
             if lines.is_multiple_of(SKIP_YIELD_LINES) {
@@ -565,6 +685,60 @@ fn is_fetch_line(line: &[u8]) -> bool {
         && rest
             .get(digits..digits.saturating_add(7))
             .is_some_and(|w| w.eq_ignore_ascii_case(b" FETCH "))
+}
+
+/// What a cut `PERMANENTFLAGS` line still says about keywords (#1795 review): `\*` and the five colour keywords
+/// are the only ones the client reads, so those found in the part that was cut off are put back, each with its
+/// leading space, unless `kept` already has them. At most [`PERMANENT_KEEP`] bytes.
+fn permanent_keepers(rest: &[u8], kept: &[u8]) -> Vec<u8> {
+    let list = rest
+        .iter()
+        .position(|&b| b == b')')
+        .map_or(rest, |close| rest.get(..close).unwrap_or_default());
+    let words = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        bytes
+            .split(|&b| b == b' ')
+            .map(|w| w.strip_prefix(b"(").unwrap_or(w).to_ascii_lowercase())
+            .filter(|w| is_keeper(w))
+            .collect()
+    };
+    let mut seen = words(kept);
+    let mut out = Vec::new();
+    for word in list.split(|&b| b == b' ') {
+        let lower = word.to_ascii_lowercase();
+        if is_keeper(&lower) && !seen.contains(&lower) {
+            out.push(b' ');
+            out.extend_from_slice(word);
+            seen.push(lower);
+        }
+    }
+    out.truncate(PERMANENT_KEEP);
+    out
+}
+
+/// `\*`, or `$label1` to `$label5` in any case (the argument is lower case): what `fetch::select_info` reads
+/// from `PERMANENTFLAGS`; keep the two in step.
+fn is_keeper(word: &[u8]) -> bool {
+    word == b"\\*"
+        || word
+            .strip_prefix(b"$label")
+            .is_some_and(|n| matches!(n, b"1" | b"2" | b"3" | b"4" | b"5"))
+}
+
+/// The most bytes [`permanent_keepers`] adds: `\*` and five labels, each with a space.
+const PERMANENT_KEEP: usize = 3 + 5 * 8;
+
+/// Whether `line` starts `* FLAGS ` (RFC 9051 §7.3.1) or
+/// `* OK [PERMANENTFLAGS ` (§7.1), in any case.
+fn is_flags_line(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        return false;
+    };
+    let starts = |word: &[u8]| {
+        rest.get(..word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    };
+    starts(b"FLAGS ") || starts(b"OK [PERMANENTFLAGS ")
 }
 
 /// How many FETCH lines over the line cap [`Connection::long_lines`] keeps.

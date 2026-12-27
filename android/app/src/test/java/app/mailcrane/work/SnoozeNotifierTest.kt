@@ -16,11 +16,15 @@ import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.DataStoreAppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -161,6 +165,37 @@ class SnoozeNotifierTest {
             val notify = gatedSnoozeNotices(context, settings)
             assertEquals(listOf(1L), notify(listOf(woken(1))))
             assertEquals(2, reads)
+            assertEquals(0, manager.activeNotifications.size)
+            assertFalse(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
+        }
+
+    @Test
+    fun aWorkerStoppedDuringTheReadAfterThePostStillTakesTheNoticeAwayAndReportsItHandled() =
+        runTest {
+            // #2637: the stop lands while the read after the post is under way. The read and the take-away are not
+            // cancellable, so the notice goes and is reported handled: a throw would skip the ack and alert twice.
+            val fake = FakeAppSettings()
+            var reads = 0
+            lateinit var running: Job
+            val settings =
+                object : AppSettings by fake {
+                    override val contentHidden: Flow<Boolean> = flow { emit(false) }
+                    override val readContentHidden: Flow<Boolean?> =
+                        flow {
+                            reads++
+                            running.cancel()
+                            // The suspension point where the stop is delivered, unless the read is not cancellable.
+                            yield()
+                            emit(true)
+                        }
+                }
+            val notify = gatedSnoozeNotices(context, settings)
+            // The result is kept by the job itself: a cancelled job's own await would throw whatever it returned.
+            var result: Result<List<Long>>? = null
+            running = launch(start = CoroutineStart.LAZY) { result = runCatching { notify(listOf(woken(1))) } }
+            running.join()
+            assertEquals(listOf(1L), result?.getOrThrow())
+            assertEquals(1, reads)
             assertEquals(0, manager.activeNotifications.size)
             assertFalse(SnoozeNotifier.notificationId(1) in SnoozeNotifier.idsPostedWithContent())
         }
