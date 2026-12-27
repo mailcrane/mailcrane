@@ -108,6 +108,7 @@ Goal: add an IMAP account and read your inbox, online and offline.
 - [x] **M4-15** Mark-as-read setting (on open, after a few seconds, or only by hand) and an "after delete or move" setting (next message, previous message, or back to the list) 🟢🤖
 - [x] **M4-16** Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used 🟢🤖
 - [ ] **M4-17** Templates and canned replies: save, insert while composing, edit and delete 🟢🤖
+  - Status: Storage and core done in #253 part one; the screens are still to do.
 - [ ] **M4-18** Settings backup and restore to an encrypted, password-protected file: accounts (server settings only, never passwords or tokens), signatures, rules, templates and app settings 🔒🤖
 - [x] **M4-19** Date headers in the message list: Today, Yesterday, This week, then by month 🟢🤖
 - [x] **M4-20** Let users choose each account's colour (the automatic colours from M4-01 stay the default) 🟢🤖
@@ -125,7 +126,9 @@ Goal: add an IMAP account and read your inbox, online and offline.
 - [x] **M5-02** Strip tracking parameters from links (utm_ and similar) before opening 🟢🤖
 - [x] **M5-03** App lock with biometrics or PIN, Android 🔒
 - [ ] **M5-04** OpenPGP: read and send encrypted and signed mail, Autocrypt, key management 🔒
+  - Status: Core, key screen, compose controls and status banner are built, behind the crypto flag; the end-to-end QA pass in #670 is still to do.
 - [ ] **M5-05** S/MIME 🔒
+  - Status: Reading, sending and the certificate screen are built, behind the crypto flag; #666 and #668 are still open and the QA pass is #670.
 - [ ] **M5-06** Independent security review before 1.0 🧑
 - [x] **M5-07** Phishing help: show a link's real destination before opening it, show SPF/DKIM/DMARC results from `Authentication-Results`, and warn when the display name pretends to be a different address 🔒🤖
 - [x] **M5-08** Per-account provider authentication server name, so Postfix/OpenDMARC users get the SPF/DKIM/DMARC chip and one-click unsubscribe 🔒🤖
