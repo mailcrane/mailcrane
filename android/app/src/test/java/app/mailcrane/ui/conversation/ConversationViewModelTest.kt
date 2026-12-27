@@ -646,8 +646,12 @@ class ConversationViewModelTest {
             val now = 1_800_000_000L
 
             fun flood(id: Long) = threadMessage(id).copy(date = y2099 + id, arrival = now + id)
+
+            // 99, read, dated after everything but which arrived before it all: the core leaves it out (#2931).
+            val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1)
             val core = FakeThreadCore()
             core.thread = (101L..600L).map(::flood)
+            core.leftOutOfRead = listOf(refill)
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             val atOpen = vm.expanded.value
 
@@ -658,9 +662,9 @@ class ConversationViewModelTest {
             assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
             assertEquals("the reply arrived", atOpen + 601L, vm.expanded.value)
 
-            // 300 is deleted; the read takes in 99, read, dated after everything but which arrived before it all.
-            val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1)
+            // 300 is deleted; the read takes in 99, and leaves nothing out.
             core.thread = core.thread.filter { it.id != 300L } + refill
+            core.leftOutOfRead = emptyList()
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             val listed = vm.messages.value.orEmpty()
             assertEquals(99L, listed.last().id)
