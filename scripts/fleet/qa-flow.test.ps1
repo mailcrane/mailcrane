@@ -369,17 +369,15 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'qa-flow: ok, 2 steps') "kill-app 
 $h = $r.Log.IndexOf('keyevent KEYCODE_HOME'); $k = $r.Log.IndexOf('am kill app.mailcrane.debug'); $m = $r.Log.IndexOf('monkey -p app.mailcrane.debug')
 Check ($h -ge 0 -and $k -gt $h -and $m -gt $k) 'HOME comes before am kill, and the relaunch after it'
 Check ($r.Log -match 'pidof app.mailcrane.debug' -and ([regex]::Matches($r.Log, 'am kill')).Count -eq 1) 'pidof confirms the process is gone; am kill runs once'
+Check ($r.Log -notmatch 'run-as') 'run-as is not used when am kill worked'
 Check (@($r.Log -split "`n" | Where-Object { $_ -match '\bam kill' -and $_ -notmatch 'am kill app\.mailcrane\.debug\s*$' }).Count -eq 0) 'am kill only ever names the debug package'
 $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; FAKE_RUNAS_FAILS = '1'; QA_FLOW_KILL_S = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds the process') 'a process pidof still finds after am kill and run-as fails the step'
+Check ($r.Out -match 'run-as kill failed \(run-as: package not debuggable' -and $r.Out -notmatch 'SIGKILL was sent') 'a refused run-as is reported as failed, not as a kill'
 # #3053: am kill spares a foreground-service process: the step kills it by pid with run-as, says so, and passes.
 $r = Run "kill-app`nrelaunch" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '10' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'SIGKILL was sent by pid with run-as' -and $r.Log -match 'run-as app\.mailcrane\.debug kill -9 4242' -and $r.Log -notmatch 'force-stop') 'a process am kill spares is killed by pid with run-as, never force-stopped'
 Check (([regex]::Matches($r.Log, 'run-as')).Count -eq 1) 'run-as kill runs once'
-$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; FAKE_RUNAS_FAILS = '1'; QA_FLOW_KILL_S = '4' }
-Check ($r.Out -match 'run-as kill failed \(run-as: package not debuggable' -and $r.Out -notmatch 'SIGKILL was sent') 'a refused run-as is reported as failed, not as a kill'
-$r = Run "kill-app" @{ FAKE_APP = 'running' }
-Check ($r.Log -notmatch 'run-as' -and $r.Out -notmatch 'run-as') 'run-as is not used when am kill worked'
 $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_FOCUS_STUCK = '1'; QA_FLOW_KILL_S = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still has the focus after HOME' -and $r.Log -notmatch 'am kill') 'an app that keeps the focus after HOME is never killed'
 $r = Run "kill-app" @{ FAKE_APP = 'dead' }

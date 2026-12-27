@@ -239,7 +239,9 @@ function Tap-Text([string] $Text, [int] $Seconds, [string] $Which, [switch] $Opt
             return
         }
         Start-Sleep -Milliseconds $pollMs
-    } while ([DateTime]::UtcNow -lt $deadline)
+        if ($wasForced) { $polledAfterForce = $true }
+        # A slow adb must not eat the fallback: it still gets sent, and its result read once, after the deadline.   
+    } while ([DateTime]::UtcNow -lt $deadline -or ($retried -and -not $polledAfterForce -and [DateTime]::UtcNow -lt $deadline.AddSeconds($killSeconds)))
     # An optional step may find nothing, but not because uiautomator gave no screen at all (#2211 review).
     if ($Optional -and -not $script:NodeWithoutBounds -and -not $script:DumpError -and -not $script:IdleError) { return }
     $noBounds = $script:NodeWithoutBounds
@@ -256,8 +258,10 @@ function Wait-Text([string] $Text, [int] $Seconds) {
     do {
         $dump = Get-UiDump
         foreach ($needle in $needles) { if ($dump -cmatch ('(?:^|\s)(?:text|content-desc)="' + [regex]::Escape($needle) + '"')) { return } }
+        if ($wasForced) { $polledAfterForce = $true }
         Start-Sleep -Milliseconds $pollMs
-    } while ([DateTime]::UtcNow -lt $deadline)
+        # A slow adb must not eat the fallback: once am kill was retried, run-as still gets sent and its result read once, even past the deadline (bounded by one more timeout).
+    } while ([DateTime]::UtcNow -lt $deadline -or ($retried -and -not $polledAfterForce -and [DateTime]::UtcNow -lt $deadline.AddSeconds($killSeconds)))
     $why = if ($script:IdleError) { " (uiautomator said 'could not get idle state': the screen never went idle, e.g. an animation or a sync spinner; wait for it to stop first)" } elseif ($script:DumpError) { " ($script:DumpError)" } else { '' }
     throw "timeout after $Seconds s waiting for text '$Text'$why"
 }
@@ -326,12 +330,15 @@ function Stop-AppProcess {
     $forced = $false
     $forceAt = [DateTime]::UtcNow.AddSeconds($killSeconds / 2.0)
     $unknown = 0
+    $polledAfterForce = $false
+    $forceNote = ''
     do {
+        $wasForced = $forced
         $now = Get-AppPid
         if ($null -eq $now) { $unknown++ }
         # Gone, or only a new process (the system restarted it): the one that was running is dead. An unknown reading is neither.
         elseif ($now -eq '' -or $now -ne $oldPid) { return }
-        elseif ($retried -and -not $forced -and [DateTime]::UtcNow -ge $forceAt) {
+        elseif ($retried -and -not $forced -and ([DateTime]::UtcNow -ge $forceAt -or [DateTime]::UtcNow -ge $deadline)) {
             # am kill spares a process with a foreground service (the sync service). The debug package is debuggable, so
             # run-as runs `kill -9` as the app's own uid: a real process death the system restores from saved state, not a force-stop.
             $forced = $true
@@ -342,7 +349,7 @@ function Stop-AppProcess {
                 if ($k.Code -eq 0) { $sent++ } else { $denied = "$($k.Out)".Trim() }
             }
             if ($sent -gt 0) { Write-Output "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as." }
-            else { Write-Output "qa-flow: kill-app: am kill left $debugPackage running and run-as kill failed ($denied): is this the debug build?" }
+            else { $forceNote = "; run-as kill failed ($denied): is this the debug build?" }
         }
         elseif (-not $retried) {
             # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
@@ -351,8 +358,8 @@ function Stop-AppProcess {
         }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
-    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone" }
-    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill and run-as kill -9"
+    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone$forceNote" }
+    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill and run-as kill -9$forceNote"
 }
 function Start-AppAgain {
     Invoke-Step @('shell', 'monkey', '-p', $debugPackage, '-c', 'android.intent.category.LAUNCHER', '1')
