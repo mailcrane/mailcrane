@@ -153,6 +153,7 @@ fn draft(s: &Setup, identity: Option<ComposeIdentity>) -> ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -347,15 +348,30 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
     } = s;
     drop(store);
     // What a build before #2486 left: the server's text as it came, at the server's state, in a
-    // schema at version 68, so without 0070's column (#2478) or 0071's table (#2548) either.
+    // schema at version 68, so without 0070's column (#2478), 0071's table (#2548) or 0076's column (#2492) either.
     rusqlite::Connection::open(&path)
         .expect("open")
         .execute_batch(&format!(
             "UPDATE jmap_identities SET name = '{dirty}', text_signature = '-- \nAli\u{200b}ce';
+             DROP TRIGGER IF EXISTS drafts_upload_leftover;
+             ALTER TABLE draft_upload_leftovers DROP COLUMN field_hashes;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_last_at;
+             DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
+             ALTER TABLE drafts DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN security_chosen;
+             ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN give_up_from;
+             ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+             DROP INDEX idx_messages_text_bytes;
+             ALTER TABLE messages DROP COLUMN text_dropped;
+             ALTER TABLE messages DROP COLUMN text_bytes;
              PRAGMA user_version = 68;"
         ))
         .expect("downgrade");

@@ -280,10 +280,10 @@ pub(super) enum FontSet {
 /// keyword), which CSS drops so the declaration before it stands (CSS Syntax
 /// 3 §8: an invalid declaration is ignored; #2945 review).
 pub(super) fn font_set(name: &str, value: &str) -> Option<FontSet> {
-    let value = trim_css(value).to_ascii_lowercase();
     if !matches!(name, "font-size" | "font") {
         return None;
     }
+    let value = trim_css(value).to_ascii_lowercase();
     match font_global(&value) {
         Some(Some(size)) => return Some(FontSet::Size(size)),
         Some(None) => return Some(FontSet::Parent),
@@ -315,6 +315,32 @@ fn size_set(value: &str) -> Option<FontSet> {
     } else {
         Some(FontSet::Unknown)
     }
+}
+
+/// [`font_set`] as the tracker size check reads it (#2939): a size in a
+/// viewport unit, in `font-size` or the `font` shorthand, is at least its
+/// share of the 320 px viewport the check prices every viewport unit at. The
+/// visible-text check keeps its own reading (`len_of`: a plain `vw` at 4 px,
+/// a prefixed one unknown).
+pub(super) fn tracker_font_set(name: &str, value: &str) -> Option<FontSet> {
+    let set = font_set(name, value)?;
+    let viewport = |word: &str| {
+        super::css_number::single(word)
+            .filter(|d| d.value >= 0.0 && super::is_viewport_unit(&d.unit))
+            .and_then(|d| super::dimension_px_at(&d, DEFAULT_FONT_PX))
+    };
+    let value = trim_css(value).to_ascii_lowercase();
+    let px = match (name, set) {
+        ("font-size", _) => viewport(&value),
+        // The shorthand's size word, as `font_set` reads it.
+        ("font", FontSet::Size(_) | FontSet::Unknown) => {
+            font_parts(&value, |size| size_set(size).is_some())
+                .1
+                .and_then(|word| viewport(&word))
+        }
+        _ => None,
+    };
+    Some(px.map_or(set, |px| FontSet::AtLeast(FontSize::Px(px))))
 }
 
 /// A `font-size` value [`parse_font_size`] can't read that no browser reads

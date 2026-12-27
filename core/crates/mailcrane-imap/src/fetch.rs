@@ -33,12 +33,14 @@ const MAX_UID_ROUNDS: u32 = 4;
 /// caller adds a window per [`SEARCH_WINDOW`] UIDs its stored mail spans
 /// ([`Session::uid_search_newest_scan_held`]), so a real folder of any size
 /// it has read is still scanned in full. A scan stopped here sets
-/// [`UidScan::unanswered`] but not [`UidScan::capped`]: the windows below
-/// were never asked, so a caller deletes nothing, stores nothing past it,
-/// and with nothing found has no answer (#2694 review). Only a scan with no
-/// keys stops here: a search's empty windows are answers, so a match older
-/// than the cap is reached only by asking every window, as before #2681
-/// (#2694 self-review).
+/// [`UidScan::unanswered`]: the windows below were never asked, so a caller
+/// deletes nothing, stores nothing past it. A scan with no keys stopped here
+/// isn't [`UidScan::capped`]: its windows can't be empty, so with nothing
+/// found it has no answer (#2694 review). A search (with keys) is: its empty
+/// windows are answers, so what it found, or nothing, is an answer for the
+/// newer messages it asked about, and the caller says older ones weren't
+/// searched (#2699; before, it asked every window, a million round trips
+/// for a hostile `EXISTS`).
 const MAX_SEQ_WINDOWS: u32 = MAX_UID_WINDOWS * MAX_UID_ROUNDS;
 
 /// The most windows a caller's stored span adds to [`MAX_SEQ_WINDOWS`]
@@ -66,9 +68,10 @@ pub struct UidScan {
     /// missing from `uids` as gone, nor move past the gap (#1753).
     pub unanswered: bool,
     /// Whether `unanswered` is set only because a UID scan stopped at its
-    /// round cap: every window it asked was answered, so finding nothing
-    /// there is a real "nothing found", not a server that didn't answer
-    /// (#1923 review).
+    /// round cap, or a search by sequence number at its window cap (#2699):
+    /// every window it asked was answered, so finding nothing there is a
+    /// real "nothing found" for what it asked, not a server that didn't
+    /// answer (#1923 review).
     pub capped: bool,
 }
 
@@ -453,9 +456,10 @@ impl Session {
     /// with no answer it could read (#1753, #1923): then `uids` holds only
     /// what is above that window, and a caller must not take a UID it
     /// didn't find as expunged, nor store anything that moves past the gap.
-    /// `next` is always `None`; a UID scan stopped at its round cap sets
-    /// `unanswered` and [`UidScan::capped`], one by sequence number with no
-    /// keys stopped at [`MAX_SEQ_WINDOWS`] only `unanswered`.
+    /// `next` is always `None`; a UID scan stopped at its round cap, or one
+    /// by sequence number with keys stopped at [`MAX_SEQ_WINDOWS`] (#2699),
+    /// sets `unanswered` and [`UidScan::capped`]; one by sequence number with
+    /// no keys stopped there only `unanswered`.
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -567,18 +571,19 @@ impl Session {
         let mut first = true;
         let mut windows = 0u32;
         loop {
-            // A hostile `EXISTS` can't buy a million round trips (#2681):
-            // stop, and say the rest is unread: no window below was asked,
-            // so finding nothing here is no answer (#2694 review). A keyed
-            // search reads to the end (#2694 self-review).
-            if keys.is_empty() && windows >= max_windows {
+            // A hostile `EXISTS` can't buy a million round trips (#2681,
+            // #2699): stop, and say the rest is unread. With no keys no
+            // window below was asked, so finding nothing here is no answer
+            // (#2694 review); a search's windows were all answered, empty or
+            // not, so it is capped: an answer for the newer messages.
+            if windows >= max_windows {
                 tracing::warn!(windows, "stopped the sequence scan at the window cap");
                 found.sort_unstable_by(|a, b| b.cmp(a));
                 return Ok(UidScan {
                     uids: found,
                     next: None,
                     unanswered: true,
-                    capped: false,
+                    capped: !keys.is_empty(),
                 });
             }
             windows += 1;

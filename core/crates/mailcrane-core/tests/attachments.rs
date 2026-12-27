@@ -379,6 +379,7 @@ fn a_plain_draft_has_no_attachments() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -666,4 +667,100 @@ fn a_gone_or_unread_original_lists_no_chips() {
         })
         .expect("header");
     assert_eq!(forward_attachments(&store, id, &[]).expect("list"), None);
+}
+
+/// #3013, path 6: a forwarded photo loses its details like the user's own,
+/// and a reply or forward starts with the details removed.
+#[test]
+fn strip_photo_details_from_a_forwarded_photo() {
+    let (store, _, folder) = setup();
+    let path = format!(
+        "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let original = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let id = received(&store, folder, &[("beach.jpg", &original)]);
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert!(!draft.keep_photo_details, "a forward starts without them");
+    let reply = prepare_reply(&store, id, ReplyKind::Reply, "Wrote:").expect("reply");
+    assert!(!reply.keep_photo_details, "a reply starts without them");
+    draft.to = vec!["carol@example.com".into()];
+    let sent = |draft: &ComposeDraft| {
+        let built = build_for_sending(&store, draft).expect("build");
+        mailcrane_mime::attachments_of(&built.raw)
+            .expect("parse")
+            .into_iter()
+            .map(|a| a.bytes)
+            .collect::<Vec<_>>()
+    };
+    let files = sent(&draft);
+    assert_eq!(files.len(), 1);
+    for detail in [
+        "ExampleCam",
+        "Ann Example",
+        "owner@example.org",
+        "12.345678",
+    ] {
+        assert!(
+            !files[0]
+                .windows(detail.len())
+                .any(|w| w == detail.as_bytes()),
+            "{detail} was forwarded"
+        );
+    }
+    draft.keep_photo_details = true;
+    assert_eq!(sent(&draft), [original]);
+}
+
+/// #3019: a forward that keeps its original's files has an attachment, so "I attached the
+/// report" asks nothing; with every file removed, or the original deleted, it asks; with the
+/// original's body not downloaded it can't tell, so it doesn't ask.
+#[test]
+fn a_forward_counts_the_files_it_keeps() {
+    use mailcrane_core::compose::attachment_hint::forgot_attachment;
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &mime_fixture("forward-four-files.eml"));
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    draft.body_text = format!("I attached the report.{}", draft.body_text);
+    assert!(!forgot_attachment(&store, &draft).expect("check"));
+    draft.forward_excluded = vec![0, 1, 2];
+    assert!(!forgot_attachment(&store, &draft).expect("check"));
+    draft.forward_excluded = vec![0, 1, 2, 3];
+    assert!(forgot_attachment(&store, &draft).expect("check"));
+    draft.attachments.push(OutgoingAttachment {
+        filename: "report.pdf".into(),
+        mime_type: "application/pdf".into(),
+        bytes: b"%PDF-1.7".to_vec(),
+    });
+    assert!(!forgot_attachment(&store, &draft).expect("check"));
+    draft.attachments.clear();
+    draft.forward_excluded.clear();
+    store.delete_message_row(id).expect("delete");
+    assert!(forgot_attachment(&store, &draft).expect("check"));
+
+    let unread = store
+        .upsert_message_header(&NewMessageHeader {
+            folder_id: folder,
+            uid: 3,
+            message_id_header: Some("unread@example.net".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Files".into(),
+            from_name: None,
+            from_addr: Some("bob@example.net".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_000,
+            internal_date: 1_000,
+            size: 10,
+            flags: Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: true,
+            snippet: String::new(),
+            attachment_names: None,
+        })
+        .expect("header");
+    draft.forward_attachments_of = Some(unread);
+    assert!(!forgot_attachment(&store, &draft).expect("check"));
 }

@@ -214,8 +214,54 @@ fn a_woken_message_is_listed_unread_in_the_inbox_before_its_move_back() -> R {
         f.store.thread_message_ids_in_folder(f.inbox, thread)?,
         [woken]
     );
-    assert_eq!(ids(&f.store.thread_messages(thread, None)?), [woken]);
+    assert_eq!(
+        ids(&f.store.thread_messages(thread, None, ThreadRead::ALL)?),
+        [woken]
+    );
     assert!(f.store.list_threads(f.snoozed, 0, 10)?.is_empty());
+    Ok(())
+}
+
+/// #2905 self-review: in a conversation of more than 500 messages, a woken
+/// message the Inbox lists unread is read with the newest 500 though it
+/// arrived before them, as the older unread ones are.
+#[test]
+fn a_woken_message_is_read_with_a_capped_conversation() -> R {
+    let f = fixture()?;
+    let thread = f.store.create_thread(f.account, "Lunch", WAKE - 3600)?;
+    let woken = snoozed_on_server(
+        &f,
+        (f.account, f.inbox, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 3600,
+        Some(thread),
+    )?;
+    let later = f.store.in_transaction(|s| {
+        (0..500u32)
+            .map(|i| {
+                let header = format!("<later{i}@example.org>");
+                row(
+                    s,
+                    f.inbox,
+                    100 + i,
+                    &header,
+                    WAKE + i64::from(i),
+                    true,
+                    Some(thread),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    f.store.take_due_snoozes(WAKE + 60)?;
+    let read = ThreadRead {
+        newest: 500,
+        older: 250,
+        keep: &[],
+    };
+    let mut expected = vec![woken];
+    expected.extend(&later);
+    assert_eq!(ids(&f.store.thread_messages(thread, None, read)?), expected);
     Ok(())
 }
 
@@ -239,8 +285,16 @@ fn a_woken_message_bound_for_spam_is_in_the_spam_conversation_only() -> R {
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].back_in, Some(spam), "Spam lists it now");
     assert_eq!(f.store.thread_message_ids_in_folder(spam, thread)?, [woken]);
-    assert!(f.store.thread_messages(thread, None)?.is_empty());
-    assert_eq!(ids(&f.store.thread_messages(thread, Some(spam))?), [woken]);
+    assert!(f
+        .store
+        .thread_messages(thread, None, ThreadRead::ALL)?
+        .is_empty());
+    assert_eq!(
+        ids(&f
+            .store
+            .thread_messages(thread, Some(spam), ThreadRead::ALL)?),
+        [woken]
+    );
     Ok(())
 }
 
