@@ -335,7 +335,8 @@ pub async fn add_account_manual_reporting(
     password: String,
 ) -> AddAccountOutcome {
     let result = crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store_at(&db_path).map_err(|_| (AddAccountError::NotReady, None))?;
+        let secrets =
+            secrets::secret_store_at(&db_path).map_err(|_| (AddAccountError::NotReady, None))?;
         add_with_reporting(
             &db_path,
             secrets.as_ref(),

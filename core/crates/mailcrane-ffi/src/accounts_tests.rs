@@ -194,12 +194,7 @@ fn removing_an_account_deletes_its_secrets_and_data() {
             .len(),
         1
     );
-    assert_eq!(
-        platform
-            .get(password_key(&path, a.0))
-            .expect("get"),
-        None
-    );
+    assert_eq!(platform.get(password_key(&path, a.0)).expect("get"), None);
     assert!(platform
         .get(password_key(&path, b.0))
         .expect("get")

@@ -304,7 +304,11 @@ fn in_database(
 /// has open (#437), for tests that fill a platform store by hand.
 #[cfg(test)]
 pub(crate) fn platform_key(store: &mailcrane_store::Store, key: &SecretKey) -> String {
-    format!("db/{}/{}", store.database_id().expect("database id"), key.as_str())
+    format!(
+        "db/{}/{}",
+        store.database_id().expect("database id"),
+        key.as_str()
+    )
 }
 
 /// The store the app installed, with keys as given: only through
@@ -455,16 +459,27 @@ mod tests {
         }
         let [a, b] = paths.map(|path| secret_store_at(&path.to_string_lossy()));
         let (a, b) = (a?, b?);
-        fn read(store: &Arc<dyn SecretStore>, key: &SecretKey) -> Result<Option<Vec<u8>>, SecretError> {
+        fn read(
+            store: &Arc<dyn SecretStore>,
+            key: &SecretKey,
+        ) -> Result<Option<Vec<u8>>, SecretError> {
             Ok(store.get(key)?.map(|s| s.expose().to_vec()))
         }
         for key in SecretKey::all_for_account(1) {
             a.put(&key, &Secret::new(b"a-secret".to_vec()))?;
             assert_eq!(read(&b, &key)?, None, "B read A's {key:?}");
             b.put(&key, &Secret::new(b"b-secret".to_vec()))?;
-            assert_eq!(read(&a, &key)?, Some(b"a-secret".to_vec()), "B replaced A's {key:?}");
+            assert_eq!(
+                read(&a, &key)?,
+                Some(b"a-secret".to_vec()),
+                "B replaced A's {key:?}"
+            );
             b.delete(&key)?;
-            assert_eq!(read(&a, &key)?, Some(b"a-secret".to_vec()), "B deleted A's {key:?}");
+            assert_eq!(
+                read(&a, &key)?,
+                Some(b"a-secret".to_vec()),
+                "B deleted A's {key:?}"
+            );
             assert_eq!(read(&b, &key)?, None);
         }
         Ok(())

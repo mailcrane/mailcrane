@@ -36,7 +36,10 @@ fn a_database_never_reaches_anothers_secrets() -> R {
     delete_account_secrets(&b, 1)?;
     assert_eq!(
         platform.keys(),
-        ["db/iso-a/account/1/oauth-refresh-token", "db/iso-a/account/1/password"]
+        [
+            "db/iso-a/account/1/oauth-refresh-token",
+            "db/iso-a/account/1/password"
+        ]
     );
     delete_account_secrets(&a, 1)?;
     assert!(platform.keys().is_empty());
@@ -51,7 +54,10 @@ fn a_shared_handle_keeps_the_database() -> R {
     let a = DatabaseSecrets::new(platform.clone(), "share-a".into(), false);
     let shared = a.shared().ok_or(SecretError::Unavailable)?;
     shared.put(&SecretKey::oauth_refresh_token(1), &secret("t"))?;
-    assert_eq!(platform.keys(), ["db/share-a/account/1/oauth-refresh-token"]);
+    assert_eq!(
+        platform.keys(),
+        ["db/share-a/account/1/oauth-refresh-token"]
+    );
     Ok(())
 }
 
@@ -66,19 +72,35 @@ fn the_older_keys_move_to_one_database_only() -> R {
     // Made after the change: never looks.
     let fresh = DatabaseSecrets::new(platform.clone(), "old-c".into(), false);
     assert_eq!(read(&fresh, &SecretKey::account_password(1))?, None);
-    assert_eq!(platform.keys(), ["account/1/password", "account/2/password"]);
+    assert_eq!(
+        platform.keys(),
+        ["account/1/password", "account/2/password"]
+    );
 
     let a = DatabaseSecrets::new(platform.clone(), "old-a".into(), true);
     // Nothing found, nothing claimed.
     assert_eq!(read(&a, &SecretKey::oauth_refresh_token(1))?, None);
-    assert_eq!(platform.keys(), ["account/1/password", "account/2/password"]);
-
-    assert_eq!(read(&a, &SecretKey::account_password(1))?, Some(b"pw-1".to_vec()));
     assert_eq!(
         platform.keys(),
-        ["account/2/password", "db/old-a/account/1/password", "legacy/adopted-by"]
+        ["account/1/password", "account/2/password"]
     );
-    assert_eq!(read(&a, &SecretKey::account_password(1))?, Some(b"pw-1".to_vec()));
+
+    assert_eq!(
+        read(&a, &SecretKey::account_password(1))?,
+        Some(b"pw-1".to_vec())
+    );
+    assert_eq!(
+        platform.keys(),
+        [
+            "account/2/password",
+            "db/old-a/account/1/password",
+            "legacy/adopted-by"
+        ]
+    );
+    assert_eq!(
+        read(&a, &SecretKey::account_password(1))?,
+        Some(b"pw-1".to_vec())
+    );
 
     // From before the change too, but second.
     let b = DatabaseSecrets::new(platform.clone(), "old-b".into(), true);
@@ -95,7 +117,11 @@ fn the_older_keys_move_to_one_database_only() -> R {
     );
     assert_eq!(
         platform.keys(),
-        ["db/old-a/account/1/password", "db/old-a/account/2/password", "legacy/adopted-by"]
+        [
+            "db/old-a/account/1/password",
+            "db/old-a/account/2/password",
+            "legacy/adopted-by"
+        ]
     );
     Ok(())
 }
@@ -114,7 +140,10 @@ fn removing_an_account_removes_its_older_keys_once_claimed() -> R {
     delete_account_secrets(&b, 4)?;
     delete_account_secrets(&a, 4)?;
     assert_eq!(platform.keys().len(), 3, "unclaimed: kept");
-    assert_eq!(read(&a, &SecretKey::account_password(1))?, Some(b"pw-1".to_vec()));
+    assert_eq!(
+        read(&a, &SecretKey::account_password(1))?,
+        Some(b"pw-1".to_vec())
+    );
     delete_account_secrets(&b, 4)?;
     assert_eq!(platform.keys().len(), 4, "not B's");
     delete_account_secrets(&a, 4)?;
@@ -133,13 +162,19 @@ fn reading_its_own_secret_claims_nothing() -> R {
     platform.put(&SecretKey::account_password(1), &secret("a-old"))?;
     let b = DatabaseSecrets::new(platform.clone(), "own-b".into(), true);
     b.put(&SecretKey::account_password(1), &secret("b-new"))?;
-    assert_eq!(read(&b, &SecretKey::account_password(1))?, Some(b"b-new".to_vec()));
+    assert_eq!(
+        read(&b, &SecretKey::account_password(1))?,
+        Some(b"b-new".to_vec())
+    );
     assert_eq!(
         platform.keys(),
         ["account/1/password", "db/own-b/account/1/password"]
     );
     let a = DatabaseSecrets::new(platform.clone(), "own-a".into(), true);
-    assert_eq!(read(&a, &SecretKey::account_password(1))?, Some(b"a-old".to_vec()));
+    assert_eq!(
+        read(&a, &SecretKey::account_password(1))?,
+        Some(b"a-old".to_vec())
+    );
     Ok(())
 }
 
@@ -153,7 +188,10 @@ fn an_older_key_that_cant_be_deleted_never_blocks_a_removal() -> R {
     });
     platform.put(&SecretKey::account_password(1), &secret("pw"))?;
     let a = DatabaseSecrets::new(platform.clone(), "unread-a".into(), true);
-    assert!(read(&a, &SecretKey::account_password(1))?.is_some(), "claimed");
+    assert!(
+        read(&a, &SecretKey::account_password(1))?.is_some(),
+        "claimed"
+    );
     a.put(&SecretKey::account_password(2), &secret("new"))?;
     platform.fail.store(true, Ordering::SeqCst);
     delete_account_secrets(&a, 2)?;
@@ -206,7 +244,11 @@ fn a_move_that_fails_halfway_keeps_the_secret() -> R {
     assert_eq!(read(&a, &key)?, Some(b"pw".to_vec()));
     assert_eq!(
         platform.inner.keys(),
-        ["account/1/password", "db/halfway/account/1/password", "legacy/adopted-by"]
+        [
+            "account/1/password",
+            "db/halfway/account/1/password",
+            "legacy/adopted-by"
+        ]
     );
     assert_eq!(read(&a, &key)?, Some(b"pw".to_vec()), "still failing");
     platform.fail.store(false, Ordering::SeqCst);
