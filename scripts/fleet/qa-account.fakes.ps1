@@ -34,7 +34,8 @@ elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } els
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($j -eq 'shell getprop ro.build.version.sdk') { if ($env:FAKE_SDK -eq 'empty') { '' } elseif ($env:FAKE_SDK) { $env:FAKE_SDK } else { '34' } }
 elseif ($j -like 'shell pm grant *') {
-    if ($env:FAKE_GRANT_FAIL) { [Console]::Error.WriteLine("Exception occurred while executing 'grant':"); [Console]::Error.WriteLine('java.lang.IllegalArgumentException: Unknown package: app.mailcrane.debug'); exit 255 }
+    # Stderr as Write-Error (#2970): the fake runs in process, so 2>&1 captures it as it does a real adb's stderr.
+    if ($env:FAKE_GRANT_FAIL) { Write-Error "Exception occurred while executing 'grant':"; Write-Error 'java.lang.IllegalArgumentException: Unknown package: app.mailcrane.debug'; exit 255 }
 }
 elseif ($j -eq 'shell dumpsys input_method') { if (-not $env:FAKE_NO_IME) { '  mInputShown=true' } else { '  mInputShown=false' } }
 elseif ($j -eq 'shell dumpsys window') { "  mCurrentFocus=Window{1a u0 $(if ($env:FAKE_BACKGROUND) { 'com.other/Main' } else { 'app.mailcrane.debug/app.mailcrane.MainActivity' })}" }
