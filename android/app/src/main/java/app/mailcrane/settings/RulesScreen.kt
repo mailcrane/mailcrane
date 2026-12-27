@@ -520,6 +520,12 @@ class RulesViewModel
         /** The quick sheet's save (#2334): state, so a rotation keeps it and a second tap makes no second rule. */
         val quick: StateFlow<QuickSave> = _quick.asStateFlow()
 
+        /** The quick sheet's save, which outlives a sheet closed while it runs (#2860 review). */
+        private var quickJob: Job? = null
+
+        /** Counts the quick sheets closed: a save's note goes only to the sheet that asked for it. */
+        private var quickSheet = 0
+
         init {
             viewModelScope.launch { reloadAll() }
             viewModelScope.launch { previews() }
@@ -719,12 +725,6 @@ class RulesViewModel
             // that does nothing, and is Idle once it ends.
             if (quickJob?.isActive != true) _quick.value = QuickSave.Idle
         }
-
-        /** The quick sheet's save, which outlives a sheet closed while it runs (#2860 review). */
-        private var quickJob: Job? = null
-
-        /** Counts the quick sheets closed: a save's note goes only to the sheet that asked for it. */
-        private var quickSheet = 0
 
         fun delete(id: Long) = act { core.deleteRule(id) }
 
