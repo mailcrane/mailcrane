@@ -261,12 +261,19 @@ fn a_new_message_shows_in_a_capped_read() -> R {
     Ok(())
 }
 
-/// 20,000 messages in one conversation: the read takes under a second and
-/// returns the newest 500. Read again by a screen showing 750, the most the
-/// app passes (#2905 review), each of the 750 oldest is kept with the newest
-/// 500: the keep list is resolved once, not once per row (about 15M
-/// lookups), so that read stays well under its loose bound. One test, so the
+/// 20,000 messages in one conversation: the read returns the newest 500.
+/// Read again by a screen showing 750, the most the app passes (#2905
+/// review), each of the 750 oldest is kept with the newest 500: the keep list
+/// is resolved once, not once per row (about 15M lookups). One test, so the
 /// 20,000 rows are inserted once and no second fill runs beside the timing.
+///
+/// The bounds (#3133): shared runners vary by 2–3x, so each sits at least 3x
+/// above the fast path and at least 3x below the slow one. Measured in the
+/// debug build the tests run in: each read takes about 0.9 s (1.1 s on the
+/// slow runner of the 27 Dec nightly); resolving the keep list per row takes
+/// 15.5 s keeping 750 and 97 s keeping 5,750. A read with no keep list has
+/// no per-row lookups to lose (an uncapped read takes 1.2 s), so its 4 s bound
+/// only catches a read gone pathological; the `assert_eq!` checks the cap.
 #[test]
 fn a_20000_message_conversation_reads_500_quickly() -> R {
     let m = Mailbox::new()?;
@@ -276,7 +283,7 @@ fn a_20000_message_conversation_reads_500_quickly() -> R {
     let took = started.elapsed();
     assert_eq!(got, newest(&ids));
     assert!(
-        took < std::time::Duration::from_secs(1),
+        took < std::time::Duration::from_secs(4),
         "read took {took:?}"
     );
 
@@ -288,7 +295,7 @@ fn a_20000_message_conversation_reads_500_quickly() -> R {
     expected.extend(newest(&ids));
     assert_eq!(got, expected, "the 750 kept, then the newest 500");
     assert!(
-        took < std::time::Duration::from_secs(10),
+        took < std::time::Duration::from_secs(5),
         "read keeping 750 took {took:?}"
     );
 

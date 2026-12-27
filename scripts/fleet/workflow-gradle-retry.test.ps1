@@ -38,7 +38,7 @@ Check ($step -notmatch 'continue-on-error') 'the step has no continue-on-error'
 # The nightly's first Gradle run is the cargo xtask ci step (run 50989670540 failed there): it retries too, in
 # the nightly only; and ci.yml's pick step runs this test for a change to the script alone (#1988).
 $x = [regex]::Match($text, '(?ms)^      - name: cargo xtask ci\s*$(.*?)(?=^      - name: |^      # |\z)')
-Check ($x.Success -and $x.Groups[1].Value -match 'if \[ "\$NIGHTLY" = true \]; then\s*\n\s*bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict\s*\n\s*else\s*\n\s*cargo xtask ci --strict\s*\n\s*fi') 'the cargo xtask ci step retries only in the nightly'
+Check ($x.Success -and $x.Groups[1].Value -match 'if \[ "\$NIGHTLY" = true \]; then\s*\n\s*cargo xtask ci --strict --skip android\s*\n\s*bash scripts/ci/gradle-retry\.sh \d+ -- cargo xtask ci --strict --only android\s*\n\s*else\s*\n\s*cargo xtask ci --strict\s*\n\s*fi') 'the cargo xtask ci step retries only in the nightly, and only its android step (#3134)'
 $ci = [IO.File]::ReadAllText((Join-Path $root '.github/workflows/ci.yml')) -replace "`r", ''
 $iRetry = $ci.IndexOf('scripts/ci/gradle-retry.sh) other=true; fleet_reads=true ;;')
 $iGlob = $ci.IndexOf('scripts/*.md | scripts/*.ps1 | scripts/*.sh')
@@ -166,10 +166,18 @@ exit 0
     Check ($r.Code -eq 0 -and $r.Count -eq 2) "a 429 while resolving roborazzi is retried once (got $($r.Code), $($r.Count))"
     $r = Run-Retry 'status429-always' @($r429, $r429, $r429, $r429) @(1, 1, 1, 7)
     Check ($r.Code -eq 1 -and $r.Count -eq 3) "a 429 every time: three runs, no fourth, the third run's exit code (got $($r.Code), $($r.Count))"
-    Check ($r.Out -match '429 from the repository, retrying after 0 s' -and $r.Out -match '429 again, retrying after 0 s') 'a 429 prints its own two warnings'
+    Check ($r.Out -match '429 from the repository, retrying after 120 s' -and $r.Out -match '429 again, retrying after 300 s') 'a 429 prints its own two warnings, with the floored waits'
     $r = Run-Retry 'status429-waits' @($r429, $r429, $r429) @(1, 1, 5) '10'
     $slept = @((Get-Content "$tmp/status429-waits/slept") | ForEach-Object { $_.Trim() })
-    Check ($r.Code -eq 5 -and $slept.Count -eq 2 -and $slept[0] -eq '10' -and $slept[1] -eq '20') "the waits are N then 2N, passed in (got $($slept -join ','))"
+    Check ($r.Code -eq 5 -and $slept.Count -eq 2 -and $slept[0] -eq '120' -and $slept[1] -eq '300') "a 429 waits at least 120 s, then at least 300 s (#3134; got $($slept -join ','))"
+    Check ($r.Out -match '::error title=Gradle resolution error::429 from the repository on all three attempts') 'a 429 on the last attempt is named in the error line'
+    $r = Run-Retry 'status429-long' @($r429, $r429, $r429) @(1, 1, 1) '200'
+    $slept = @((Get-Content "$tmp/status429-long/slept") | ForEach-Object { $_.Trim() })
+    Check ($slept.Count -eq 2 -and $slept[0] -eq '200' -and $slept[1] -eq '400') "a wait above the floors is kept: N then 2N (got $($slept -join ','))"
+    $r = Run-Retry 'non429-wait' @($plugin, "ok`n") @(1, 0) '10'
+    Check ((Get-Content "$tmp/non429-wait/slept" -Raw).Trim() -eq '10') 'a resolution error that is not a 429 keeps the wait it is given'
+    $r = Run-Retry 'status429-last-kotlin' @($r429, $r429, $kotlin) @(1, 1, 1)
+    Check ($r.Code -eq 1 -and $r.Out -notmatch '::error title=Gradle resolution error::429') 'a real failure on the last attempt is not reported as a 429'
     $r = Run-Retry 'status429-third-ok' @($r429, $r429, "BUILD SUCCESSFUL`n") @(1, 1, 0)
     Check ($r.Code -eq 0 -and $r.Count -eq 3) 'a 429 on attempt 2 followed by success on attempt 3: exit 0, three runs'
     $r = Run-Retry 'status429-then-kotlin' @($r429, $kotlin) @(1, 1)

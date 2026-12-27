@@ -12,10 +12,12 @@
 # download or classpath-resolution cause. The last attempt's exit code is the script's.
 #
 # A 429 (#2892): when the first attempt's log has `Received status code 429` or `Too Many Requests` and passes the
-# checks above (so no hard marker), up to 3 attempts run: the wait before attempt 2 is <wait-seconds>, the wait before
-# attempt 3 is twice that. Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
-# lint failure, or a different resolution error, on attempt 2 ends it. Every other resolution error keeps its single retry (2 attempts). Both waits come
-# from the argument (0 in tests); nothing is hardcoded. Callers: release.yml's nightly
+# checks above (so no hard marker), up to 3 attempts run: the wait before attempt 2 is <wait-seconds> but at least
+# 120 s, the wait before attempt 3 is twice <wait-seconds> but at least 300 s (#3134: the nightly of 26 Dec failed three
+# times inside one 90 s rate-limit window). Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
+# lint failure, or a different resolution error, on attempt 2 ends it. A 429 on attempt 3 ends the step with an error line that names it.
+# Every other resolution error keeps its single retry (2 attempts) after <wait-seconds> exactly. The tests stub sleep,
+# so the 429 floors cost them no time. Callers: release.yml's nightly
 # (around the `cargo xtask ci --strict` step, whose Gradle run comes first, and the release build; a tag release keeps
 # one attempt) and the android-test and android-apk jobs of ci.yml and the android-test job of cache-warm.yml (#2720), plus the android-lint steps of both and
 # ci.yml's android-release step (#2745).
@@ -88,12 +90,19 @@ if tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
   rate_limited=1
 fi
 
+# The 429 floors (#3134): a rate-limit window outlasts a 30 or 60 s wait.
+rate_wait2=$((10#$wait_s))
+if [ "$rate_wait2" -lt 120 ]; then rate_wait2=120; fi
+rate_wait3=$((10#$wait_s * 2))
+if [ "$rate_wait3" -lt 300 ]; then rate_wait3=300; fi
+
 if [ "$rate_limited" -eq 1 ]; then
-  echo "::warning title=Gradle resolution error::429 from the repository, retrying after $wait_s s (up to 3 attempts)"
+  echo "::warning title=Gradle resolution error::429 from the repository, retrying after $rate_wait2 s (up to 3 attempts)"
+  sleep "$rate_wait2"
 else
   echo "::warning title=Gradle resolution error::retrying once after $wait_s s"
+  sleep "$wait_s"
 fi
-sleep "$wait_s"
 log="$log_dir/attempt2.log"
 run_once "$@"
 code=$?
@@ -108,11 +117,13 @@ if ! tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
   echo "gradle-retry.sh: the second attempt was not rate limited; not retrying again (exit $code)" >&2
   exit "$code"
 fi
-third_wait=$((10#$wait_s * 2))
-echo "::warning title=Gradle resolution error::429 again, retrying after $third_wait s"
-sleep "$third_wait"
+echo "::warning title=Gradle resolution error::429 again, retrying after $rate_wait3 s"
+sleep "$rate_wait3"
 log="$log_dir/attempt3.log"
 run_once "$@"
 code=$?
 echo "gradle-retry.sh: the third attempt exited $code"
+if [ "$code" -ne 0 ] && tr -d '\r' <"$log" | grep -Eq -e "$rate"; then
+  echo "::error title=Gradle resolution error::429 from the repository on all three attempts (exit $code)"
+fi
 exit "$code"

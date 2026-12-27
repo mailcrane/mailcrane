@@ -164,13 +164,16 @@ jobs:
 
       # Every check CI runs; a release never ships what CI would refuse.
       # Pull requests already ran it in ci.yml.
-      # The nightly's first Gradle run is in here (the android step), so the nightly retries this step once
-      # on a resolution error (#2688; run 50989670540 failed here); any other run makes one attempt.
+      # The nightly's first Gradle run is in here (the android step), so the nightly retries it on a
+      # resolution error (#2688; run 50989670540 failed here): every other step runs once first, and only
+      # the android step is retried, so a 429's waits (#3134) don't rerun the Rust checks. Any other run
+      # makes one attempt of the whole thing.
       - name: cargo xtask ci
         if: github.event_name != 'pull_request'
         run: |
           if [ "$NIGHTLY" = true ]; then
-            bash scripts/ci/gradle-retry.sh 30 -- cargo xtask ci --strict
+            cargo xtask ci --strict --skip android
+            bash scripts/ci/gradle-retry.sh 30 -- cargo xtask ci --strict --only android
           else
             cargo xtask ci --strict
           fi
