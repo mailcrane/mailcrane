@@ -426,6 +426,9 @@ class ComposeViewModelTest {
     @After
     fun tearDown() {
         try {
+            // A stepped test's scheduler no longer runs once the test ends, so the cancelled view model's collectors
+            // (the outside-recipient check runs for its whole life, #3020) could never finish: let them run at once.
+            Dispatchers.setMain(UnconfinedTestDispatcher())
             views.clear()
         } finally {
             Dispatchers.resetMain()

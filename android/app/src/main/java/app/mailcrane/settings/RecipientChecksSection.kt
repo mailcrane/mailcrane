@@ -83,6 +83,9 @@ class RecipientChecksViewModel
         private val _state = MutableStateFlow(RecipientChecksState())
         val state: StateFlow<RecipientChecksState> = _state.asStateFlow()
 
+        /** One list save at a time, so each edit builds on the one before it (#3020 review). */
+        private val saving = Mutex()
+
         init {
             viewModelScope.launch {
                 try {
@@ -130,9 +133,6 @@ class RecipientChecksViewModel
             if (_state.value.settings == null) return
             save(clearInput = false) { null }
         }
-
-        /** One list save at a time, so each edit builds on the one before it (#3020 review). */
-        private val saving = Mutex()
 
         /**
          * Saves [edit] of the list as last saved, in turn: a quick second add or remove waits for the first and
