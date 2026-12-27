@@ -13,7 +13,11 @@ Layout references: JPEG ITU-T T.81 Annex B (markers and segments), JFIF 1.02, Ex
 (CIPA DC-008) §4.5-4.6 (APP1, TIFF structure, Orientation tag 0x0112, GPS IFD), Adobe XMP part 3
 §1.1.3 (APP1 XMP), IPTC IIM in Photoshop APP13, ICC.1 Annex B.4 (APP2 ICC_PROFILE), Adobe
 TN 5116 (APP14), PNG (ISO/IEC 15948, W3C PNG Third Edition) §5 chunks and §11.3 eXIf, and the
-WebP container (RFC 9649 §2, §5).
+WebP container (RFC 9649 §2, §5). HEIC, HEIF and AVIF (#3024): ISO base media boxes (ISO/IEC
+14496-12 §4.2, `iloc` §8.11.3, `stco` and `co64` §8.7.5) and HEIF items and properties
+(ISO/IEC 23008-12), with Exif items starting with their TIFF header offset. The image, tile,
+thumbnail and sample bytes are made-up constants, not decodable pictures: the tests compare them
+byte for byte.
 """
 
 import os
@@ -272,8 +276,189 @@ def webps():
     yield "animated.webp", riff([vp8x(anim_flag | exif_flag | xmp_flag, 4, 1), anim, frame(0), frame(1), exif, xmp])
 
 
+# ---------------------------------------------------------------------------- HEIC, HEIF, AVIF
+
+def bx(kind, payload, large=False):
+    if large:
+        return struct.pack(">I", 1) + kind + struct.pack(">Q", 16 + len(payload)) + payload
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+
+def full(kind, version, flags, payload):
+    return bx(kind, bytes([version]) + flags.to_bytes(3, "big") + payload)
+
+
+def item_id(id_, wide):
+    return struct.pack(">I" if wide else ">H", id_)
+
+
+def infe(version, id_, kind, name=b"", content_type=None):
+    payload = item_id(id_, version == 3) + b"\0\0" + kind + name + b"\0"
+    if kind == b"mime":
+        payload += content_type + b"\0"
+    return full(b"infe", version, 0, payload)
+
+
+HDLR = full(b"hdlr", 0, 0, b"\0\0\0\0pict" + b"\0" * 12 + b"\0")
+EXIF_ITEM = struct.pack(">I", 6) + b"Exif\0\0" + tiff(entries0=camera_entries())
+HVCC = bx(b"hvcC", b"\x01HVCC-example-config")
+AV1C = bx(b"av1C", b"\x81\x00\x0c\x00")
+ISPE = full(b"ispe", 0, 0, struct.pack(">II", 64, 48))
+IROT = bx(b"irot", b"\x01")  # 90 degrees anticlockwise
+IMIR = bx(b"imir", b"\x00")
+
+
+class Item:
+    """One HEIF item: its bytes go in `mdat` (construction method 0) or `idat` (method 1)."""
+
+    def __init__(self, id_, kind, data, content_type=None, idat=False, name=b""):
+        self.id, self.kind, self.data = id_, kind, data
+        self.content_type, self.idat, self.name = content_type, idat, name
+
+
+def heif(brands, items, props, assoc, refs=(), *, infe_version=2, iinf_version=0, iloc_version=1,
+         ipma_version=0, ipma_flags=0, iref_version=0, base_size=0, large_mdat=False,
+         tracks=None, top_extra=b"", primary=1):
+    """A HEIF file: ftyp, meta, an optional moov, top_extra, then one mdat.
+
+    The mdat holds the items' bytes in `items` order, then each track's samples. `tracks` is a
+    list of (kind, samples, wide offsets) for an image sequence's moov; `assoc` is a list of
+    (item id, [property index, ...]) with indices from 1; `refs` a list of (type, from, [to]).
+    """
+    wide_ids = infe_version == 3
+    idat = b"".join(i.data for i in items if i.idat)
+    in_mdat = [i for i in items if not i.idat]
+    samples = [s for t in (tracks or []) for s in t[1]]
+
+    def build(mdat_at):
+        iinf = full(b"iinf", iinf_version, 0,
+                    struct.pack(">H" if iinf_version == 0 else ">I", len(items))
+                    + b"".join(infe(infe_version, i.id, i.kind, i.name, i.content_type) for i in items))
+        loc = b""
+        pos, idat_pos = 0, 0
+        for i in items:
+            loc += item_id(i.id, iloc_version == 2)
+            if iloc_version > 0:
+                loc += struct.pack(">H", 1 if i.idat else 0)
+            loc += b"\0\0"  # data_reference_index: this file
+            if i.idat:
+                base, offset = 0, idat_pos
+                idat_pos += len(i.data)
+            else:
+                base, offset = (mdat_at, pos) if base_size else (0, mdat_at + pos)
+                pos += len(i.data)
+            loc += base.to_bytes(base_size, "big") + struct.pack(">H", 1)
+            loc += struct.pack(">II", offset, len(i.data))
+        count = struct.pack(">I" if iloc_version == 2 else ">H", len(items))
+        iloc = full(b"iloc", iloc_version, 0, bytes([0x44, base_size << 4]) + count + loc)
+        ipco = bx(b"ipco", b"".join(props))
+        entries = b""
+        for id_, indices in assoc:
+            entries += item_id(id_, ipma_version > 0) + bytes([len(indices)])
+            for n in indices:
+                entries += struct.pack(">H", n | 0x8000) if ipma_flags & 1 else bytes([n | 0x80])
+        ipma = full(b"ipma", ipma_version, ipma_flags, struct.pack(">I", len(assoc)) + entries)
+        iref = full(b"iref", iref_version, 0, b"".join(
+            bx(kind, item_id(f, iref_version == 1) + struct.pack(">H", len(to))
+               + b"".join(item_id(t, iref_version == 1) for t in to))
+            for kind, f, to in refs))
+        meta = full(b"meta", 0, 0, HDLR + full(b"pitm", 0, 0, struct.pack(">H", primary)) + iloc + iinf
+                    + (iref if refs else b"") + bx(b"iprp", ipco + ipma)
+                    + (bx(b"idat", idat) if idat else b""))
+        moov = b""
+        if tracks:
+            sample_at = mdat_at + sum(len(i.data) for i in in_mdat)
+            traks = b""
+            for n, (kind, track_samples, wide) in enumerate(tracks):
+                offsets = []
+                for smp in track_samples:
+                    offsets.append(sample_at)
+                    sample_at += len(smp)
+                if wide:
+                    chunk = full(b"co64", 0, 0, struct.pack(">I", len(offsets)) + b"".join(struct.pack(">Q", o) for o in offsets))
+                else:
+                    chunk = full(b"stco", 0, 0, struct.pack(">I", len(offsets)) + b"".join(struct.pack(">I", o) for o in offsets))
+                stbl = bx(b"stbl", full(b"stsd", 0, 0, struct.pack(">I", 0)) + chunk)
+                minf = bx(b"minf", stbl)
+                mdia = bx(b"mdia", full(b"mdhd", 0, 0, b"\0" * 20) + full(b"hdlr", 0, 0, b"\0\0\0\0" + kind + b"\0" * 13) + minf)
+                udta = bx(b"udta", bx(b"\xa9xyz", b"\0\x16\x15\xc7+12.345678+098.765432/"))
+                tmeta = full(b"meta", 0, 0, HDLR + bx(b"keys", b"ExampleCam"))
+                traks += bx(b"trak", full(b"tkhd", 0, 3, struct.pack(">I", n + 1) + b"\0" * 76) + mdia + udta + tmeta)
+            udta = bx(b"udta", bx(b"\xa9mak", b"\0\x0a\x15\xc7ExampleCam") + bx(b"\xa9xyz", b"\0\x16\x15\xc7+12.345678+098.765432/"))
+            moov = bx(b"moov", full(b"mvhd", 0, 0, b"\0" * 96) + traks + udta)
+        return meta, moov
+
+    ftyp = bx(b"ftyp", brands[0] + b"\0\0\0\0" + b"".join(brands[1:]))
+    meta, moov = build(0)
+    header = 16 if large_mdat else 8
+    mdat_at = len(ftyp) + len(meta) + len(moov) + len(top_extra) + header
+    meta, moov = build(mdat_at)
+    mdat = bx(b"mdat", b"".join(i.data for i in in_mdat) + b"".join(samples), large=large_mdat)
+    return ftyp + meta + moov + top_extra + mdat
+
+
+RDF = b"application/rdf+xml"
+IMAGE = b"HEVC-IMAGE-example-" * 4
+THUMB = b"HEVC-THUMB-example-" * 2
+
+
+def heifs():
+    # A HEIC like a phone's: Exif before the image in mdat and XMP after it, both describing
+    # the image (cdsc), the image rotated, and a free box with old camera details.
+    yield "gps-xmp.heic", heif(
+        [b"heic", b"mif1", b"heic"],
+        [Item(2, b"Exif", EXIF_ITEM), Item(1, b"hvc1", IMAGE), Item(3, b"mime", XMP, RDF)],
+        [HVCC, ISPE, IROT],
+        [(1, [1, 2, 3])],
+        [(b"cdsc", 2, [1]), (b"cdsc", 3, [1])],
+        top_extra=bx(b"free", b"ExampleCam leftovers"),
+    )
+    # AVIF: 32-bit item IDs, iinf version 1, iloc version 0, ipma version 1 with two-byte
+    # property indices, a mirror, and the image naming its Exif and XMP (cdsc from the image).
+    yield "gps-xmp.avif", heif(
+        [b"avif", b"mif1", b"avif", b"miaf"],
+        [Item(1, b"av01", b"AV1-IMAGE-example-" * 4), Item(2, b"Exif", EXIF_ITEM), Item(3, b"mime", XMP, RDF)],
+        [AV1C, ISPE, IMIR],
+        [(1, [1, 2, 3])],
+        [(b"cdsc", 1, [2, 3])],
+        infe_version=3, iinf_version=1, iloc_version=0, ipma_version=1, ipma_flags=1, iref_version=1,
+    )
+    # A thumbnail item after the Exif, offsets from a base offset, and a 64-bit mdat size.
+    yield "thumbnail.heic", heif(
+        [b"heic", b"mif1", b"heic"],
+        [Item(1, b"hvc1", IMAGE), Item(3, b"Exif", EXIF_ITEM), Item(2, b"hvc1", THUMB)],
+        [HVCC, ISPE, IROT],
+        [(1, [1, 2, 3]), (2, [1, 2])],
+        [(b"thmb", 2, [1]), (b"cdsc", 3, [1])],
+        base_size=4, large_mdat=True,
+    )
+    # An image sequence (a burst) with a second track, like a Live Photo's video: chunk offsets
+    # in stco and co64, and a location in the movie's and the tracks' user data.
+    yield "sequence.heic", heif(
+        [b"msf1", b"msf1", b"mif1", b"heic"],
+        [Item(2, b"Exif", EXIF_ITEM), Item(1, b"hvc1", IMAGE)],
+        [HVCC, ISPE, IROT],
+        [(1, [1, 2, 3])],
+        [(b"cdsc", 2, [1])],
+        tracks=[(b"pict", [b"SAMPLE-1-example", b"SAMPLE-2-example"], False),
+                (b"vide", [b"VIDEO-SAMPLE-example"], True)],
+    )
+    # A grid image whose description and Exif are in idat (construction method 1), the Exif
+    # first, with the tiles and the XMP in mdat.
+    grid = b"\0\0\0\x01\0\x80\0\x30"  # version, flags, 1 row, 2 columns, 128 x 48
+    yield "exif-in-idat.heic", heif(
+        [b"heic", b"mif1", b"heic"],
+        [Item(4, b"Exif", EXIF_ITEM, idat=True), Item(1, b"grid", grid, idat=True),
+         Item(2, b"hvc1", b"HEVC-TILE-1-example-"), Item(5, b"mime", XMP, RDF),
+         Item(3, b"hvc1", b"HEVC-TILE-2-example-")],
+        [HVCC, ISPE, IROT],
+        [(1, [3]), (2, [1, 2]), (3, [1, 2])],
+        [(b"dimg", 1, [2, 3]), (b"cdsc", 4, [1]), (b"cdsc", 5, [1])],
+    )
+
+
 def main():
-    for name, data in [*jpegs(), *pngs(), *webps()]:
+    for name, data in [*jpegs(), *pngs(), *webps(), *heifs()]:
         with open(os.path.join(HERE, name), "wb") as f:
             f.write(data)
         print(f"{name}: {len(data)} bytes")

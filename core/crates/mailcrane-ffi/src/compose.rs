@@ -422,8 +422,8 @@ pub enum PhotoDetails {
     Has,
     /// Nothing to remove: a photo without them, or not a photo.
     Clean,
-    /// It looks like a photo but couldn't be checked (damaged, or HEIC,
-    /// HEIF and AVIF for now: #3024). It's sent as it is.
+    /// It looks like a photo but couldn't be checked (damaged, or laid out
+    /// in a way the strip doesn't follow). It's sent as it is.
     Unreadable,
 }
 
