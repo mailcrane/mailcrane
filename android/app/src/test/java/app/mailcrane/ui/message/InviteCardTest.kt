@@ -170,7 +170,7 @@ class InviteCardTest {
         }
         compose.onNodeWithTag(INVITE_SENT_BY).assertExists()
         compose
-            .onNodeWithText("Sent by \u2066colleague@company.example\u2069; the organiser is a shared calendar")
+            .onNodeWithText("Sent by \u2066colleague@company.example\u2069; the organiser is a shared calendar (the sender says so)")
             .assertExists()
         assertFalse(shown(INVITE_ORGANISER_MISMATCH))
         assertFalse(shown(INVITE_SENDER_CHECK_FAILED))
@@ -199,7 +199,7 @@ class InviteCardTest {
         val lines =
             listOf(
                 OrganiserSender.OnBehalf("") to "Sent by an unknown sender for the organiser (the sender says so)",
-                OrganiserSender.SharedCalendar("") to "Sent by an unknown sender; the organiser is a shared calendar",
+                OrganiserSender.SharedCalendar("") to "Sent by an unknown sender; the organiser is a shared calendar (the sender says so)",
                 OrganiserSender.CheckFailed(
                     "",
                 ) to "Sent by an unknown sender. The sender check failed for this address",
