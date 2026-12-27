@@ -153,6 +153,9 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
         let _put_off = fixups::run(&mut conn, now);
+        // The rewrite waits for no lock; whatever it returned, the store
+        // waits as usual (#3118 self-review).
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         // After opening, so the file exists and its canonical path is known.
         let scope = if is_memory_path(path.as_ref()) {
             memory_scope()

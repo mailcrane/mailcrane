@@ -99,16 +99,14 @@ fn vacuum_locked(
         .iter()
         .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
         .sum::<u64>();
-    // No wait for another connection's lock (#2916): a busy file is tried
-    // at the next open, which a wait at every open would stall (#3118
-    // self-review). `Store::open` puts the usual timeout back.
-    conn.busy_timeout(std::time::Duration::ZERO)?;
     let vacuumed = format!("{name}{VACUUMED}");
     if !done(conn, &vacuumed)? {
         let failed = if room.is_some_and(|room| room < size) {
             Some(true)
         } else {
-            conn.execute_batch("VACUUM").err().map(|e| backs_off(&e))
+            without_waiting(conn, |c| c.execute_batch("VACUUM"))?
+                .err()
+                .map(|e| backs_off(&e))
         };
         match failed {
             None => {}
@@ -134,10 +132,25 @@ fn vacuum_locked(
     }
     // The log still holds the old pages until it is emptied; a reader's
     // snapshot keeps it, and a later open tries again (#3118 self-review).
-    if empty_log(conn) {
+    if without_waiting(conn, empty_log)? {
         let _ = mark_done(conn, name);
     }
     Ok(())
+}
+
+/// Runs `step` with no wait for another connection's lock (#2916): a busy
+/// file is tried at the next open, and a wait would stall every open while
+/// another connection writes (#3118 self-review). The usual wait is back
+/// afterwards, whatever `step` returned, so the names written after it, and
+/// the store's own writes, wait as usual (#3118 self-review).
+fn without_waiting<T>(
+    conn: &Connection,
+    step: impl FnOnce(&Connection) -> T,
+) -> Result<T, rusqlite::Error> {
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    let done = step(conn);
+    conn.busy_timeout(crate::BUSY_TIMEOUT)?;
+    Ok(done)
 }
 
 /// The suffix of the name a `VACUUM` that worked writes, so that a log a
@@ -336,6 +349,10 @@ mod tests {
         .optional()
     }
 
+    fn busy_timeout(conn: &Connection) -> Result<i64, rusqlite::Error> {
+        conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+    }
+
     fn back_off() -> Result<i64, std::num::TryFromIntError> {
         i64::try_from(VACUUM_RETRY_AFTER.as_secs())
     }
@@ -413,6 +430,7 @@ mod tests {
         assert!(!marked(&conn)?);
         assert_eq!(failed_at(&conn)?, None);
         assert!(due(&conn, NAME, T + 1)?, "not due at the next open");
+        assert_eq!(busy_timeout(&conn)?, 5000, "the usual wait isn't back");
         // And the next open does it.
         vacuum_locked(&mut conn, NAME, None, T + 1)?;
         assert!(marked(&conn)?);
@@ -456,6 +474,7 @@ mod tests {
             !done(&conn, &format!("{N}{VACUUMED}"))?,
             "the half-done name stayed"
         );
+        assert_eq!(busy_timeout(&conn)?, 5000, "the usual wait isn't back");
         Ok(())
     }
 
