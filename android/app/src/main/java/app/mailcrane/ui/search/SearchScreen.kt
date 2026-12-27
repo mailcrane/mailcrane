@@ -199,7 +199,16 @@ data class SearchState(
      * (#2052): said under the results. 0 for a query without a word or phrase.
      */
     val unsearched: Int = 0,
-    /** The background download is indexing that text now (#2052): for this account, or any from the Unified Inbox. */
+    /**
+     * The part of [unsearched] whose text was dropped for the account's budget (#2890): older mail whose search
+     * text isn't kept on this phone (a downloaded body stays and opens), so no background download brings it back.
+     * The rest of [unsearched] is the text still to come.
+     */
+    val dropped: Int = 0,
+    /**
+     * The background download is indexing the text still to come now (#2052): for this account, or any from the
+     * Unified Inbox.
+     */
     val indexing: Boolean = false,
     /**
      * How many rows this device's search returned for [resultsQuery], read a page at a time (#2135): where the next
@@ -576,7 +585,7 @@ class SearchViewModel
                     // read shows no drafts, as one shown before may now be listed as its copy, and says it failed.
                     val drafts = findDrafts(query, results)
                     // The headers just stored have no text yet: they count as unsearched too.
-                    val (unsearched, indexing) = unsearchedHint(query)
+                    val (unsearched, dropped, indexing) = unsearchedHint(query)
                     var shorter = false
                     _state.update {
                         shorter = false
@@ -602,6 +611,7 @@ class SearchViewModel
                                     serverIds = ids,
                                     results = intoListed(),
                                     unsearched = unsearched,
+                                    dropped = dropped,
                                     indexing = indexing,
                                 )
                             }
@@ -620,6 +630,7 @@ class SearchViewModel
                                         resultsQuery = query,
                                         failed = drafts == null || (if (local == null) it.failed else false),
                                         unsearched = unsearched,
+                                        dropped = dropped,
                                         indexing = indexing,
                                     )
                                 if (localFound == null) merged else merged.readLocal(localFound)
@@ -752,23 +763,29 @@ class SearchViewModel
         }
 
         /**
-         * How many messages a search for [query] looked at without their text (#2052), and whether a background
-         * download is indexing it now (one running for a folder that holds some of those messages, #2144): this
-         * account's, or every account's from the Unified Inbox.
+         * How many messages a search for [query] looked at without their text (#2052), how many of those had their
+         * text dropped for the budget (#2890), and whether a background download is indexing the rest now (one running
+         * for a folder that holds some of them, #2144): this account's, or every account's from the Unified Inbox.
          */
-        private suspend fun unsearchedHint(query: String): Pair<Int, Boolean> {
+        private suspend fun unsearchedHint(query: String): UnsearchedHint {
             val account = if (everyAccount) null else accountId
             val count = core.unsearchedTextCount(account, query)
-            return count to (count > 0 && core.indexingText(account, query))
+            if (count <= 0) return UnsearchedHint(0, 0, false)
+            val dropped = core.droppedTextCount(account, query).coerceIn(0, count)
+            return UnsearchedHint(count, dropped, count > dropped && core.indexingText(account, query))
         }
 
         /** The line under the results said again for the query they are for (#2052). */
         private suspend fun refreshUnsearched() {
             val query = _state.value.query.trim()
             if (query.isEmpty() || _state.value.resultsQuery != query) return
-            val (unsearched, indexing) = unsearchedHint(query)
+            val (unsearched, dropped, indexing) = unsearchedHint(query)
             _state.update {
-                if (it.resultsQuery != query) it else it.copy(unsearched = unsearched, indexing = indexing)
+                if (it.resultsQuery != query) {
+                    it
+                } else {
+                    it.copy(unsearched = unsearched, dropped = dropped, indexing = indexing)
+                }
             }
         }
 
@@ -852,7 +869,7 @@ class SearchViewModel
             // Drafts after messages, so a draft already listed as a message isn't listed twice (#1300). A failed
             // read is said, never "no drafts", and the messages found still show.
             val drafts = findDrafts(query.trim(), results)
-            val (unsearched, indexing) = unsearchedHint(query.trim())
+            val (unsearched, dropped, indexing) = unsearchedHint(query.trim())
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
             var shorter = false
             _state.update {
@@ -874,6 +891,7 @@ class SearchViewModel
                                 failed = drafts == null,
                                 resultsQuery = query.trim(),
                                 unsearched = unsearched,
+                                dropped = dropped,
                                 indexing = indexing,
                             ).readLocal(read)
                 }
@@ -896,6 +914,7 @@ class SearchViewModel
                             results = null,
                             drafts = emptyList(),
                             unsearched = 0,
+                            dropped = 0,
                             indexing = false,
                             moreResults = false,
                             moreFailed = false,
@@ -1459,14 +1478,31 @@ fun SearchContent(
 
 /**
  * "Text of N messages hasn't been searched on this phone yet." for the results shown (#2052), with "Getting their text now."
- * while the background download is getting it; null when every message found was searched by its text.
+ * while the background download is getting it, and for the text dropped for the budget "Text of M older messages
+ * isn't searched on this phone, to save space." (#2890), which no download brings: each part only when it counts a
+ * message, so none is counted twice. Null when every message found was searched by its text.
  */
 @Composable
 internal fun unsearchedText(state: SearchState): String? {
     if (state.unsearched <= 0 || state.resultsQuery != state.query.trim()) return null
+    val dropped = state.dropped.coerceIn(0, state.unsearched)
+    val toCome = state.unsearched - dropped
     val plural = if (state.indexing) R.plurals.search_unsearched_text_indexing else R.plurals.search_unsearched_text
-    return pluralStringResource(plural, state.unsearched, state.unsearched)
+    val toComeLine = if (toCome > 0) pluralStringResource(plural, toCome, toCome) else null
+    val droppedLine = if (dropped > 0) pluralStringResource(R.plurals.search_dropped_text, dropped, dropped) else null
+    return when {
+        toComeLine != null && droppedLine != null ->
+            stringResource(R.string.search_unsearched_and_dropped, toComeLine, droppedLine)
+        else -> toComeLine ?: droppedLine
+    }
 }
+
+/** What [SearchViewModel] read for the line under the results (#2052, #2890): see [SearchState.unsearched]. */
+internal data class UnsearchedHint(
+    val count: Int,
+    val dropped: Int,
+    val indexing: Boolean,
+)
 
 /**
  * Under the messages found (#2052): [line], when not null, says how many messages weren't searched by their text, so

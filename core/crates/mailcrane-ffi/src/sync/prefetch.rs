@@ -105,7 +105,9 @@ impl SyncEngine {
     /// any account, holds a message that search counts as unsearched
     /// (`search_unsearched_count` counted for that folder's rows only, with the
     /// query's own filters; a copy searched in another folder leaves the
-    /// message out, as it does from the search's count). A run covers only the folder it was started for, so
+    /// message out, as it does from the search's count) and whose text is
+    /// still to come: a row dropped for the budget (#2890) isn't indexed by a
+    /// run, so it doesn't count. A run covers only the folder it was started for, so
     /// "Still indexing." is honest only then; a run for another folder
     /// leaves the count as it is. False when the database can't be read.
     /// A `BackgroundDownloadEnded` event says when a run ends.

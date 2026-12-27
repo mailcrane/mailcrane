@@ -358,6 +358,21 @@ private class FakeSearch : MailboxCore {
         return unsearched[query] ?: unsearchedOtherwise
     }
 
+    /** The part of each query's [unsearched] count dropped for the budget (#2890); 0 for any other. */
+    var dropped = mapOf<String, Int>()
+
+    /** The (account, query) pairs the dropped count was asked for (#2890). */
+    val droppedAsked = mutableListOf<Pair<Long?, String>>()
+
+    override suspend fun droppedTextCount(
+        accountId: Long?,
+        query: String,
+        folderId: Long?,
+    ): Int {
+        droppedAsked += accountId to query
+        return dropped[query] ?: 0
+    }
+
     override suspend fun searchMayAskServer() = mayAskServer
 
     override suspend fun indexingText(
@@ -1830,6 +1845,40 @@ class SearchViewModelTest {
         scheduler.advanceTimeBy(300)
         scheduler.runCurrent()
         assertEquals(0, vm.state.value.unsearched)
+    }
+
+    @Test
+    fun theDroppedPartIsReadApartAndNeverSaysItIsBeingIndexed() {
+        // #2890: of 5 messages searched without their text, 2 had it dropped for the budget. A running download
+        // indexes the 3 still to come; once only dropped text is left, "Getting their text now." would be untrue, so
+        // the flag isn't even asked.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to listOf(summary(1)))
+                unsearched = mapOf("okapi" to 5)
+                dropped = mapOf("okapi" to 2)
+                indexing = true
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(5, vm.state.value.unsearched)
+        assertEquals(2, vm.state.value.dropped)
+        assertTrue("the 3 to come are being indexed", vm.state.value.indexing)
+        assertEquals(1L to "okapi", core.droppedAsked.last())
+        // The run indexed the rest: only dropped text is left.
+        core.unsearched = mapOf("okapi" to 2)
+        val asked = core.indexingAsked.size
+        changed(core)
+        assertEquals(2, vm.state.value.unsearched)
+        assertEquals(2, vm.state.value.dropped)
+        assertFalse("dropped text isn't indexed", vm.state.value.indexing)
+        assertEquals("indexing not asked", asked, core.indexingAsked.size)
+        // A count that says more dropped than unsearched (read between two writes) never goes past the whole.
+        core.dropped = mapOf("okapi" to 9)
+        changed(core)
+        assertEquals(2, vm.state.value.dropped)
     }
 
     @Test

@@ -144,6 +144,17 @@ interface MailboxCore {
     ): Int = 0
 
     /**
+     * The part of [unsearchedTextCount] (same arguments, same messages) whose text was dropped for the account's budget
+     * (#2890): older mail whose search text isn't kept on this phone (its downloaded body, if any, stays), which no
+     * background download brings back. 0 when unknown.
+     */
+    suspend fun droppedTextCount(
+        accountId: Long?,
+        query: String,
+        folderId: Long? = null,
+    ): Int = 0
+
+    /**
      * Whether search may ask the server without a tap now (#2052): an unmetered network, or any network with
      * "Download messages in the background" set to Always.
      */
@@ -772,6 +783,18 @@ class UniffiMailboxCore(
         withContext(io) {
             minOf(
                 searchUnsearchedCount(dbPath, accountId, folderId, wellFormedUtf16(query)),
+                Int.MAX_VALUE.toUInt(),
+            ).toInt()
+        }
+
+    override suspend fun droppedTextCount(
+        accountId: Long?,
+        query: String,
+        folderId: Long?,
+    ): Int =
+        withContext(io) {
+            minOf(
+                searchBudgetDroppedCount(dbPath, accountId, folderId, wellFormedUtf16(query)),
                 Int.MAX_VALUE.toUInt(),
             ).toInt()
         }
