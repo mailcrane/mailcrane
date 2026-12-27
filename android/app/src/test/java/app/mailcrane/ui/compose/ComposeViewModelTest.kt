@@ -4086,6 +4086,92 @@ class ComposeViewModelTest {
         assertTrue("no draft: ${core.drafts}", core.drafts.isEmpty())
     }
 
+    @Test
+    fun aSecondBackOnAnUntouchedShareKeepsItsText() {
+        // #2873 self-review: dropping the files made the share unedited, so its text was lost with them.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        val saved = core.drafts.values.single()
+        assertEquals("Shared", saved.subject)
+    }
+
+    @Test
+    fun aFailedSaveAfterASecondBackPutsTheFilesBack() {
+        // #2873 self-review: Keep editing after the save failed left Compose open with the files silently gone.
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        val links = vm.state.value.sharedFiles!!
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.fail = true
+        vm.requestClose()
+        assertTrue(vm.state.value.confirmingDiscard)
+        assertEquals(links, vm.state.value.sharedFiles)
+        assertFalse(vm.state.value.filesLeftOut)
+        vm.keepEditing()
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        assertNull("stays open", vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun aPickWhileASecondBacksSaveRunsIsNotTaken() {
+        // #2873 self-review: it was neither read nor saved, and the close said plain "Draft saved".
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.gate = CompletableDeferred()
+        vm.requestClose()
+        vm.filesPicked(listOf(link))
+        assertNull(vm.state.value.pickedFiles)
+        core.gate!!.complete(Unit)
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+    }
+
+    @Test
+    fun formattingAfterBackTakesBackTheCloseThatWaitsForFiles() {
+        // #2873 self-review: bold, a link or plain text only after Back still let the read's end close Compose.
+        val edits: List<(ComposeViewModel) -> Unit> =
+            listOf(
+                { it.format(0, 4, InlineFormat.BOLD) },
+                { it.link(0, 4, "https://example.org") },
+                { it.setPlainTextOnly(true) },
+            )
+        for ((i, edit) in edits.withIndex()) {
+            val vm = viewModel(identityCore())
+            vm.start(1, prefill = shared)
+            vm.requestClose()
+            edit(vm)
+            assertFalse("edit $i clears the wait", vm.state.value.closeWhenRead)
+            vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+            assertNull("edit $i: stays open", vm.state.value.result)
+        }
+    }
+
+    @Test
+    fun anAddressTypedThenCommittedKeepsTheCloseThatWaitsForFiles() {
+        // #2873 self-review: focus leaving To made a chip of it, which took back the close.
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.org")
+        vm.requestClose()
+        vm.commitRecipient(RecipientField.TO)
+        assertTrue(vm.state.value.closeWhenRead)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+    }
+
     /** A core whose draft saves wait for [gate] when one is set, and then fail when [fail] says so. */
     private class GatedSaves(
         val fake: FakeCore,

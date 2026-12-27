@@ -397,8 +397,8 @@ data class ComposeUiState(
      */
     val closeWhenRead: Boolean = false,
     /**
-     * A second Back left [sharedFiles] and [pickedFiles] out (#2041): they were dropped, and this message's close says
-     * the files were not added. A new pick takes it back, as its files are then waited for again.
+     * A second Back left [sharedFiles] and [pickedFiles] out (#2041): they were dropped while its close runs, and the
+     * close says the files were not added. A save that fails puts them back to be read (#2873 self-review).
      */
     val filesLeftOut: Boolean = false,
     /** Bold, italic and links of [body], one per character (M2-09). */
@@ -573,7 +573,10 @@ data class ComposeUiState(
      * fields) isn't typed. Any change counts, a removed chip (the identity's own Bcc too, #2002 review) or a typed space.
      * Shared files always count: the user brought them, and the sending app may not keep them (#1554).
      */
-    val edited: Boolean get() = !sharedFiles.isNullOrEmpty() || identityBccRemoved || content != filled
+    val edited: Boolean
+        // Files a second Back left out count as the share's still (#2873 self-review): the text that came with them
+        // is kept, as [ComposeViewModel.finishLeft] keeps it.
+        get() = !sharedFiles.isNullOrEmpty() || filesLeftOut || identityBccRemoved || content != filled
 
     /**
      * A save would keep something (#1986): an edit, a message whose send failed, or a reopened draft whose sender
@@ -1728,6 +1731,9 @@ class ComposeViewModel
          */
         private var readsOverlapped = false
 
+        /** A close's save runs (#2873 self-review): a pick now would be neither read nor saved, so none is taken. */
+        private var closing = false
+
         /**
          * The files another app shared were read (#1341): [picked] is added as a pick is, once. A result for files
          * that are no longer waiting (a second read finishing after the first) changes nothing.
@@ -1746,8 +1752,9 @@ class ComposeViewModel
          * has read them, after any picked before. A cancelled picker (none) changes nothing.
          */
         fun filesPicked(uris: List<String>) {
-            if (uris.isEmpty()) return
-            _state.update { it.copy(pickedFiles = it.pickedFiles.orEmpty() + uris, filesLeftOut = false) }
+            // Not while a close runs (#2873 self-review): it would be neither read nor saved.
+            if (uris.isEmpty() || closing) return
+            _state.update { it.copy(pickedFiles = it.pickedFiles.orEmpty() + uris) }
         }
 
         /**
@@ -1840,7 +1847,9 @@ class ComposeViewModel
 
         /** Turns what is left in the field into chips, e.g. when it loses focus or Enter is pressed. */
         fun commitRecipient(which: RecipientField) {
-            editField(which) { it.committed() }
+            // Focus leaving the field makes a chip of what was already typed (#2873 self-review): not a change of
+            // mind, so a close that waits for files still closes.
+            editField(which, takesBackClose = false) { it.committed() }
             clearSuggestions()
         }
 
@@ -1941,14 +1950,24 @@ class ComposeViewModel
             start: Int,
             end: Int,
             format: InlineFormat,
-        ) = _state.update { it.copy(bodyStyles = toggleFormat(it.body, it.bodyStyles, start, end, format)) }
+        ) = editTakingBackClose { it.copy(bodyStyles = toggleFormat(it.body, it.bodyStyles, start, end, format)) }
 
         /** A link on the selection; null or blank removes it. */
         fun link(
             start: Int,
             end: Int,
             url: String?,
-        ) = _state.update { it.copy(bodyStyles = setLink(it.body, it.bodyStyles, start, end, url)) }
+        ) = editTakingBackClose { it.copy(bodyStyles = setLink(it.body, it.bodyStyles, start, end, url)) }
+
+        /**
+         * Applies [change], and takes back a close that waits for files (#2041) when it changed anything (#2873
+         * self-review): every edit after Back means the person is still writing.
+         */
+        private fun editTakingBackClose(change: (ComposeUiState) -> ComposeUiState) {
+            val before = _state.value
+            _state.update(change)
+            if (_state.value != before) cancelCloseWait()
+        }
 
         /** Makes the selected lines a list (or plain again); returns the new selection. */
         fun list(
@@ -1965,7 +1984,7 @@ class ComposeViewModel
             return edit.selectionStart to edit.selectionEnd
         }
 
-        fun setPlainTextOnly(plain: Boolean) = _state.update { it.copy(plainTextOnly = plain) }
+        fun setPlainTextOnly(plain: Boolean) = editTakingBackClose { it.copy(plainTextOnly = plain) }
 
         /** Sends the message with [priority] (#264); kept with its draft (#949), so a change is saved like an edit. */
         fun setPriority(priority: Priority) {
@@ -1998,6 +2017,7 @@ class ComposeViewModel
                 _state.update { it.copy(confirmingPlainReply = true) }
                 return
             }
+            cancelCloseWait()
             _state.update { it.copy(encrypt = on, encryptChosen = true) }
             scheduleSave()
         }
@@ -2010,6 +2030,7 @@ class ComposeViewModel
                 _state.update { it.copy(confirmingPlainReply = false) }
                 return
             }
+            cancelCloseWait()
             _state.update { it.copy(confirmingPlainReply = false, encrypt = false, encryptChosen = true) }
             scheduleSave()
         }
@@ -2021,6 +2042,7 @@ class ComposeViewModel
         fun setSign(on: Boolean) {
             val s = _state.value
             if (!CryptoUi.enabled || s.sign == on || s.loadingContent || s.sending) return
+            cancelCloseWait()
             _state.update { it.copy(sign = on) }
             scheduleSave()
         }
@@ -2472,7 +2494,10 @@ class ComposeViewModel
             // host's notice says the files were not added. They are dropped at once (#2873 review), so what is saved,
             // and whether anything is, is decided without them, a read ending meanwhile is ignored rather than added
             // under a "not added", and a third Back finds nothing to wait for.
-            if (s.readsPending && s.closeWhenRead) {
+            // A save that fails puts them back (#2873 self-review): the person keeps editing with the files coming.
+            val dropping = s.readsPending && s.closeWhenRead
+            val dropped = if (dropping) s.sharedFiles to s.pickedFiles else null
+            if (dropping) {
                 readsOverlapped = false
                 _state.update {
                     it.copy(closeWhenRead = false, sharedFiles = null, pickedFiles = null, filesLeftOut = true)
@@ -2488,6 +2513,9 @@ class ComposeViewModel
             saveJob?.cancel()
             // A save still running can hold this one up past the message's end (#1352).
             val generation = saveGeneration
+            // Chosen at the press, not after the lock (#2873 self-review).
+            val leftOut = _state.value.filesLeftOut
+            closing = true
             viewModelScope.launch {
                 // Decided under the lock, from the state a save still running leaves (#2002 review): its draftId and
                 // draftWritten (#1352), so a reopened draft whose edit was undone meanwhile is put back.
@@ -2509,7 +2537,7 @@ class ComposeViewModel
                     }
                 // Ended meanwhile: the state is the next message's.
                 if (generation != saveGeneration) return@launch
-                val leftOut = _state.value.filesLeftOut
+                closing = false
                 val closedResult = if (leftOut) ComposeResult.LeftWithoutFiles(false) else ComposeResult.Closed
                 val savedResult = if (leftOut) ComposeResult.LeftWithoutFiles(true) else ComposeResult.SavedDraft
                 _state.update {
@@ -2518,6 +2546,15 @@ class ComposeViewModel
                         it.sending || it.result != null -> it
                         saved == null -> it.copy(result = closedResult)
                         saved -> it.copy(result = savedResult)
+                        // The files this press left out are read again: the person may keep editing (#2873
+                        // self-review). Discard drops them with the rest.
+                        dropped != null ->
+                            it.copy(
+                                confirmingDiscard = true,
+                                sharedFiles = dropped.first,
+                                pickedFiles = dropped.second,
+                                filesLeftOut = false,
+                            )
                         else -> it.copy(confirmingDiscard = true)
                     }
                 }
@@ -2598,6 +2635,7 @@ class ComposeViewModel
             attachmentWaivedFor = null
             attachmentCheck?.cancel()
             readsOverlapped = false
+            closing = false
             dropCloseNotices()
             _state.update {
                 // New revisions, so the body and subject fields drop whatever they still show (#419, #429).
@@ -2688,6 +2726,7 @@ class ComposeViewModel
 
         private fun editField(
             which: RecipientField,
+            takesBackClose: Boolean = true,
             change: (RecipientFieldState) -> RecipientFieldState,
         ) {
             val before = _state.value
@@ -2720,7 +2759,7 @@ class ComposeViewModel
             }
             // Only a change takes back a waiting close (#2873 review): a blank address committed as focus leaves the
             // field changes nothing, and must not keep Compose open after the close the person asked for.
-            if (_state.value.field(which) != before.field(which)) cancelCloseWait()
+            if (takesBackClose && _state.value.field(which) != before.field(which)) cancelCloseWait()
             if (_state.value.error != ComposeError.INVALID_RECIPIENTS) bannerHadMarks = false
             scheduleSave()
         }
