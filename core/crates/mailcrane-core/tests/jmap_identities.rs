@@ -362,6 +362,7 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              ALTER TABLE outbox DROP COLUMN keep_photo_details;
              ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
+             DROP TABLE templates;
              DROP TABLE jmap_paging;
              ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_chosen;
