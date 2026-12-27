@@ -118,6 +118,9 @@ internal class FakeThreadCore : MailboxCore {
     /** When set, a page fails as a busy database would (#2931). */
     var pageFailure: SyncFailure? = null
 
+    /** When set, a page waits for this, as a slow one would (#2931 self-review). */
+    var pageGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     override suspend fun readConversation(
         threadId: Long,
         originFolderId: Long?,
@@ -137,6 +140,7 @@ internal class FakeThreadCore : MailboxCore {
         before: ArrivalKey,
         keep: List<Long>,
     ): ThreadMessageList {
+        pageGate?.await()
         pageFailure?.let { throw it }
         pagesAsked += before to keep
         val kept = keep.toHashSet()
@@ -795,6 +799,32 @@ class ConversationViewModelTest {
             val expanded = vm.expanded.value
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             assertEquals(expanded, vm.expanded.value)
+        }
+
+    /**
+     * #2931 self-review: a read that finishes while a page is on its way isn't undone by the page: a message that
+     * left meanwhile stays gone, and one that arrived stays.
+     */
+    @Test
+    fun aReadDuringAPageIsKept() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 10)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            core.pageGate = gate
+            vm.loadOlder()
+            core.thread = core.thread.filter { it.id != 300L } + threadMessage(601).copy(arrival = 601)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            gate.complete(Unit)
+            val ids =
+                vm.messages.value
+                    .orEmpty()
+                    .map { it.id }
+            assertFalse(300L in ids)
+            assertTrue(601L in ids)
+            assertEquals((1L..10L).toList(), ids.take(10))
+            assertEquals(510, ids.size)
+            assertEquals(0, vm.older.value.leftOut)
         }
 
     /** #2931: 20 pages, then no more: the row says how many are left. */

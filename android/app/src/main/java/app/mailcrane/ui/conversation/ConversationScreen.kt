@@ -877,8 +877,9 @@ class ConversationViewModel
 
         /**
          * "Show older messages" (#2931): reads the next page of the messages left out, older than the ones shown,
-         * into the list. Once [CONVERSATION_MAX_PAGES] are read, no more: the row says how many are left. A read
-         * running meanwhile started without the page's messages, so it reads again, keeping them.
+         * into the list. Once [CONVERSATION_MAX_PAGES] are read, no more: the row says how many are left. The page
+         * goes into the list as it is then, not as it was when the page started: a read may have changed it
+         * meanwhile. Then it reads again, keeping the page's messages, for the exact count and place of the rest.
          */
         fun loadOlder() {
             val state = _older.value
@@ -889,19 +890,21 @@ class ConversationViewModel
             paging =
                 viewModelScope.launch {
                     try {
-                        val shown = _messages.value.orEmpty()
-                        val page = core.listOlderThreadMessages(threadId, originFolderId, before, shown.map { it.id })
+                        val asked = _messages.value.orEmpty().map { it.id }
+                        val page = core.listOlderThreadMessages(threadId, originFolderId, before, asked)
                         if (at != closes) return@launch
                         page.messages.forEach { seen += it.id }
                         // Opened as the first read opens them: the unread ones with their body (#2923).
                         val unread = page.messages.filter { !it.isSeen }.map { it.id }
                         if (unread.isNotEmpty()) _expanded.update { it + unread }
+                        val shown = _messages.value.orEmpty()
                         _messages.value = (shown + page.messages).distinctBy { it.id }.sortedWith(BY_DATE)
                         next = page.next
                         _older.update {
                             it.copy(leftOut = page.leftOut.toInt(), pages = it.pages + 1, loading = false)
                         }
-                        if (loading?.isActive == true) reload()
+                        // A read that ran meanwhile, finished or not, didn't keep the page's messages.
+                        reload()
                     } catch (e: SyncFailure) {
                         _older.update { it.copy(loading = false, failed = true) }
                     }
@@ -1276,7 +1279,8 @@ fun ConversationContent(
         }
         // J and K in two panes step through the conversation: its list follows the open message (#2324), to the
         // fold that holds it while folded. Not the one open as the conversation opens: it starts at its first
-        // expanded message, as above.
+        // expanded message, as above. By its index in the list, below the row of older messages when there is one
+        // (#2931).
         FollowOpenRow(
             listState,
             openMessageIds,
@@ -1287,7 +1291,8 @@ fun ConversationContent(
                         is ConversationItem.Expanded -> it.message.id in openMessageIds
                         is ConversationItem.Fold -> it.ids.any { id -> id in openMessageIds }
                     }
-                }.takeIf { it >= 0 },
+                }.takeIf { it >= 0 }
+                ?.plus(if (showOlder) 1 else 0),
             followAtStart = false,
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
