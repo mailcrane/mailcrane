@@ -186,6 +186,7 @@ pub fn reply(
         rich: None,
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         identity: None,
     };
     let built = build_with_calendar(

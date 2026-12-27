@@ -34,7 +34,7 @@ const LOOKUP_CHUNK: usize = 500;
 /// `sentAt`, and imported mail has the two years apart, so a `before:` sent
 /// would leave out mail the local search finds (#2319). `in:` and
 /// `account:` are not the server's to ask.
-fn jmap_search(query: &SearchQuery) -> JmapSearch {
+pub(super) fn jmap_search(query: &SearchQuery) -> JmapSearch {
     JmapSearch {
         words: query
             .words
@@ -120,6 +120,10 @@ impl JmapSyncer<'_> {
         let mut missing: Vec<String> = Vec::new();
         let mut held: Vec<String> = Vec::new();
         let mut position = 0u64;
+        // Still set when the pages run out before the list ends or MAX_NEW
+        // are found (#2868 review): a server that lowers `limit` (RFC 8620
+        // §5.5) or repeats ids leaves older matches unasked.
+        let mut cut = true;
         for _ in 0..MAX_PAGES {
             let ids = mailcrane_jmap::query_search(
                 &self.session,
@@ -132,6 +136,7 @@ impl JmapSyncer<'_> {
             )
             .await?;
             if ids.is_empty() {
+                cut = false;
                 break;
             }
             position = position.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
@@ -148,6 +153,7 @@ impl JmapSyncer<'_> {
                 found.push(id);
             }
             if found.len() >= MAX_NEW {
+                cut = false;
                 break;
             }
         }
@@ -170,6 +176,10 @@ impl JmapSyncer<'_> {
             asked: true,
             stored,
             matches,
+            // `Email/query` pages by match, not by message: complete once
+            // MAX_NEW are found or the server lists no more; short of that,
+            // at MAX_PAGES, matches went unasked (#2868 review).
+            incomplete: cut,
             refreshed_partly: false,
         })
     }

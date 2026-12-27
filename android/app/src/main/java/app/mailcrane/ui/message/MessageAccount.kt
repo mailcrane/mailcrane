@@ -82,3 +82,39 @@ internal fun moveFoldersFor(
         screenFolders.any { it.id == message.folderId } -> screenFolders
         else -> emptyList()
     }
+
+/**
+ * The account Create rule files [message]'s rule under (#1856): its own, wherever it was opened. The screen's
+ * [screenAccount] for its own message; another account's when that is one of [accounts]; null, so the action is
+ * hidden, when that account was removed. A message with no account yet (0) uses the screen's only if it's in one of
+ * [screenFolders], as [moveFoldersFor] does, else null: never another account's rules by guess.
+ */
+internal fun ruleAccountFor(
+    message: MessageDetail,
+    screenAccount: Long,
+    screenFolders: List<FolderSummary>,
+    accounts: List<AccountSummary>,
+): Long? =
+    when {
+        message.accountId == screenAccount -> screenAccount
+        message.accountId > 0 -> message.accountId.takeIf { id -> accounts.any { it.id == id } }
+        screenFolders.any { it.id == message.folderId } -> screenAccount
+        else -> null
+    }
+
+/**
+ * The folder a failed follow found [failed]'s message in (#1856), looked up in the message's own account's folders:
+ * [screenFolders] for the screen's own account (or none known), else [ownFolders], read for that account (none while
+ * they're read). Null when that account has no such folder, so the generic error shows.
+ */
+internal fun movedToFolder(
+    failed: MessageState.Failed,
+    screenAccount: Long,
+    screenFolders: List<FolderSummary>,
+    ownFolders: List<FolderSummary>?,
+): FolderSummary? {
+    val id = failed.movedTo ?: return null
+    val list =
+        if (failed.account == null || failed.account == screenAccount) screenFolders else ownFolders.orEmpty()
+    return list.firstOrNull { it.id == id }
+}

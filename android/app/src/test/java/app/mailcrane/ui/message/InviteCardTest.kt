@@ -146,6 +146,75 @@ class InviteCardTest {
     }
 
     @Test
+    fun aSenderTheInviteNamesAsSendingForTheOrganiserIsNamedWithoutAWarning() {
+        val sent = mutableListOf<Pair<InviteAnswer, String>>()
+        show(
+            card(organiserSender = OrganiserSender.OnBehalf("assistant@corp.example")),
+        ) { a, text -> sent += a to text }
+        compose.onNodeWithTag(INVITE_SENT_BY).assertExists()
+        compose
+            .onNodeWithText("Sent by \u2066assistant@corp.example\u2069 for the organiser (the sender says so)")
+            .assertExists()
+        assertFalse(shown(INVITE_ORGANISER_MISMATCH))
+        assertFalse(shown(INVITE_SENDER_CHECK_FAILED))
+        compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).performClick()
+        assertEquals(listOf(InviteAnswer.ACCEPTED to "Accepted: Team sync"), sent)
+    }
+
+    @Test
+    fun aSharedCalendarOrganiserIsNamedWithoutAWarning() {
+        val sent = mutableListOf<Pair<InviteAnswer, String>>()
+        show(card(organiserSender = OrganiserSender.SharedCalendar("colleague@company.example"))) { a, text ->
+            sent +=
+                a to text
+        }
+        compose.onNodeWithTag(INVITE_SENT_BY).assertExists()
+        compose
+            .onNodeWithText("Sent by \u2066colleague@company.example\u2069; the organiser is a shared calendar")
+            .assertExists()
+        assertFalse(shown(INVITE_ORGANISER_MISMATCH))
+        assertFalse(shown(INVITE_SENDER_CHECK_FAILED))
+        compose.onNodeWithTag(inviteButtonTag(InviteAnswer.DECLINED)).performClick()
+        assertEquals(listOf(InviteAnswer.DECLINED to "Declined: Team sync"), sent)
+    }
+
+    @Test
+    fun aFailedSenderCheckIsAWarningAndKeepsTheButtons() {
+        val sent = mutableListOf<Pair<InviteAnswer, String>>()
+        show(
+            card(organiserSender = OrganiserSender.CheckFailed("ceo@company.example")),
+        ) { a, text -> sent += a to text }
+        compose.onNodeWithTag(INVITE_SENDER_CHECK_FAILED).assertExists()
+        compose
+            .onNodeWithText("Sent by \u2066ceo@company.example\u2069. The sender check failed for this address")
+            .assertExists()
+        assertFalse(shown(INVITE_SENT_BY))
+        assertFalse(shown(INVITE_ORGANISER_MISMATCH))
+        compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).performClick()
+        assertEquals(listOf(InviteAnswer.ACCEPTED to "Accepted: Team sync"), sent)
+    }
+
+    @Test
+    fun theNewLinesWithNoAddressNameAnUnknownSender() {
+        val lines =
+            listOf(
+                OrganiserSender.OnBehalf("") to "Sent by an unknown sender for the organiser (the sender says so)",
+                OrganiserSender.SharedCalendar("") to "Sent by an unknown sender; the organiser is a shared calendar",
+                OrganiserSender.CheckFailed(
+                    "",
+                ) to "Sent by an unknown sender. The sender check failed for this address",
+            )
+        compose.setContent {
+            MailcraneTheme {
+                androidx.compose.foundation.layout.Column {
+                    lines.forEach { (sender, _) -> InviteCardView(card(organiserSender = sender), false) { _, _ -> } }
+                }
+            }
+        }
+        lines.forEach { (_, text) -> compose.onNodeWithText(text).assertExists() }
+    }
+
+    @Test
     fun theButtonsWaitWhileAnAnswerIsQueued() {
         show(card(), waiting = true)
         compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).assertIsNotEnabled()

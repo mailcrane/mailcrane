@@ -1518,6 +1518,7 @@ fn a_sent_message_carries_the_header_when_the_account_has_a_key() {
         rich: None,
         priority: mailcrane_mime::Priority::Normal,
         request_read_receipt: false,
+        keep_photo_details: false,
         identity: None,
     };
     let alice = seat("alice@example.org");

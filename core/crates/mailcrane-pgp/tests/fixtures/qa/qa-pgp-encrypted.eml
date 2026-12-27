@@ -1,0 +1,39 @@
+From: QA Sender <qa-sender@example.org>
+To: QA PGP Test <test@example.org>
+Date: Fri, 25 Dec 2026 09:00:00 +0000
+MIME-Version: 1.0
+Subject: QA encrypted message with an attachment
+Message-ID: <qa-pgp-fixture@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="qa-enc"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--qa-enc
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--qa-enc
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4Dywa5aM7lyIcSAQdARRkgjv2vczRACGZpReCgvs8WMJ4dHVBO8z27hDX/o2gw
+Mzz8qpsPJwZu7KWJ1c/A53CAlW3LNur3jjKjxCecD/m5hmXyQADiScv1QwJKVKMz
+0sFVAc79rDH77DTH63iBuQ77INBah1SqH9iDZEypiCd6hq/ICerlI8H66tu/+n1O
+2b/OIfJjFxBZLoSxSVQZ7hkUZxSfEwXDSktFFPaD7Z2HUA7SEtPVzXPAJVnQKu2h
+YlpEtfzmT+1bsx/w/SbVA4QSTNd5YTsAEDjjob7EQqLH8YSdlB0azi9PpQb8eDD9
+PsrtHJWaD8I+mmUuPjXgDpbyYpeL9L/8L0dFY/J0riQqCeLlOs1GWgUG9ulL0q39
+HNHhvGgohGC5yad8BwOiw16DBRiHe1WeM1EStNuGyHeFL5WbZZoT/mKI3HwRe8CC
+0uLoGotM1fU3A7+n1M6mIKVjaeLEdeUKh4UKlkBJifD9K1c8jviYL4qNtYzm7X4X
+BmefqM5gy6LpGzUVF7l2iZIfPvrqaEw/AIp0e8sr7buOSNmqWxRzXFA0JxnF2Rqa
+v4vq83UYi9Itl0U4dNsx8MYR0AMUhCCgbyJLxSJsXBbn2sktu453Tn6O5Lxpl9N2
+R9xfiPzUfzn5qBVOD2w1ApR0bv+sEoA/cqj9eQKB4mk0uU+rY0+Nm9xbQOYErcxq
+6DTIqA3HwqUImNdT7XKLK5EtOCD2V0FxENvX9Y/6sVPlZMixHU/MzJfPDQWEv4bu
+yNUdpT4oFyGPitrb8VNK0SKKuiTjZSHGKzCu2EeRkxp1jX068Q/JmwUKZFVEskcK
+M+AeAdpSbKU=
+=bKZy
+-----END PGP MESSAGE-----
+--qa-enc--

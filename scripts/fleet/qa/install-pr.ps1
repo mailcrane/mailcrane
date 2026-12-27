@@ -3,20 +3,32 @@
 Installs a PR's debug APK, from the CI run for the PR's current head, on the emulator (#722).
 
 .DESCRIPTION
-    scripts/fleet/qa/install-pr.ps1 -Pr <n> [-Run <run id>] [-Serial <adb serial>] [-ApkDir <folder>]
+    scripts/fleet/qa/install-pr.ps1 -Pr <n> [-Crypto | -Sharer] [-Run <run id>] [-Serial <adb serial>] [-ApkDir <folder>]
 
 After the emulator check it reads the PR's head SHA, and refuses a PR from a fork. It takes the newest
 successful run of .github/workflows/ci.yml on that SHA, from a pull_request or a workflow_dispatch event, in
-this repo, that still has the android-debug-apk artifact, or the run `-Run <id>` names (#2934). Either way
+this repo, that still has the APK artifact, or the run `-Run <id>` names (#2934). Either way
 the run goes through the same check (Test-RunIsForHead): the workflow file's path, the run's head SHA, a
 completed success, this repo as both repository and head repository, and the two accepted events. The artifact
 must also say it came from a run on that SHA. It downloads the artifact, reads the PR's head again (a push
 meanwhile means a refusal), and runs `adb install -r` (replace only, never an uninstall first). It prints the
 SHA installed, the run and its event. Exits 0, or 2 with the reason.
+
+The APK artifact is android-debug-apk, the build QA installs. With -Crypto it is android-debug-apk-crypto-ui
+instead (#3006): the debug build with the crypto screens on, such as the key import screens (ci.yml, #2530). The
+checks are the same for both; the crypto APK is saved as <sha>-crypto-ui.apk and the last line says
+"crypto-ui build".
+
+With -Sharer it is android-qa-sharer-apk instead (#3070): the QA sharer (android/qa-sharer,
+docs/decisions/0017-qa-sharer-app.md), a separate debug-only app that qa/share.ps1 -Links starts. Every CI run that
+builds the debug APK builds it too, so any open PR's run will do. Same checks; saved as <sha>-qa-sharer.apk and the
+last line says "QA sharer". -Crypto and -Sharer can't be given together.
 #>
 param(
     [Parameter(Mandatory)] [int] $Pr,
     [string] $Run,
+    [switch] $Crypto,
+    [switch] $Sharer,
     [string] $Serial,
     [string] $ApkDir,
     [string] $Config
@@ -25,10 +37,13 @@ $ErrorActionPreference = 'Stop'
 $QaName = 'qa/install-pr'
 . (Join-Path $PSScriptRoot 'common.ps1')
 # -Run is text a seat took from somewhere anyone can write: digits only, checked before anything else runs.
+if ($Crypto -and $Sharer) { Exit-Refused 'give -Crypto or -Sharer, not both.' }
 if ($PSBoundParameters.ContainsKey('Run') -and "$Run" -notmatch '^[0-9]+\z') { Exit-Refused "-Run must be a run id (digits only)." }
 $Serial = Resolve-QaDevice $Serial $Config
 if (-not $ApkDir) { $ApkDir = Join-Path (Get-QaArtifactRoot) 'apk' }
 $ApkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkDir)
+# The one artifact name every check, refusal and the download use (#3006).
+$Artifact = if ($Crypto) { 'android-debug-apk-crypto-ui' } elseif ($Sharer) { 'android-qa-sharer-apk' } else { 'android-debug-apk' }
 
 # The PR's open head SHA and whether it comes from a fork; the run stops on anything unreadable.
 function Get-PrHead {
@@ -36,7 +51,10 @@ function Get-PrHead {
     if ($null -eq $raw) { Exit-Refused "can't read PR #$Pr (gh failed)." }
     try { $o = ($raw -join "`n") | ConvertFrom-Json } catch { Exit-Refused "can't read PR #$Pr." }
     if ("$($o.state)" -ne 'OPEN') { Exit-Refused "PR #$Pr is not open." }
-    if ($o.isCrossRepository -eq $true) { Exit-Refused "PR #$Pr comes from a fork: its APK isn't installed." }
+    # Fail closed (#3097): only a real boolean false means "a branch of this repository"; a missing, null or
+    # non-boolean answer (a gh error, an older gh) is not enough to install. The raw value isn't echoed.
+    if ($o.isCrossRepository -isnot [bool]) { Exit-Refused "can't tell whether PR #$Pr is from a fork: its APK isn't installed." }
+    if ($o.isCrossRepository) { Exit-Refused "PR #$Pr comes from a fork: its APK isn't installed." }
     if ("$($o.headRefOid)" -notmatch '^[0-9a-f]{40}$') { Exit-Refused "PR #$Pr has no readable head SHA." }
     return "$($o.headRefOid)"
 }
@@ -56,14 +74,14 @@ function Test-RunIsForHead([string] $Id, [string] $Sha) {
     return "$($o.event)"
 }
 
-# Whether the run still has an android-debug-apk that says it came from a run on this SHA.
+# Whether the run still has an unexpired $Artifact that says it came from a run on this SHA.
 function Test-RunHasApk([string] $Id, [string] $Sha) {
     $raw = Invoke-GhLines @('api', "repos/$QaRepo/actions/runs/$Id/artifacts")
     if ($null -eq $raw) { Exit-Refused "can't list run $Id's artifacts (gh failed)." }
     try { $o = ($raw -join "`n") | ConvertFrom-Json } catch { return $false }
     if ($null -eq $o -or $null -eq $o.artifacts) { return $false }
     foreach ($a in @($o.artifacts)) {
-        if ("$($a.name)" -eq 'android-debug-apk' -and $a.expired -ne $true -and "$($a.workflow_run.head_sha)".ToLowerInvariant() -eq $Sha) { return $true }
+        if ("$($a.name)" -eq $Artifact -and $a.expired -ne $true -and "$($a.workflow_run.head_sha)".ToLowerInvariant() -eq $Sha) { return $true }
     }
     return $false
 }
@@ -75,7 +93,7 @@ $lastWhy = ''
 if ($PSBoundParameters.ContainsKey('Run')) {
     $runEvent = Test-RunIsForHead $Run $sha
     if (-not $runEvent) { Exit-Refused "-Run $Run refused: $script:why" }
-    if (-not (Test-RunHasApk $Run $sha)) { Exit-Refused "run $Run has no unexpired android-debug-apk for the head $($sha.Substring(0, 7))." }
+    if (-not (Test-RunHasApk $Run $sha)) { Exit-Refused "run $Run has no unexpired $Artifact for the head $($sha.Substring(0, 7))." }
     $runId = $Run
 } else {
     # Any event: a pull_request run or a dispatched one. Test-RunIsForHead keeps out push, schedule and merge_group.
@@ -91,18 +109,18 @@ if ($PSBoundParameters.ContainsKey('Run')) {
         if (-not $ev) { $lastWhy = $script:why; continue }
         if (Test-RunHasApk "$($row.databaseId)" $sha) { $runId = "$($row.databaseId)"; $runEvent = $ev; break }
     }
-    if (-not $runId) { Exit-Refused "no successful CI run of ci.yml (a pull_request or workflow_dispatch run) for the head $($sha.Substring(0, 7)) of PR #$Pr has an android-debug-apk (the PR moved on, or CI hasn't passed or built it yet).$(if ($lastWhy) { " Last run refused: $lastWhy" })" }
+    if (-not $runId) { Exit-Refused "no successful CI run of ci.yml (a pull_request or workflow_dispatch run) for the head $($sha.Substring(0, 7)) of PR #$Pr has an $Artifact (the PR moved on, or CI hasn't passed or built it yet).$(if ($lastWhy) { " Last run refused: $lastWhy" })" }
 }
 
 New-Item -ItemType Directory -Force $ApkDir | Out-Null
-$tmp = Join-Path $ApkDir "dl-$Pr-$($sha.Substring(0, 7))"
+$tmp = Join-Path $ApkDir "dl-$Pr-$($sha.Substring(0, 7))-$Artifact"
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
-    Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
+    Invoke-GhLines @('run', 'download', $runId, '--repo', $QaRepo, '-n', $Artifact, '-D', $tmp) | Out-Null
     $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
-    if (-not $apk) { Exit-Refused "run $runId's android-debug-apk couldn't be downloaded." }
-    $path = Join-Path $ApkDir "$sha.apk"
+    if (-not $apk) { Exit-Refused "run $runId's $Artifact couldn't be downloaded." }
+    $path = Join-Path $ApkDir $(if ($Crypto) { "$sha-crypto-ui.apk" } elseif ($Sharer) { "$sha-qa-sharer.apk" } else { "$sha.apk" })
     Move-Item -LiteralPath $apk.FullName -Destination $path -Force
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -111,5 +129,5 @@ finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyCon
 if ((Get-PrHead) -ne $sha) { Exit-Refused "PR #$Pr got a new head while its APK downloaded: run this again." }
 $i = Invoke-Adb $Serial @('install', '-r', $path) -KeepErr
 if ($i.Code -ne 0 -or $i.Out -notmatch '(?m)^Success\s*$') { Exit-Refused "adb install failed: $($i.Out)" }
-Write-Output "qa/install-pr: installed PR #$Pr at $sha (run $runId, $runEvent) on $Serial"
+Write-Output "qa/install-pr: installed PR #$Pr at $sha (run $runId, $runEvent$(if ($Crypto) { ', crypto-ui build' } elseif ($Sharer) { ', QA sharer' })) on $Serial"
 exit 0

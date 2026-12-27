@@ -453,6 +453,48 @@ val resolveUnitTestClasspath by tasks.registering {
     }
 }
 
+// Downloads every file of Android lint's own runtime (lint-gradle and its jars, AGP's `androidLintTool`
+// configuration) and nothing else (#2790). Only `lintDebug` resolves it, and only the android-lint job runs that, so
+// the Gradle home android-apk and android-test save holds it through this task (GRADLE_WARM_TASKS in `cargo xtask`).
+// A missing or empty configuration fails the task, so an AGP rename shows up as a red job, not a silent gap.
+val resolveLintTool by tasks.registering {
+    group = "verification"
+    description = "Downloads Android lint's own runtime, to warm the Gradle dependency cache."
+    val lintTool = configurations.named("androidLintTool")
+    doLast {
+        val files = lintTool.get().resolve()
+        if (files.isEmpty()) {
+            throw GradleException("androidLintTool resolved no files: did AGP rename the configuration?")
+        }
+        logger.lifecycle("Lint tool: ${files.size} files resolved.")
+    }
+}
+
+// Downloads every file of ktlint's own runtime: the engine (`ktlint`), its rule sets (`ktlintRuleset`, which pull in
+// poko-annotations) and the reporters, every resolvable configuration the ktlint plugin adds (#3089). Only a
+// runKtlintCheck task that really runs resolves them: one taken FROM-CACHE reads none, android-apk and android-test
+// run no ktlint, and setup-gradle's cleanup drops from a saved Gradle home what its run didn't read. A pull request
+// whose ktlint task did run then fetched them from Maven Central, where a 429 failed android-lint after every retry.
+// Every job runs this through GRADLE_WARM_TASKS in `cargo xtask`. A missing or empty engine or rule-set configuration
+// fails the task, so a plugin rename shows up as a red job, not a silent gap.
+val resolveKtlintRuntime by tasks.registering {
+    group = "verification"
+    description = "Downloads ktlint's engine, rule sets and reporters, to warm the Gradle dependency cache."
+    val ktlintConfigurations = configurations.matching { it.name.startsWith("ktlint") && it.isCanBeResolved }
+    doLast {
+        val resolved = ktlintConfigurations.associate { it.name to it.resolve() }
+        for (required in listOf("ktlint", "ktlintRuleset")) {
+            if (resolved[required].isNullOrEmpty()) {
+                throw GradleException(
+                    "$required resolved no files: did the ktlint plugin rename it? Found: ${resolved.keys}",
+                )
+            }
+        }
+        val summary = resolved.entries.joinToString { "${it.key} ${it.value.size}" }
+        logger.lifecycle("ktlint runtime: $summary files resolved.")
+    }
+}
+
 tasks.named("check") { dependsOn(checkFreeDependencies) }
 
 // OAuth redirect (#405): Google sends the authorization code to
