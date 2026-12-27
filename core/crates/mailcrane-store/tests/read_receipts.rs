@@ -176,6 +176,9 @@ fn an_old_database_asks_and_requests_nothing() -> R {
              DROP TABLE imap_search_rows;
              DROP TRIGGER gone_copies_remember;
              DROP TABLE gone_copies;
+             ALTER TABLE accounts DROP COLUMN own_domains;
+             ALTER TABLE accounts DROP COLUMN outside_note_enabled;
+             ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -219,7 +222,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          PRAGMA user_version = 59;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 86);
+    assert_eq!(store.schema_version()?, 87);
     assert_eq!(store.read_receipt_policy(a)?, Some(ReadReceiptPolicy::Ask));
     let fields = store.get_draft(draft)?.ok_or("draft")?.fields;
     assert!(!fields.request_read_receipt);

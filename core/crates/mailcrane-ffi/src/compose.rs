@@ -592,6 +592,37 @@ pub fn prepare_reply(
     })
 }
 
+/// The To and Cc recipients whose domain is outside `own_domains` (#3020),
+/// each once, in the order written, for compose's note. `own_domains` as
+/// [`crate::settings::get_recipient_checks`] gives them; an entry that isn't
+/// a domain is skipped, and with none left nothing is outside. Bcc isn't
+/// checked. Only the address's domain counts, never the display name.
+#[uniffi::export]
+pub fn compose_outside_recipients(
+    own_domains: Vec<String>,
+    to: Vec<String>,
+    cc: Vec<String>,
+) -> Vec<String> {
+    let own: Vec<String> = own_domains
+        .iter()
+        .filter_map(|d| core::recipient_check::normalize_own_domain(d))
+        .collect();
+    core::recipient_check::outside_recipients(&own, &to, &cc)
+}
+
+/// How many people a Reply all to `message_id` reaches when that is at or
+/// above its account's threshold (#3020), so the app asks before opening
+/// compose; `None` when it doesn't ask, or the count can't be read (a
+/// reminder is never a reason to stop a reply). Reads only the database.
+#[uniffi::export]
+pub fn reply_all_to_confirm(db_path: String, message_id: i64) -> Option<u32> {
+    let store = Store::open(&db_path).ok()?;
+    core::recipient_check::reply_all_to_confirm(&store, mailcrane_store::MessageId(message_id))
+        .ok()
+        .flatten()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// One of a forward's original files, as compose shows it (#1349).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ForwardedFile {

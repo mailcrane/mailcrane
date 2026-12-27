@@ -388,6 +388,39 @@ class ComposeViewModelTest {
             forgotGate?.await()
             return forgot(draft)
         }
+
+        /** Each account's own domains for the outside note (#3020), and the accounts they were read for. */
+        var ownDomains: Map<Long, List<String>> = emptyMap()
+        val ownDomainsRead = mutableListOf<Long>()
+
+        override suspend fun outsideNoteDomains(accountId: Long): List<String> {
+            ownDomainsRead += accountId
+            return ownDomains[accountId].orEmpty()
+        }
+
+        /** As the core: the address's domain, or a subdomain of it, is inside; each address once. */
+        override fun outsideRecipients(
+            ownDomains: List<String>,
+            to: List<String>,
+            cc: List<String>,
+        ): List<String> =
+            (to + cc)
+                .map { if ('<' in it) it.substringAfter('<').substringBefore('>') else it.trim() }
+                .filter { address ->
+                    val domain = address.substringAfterLast('@').lowercase()
+                    ownDomains.none { domain == it || domain.endsWith(".$it") }
+                }.distinctBy { it.lowercase() }
+
+        /** What [replyAllToConfirm] answers (#3020). */
+        var replyAllCount: Int? = null
+
+        /** When set, each count waits for it, as a body download would. */
+        var replyAllGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun replyAllToConfirm(messageId: Long): Int? {
+            replyAllGate?.await()
+            return replyAllCount
+        }
     }
 
     @Before
@@ -399,6 +432,9 @@ class ComposeViewModelTest {
     @After
     fun tearDown() {
         try {
+            // A stepped test's scheduler no longer runs once the test ends, so the cancelled view model's collectors
+            // (the outside-recipient check runs for its whole life, #3020) could never finish: let them run at once.
+            Dispatchers.setMain(UnconfinedTestDispatcher())
             views.clear()
         } finally {
             Dispatchers.resetMain()

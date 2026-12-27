@@ -92,6 +92,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0084_imap_search_rows.sql"),
     include_str!("../migrations/0085_one_time_fixup_failures.sql"),
     include_str!("../migrations/0086_gone_copies.sql"),
+    include_str!("../migrations/0087_recipient_checks.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -420,7 +421,7 @@ mod tests {
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
         // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668), 0076's (#2492),
-        // 0077's (#2804), 0079's (#2124), 0081's (#3013).
+        // 0077's (#2804), 0079's (#2124), 0081's (#3013), 0087's (#3020).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
@@ -520,6 +521,12 @@ mod tests {
             .replace(
                 " acked INTEGER NOT NULL DEFAULT 1 CHECK (acked IN (0, 1)), \
                  deliveries INTEGER NOT NULL DEFAULT 0,",
+                "",
+            )
+            .replace(
+                ", own_domains TEXT, outside_note_enabled INTEGER NOT NULL DEFAULT 1 \
+                 CHECK (outside_note_enabled IN (0, 1)), reply_all_threshold INTEGER NOT NULL \
+                 DEFAULT 10 CHECK (reply_all_threshold BETWEEN 0 AND 1000)",
                 "",
             );
         for name in [

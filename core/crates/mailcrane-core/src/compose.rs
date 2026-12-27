@@ -24,6 +24,7 @@ use crate::secrets::{SecretKey, SecretStore};
 
 pub mod attachment_hint;
 pub mod identity;
+pub mod recipient_check;
 pub(crate) mod reply;
 pub mod signature;
 

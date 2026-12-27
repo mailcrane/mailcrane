@@ -375,6 +375,9 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
              DROP TRIGGER gone_copies_remember;
              DROP TABLE gone_copies;
              DROP TABLE blocked_senders;
+             ALTER TABLE accounts DROP COLUMN own_domains;
+             ALTER TABLE accounts DROP COLUMN outside_note_enabled;
+             ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              PRAGMA user_version = 77;",
         )?;
         db.execute(
@@ -385,7 +388,7 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 86);
+    assert_eq!(store.schema_version()?, 87);
     let left = store.draft_upload_leftovers(account)?;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].message_id_header, "old@example.org");

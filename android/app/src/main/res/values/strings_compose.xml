@@ -128,4 +128,15 @@
     <string name="compose_forgot_attachment_send">Send anyway</string>
     <!-- #3019: closes the question without sending and opens the file picker. -->
     <string name="compose_forgot_attachment_add">Add attachment</string>
+    <!-- #3020: a note under the recipient fields when a To or Cc address is outside the From account's own domain. %1$s is that domain (corp.example), %2$s the addresses (at most three, then compose_outside_more). Information only: the message can still be sent. -->
+    <string name="compose_outside_domain">Outside %1$s: %2$s</string>
+    <!-- #3020: as compose_outside_domain, for an account with more than one own domain. %1$s is the addresses. -->
+    <string name="compose_outside_domains">Outside your domains: %1$s</string>
+    <!-- #3020: the addresses in compose_outside_domain when there are more than three. %1$s is three addresses, %2$d how many more. -->
+    <plurals name="compose_outside_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
+    <!-- #3020: what TalkBack says for a recipient chip outside the From account's own domains, after the chip's own description (%1$s). -->
+    <string name="compose_chip_outside">%1$s, outside your organisation</string>
 </resources>

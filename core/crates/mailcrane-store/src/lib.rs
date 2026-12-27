@@ -92,6 +92,7 @@ pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use repo::{JmapMailboxesApplied, JmapPaging, JmapRow, JmapUpserted, Protocol};
 pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
+pub use repo::{RecipientChecksRow, MAX_OWN_DOMAINS_BYTES, MAX_REPLY_ALL_THRESHOLD};
 pub use repo::{ServerRules, ServerRulesState};
 pub use repo::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
 pub use repo::{
