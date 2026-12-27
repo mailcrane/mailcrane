@@ -82,6 +82,7 @@ import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.ArrivalKey
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
@@ -290,9 +291,21 @@ class ConversationViewModel
         // list (#2005, #781); a read that succeeds drops it.
         private var lastRead: List<MessageSummary>? = null
 
-        // The last read's oldest message by arrival among the newest it kept (#2905 review); null when that read
-        // was under the cap.
-        private var arrivalFloor: MessageSummary? = null
+        // Where the last read's (or page's) whole run from the newest down ends (#2931): a message after it by
+        // arrival that wasn't shown arrived; one before it was taken in from the older end. Null when nothing was
+        // left out.
+        private var next: ArrivalKey? = null
+
+        // The last read left unread messages out (#2905 self-review): an unseen unread one from before [next]
+        // may be one of those, not one that came back.
+        private var unreadLeftOut = false
+
+        private val _older = MutableStateFlow(OlderMessages())
+
+        /** The messages the reads left out, and the pages of them read so far (#2931). */
+        val older: StateFlow<OlderMessages> = _older.asStateFlow()
+
+        private var paging: Job? = null
 
         private val _confirmForGood = MutableStateFlow<MessageSummary?>(null)
 
@@ -367,6 +380,9 @@ class ConversationViewModel
                 // screen with no error and no Try again.
                 lastRead = _messages.value?.takeIf { it.isNotEmpty() }
                 _messages.value = null
+                // The pages read go with the visit (#2931): the next one starts at the newest again.
+                paging?.cancel()
+                _older.value = OlderMessages()
                 _loadFailed.value = false
                 reload()
             }
@@ -380,6 +396,8 @@ class ConversationViewModel
         fun close() {
             closed = true
             closes++
+            paging?.cancel()
+            _older.update { it.copy(loading = false) }
             cardsOn.clear()
             keptOver.clear()
             _readThisVisit.value = false
@@ -796,29 +814,33 @@ class ConversationViewModel
                 val before = _messages.value.orEmpty()
                 val followed = follows.values.map { it.first } + unlistedCopies
                 val keep = conversationKeep(before.map { it.id }, followed, _expanded.value)
-                val read = core.listThreadMessages(threadId, originFolderId, keep)
+                val result = core.readConversation(threadId, originFolderId, keep)
+                val read = result.messages
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
                     _expanded.value = initialExpanded(read)
                 } else {
                     val newest = read.lastOrNull()?.id
-                    // A read at the cap (#2905) refills from the older end when one leaves: those were never
-                    // shown, but didn't arrive. The core keeps the newest by arrival, not by the date the list is
-                    // in, so a message that arrived after the last read's floor counts. An unread one from before
-                    // it counts too, unless the last read was full: it would have been read with the older unread
-                    // ones, so it came back (moved back by another client, which keeps its arrival time).
-                    val floor = arrivalFloor
-                    val full = unreadCut(before)
+                    // A read that left messages out (#2905, #2935) refills from the older end when one leaves:
+                    // those were never shown, but didn't arrive. The core keeps the newest by arrival, not by the
+                    // date the list is in, so a message that arrived after the last read's [next] counts. An
+                    // unread one from before it counts too, unless the last read left unread ones out: it would
+                    // have been read with the older unread ones, so it came back (moved back by another client,
+                    // which keeps its arrival time).
+                    val floor = next
+                    val full = unreadLeftOut
                     val arrived =
                         read.filter {
                             it.id !in seen &&
                                 (!it.isSeen || it.id == newest) &&
-                                (floor == null || BY_ARRIVAL.compare(it, floor) > 0 || (!it.isSeen && !full))
+                                (floor == null || arrivedAfter(it, floor) || (!it.isSeen && !full))
                         }
                     if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
                 }
-                arrivalFloor = arrivalFloor(read)
+                next = result.next
+                unreadLeftOut = result.leftOut > 0u && unreadCut(read)
+                _older.update { it.copy(leftOut = result.leftOut.toInt()) }
                 read.forEach { seen += it.id }
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
                 val listed = read.mapTo(HashSet()) { it.id }
@@ -852,6 +874,39 @@ class ConversationViewModel
 
         /** Try again after a failed first read (#798 review). */
         fun retryLoad() = reload()
+
+        /**
+         * "Show older messages" (#2931): reads the next page of the messages left out, older than the ones shown,
+         * into the list. Once [CONVERSATION_MAX_PAGES] are read, no more: the row says how many are left. A read
+         * running meanwhile started without the page's messages, so it reads again, keeping them.
+         */
+        fun loadOlder() {
+            val state = _older.value
+            val before = next ?: return
+            if (state.loading || state.leftOut == 0 || state.pages >= CONVERSATION_MAX_PAGES) return
+            val at = closes
+            _older.value = state.copy(loading = true, failed = false)
+            paging =
+                viewModelScope.launch {
+                    try {
+                        val shown = _messages.value.orEmpty()
+                        val page = core.listOlderThreadMessages(threadId, originFolderId, before, shown.map { it.id })
+                        if (at != closes) return@launch
+                        page.messages.forEach { seen += it.id }
+                        // Opened as the first read opens them: the unread ones with their body (#2923).
+                        val unread = page.messages.filter { !it.isSeen }.map { it.id }
+                        if (unread.isNotEmpty()) _expanded.update { it + unread }
+                        _messages.value = (shown + page.messages).distinctBy { it.id }.sortedWith(BY_DATE)
+                        next = page.next
+                        _older.update {
+                            it.copy(leftOut = page.leftOut.toInt(), pages = it.pages + 1, loading = false)
+                        }
+                        if (loading?.isActive == true) reload()
+                    } catch (e: SyncFailure) {
+                        _older.update { it.copy(loading = false, failed = true) }
+                    }
+                }
+        }
 
         private fun reload() {
             loading?.cancel()
@@ -988,6 +1043,7 @@ fun ConversationScreen(
     val expanded by viewModel.expanded.collectAsStateWithLifecycle()
     val revealedFolds by viewModel.revealedFolds.collectAsStateWithLifecycle()
     val held by viewModel.held.collectAsStateWithLifecycle()
+    val older by viewModel.older.collectAsStateWithLifecycle()
     // The cards' view models live as long as this opening of the conversation, not the Activity (#1383 review):
     // cleared when it leaves (closed, or covered by a message in one pane), kept across a rotation. Keyed by the
     // conversation, so another one never shares them. Tests have no store and put their own body in.
@@ -1034,6 +1090,8 @@ fun ConversationScreen(
         snackbar = snackbar,
         onUndoTapped = { if (it is UndoOffer) viewModel.undoOnce(it) },
         openMessageIds = openMessageIds,
+        older = older,
+        onShowOlder = viewModel::loadOlder,
     )
 }
 
@@ -1068,6 +1126,10 @@ fun ConversationContent(
     onRetry: () -> Unit = {},
     /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
     openMessageIds: Set<Long> = emptySet(),
+    /** The messages the reads left out (#2935, #2931): a row above the oldest shown says how many. */
+    older: OlderMessages = OlderMessages(),
+    /** "Show older messages" tapped (#2931). */
+    onShowOlder: () -> Unit = {},
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -1087,9 +1149,6 @@ fun ConversationContent(
                         }
                     },
                 )
-                // The core reads at most the newest [CONVERSATION_READ_CAP] messages (#2905): a read that long may
-                // have left older ones out. Said once, under the title, so it shows wherever the list is scrolled.
-                if (messages != null && messages.size >= CONVERSATION_READ_CAP) CappedNotice(unreadCut(messages))
             }
         },
     ) { padding ->
@@ -1107,18 +1166,24 @@ fun ConversationContent(
             return@Scaffold
         }
         val rows = remember(messages, expanded, revealedFolds) { conversationItems(messages, expanded, revealedFolds) }
+        // Above the oldest shown, only when a read left messages out (#2935): a conversation of exactly 500 has none.
+        val showOlder = older.leftOut > 0
+        // The list's keys, the row of older messages first: the indexes the list scrolls to (#2931).
+        val keys =
+            remember(rows, showOlder) { listOfNotNull<Any>(OLDER_ROW.takeIf { showOlder }) + rows.map { it.key } }
         // Opens at the first expanded message: the newest, or the first unread (#1383). Saved, so a rotation keeps
         // where the user scrolled to.
         val listState =
             rememberSaveable(saver = LazyListState.Saver) {
-                LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
+                val first = rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0)
+                LazyListState(first + if (showOlder) 1 else 0)
             }
         // A held card has no height: the list goes back to where it was when the card does (#2870). By the held ids, a
         // message's key, not by the rows: a read may drop a held row for a while, and its anchor stays until the hold
         // ends (review of #2909).
         val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
         val currentHeldKeys by rememberUpdatedState(heldKeys)
-        val currentRows by rememberUpdatedState(rows)
+        val currentKeys by rememberUpdatedState(keys)
         // Saved, so a rotation while a card is held keeps the place taken before it (#2914).
         val heldAnchor = rememberSaveable(saver = HeldAnchor.saver) { HeldAnchor() }
         LaunchedEffect(listState) {
@@ -1158,7 +1223,7 @@ fun ConversationContent(
                     val stillHeld = currentHeldKeys
                     val left = heldAnchor.ended(stillHeld)
                     if (left.isEmpty()) break
-                    val at = heldAnchor.release(left, stillHeld, currentRows.map { it.key }, first)
+                    val at = heldAnchor.release(left, stillHeld, currentKeys, first)
                     if (at != null) {
                         restoring = true
                         try {
@@ -1246,6 +1311,7 @@ fun ConversationContent(
             state = listState,
             flingBehavior = tapThroughFling(),
         ) {
+            if (showOlder) item(key = OLDER_ROW, contentType = OLDER_ROW) { OlderRow(older, onShowOlder) }
             items(rows, key = { it.key }, contentType = { it::class }) { item ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).
@@ -1312,27 +1378,49 @@ fun ConversationContent(
 }
 
 /**
- * "Showing the newest 500 messages" (#2905): above a conversation the core read only part of. The read holds the
- * newest [CONVERSATION_READ_CAP] and up to [CONVERSATION_OLDER_UNREAD] unread ones older than those (#2905 review):
- * unless [unreadCut], every older unread one is there; if so, more may have been left out, and the notice says so.
+ * The messages the reads left out (#2935, #2931), above the oldest shown: "Show 700 older messages", which reads
+ * the next page of them. Once [CONVERSATION_MAX_PAGES] are read it only says how many aren't shown, and does
+ * nothing. A failed page says so and stays, to try again.
  */
 @Composable
-private fun CappedNotice(unreadCut: Boolean) {
-    Text(
-        if (!unreadCut) {
-            pluralStringResource(R.plurals.conversation_newest_only, CONVERSATION_READ_CAP, CONVERSATION_READ_CAP)
-        } else {
-            pluralStringResource(
-                R.plurals.conversation_newest_unread_cut,
-                CONVERSATION_READ_CAP,
-                CONVERSATION_READ_CAP,
-                CONVERSATION_OLDER_UNREAD,
-            )
-        },
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(CAPPED_NOTICE),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
+private fun OlderRow(
+    older: OlderMessages,
+    onShow: () -> Unit,
+) {
+    val count = older.leftOut
+    val atCeiling = older.pages >= CONVERSATION_MAX_PAGES
+    val tappable = !atCeiling && !older.loading
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .then(
+                    if (tappable) {
+                        Modifier.clickable(
+                            onClickLabel = stringResource(R.string.conversation_show_older),
+                            onClick = onShow,
+                        )
+                    } else {
+                        Modifier
+                    },
+                ).padding(horizontal = 24.dp, vertical = 12.dp)
+                .testTag(OLDER_ROW),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text =
+                when {
+                    atCeiling -> pluralStringResource(R.plurals.conversation_older_not_shown, count, count)
+                    older.failed -> stringResource(R.string.conversation_older_failed)
+                    else -> pluralStringResource(R.plurals.conversation_older_messages, count, count)
+                },
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge,
+            color = if (atCeiling) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+        )
+        if (older.loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+    }
 }
 
 /** Out of layout, drawing and the semantics tree while [away], still composed so its state is kept (#1870). */
@@ -1990,7 +2078,7 @@ internal const val EXPANDED_HEADER = "conversation-expanded-header"
 internal const val EXPANDED_CARD = "conversation-expanded-card"
 internal const val CARD_ACTIONS = "conversation-card-actions"
 internal const val FOLD_ROW = "conversation-fold-row"
-internal const val CAPPED_NOTICE = "conversation-capped-notice"
+internal const val OLDER_ROW = "conversation-older-row"
 
 /** Most messages the core reads of one conversation (`MAX_THREAD_MESSAGES` in `mailcrane-ffi`, #2905). */
 internal const val CONVERSATION_READ_CAP = 500
@@ -2001,16 +2089,31 @@ internal const val CONVERSATION_READ_CAP = 500
  */
 internal const val CONVERSATION_OLDER_UNREAD = 250
 
+/** Most pages of older messages a visit reads (`MAX_PAGES` in `mailcrane-ffi`, #2931). */
+internal const val CONVERSATION_MAX_PAGES = 20
+
+/** The messages the reads left out (#2935, #2931), and the pages of them read during this visit. */
+data class OlderMessages(
+    /** How many messages of the conversation aren't shown: 0 when every one is. */
+    val leftOut: Int = 0,
+    /** The pages read so far, at most [CONVERSATION_MAX_PAGES]. */
+    val pages: Int = 0,
+    val loading: Boolean = false,
+    /** The last page failed to read: the row says so, and a tap tries again. */
+    val failed: Boolean = false,
+)
+
 /** The order the core picks a conversation's newest by (#2905 review): when each arrived, then id. */
 private val BY_ARRIVAL = compareBy<MessageSummary>({ it.arrival }, { it.id })
 
-/**
- * The oldest message by arrival among the newest [CONVERSATION_READ_CAP] of [read] (#2905 review), which the core
- * kept by that order; null under the cap, where the read left nothing out. A later read's message that arrived
- * before it was taken in from the older end, not arrived.
- */
-internal fun arrivalFloor(read: List<MessageSummary>): MessageSummary? =
-    if (read.size < CONVERSATION_READ_CAP) null else read.sortedWith(BY_ARRIVAL.reversed())[CONVERSATION_READ_CAP - 1]
+/** The order a conversation's messages are listed in, oldest first (#2931): by date, then id, as the core lists. */
+private val BY_DATE = compareBy<MessageSummary>({ it.date }, { it.id })
+
+/** Whether [message] comes after [key] by arrival (#2931): newer than where the read's whole run ends. */
+internal fun arrivedAfter(
+    message: MessageSummary,
+    key: ArrivalKey,
+): Boolean = message.arrival > key.arrival || (message.arrival == key.arrival && message.id > key.id)
 
 /**
  * Whether [read] may have left older unread messages out (#2905 self-review): it holds [CONVERSATION_OLDER_UNREAD]

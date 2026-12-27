@@ -323,6 +323,28 @@ interface MailboxCore {
     ): List<MessageSummary> = emptyList()
 
     /**
+     * [listThreadMessages], with how many messages of the conversation it left out and where the next older page
+     * starts (#2935, #2931): null when nothing is left out. By default, a read that left nothing out.
+     */
+    suspend fun readConversation(
+        threadId: Long,
+        originFolderId: Long? = null,
+        keep: List<Long> = emptyList(),
+    ): ThreadMessageList = ThreadMessageList(listThreadMessages(threadId, originFolderId, keep), 0u, null)
+
+    /**
+     * The next 250 messages of a conversation older than [before] by arrival (#2931), oldest first, leaving out
+     * the ones in [keep] (already shown), as [readConversation] reads them from the same [originFolderId]; with
+     * how many are left out after them and where the page after this one starts.
+     */
+    suspend fun listOlderThreadMessages(
+        threadId: Long,
+        originFolderId: Long?,
+        before: ArrivalKey,
+        keep: List<Long>,
+    ): ThreadMessageList = ThreadMessageList(emptyList(), 0u, null)
+
+    /**
      * Which of [messageIds] are still listed in folder [folderId] (null: the Unified Inbox), not moved away,
      * deleted or flagged deleted (#580). None when unknown. @throws SyncFailure
      */
@@ -691,7 +713,23 @@ class UniffiMailboxCore(
         threadId: Long,
         originFolderId: Long?,
         keep: List<Long>,
-    ): List<MessageSummary> = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId, keep) }
+    ): List<MessageSummary> = readConversation(threadId, originFolderId, keep).messages
+
+    override suspend fun readConversation(
+        threadId: Long,
+        originFolderId: Long?,
+        keep: List<Long>,
+    ): ThreadMessageList = withContext(io) { listThreadMessages(dbPath, threadId, originFolderId, keep) }
+
+    override suspend fun listOlderThreadMessages(
+        threadId: Long,
+        originFolderId: Long?,
+        before: ArrivalKey,
+        keep: List<Long>,
+    ): ThreadMessageList =
+        withContext(io) {
+            listOlderThreadMessages(dbPath, threadId, originFolderId, before.arrival, before.id, keep)
+        }
 
     override suspend fun stillListed(
         folderId: Long?,
