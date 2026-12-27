@@ -14,6 +14,7 @@ from fontTools.pens.boundsPen import BoundsPen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import palette  # noqa: E402
+from crane_fold import FACETS, write_kotlin  # noqa: E402
 
 OUT = os.path.dirname(os.path.abspath(__file__))
 GENERATED = ["brand", "app-icon", "splash", "ui-icons", "illustrations"]
@@ -25,22 +26,16 @@ for d in GENERATED:
 C = palette.load()
 
 # ---------------------------------------------------------------- crane mark
-# Origami crane on a 100-unit grid. Content bbox x 4..96, y 8..76 (centre 50,42).
+# Origami crane on a 100-unit grid, defined in crane_fold.py with the About screen's fold (#1060).
 # Each facet: (points, role). Roles map to colours per variant.
-FACETS = [
-    ("48,58 66,58 74,16", "back"),   # far wing
-    ("34,58 60,58 44,8", "front"),   # near wing
-    ("58,58 70,58 96,30", "back"),   # tail
-    ("42,58 32,58 14,26", "front"),  # neck
-    ("14,26 4,33 19,31", "front"),   # head / beak
-    ("28,58 72,58 50,76", "front"),  # body
-    ("50,58 72,58 50,76", "keel"),   # body fold
-]
 VARIANTS = {
     "white":  {"front": "#FFFFFF", "back": C["tint"], "keel": C["primaryContainer"]},
     "color":  {"front": C["primary"], "back": "#8FA8F0", "keel": C["primaryDark"]},
     "mono":   {"front": "#000000", "back": "#000000@0.45", "keel": "#000000@0.7"},
 }
+
+# The About screen's fold keyframes, as Kotlin data, from the same FACETS (#1060).
+write_kotlin()
 
 def pts_to_path(pts):
     p = [tuple(map(float, xy.split(","))) for xy in pts.split()]

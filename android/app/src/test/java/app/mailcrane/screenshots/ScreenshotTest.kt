@@ -2,6 +2,7 @@ package app.mailcrane.screenshots
 
 import android.app.Application
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.SnackbarHostState
@@ -11,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.ConnectionSecurity
@@ -55,6 +57,7 @@ import app.mailcrane.ui.account.ConfirmStepContent
 import app.mailcrane.ui.account.ManualSetupActions
 import app.mailcrane.ui.account.ManualSetupUiState
 import app.mailcrane.ui.account.SetupStep
+import app.mailcrane.ui.brand.CraneMark
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
@@ -326,6 +329,23 @@ class ScreenshotTest {
                 onSave = {},
             )
         }
+
+    /**
+     * The About logo's fold (#1060): its first frame (the flat sheet) and its last (the crane, which is the logo),
+     * light and dark. Drawn from the facets design/crane_fold.py writes.
+     */
+    @Test
+    fun craneFold() {
+        for ((frame, progress) in listOf("flat" to 0f, "crane" to 1f)) {
+            for ((variant, dark) in listOf("light" to false, "dark" to true)) {
+                captureRoboImage("src/test/screenshots/crane_fold_${frame}_$variant.png") {
+                    MailcraneTheme(darkTheme = dark) {
+                        Surface { CraneMark(Modifier.size(width = 120.dp, height = 91.dp), progress = progress) }
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     fun rules() =
