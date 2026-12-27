@@ -86,7 +86,8 @@ pub fn search_unsearched_count(
 
 /// The part of [`search_unsearched_count`] (same arguments, same messages)
 /// whose text was dropped for the account's budget (#2890): older mail whose
-/// text isn't kept on the phone, so a background download won't index it,
+/// search text isn't kept on the phone (a downloaded body stays), so a
+/// background download won't index it,
 /// and only the server's search looks into it. The rest of that count is the
 /// text still to come. 0 if the database can't be read (a hint, never an
 /// error). Reads only the database.

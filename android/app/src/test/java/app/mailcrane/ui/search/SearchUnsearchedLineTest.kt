@@ -137,6 +137,13 @@ class SearchUnsearchedLineTest {
         compose.onNodeWithText(line(3, indexing = true)).assertDoesNotExist()
     }
 
+    /** #3126 review: the budget drops only the search text; a downloaded body still opens, so the line says "searched". */
+    @Test
+    fun theDroppedLineSaysTheTextIsNotSearchedNotThatItIsGone() {
+        assertEquals("Text of 1 older message isn't searched on this phone, to save space.", dropped(1))
+        assertEquals("Text of 3 older messages isn't searched on this phone, to save space.", dropped(3))
+    }
+
     @Test
     fun withNothingFoundTheEmptyStateSaysTheDroppedPartToo() {
         show(found.copy(results = emptyList(), dropped = 1))
