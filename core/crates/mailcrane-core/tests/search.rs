@@ -982,7 +982,10 @@ async fn loading_older_mail_after_a_search_skips_nothing() {
         ..SyncConfig::default()
     };
     let (account, inbox) = setup_with(&imap, &store, config).await;
-    assert_eq!(store.list_uids(inbox).expect("uids"), (281..=300).collect::<Vec<u32>>());
+    assert_eq!(
+        store.list_uids(inbox).expect("uids"),
+        (281..=300).collect::<Vec<u32>>()
+    );
     let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
     assert_eq!(found.stored, 1, "the old match is stored");
 
@@ -990,8 +993,7 @@ async fn loading_older_mail_after_a_search_skips_nothing() {
     let mut rounds = 0;
     loop {
         let loaded = {
-            let mut syncer =
-                FolderSyncer::new(&store, &mut session, &Quiet, account, config);
+            let mut syncer = FolderSyncer::new(&store, &mut session, &Quiet, account, config);
             syncer.load_older(inbox, 50).await.expect("load older")
         };
         if loaded == 0 {

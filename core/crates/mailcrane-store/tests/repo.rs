@@ -248,7 +248,11 @@ fn search_rows_stay_out_of_the_paging_floor_until_stored_in_their_turn() -> R {
     s.store_header_batch(f, &[header(f, 90, 900), header(f, 100, 1000)], &[], &[])?;
     s.store_search_header_batch(f, &[header(f, 5, 50)], &[], &[])?;
     assert_eq!(s.oldest_uid(f)?, Some(5), "the search row is stored");
-    assert_eq!(s.paging_floor_uid(f)?, Some(90), "but doesn't move the floor");
+    assert_eq!(
+        s.paging_floor_uid(f)?,
+        Some(90),
+        "but doesn't move the floor"
+    );
     // A load of older mail stores UIDs 80 and 5 in their own turn.
     s.store_header_batch(f, &[header(f, 5, 50), header(f, 80, 800)], &[], &[])?;
     assert_eq!(s.paging_floor_uid(f)?, Some(5));
