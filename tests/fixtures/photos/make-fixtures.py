@@ -378,8 +378,13 @@ def heif(brands, items, props, assoc, refs=(), *, infe_version=2, iinf_version=0
                     chunk = full(b"co64", 0, 0, struct.pack(">I", len(offsets)) + b"".join(struct.pack(">Q", o) for o in offsets))
                 else:
                     chunk = full(b"stco", 0, 0, struct.pack(">I", len(offsets)) + b"".join(struct.pack(">I", o) for o in offsets))
-                stbl = bx(b"stbl", full(b"stsd", 0, 0, struct.pack(">I", 0)) + chunk)
-                minf = bx(b"minf", stbl)
+                # One sample per chunk, with its size; the samples are in this file.
+                stsc = full(b"stsc", 0, 0, struct.pack(">IIII", 1, 1, 1, 1))
+                stsz = full(b"stsz", 0, 0, struct.pack(">II", 0, len(track_samples))
+                            + b"".join(struct.pack(">I", len(smp)) for smp in track_samples))
+                stbl = bx(b"stbl", full(b"stsd", 0, 0, struct.pack(">I", 0)) + stsc + stsz + chunk)
+                dinf = bx(b"dinf", full(b"dref", 0, 0, struct.pack(">I", 1) + full(b"url ", 0, 1, b"")))
+                minf = bx(b"minf", dinf + stbl)
                 mdia = bx(b"mdia", full(b"mdhd", 0, 0, b"\0" * 20) + full(b"hdlr", 0, 0, b"\0\0\0\0" + kind + b"\0" * 13) + minf)
                 udta = bx(b"udta", bx(b"\xa9xyz", b"\0\x16\x15\xc7+12.345678+098.765432/"))
                 tmeta = full(b"meta", 0, 0, HDLR + bx(b"keys", b"ExampleCam"))
@@ -433,10 +438,11 @@ def heifs():
         base_size=4, large_mdat=True,
     )
     # An image sequence (a burst) with a second track, like a Live Photo's video: chunk offsets
-    # in stco and co64, and a location in the movie's and the tracks' user data.
+    # in stco and co64, and a location in the movie's and the tracks' user data. The Exif is
+    # between the image and the samples.
     yield "sequence.heic", heif(
         [b"msf1", b"msf1", b"mif1", b"heic"],
-        [Item(2, b"Exif", EXIF_ITEM), Item(1, b"hvc1", IMAGE)],
+        [Item(1, b"hvc1", IMAGE), Item(2, b"Exif", EXIF_ITEM)],
         [HVCC, ISPE, IROT],
         [(1, [1, 2, 3])],
         [(b"cdsc", 2, [1])],

@@ -125,7 +125,7 @@ pub(super) fn sniff(bytes: &[u8]) -> bool {
         match kind {
             b"ftyp" => {
                 ftyp = true;
-                let start = pos.saturating_add(8);
+                let start = pos.saturating_add(if size == 1 { 16 } else { 8 });
                 let brands = bytes.get(start..end.min(bytes.len())).unwrap_or_default();
                 branded |= heif_brand(brands);
             }
@@ -525,8 +525,16 @@ impl Meta {
     /// removed one.
     fn plan(&mut self, mdats: &mut [Mdat]) -> Option<()> {
         let Some(iloc) = &self.iloc else {
-            return Some(());
+            // Nothing says where a removed item's bytes are.
+            return self.removed.is_empty().then_some(());
         };
+        if self
+            .removed
+            .iter()
+            .any(|id| !iloc.entries.iter().any(|loc| loc.id == *id))
+        {
+            return None;
+        }
         let idat_len = match self.idat {
             Some(idat) => Some(idat.end.checked_sub(idat.payload)?),
             None => None,
@@ -1012,10 +1020,18 @@ fn movie(
     if depth > MAX_DEPTH {
         return None;
     }
+    let children = boxes(bytes, at.payload, at.end)?;
+    if &at.kind == b"stbl" {
+        whole_chunks(bytes, &children, map)?;
+    }
     let mut payload = Vec::new();
-    for child in boxes(bytes, at.payload, at.end)? {
+    for child in children {
         let data = child.payload(bytes)?;
         match &child.kind {
+            b"dinf" => {
+                in_this_file(bytes, child)?;
+                put_box(&mut payload, child.kind, data)?;
+            }
             b"trak" | b"mdia" | b"minf" | b"stbl" => {
                 payload.extend_from_slice(&movie(bytes, child, depth.checked_add(1)?, map)?);
             }
@@ -1034,6 +1050,101 @@ fn movie(
     let mut out = Vec::with_capacity(payload.len().checked_add(16)?);
     put_box(&mut out, at.kind, &payload)?;
     Some(out)
+}
+
+/// `Some` when every data reference in a track's `dinf` (ISO/IEC 14496-12
+/// §8.7.2) is this file: a `url ` with the self-contained flag. A chunk
+/// offset into another file isn't moved by what's cut from this one.
+fn in_this_file(bytes: &[u8], dinf: BoxAt) -> Option<()> {
+    for dref in boxes(bytes, dinf.payload, dinf.end)? {
+        if &dref.kind != b"dref" {
+            continue;
+        }
+        let mut r = Reader::new(dref.payload(bytes)?);
+        r.take(4)?;
+        let count = usize::try_from(r.u32()?).ok()?;
+        let entries = boxes(bytes, dref.payload.checked_add(8)?, dref.end)?;
+        if entries.len() != count {
+            return None;
+        }
+        for entry in entries {
+            let flags = entry.payload(bytes)?.get(1..4)?;
+            if &entry.kind != b"url " || flags.get(2)? & 1 == 0 {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// `Some` when each chunk of a track's samples (ISO/IEC 14496-12 §8.7.4,
+/// §8.7.3 and §8.7.5: samples per chunk, sample sizes and chunk offsets)
+/// keeps its bytes together under `map`: nothing removed from inside it, so
+/// moving its offset moves every sample in it.
+fn whole_chunks(
+    bytes: &[u8],
+    children: &[BoxAt],
+    map: &dyn Fn(usize) -> Option<usize>,
+) -> Option<()> {
+    let find = |kind: &[u8; 4]| children.iter().find(|c| &c.kind == kind);
+    let Some(offsets) = find(b"stco").or_else(|| find(b"co64")) else {
+        return Some(());
+    };
+    if find(b"stz2").is_some() {
+        return None;
+    }
+    let wide = &offsets.kind == b"co64";
+    let mut chunks = Reader::new(offsets.payload(bytes)?);
+    chunks.take(4)?;
+    let chunk_count = chunks.u32()?;
+
+    let mut sizes = Reader::new(find(b"stsz")?.payload(bytes)?);
+    sizes.take(4)?;
+    let uniform = sizes.u32()?;
+    sizes.u32()?; // sample count
+
+    let mut runs = Reader::new(find(b"stsc")?.payload(bytes)?);
+    runs.take(4)?;
+    let run_count = runs.u32()?;
+    let run = |r: &mut Reader| Some((r.u32()?, r.u32()?, r.u32()?));
+    let mut current = if run_count == 0 {
+        None
+    } else {
+        Some(run(&mut runs)?)
+    };
+    let mut left = run_count.saturating_sub(1);
+    let mut next = if left == 0 {
+        None
+    } else {
+        Some(run(&mut runs)?)
+    };
+
+    for chunk in 1..=chunk_count {
+        while next.is_some_and(|(first, _, _)| first <= chunk) {
+            current = next;
+            left = left.checked_sub(1)?;
+            next = if left == 0 {
+                None
+            } else {
+                Some(run(&mut runs)?)
+            };
+        }
+        let per_chunk = current.filter(|&(first, _, _)| first <= chunk)?.1;
+        let len = if uniform != 0 {
+            u64::from(uniform).checked_mul(u64::from(per_chunk))?
+        } else {
+            (0..per_chunk).try_fold(0u64, |n, _| n.checked_add(u64::from(sizes.u32()?)))?
+        };
+        let start = usize::try_from(chunks.uint(if wide { 8 } else { 4 })?).ok()?;
+        let Some(last) = usize::try_from(len).ok()?.checked_sub(1) else {
+            continue;
+        };
+        let end = start.checked_add(last)?;
+        if map(end)?.checked_sub(map(start)?)? != last {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// A chunk offset box's payload (ISO/IEC 14496-12 §8.7.5) with each offset

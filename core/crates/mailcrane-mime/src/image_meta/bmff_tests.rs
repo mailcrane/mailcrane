@@ -401,6 +401,72 @@ fn image_meta_bmff_items_it_cant_locate_are_unreadable() {
     let mut bytes = original.clone();
     bytes[at..at + 4].copy_from_slice(&[0, 0, 0x10, 0]);
     unreadable(&bytes, "an extent past the mdat");
+
+    // An Exif item with no location: nothing says which bytes to cut.
+    let mut bytes = original.clone();
+    let at = iloc_entry(&bytes, 0);
+    bytes[at..at + 2].copy_from_slice(&[0, 9]);
+    unreadable(&bytes, "an Exif with no location");
+}
+
+/// The `n`th track's `minf` and `stbl` children in `sequence.heic`.
+fn track(bytes: &[u8], n: usize) -> (Vec<B>, Vec<B>) {
+    let inside = |b: B, kind: &[u8; 4]| one(&walk(bytes, b.payload, b.end), kind);
+    let moov = one(&top(bytes), b"moov");
+    let trak = walk(bytes, moov.payload, moov.end)
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+        .nth(n)
+        .unwrap();
+    let minf = inside(inside(trak, b"mdia"), b"minf");
+    let stbl = one(&walk(bytes, minf.payload, minf.end), b"stbl");
+    (
+        walk(bytes, minf.payload, minf.end),
+        walk(bytes, stbl.payload, stbl.end),
+    )
+}
+
+fn at(bytes: &[u8], what: &[u8]) -> usize {
+    bytes.windows(what.len()).position(|w| w == what).unwrap()
+}
+
+#[test]
+fn image_meta_bmff_tracks_it_cant_follow_are_unreadable() {
+    let original = fixture("sequence.heic");
+    let (minf, stbl) = track(&original, 0);
+
+    // A chunk with the Exif inside it: its offset can't move every sample.
+    let image = at(&original, b"HEVC-IMAGE-example-");
+    let samples = at(&original, b"SAMPLE-1-example");
+    assert!(image < samples);
+    let mut bytes = original.clone();
+    let stco = one(&stbl, b"stco");
+    let first = stco.payload + 8;
+    bytes[first..first + 4].copy_from_slice(&(image as u32 + 4).to_be_bytes());
+    let stsz = one(&stbl, b"stsz");
+    let size = stsz.payload + 12;
+    bytes[size..size + 4].copy_from_slice(&((samples - image) as u32).to_be_bytes());
+    unreadable(&bytes, "a chunk around the Exif");
+
+    // No sample sizes to tell where a chunk ends.
+    let mut bytes = original.clone();
+    bytes[stsz.start + 4..stsz.start + 8].copy_from_slice(b"abcd");
+    unreadable(&bytes, "no sample sizes");
+
+    // Samples in another file.
+    let mut bytes = original.clone();
+    let url = at(&original[..], b"url ");
+    assert!(one(&minf, b"dinf").payload < url);
+    bytes[url + 7] = 0;
+    unreadable(&bytes, "samples in another file");
+}
+
+#[test]
+fn image_meta_bmff_sniffs_a_64_bit_ftyp() {
+    let mut bytes = b"\0\0\0\x01ftyp\0\0\0\0\0\0\0\x18heic\0\0\0\0".to_vec();
+    assert!(super::sniff(&bytes));
+    bytes[16..20].copy_from_slice(b"isom");
+    assert!(!super::sniff(&bytes));
 }
 
 #[test]
