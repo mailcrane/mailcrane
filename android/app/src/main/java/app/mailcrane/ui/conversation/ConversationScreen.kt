@@ -291,6 +291,11 @@ class ConversationViewModel
         // list (#2005, #781); a read that succeeds drops it.
         private var lastRead: List<MessageSummary>? = null
 
+        // Main thread only: the pages [lastRead] holds (#3115 review), put back with it, so the pages count stays
+        // with the messages they read and a later visit never pages past [CONVERSATION_MAX_PAGES]. [next] and
+        // [unreadLeftOut] are left as they were until a read sets them.
+        private var lastOlder = OlderMessages()
+
         // Where the last read's (or page's) whole run from the newest down ends (#2931): a message after it by
         // arrival that wasn't shown arrived; one before it was taken in from the older end. Null when nothing was
         // left out.
@@ -379,6 +384,7 @@ class ConversationViewModel
                 // Only a non-empty list is put back after a failed reread: an empty one would show a blank
                 // screen with no error and no Try again.
                 lastRead = _messages.value?.takeIf { it.isNotEmpty() }
+                lastOlder = _older.value.copy(loading = false, failed = false)
                 _messages.value = null
                 // The pages read go with the visit (#2931): the next one starts at the newest again.
                 paging?.cancel()
@@ -867,6 +873,7 @@ class ConversationViewModel
                     // Rows acted on before the close may show again until the next read: it is the list the
                     // user last saw, and the next change reads again.
                     _messages.value = before
+                    _older.value = lastOlder
                     lastRead = null
                 }
             }

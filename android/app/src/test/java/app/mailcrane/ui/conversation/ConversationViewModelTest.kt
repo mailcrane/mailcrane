@@ -842,6 +842,30 @@ class ConversationViewModelTest {
             assertEquals(OlderMessages(leftOut = 100, pages = CONVERSATION_MAX_PAGES), vm.older.value)
         }
 
+    /**
+     * #3115 review: a reopen whose reread fails puts back the last visit's pages with their count, so the cap
+     * still holds: no 21st page once the next read works.
+     */
+    @Test
+    fun aFailedRereadPutsThePagesBackWithTheirCount() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = CONVERSATION_MAX_PAGES * OLDER_PAGE + 100)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            repeat(CONVERSATION_MAX_PAGES) { vm.loadOlder() }
+            val shown = vm.messages.value
+            vm.close()
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.shown()
+            assertEquals(shown, vm.messages.value)
+            assertEquals(OlderMessages(leftOut = 100, pages = CONVERSATION_MAX_PAGES), vm.older.value)
+            core.readFailure = null
+            vm.retryLoad()
+            vm.loadOlder()
+            assertEquals(CONVERSATION_MAX_PAGES, core.pagesAsked.size)
+            assertEquals(OlderMessages(leftOut = 100, pages = CONVERSATION_MAX_PAGES), vm.older.value)
+            assertEquals(500 + CONVERSATION_MAX_PAGES * OLDER_PAGE, vm.messages.value?.size)
+        }
+
     /** #2931: a page that fails says so, keeps what is shown, and a tap tries again. */
     @Test
     fun aFailedPageCanBeTriedAgain() =
