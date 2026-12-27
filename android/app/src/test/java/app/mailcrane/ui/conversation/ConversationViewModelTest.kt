@@ -742,11 +742,11 @@ class ConversationViewModelTest {
             val core = flooded(shown = 500, leftOut = 1)
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             assertEquals(1, vm.older.value.leftOut)
-            val shown = vm.messages.value.orEmpty().map { it.id }
+            val shown = (2L..501L).toList()
+            assertEquals(shown, vm.messages.value?.map { it.id })
             vm.loadOlder()
             assertEquals(ArrivalKey(2, 2) to shown, core.pagesAsked.single())
-            assertEquals(1L, vm.messages.value?.first()?.id)
-            assertEquals(501, vm.messages.value?.size)
+            assertEquals((1L..501L).toList(), vm.messages.value?.map { it.id })
             assertEquals(OlderMessages(leftOut = 0, pages = 1), vm.older.value)
         }
 

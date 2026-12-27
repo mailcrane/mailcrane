@@ -707,7 +707,10 @@ fn the_501st_paged_in_or_gone_leaves_nothing_out() -> R {
     assert_eq!(read.left_out, 1);
     let shown: Vec<MessageId> = read.messages.iter().map(|h| h.id).collect();
     let page = m.page(None, read.next.ok_or("a next page")?, &shown)?;
-    assert_eq!(page.messages.iter().map(|h| h.id).collect::<Vec<_>>(), [ids[0]]);
+    assert_eq!(
+        page.messages.iter().map(|h| h.id).collect::<Vec<_>>(),
+        [ids[0]]
+    );
     assert_eq!((page.left_out, page.next), (0, None));
     let mut all = shown.clone();
     all.push(ids[0]);

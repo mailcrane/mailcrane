@@ -350,8 +350,8 @@ mod tests {
         assert_eq!(threads[0].subject, "Other");
         assert_eq!(threads[1].message_count, 2);
         assert_eq!(threads[1].participants, ["P2", "P1"]);
-        let messages =
-            list_thread_messages(path, threads[1].thread_id, None, Vec::new()).expect("messages")
+        let messages = list_thread_messages(path, threads[1].thread_id, None, Vec::new())
+            .expect("messages")
             .messages;
         assert_eq!(messages.len(), 2);
         // #571: each message carries its real account and folder, for the conversation's actions.
@@ -415,7 +415,8 @@ mod tests {
             .upsert_message_header(&header(archive, 7, "b@x", "[\"a@x\"]", "Re: Plan"))
             .expect("m");
         drop(store);
-        let messages = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages")
+        let messages = list_thread_messages(path, thread.0, None, Vec::new())
+            .expect("messages")
             .messages;
         assert_eq!(
             messages.len(),
@@ -488,7 +489,7 @@ mod tests {
         assert!(
             list_thread_messages(path, thread, Some(987_654), Vec::new())
                 .expect("a stale origin never fails the read")
-            .messages
+                .messages
                 .is_empty()
         );
     }
@@ -723,7 +724,7 @@ mod tests {
         assert!(
             list_thread_messages(path, thread.0, None, Vec::new())
                 .expect("messages")
-            .messages
+                .messages
                 .is_empty(),
             "all went to Trash, which the read leaves out"
         );
@@ -763,7 +764,8 @@ mod tests {
             .set_message_thread(no_arrival, thread, "flood", 0, h.date)
             .expect("thread");
         drop(store);
-        let read = list_thread_messages(path, thread.0, None, Vec::new()).expect("messages")
+        let read = list_thread_messages(path, thread.0, None, Vec::new())
+            .expect("messages")
             .messages;
         let arrival = |id: MessageId| {
             read.iter()
