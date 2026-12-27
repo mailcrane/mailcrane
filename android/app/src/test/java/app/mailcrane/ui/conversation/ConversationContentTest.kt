@@ -22,6 +22,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.down
 import androidx.compose.ui.test.hasContentDescription
@@ -928,49 +929,59 @@ class ConversationContentTest {
      * one of 750 says unread ones may be too; 499 says nothing. The bounds are written as numbers here.
      */
     @Test
-    fun aConversationReadAtTheCapSaysOlderOnesArentShown() {
-        var count by mutableStateOf(500)
-        // How many of the oldest are unread: the read holds them past its newest 500 (#2905 review).
-        var unread by mutableStateOf(0)
+    fun aRowAboveTheOldestShownSaysHowManyAreLeftOut() {
+        // What the core said the read left out (#2935): none for a conversation of exactly 500.
+        var older by mutableStateOf(OlderMessages())
+        var taps = 0
         compose.setContent {
             MailcraneTheme {
                 ConversationContent(
                     title = "Flood",
-                    messages = (1L..count.toLong()).map { message(it, "Ana", "Re: Flood").copy(isSeen = it > unread) },
+                    messages = (1L..500L).map { message(it, "Ana", "Re: Flood") },
                     onBack = {},
-                    expanded = setOf(count.toLong()),
+                    expanded = setOf(500L),
                     expandedBody = { Text("Body ${it.id}") },
+                    older = older,
+                    onShowOlder = { taps++ },
                 )
             }
         }
-        val text = "Showing the newest 500 messages and any older unread ones. Older read ones aren’t shown."
-        compose.onNodeWithTag(CAPPED_NOTICE).assertIsDisplayed()
-        compose.onNodeWithText(text).assertIsDisplayed()
-        // The newest message is still the one opened.
+        compose.onAllNodesWithTag(OLDER_ROW).assertCountEquals(0)
+
+        // 501: one left out, and the newest is still the one opened (#2931).
+        older = OlderMessages(leftOut = 1)
+        compose.waitForIdle()
         compose.onNodeWithText("Body 500").assertIsDisplayed()
+        compose.onNodeWithTag("conversation").performScrollToIndex(0)
+        compose.onNodeWithTag(OLDER_ROW).assertIsDisplayed()
+        compose.onNodeWithText("Show 1 older message").assertIsDisplayed()
+        compose.onNode(hasClickLabel("Show older messages")).performClick()
+        assertEquals(1, taps)
 
-        count = 749
-        unread = 249
+        older = OlderMessages(leftOut = 700, pages = 1)
         compose.waitForIdle()
-        compose.onNodeWithText(text).assertIsDisplayed()
+        compose.onNodeWithText("Show 700 older messages").assertIsDisplayed()
 
-        // 750 with read ones the screen kept: no unread one was left out (#2905 self-review).
-        count = 750
-        unread = 249
+        // Reading: no second tap while a page is on its way.
+        older = OlderMessages(leftOut = 700, pages = 1, loading = true)
         compose.waitForIdle()
-        compose.onNodeWithText(text).assertIsDisplayed()
+        compose.onNodeWithTag(OLDER_ROW).assertHasNoClickAction()
 
-        unread = 250
+        older = OlderMessages(leftOut = 700, pages = 1, failed = true)
         compose.waitForIdle()
-        compose
-            .onNodeWithText(
-                "Showing the newest 500 messages and 250 older unread ones. " +
-                    "Older ones aren’t shown, and some of them may be unread.",
-            ).assertIsDisplayed()
+        compose.onNodeWithText("Couldn’t load older messages. Tap to try again.").performClick()
+        assertEquals(2, taps)
 
-        count = 499
+        // At the ceiling the row only says how many aren't shown.
+        older = OlderMessages(leftOut = 9_250, pages = CONVERSATION_MAX_PAGES)
         compose.waitForIdle()
-        compose.onAllNodesWithTag(CAPPED_NOTICE).assertCountEquals(0)
+        compose.onNodeWithText("9250 older messages aren’t shown here").assertIsDisplayed()
+        compose.onNodeWithTag(OLDER_ROW).assertHasNoClickAction()
+
+        // All paged in: the row goes.
+        older = OlderMessages(leftOut = 0, pages = 3)
+        compose.waitForIdle()
+        compose.onAllNodesWithTag(OLDER_ROW).assertCountEquals(0)
     }
 
     // Where the row is, unclipped: a row swiped off the screen has a negative x.

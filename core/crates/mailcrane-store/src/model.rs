@@ -376,6 +376,42 @@ impl ThreadRead<'static> {
     };
 }
 
+/// A place in a conversation's arrival order (#2931): newest first by
+/// [`MessageHeader::arrival`], then by id, as [`crate::Store::thread_messages`]
+/// ranks it. A page of older messages starts strictly after it. A position,
+/// not a row: the message it was taken from may have gone since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrivalKey {
+    pub arrival: i64,
+    pub id: MessageId,
+}
+
+impl ArrivalKey {
+    /// `header`'s place.
+    pub fn of(header: &MessageHeader) -> Self {
+        Self {
+            arrival: header.arrival(),
+            id: header.id,
+        }
+    }
+}
+
+/// A bounded read of a conversation ([`crate::Store::read_thread`]) or a page
+/// of its older messages ([`crate::Store::thread_messages_before`]), #2931.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMessages {
+    /// Oldest first by date, as [`crate::Store::thread_messages`] returns them.
+    pub messages: Vec<MessageHeader>,
+    /// How many messages of the conversation the read left out (#2935): not
+    /// in it and not among the ones the caller keeps. Copies counted once,
+    /// Trash, Spam and hidden ones not at all, as the read counts. Saturates.
+    pub left_out: u32,
+    /// Where the next page of older ones starts, while any is left out: every
+    /// message newer than it is in the read or kept, and each one left out is
+    /// older.
+    pub next: Option<ArrivalKey>,
+}
+
 impl MessageHeader {
     /// When the message arrived (#2905 review): the server's arrival time
     /// (`internal_date`) when known, else the `Date:` header. The order a
