@@ -10,8 +10,9 @@
 //! unquoting a real mboxo `>From ` line would change the message's bytes
 //! and break a signature on it. An mboxrd file keeps one `>` too many on a
 //! quoted line and nothing else changes; reading mboxrd is #3132 and #3135.
-//! A first message holding UW-IMAP's folder data (an `X-IMAP` or
-//! `X-IMAPbase` field) is no mail and is left out. Memory is bounded by one
+//! A first message holding UW-IMAP's folder data (an `X-IMAP` field and
+//! the `DON'T DELETE THIS MESSAGE` subject) is no mail and is left out; a
+//! real first message with `X-IMAPbase` (UW-IMAP's INBOX, Dovecot) is kept. Memory is bounded by one
 //! message: a longer one is skipped without keeping its bytes.
 
 use std::io::{self, BufRead};
@@ -184,10 +185,15 @@ fn trim_end(line: &[u8]) -> &[u8] {
 
 /// Whether `message` is the pseudo-message where UW-IMAP, Pine and Alpine
 /// keep a folder's data (`DON'T DELETE THIS MESSAGE -- FOLDER INTERNAL
-/// DATA`): its header has an `X-IMAP` or `X-IMAPbase` field.
+/// DATA`): its header has an `X-IMAP` field and that subject. Only the
+/// pseudo-message carries `X-IMAP`; UW-IMAP's INBOX and Dovecot write
+/// `X-IMAPbase` into the first real message, which is kept.
 fn folder_data(message: &[u8]) -> bool {
     header_block(message).is_some_and(|h| {
-        !field_values(h, b"X-IMAP").is_empty() || !field_values(h, b"X-IMAPbase").is_empty()
+        !field_values(h, b"X-IMAP").is_empty()
+            && field_values(h, b"Subject")
+                .iter()
+                .any(|s| s.trim_ascii().starts_with(b"DON'T DELETE THIS MESSAGE"))
     })
 }
 
@@ -429,6 +435,15 @@ mod tests {
         // Only the first message is folder data.
         let later = b"From x Mon Jan  1 10:00:00 2024\nSubject: a\n\nhi\n\nFrom y Tue Jan  2 10:00:00 2024\nX-IMAPbase: 1 2\nSubject: b\n\nhi\n";
         assert_eq!(items(later).len(), 2);
+        // A real first message with X-IMAPbase (UW-IMAP's INBOX, Dovecot)
+        // or with X-IMAP but another subject is kept (#3131 review).
+        let dovecot = b"From x Mon Jan  1 10:00:00 2024\nX-IMAPbase: 1700000000 0000000005\nSubject: Invoice\n\nhi\n";
+        assert_eq!(
+            raw(&items(dovecot)[0]),
+            b"X-IMAPbase: 1700000000 0000000005\nSubject: Invoice\n\nhi\n"
+        );
+        let other = b"From x Mon Jan  1 10:00:00 2024\nX-IMAP: 1 2\nSubject: Invoice\n\nhi\n";
+        assert_eq!(items(other).len(), 1);
     }
 
     #[test]
