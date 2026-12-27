@@ -71,6 +71,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
@@ -1834,7 +1835,11 @@ internal fun SearchChips(
                         .then(described?.let { Modifier.semantics { contentDescription = it } } ?: Modifier),
             )
             DropdownMenu(expanded = pickingLabel, onDismissRequest = { pickingLabel = false }) {
-                DropdownMenuItem(
+                // A check and the selected state mark the chosen items, not the dots' hue alone (#1780, P8). With a
+                // count but no colours known, nothing can be marked, and "Any colour" would be wrong.
+                val anyColour = colours.isEmpty() && filters.label == null && filters.labelCount == 0u
+                ChoiceMenuItem(
+                    chosen = anyColour,
                     text = { Text(stringResource(R.string.search_chip_any_colour)) },
                     onClick = {
                         pickingLabel = false
@@ -1842,7 +1847,8 @@ internal fun SearchChips(
                     },
                 )
                 ColourFlag.entries.forEach { flag ->
-                    DropdownMenuItem(
+                    ChoiceMenuItem(
+                        chosen = flag in colours,
                         leadingIcon = { ColourFlagDots(listOf(flag)) },
                         text = { Text(stringResource(colourFlagName(flag))) },
                         onClick = {
@@ -1870,7 +1876,8 @@ internal fun SearchChips(
                     modifier = Modifier.testTag("chip-account"),
                 )
                 DropdownMenu(expanded = pickingAccount, onDismissRequest = { pickingAccount = false }) {
-                    DropdownMenuItem(
+                    ChoiceMenuItem(
+                        chosen = chosen == null,
                         text = { Text(stringResource(R.string.search_chip_all_accounts)) },
                         onClick = {
                             pickingAccount = false
@@ -1878,7 +1885,8 @@ internal fun SearchChips(
                         },
                     )
                     actions.accounts.forEach { account ->
-                        DropdownMenuItem(
+                        ChoiceMenuItem(
+                            chosen = account.email.equals(chosen, ignoreCase = true),
                             leadingIcon = { AccountDot(account.color.toInt()) },
                             text = { AddressText(account.email) },
                             onClick = {
@@ -1901,6 +1909,31 @@ internal fun SearchChips(
             },
         )
     }
+}
+
+/**
+ * A chip menu's item that may be the current choice (#1780): a check at the row's end, in the menu's own content
+ * colour so it isn't told by colour, and the selected state, which TalkBack reads as "<name>, selected".
+ */
+@Composable
+private fun ChoiceMenuItem(
+    chosen: Boolean,
+    text: @Composable () -> Unit,
+    onClick: () -> Unit,
+    leadingIcon: (@Composable () -> Unit)? = null,
+) {
+    DropdownMenuItem(
+        text = text,
+        onClick = onClick,
+        leadingIcon = leadingIcon,
+        trailingIcon =
+            if (chosen) {
+                { Icon(painterResource(R.drawable.ic_mc_check), null, Modifier.testTag(MENU_CHECK)) }
+            } else {
+                null
+            },
+        modifier = Modifier.semantics { selected = chosen },
+    )
 }
 
 @Composable
@@ -1932,6 +1965,9 @@ private fun dateRangeLabel(filters: SearchFilters): String {
 }
 
 private const val MILLIS_PER_DAY = 86_400_000L
+
+/** The check a chip menu draws on its chosen items (#1780), for tests. */
+internal const val MENU_CHECK = "menu-check"
 
 /** Picks the first and last day to search; "Clear" removes the dates. */
 @OptIn(ExperimentalMaterial3Api::class)
