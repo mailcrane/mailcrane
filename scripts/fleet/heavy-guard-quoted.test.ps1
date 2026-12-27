@@ -54,6 +54,7 @@ foreach ($cmd in @(
         "pwsh -NoProfile -File $trusted/close-issue.ps1 3068 -Done -Evidence `"see scripts/fleet/clear.test.ps1`"",
         "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $trusted/qa/share.ps1 -Text `"a ? b`"",
         "$trusted/qa/dev-mail-thread.ps1 -Account test@example.org -Count 2 -Subject `"is it ok?`" -Body `"just a note`"",
+        "$trusted/qa/dev-mail-move.ps1 -Subject `"Can we make it?`" -From INBOX -To Archive",
         "$trusted\clear.ps1 -Pr 5 -Sha abcdef1 -Note `"use make`"",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"`"",
         "$trusted/clear.ps1 -Pr 5 -Sha abcdef1 -Note `"$long`"",
