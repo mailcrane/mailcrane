@@ -81,9 +81,12 @@ Gmail's servers are set by Google, and a JMAP account's server comes from its ad
 - Several accounts at once, each with its own colour, name and signature.
 - Conversations show their messages one under the other. The newest message and every unread one are open. The others are one-line rows: tap a row to open it, tap its header to close it. A run of four or more older rows folds into "N earlier messages"; tap that to show them.
 - Reading mail. HTML messages are cleaned before they're shown and never run scripts. Pictures from the internet load only when you ask, or always for senders you trust. Quoted reply text is folded away.
-- Writing, replying and forwarding, with attachments, drafts, Undo send and an Outbox for mail that's waiting to go.
+- Writing, replying and forwarding, with attachments, drafts, Undo send and an Outbox for mail that's waiting to go. Compose can also pick a priority, and a JMAP account can send from any of its identities.
+- Sharing text or files to Mailcrane from another app, and opening `mailto:` links in it. Compose opens filled in for you to check and send.
+- Checks before you send: recipients outside your organisation are tinted (sending is never blocked), a Reply all to 10 people or more asks first, and a message that mentions an attachment but has none asks "Forgot the attachment?". Each account's **Recipient checks** page sets this up.
+- Photos you attach (JPEG, PNG, WebP, HEIC, HEIF and AVIF) are sent without their location, camera and owner details.
 - Archive, delete and move, with Undo; snooze; colour flags; rules.
-- Search, including attachment file names.
+- Search, including attachment file names, older mail that was never downloaded, and the servers. From All inboxes, **Search the servers** asks every account. Search says how many older messages have no search text on the phone.
 - Notifications for new mail, with Archive and Mark read on the notification. There's also an Always-on sync setting, and push wake-ups through a UnifiedPush app.
 - Share and Print a message, a home-screen widget, and an app lock.
 - Calendar invites: a message with an invitation shows a card with the event, and you can reply Accept, Maybe or Decline, or add it to your calendar.
@@ -93,7 +96,6 @@ Gmail's servers are set by Google, and a JMAP account's server comes from its ad
 
 These are known and tracked. You don't need to report them, but tell us on the issue if one gets in your way.
 
-- **Sharing to Mailcrane** from another app, and opening `mailto:` links in it, don't work yet ([#1341](https://github.com/mailcrane/mailcrane/issues/1341)).
 - **Microsoft accounts** (Outlook.com, Hotmail, Microsoft 365) can't sign in yet ([#45](https://github.com/mailcrane/mailcrane/issues/45)).
 - **iCloud, Yahoo and AOL** work with an app password you make yourself; guided setup for them isn't built yet ([#47](https://github.com/mailcrane/mailcrane/issues/47)).
 - **Notifications when the app is closed** haven't been tested for battery use and missed mail on real phones yet ([#53](https://github.com/mailcrane/mailcrane/issues/53)).
@@ -101,6 +103,7 @@ These are known and tracked. You don't need to report them, but tell us on the i
 - **Screen readers and very large text** have gaps. The full accessibility pass comes after the alpha ([#68](https://github.com/mailcrane/mailcrane/issues/68)).
 - **OpenPGP and S/MIME** encryption are built but unfinished. Their screens (**Settings → Advanced → OpenPGP keys** and **S/MIME certificates**) and the **Encrypt** and **Sign** switches in compose are on in the nightly test build only ([#529](https://github.com/mailcrane/mailcrane/issues/529)). Don't depend on them for anything you can't afford to get wrong.
 - **Rare edge cases**: folders renamed or deleted on another device, look-alike folder names, colour flags across devices, and deliberately hostile servers. They're fixed in alpha updates.
+- **Importing and blocking** have no screens yet. The app can't import mbox or `.eml` files, or block a sender, until their screens land ([#3027](https://github.com/mailcrane/mailcrane/issues/3027)).
 - **Coming in the first alpha updates:** templates and canned replies ([#253](https://github.com/mailcrane/mailcrane/issues/253)), settings backup to an encrypted file ([#254](https://github.com/mailcrane/mailcrane/issues/254)) and an attachments browser ([#261](https://github.com/mailcrane/mailcrane/issues/261)).
 
 ## Reporting a bug

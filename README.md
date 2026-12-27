@@ -34,7 +34,7 @@
 </p>
 
 > [!WARNING]
-> **Status: pre-alpha.** Not ready for everyday use yet. The foundations (**M0**), reading mail (**M1**) and sending mail (**M2**) are built, along with JMAP accounts and most of the everyday features (**M4**), including push wake-ups through UnifiedPush. Sign in with Google is built and waiting for Google to verify the app; Sign in with Microsoft and OpenPGP are still to come. Much of the Android UI has not yet been tested on a real device. Nightly test builds are on the [Download page](https://mailcrane.app/download/). This is a good time to join and help shape it.
+> **Status: pre-alpha.** Not ready for everyday use yet. The foundations (**M0**), reading mail (**M1**) and sending mail (**M2**) are built, along with JMAP accounts and most of the everyday features (**M4**), including push wake-ups through UnifiedPush. Sign in with Google is built and waiting for Google to verify the app; Sign in with Microsoft is still to come. OpenPGP and S/MIME are built but unfinished: their screens are on in the nightly test build only. Much of the Android UI has not yet been tested on a real device. Nightly test builds are on the [Download page](https://mailcrane.app/download/). This is a good time to join and help shape it.
 
 ## What Mailcrane will be
 
@@ -43,7 +43,7 @@
 | **Works with any email provider** | IMAP and SMTP for everyone, JMAP where providers support it, and OAuth sign-in for Gmail, Outlook and Microsoft 365. |
 | **Private by default** | No tracking, analytics or ads, and no servers of ours reading your mail. Remote images and tracking pixels are blocked until you allow them. |
 | **Fast, and works offline** | Mail is cached on the device, search works without a connection, and messages written offline wait in the outbox. |
-| **Lots of features** | A unified inbox, conversation threads, full-text search, swipe actions, snooze, scheduled send, multiple accounts, and OpenPGP encryption. |
+| **Lots of features** | A unified inbox, conversation threads, full-text search, swipe actions, snooze, scheduled send, multiple accounts, rules, calendar invites, read receipts, and OpenPGP and S/MIME encryption. |
 | **A native Android app** | Material 3 Expressive on top of one engine written in Rust. |
 
 > [!NOTE]
@@ -58,8 +58,9 @@ Mailcrane is pre-alpha: expect rough edges, and don't rely on it for mail you ca
 | **Nightly test build** | The [Download page](https://mailcrane.app/download/) links the newest one, built from `main` every night ([docs/releasing.md](docs/releasing.md#nightly-test-builds)). | Signed with a development key, so it updates earlier test builds but not a store or release version. |
 | **Debug build** | Every CI run except a docs-only one uploads `android-debug-apk` (see [CONTRIBUTING.md](CONTRIBUTING.md#ci)). | It's `app.mailcrane.debug`, so it installs alongside the release app (#406). Its Settings has **Load test mail**, which adds made-up messages that never touch a server. **Never add a real account to it:** its signing key is public ([ADR 0011](docs/decisions/0011-shared-debug-signing-key.md)), so anyone can publish an update for it that can read whatever it holds. |
 
-**What's built:** IMAP and SMTP accounts with automatic setup, JMAP accounts, reading, sending, search, rules and notifications.<br>
-**Not yet:** Sign in with Google for everyone (waiting for Google), Sign in with Microsoft, and OpenPGP.
+**What's built:** IMAP and SMTP accounts with automatic setup, JMAP accounts, reading, sending, search, rules, notifications, calendar invites, read receipts, sharing and `mailto:` links into Compose, and checks before you send (outside recipients, a big Reply all, a forgotten attachment).<br>
+**Unfinished:** OpenPGP and S/MIME (screens on in the nightly test build only).<br>
+**Not yet:** Sign in with Google for everyone (waiting for Google), Sign in with Microsoft, templates and canned replies, settings backup, and screens for importing and blocking.
 
 > [!IMPORTANT]
 > **Reporting a bug:** never include real addresses, message content or passwords. For screenshots, use Load test mail in a debug build.
@@ -76,8 +77,9 @@ Mailcrane is pre-alpha: expect rough edges, and don't rely on it for mail you ca
 | Rust core: sending mail (SMTP) | 🟢 SMTP over implicit TLS or STARTTLS; reply and forward, attachments, drafts, offline outbox, save to Sent |
 | JMAP | 🟢 Connected: sync, actions, sending and folders for JMAP accounts (#266, #272), and push through the account's own server (#387). Not yet tested with a real provider |
 | OAuth sign-in (Gmail, Microsoft) | 🟡 Sign in with Google built (#376), waiting for Google's app verification (#44). Microsoft not started (#45) |
-| Android app (Kotlin + Jetpack Compose) | 🟡 Message list and view, folders, compose, multiple accounts, threads, search, swipe actions, snooze, scheduled and undo send, rules, widget, tablet layouts, app lock, new-mail notifications (periodic or always-on), push wake-ups through UnifiedPush (#359). Much of it not yet tested on a real device |
-| Privacy features | 🟡 Remote content and tracking pixels blocked, tracking parameters stripped from links, one-tap unsubscribe. OpenPGP and S/MIME to come (M5) |
+| Android app (Kotlin + Jetpack Compose) | 🟡 Message list and view, folders, compose, multiple accounts, inline conversations, search (including older mail and the servers), swipe actions, snooze, scheduled and undo send, rules, calendar invites, read receipts, share and `mailto:` links, widget, tablet layouts, app lock, new-mail notifications (periodic or always-on), push wake-ups through UnifiedPush (#359). Much of it not yet tested on a real device |
+| Privacy features | 🟡 Remote content and tracking pixels blocked, tracking parameters stripped from links, one-tap unsubscribe, location and camera details removed from photos you send, long web links capped. OpenPGP and S/MIME are built but unfinished (M5): their screens are on in the nightly test build only |
+| Mail import and blocking | 🟡 The core imports mbox and `.eml` files (#3026) and blocks senders (#3017). The screens for both are still to come (#3027) |
 | Website and user docs | 🟢 [mailcrane.app](https://mailcrane.app) (M6-07) |
 | Brand and design | 🟢 v1 done (see [Brand and design](#brand-and-design)) |
 
