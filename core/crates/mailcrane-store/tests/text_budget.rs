@@ -488,9 +488,10 @@ fn text_budget_dropped_count_is_the_dropped_part_of_the_unsearched_count() -> R 
     let over = f.store.upsert_message_header(&header(f.inbox, 4, 0))?;
     assert_eq!(f.store.mark_text_over_budget(f.inbox, &[over])?, 1);
     assert_eq!(f.store.enforce_text_budget(f.account, 100)?, 1);
-    // The old message's copy was never indexed, the fresh one's is dropped:
-    // each message counts once, by its lowest-id copy (old: dropped; fresh:
-    // still to come).
+    // The old message's Archive copy was never indexed, the fresh one's is
+    // dropped: each message counts once, and is to come while any copy of
+    // it is, whichever copy has the lower id (#2890 self-review): old has its
+    // dropped copy first, fresh its to-come copy first.
     copy_of(old, 1)?;
     let fresh_copy = copy_of(fresh, 2)?;
     assert_eq!(f.store.mark_text_over_budget(archive, &[fresh_copy])?, 1);
@@ -510,7 +511,9 @@ fn text_budget_dropped_count_is_the_dropped_part_of_the_unsearched_count() -> R 
         limit: 0,
     };
     assert_eq!(f.store.count_unsearched_text(&scope(None))?, 3);
-    assert_eq!(f.store.count_dropped_text(&scope(None))?, 2);
+    assert_eq!(f.store.count_dropped_text(&scope(None))?, 1, "only over");
+    // A search of the Inbox alone doesn't look at the Archive copies: old's
+    // one copy there is dropped.
     assert_eq!(f.store.count_unsearched_text(&scope(Some(f.inbox)))?, 3);
     assert_eq!(f.store.count_dropped_text(&scope(Some(f.inbox)))?, 2);
     // Per row of one folder: the Archive's old copy is still to come, its
@@ -518,8 +521,8 @@ fn text_budget_dropped_count_is_the_dropped_part_of_the_unsearched_count() -> R 
     assert_eq!(f.store.count_unsearched_text_in(&scope(None), archive)?, 2);
     assert_eq!(f.store.count_dropped_text_in(&scope(None), archive)?, 1);
     // A dropped text opened again is searched again, and leaves both counts.
-    assert!(f.parsed(old, 1, "back again")?);
+    assert!(f.parsed(over, 4, "back again")?);
     assert_eq!(f.store.count_unsearched_text(&scope(None))?, 2);
-    assert_eq!(f.store.count_dropped_text(&scope(None))?, 1);
+    assert_eq!(f.store.count_dropped_text(&scope(None))?, 0);
     Ok(())
 }
