@@ -602,15 +602,39 @@ impl<'a> FolderSyncer<'a> {
             // The cache was just cleared: start again from the newest.
             return self.sync_folder_inner(folder).await;
         }
-        let below = match self.store.oldest_uid(folder)? {
+        // Below the oldest mail loaded in its own turn: an old match a server
+        // search stored doesn't move it, or the mail between would be skipped
+        // for good (#3116).
+        let below = match self.store.paging_floor_uid(folder)? {
             Some(oldest) => oldest.saturating_sub(1),
             None => info.uidnext.saturating_sub(1),
         };
         // The scan passes over the stored mail above `below` first, so the
         // window cap grows by the UIDs it spans (#2681, #2694 review).
         let span = uid_span(&self.store.list_uids(folder)?);
-        let wanted = self.newest_uids(&info, below, count, span).await?;
-        self.fetch_batches(folder, &wanted).await
+        let mut wanted = self.newest_uids(&info, below, count, span).await?;
+        // Below the floor, a stored row is one a server search stored. It is
+        // taken off the search's list, not fetched again: a fetch would write
+        // over flags a queued change holds back and drop its thread (#3116
+        // review). It counts as loaded, so a page of only such rows doesn't
+        // read as the end of the folder.
+        // Their flags are read again the way a sync reads them, so a change
+        // queued here is held back. They're taken off the list only once the
+        // page has come down: taken off first, a failed fetch would leave the
+        // floor below the mail it missed, skipped for good (AGENTS.md §3).
+        let stored = self.store.message_ids_for_uids(folder, &wanted)?;
+        let have: Vec<u32> = stored.iter().map(|(uid, _)| *uid).collect();
+        wanted.retain(|uid| !have.contains(uid));
+        let ids: Vec<MessageId> = stored.into_iter().map(|(_, id)| id).collect();
+        // Best effort, as before a search: a refused flag read mustn't fail
+        // every page that reaches these rows. They're owed a re-read instead.
+        if let Err(e) = self.refresh_flags_of(folder, &have).await {
+            tracing::warn!(folder = folder.0, error = %e, "flags of search rows not refreshed");
+            self.store.owe_flags(&ids)?;
+        }
+        let fetched = self.fetch_batches(folder, &wanted).await?;
+        self.store.unmark_imap_search_rows(&ids)?;
+        Ok(fetched.saturating_add(ids.len()))
     }
 
     /// The newest `want` UIDs from `high` down to 1 that exist, newest
@@ -650,6 +674,25 @@ impl<'a> FolderSyncer<'a> {
         &mut self,
         folder: FolderId,
         uids: &[u32],
+    ) -> Result<usize, SyncError> {
+        self.fetch_batches_as(folder, uids, false).await
+    }
+
+    /// [`Self::fetch_batches`] for a server search's matches: they are stored
+    /// as search rows, which loading older mail doesn't page below (#3116).
+    pub(super) async fn fetch_search_batches(
+        &mut self,
+        folder: FolderId,
+        uids: &[u32],
+    ) -> Result<usize, SyncError> {
+        self.fetch_batches_as(folder, uids, true).await
+    }
+
+    async fn fetch_batches_as(
+        &mut self,
+        folder: FolderId,
+        uids: &[u32],
+        by_search: bool,
     ) -> Result<usize, SyncError> {
         self.check_selected(folder)?;
         let mut total = 0usize;
@@ -700,8 +743,13 @@ impl<'a> FolderSyncer<'a> {
                     p => priorities.push((uid, p)),
                 }
             }
-            self.store
-                .store_header_batch(folder, &rows, &list_ids, &priorities)?;
+            if by_search {
+                self.store
+                    .store_search_header_batch(folder, &rows, &list_ids, &priorities)?;
+            } else {
+                self.store
+                    .store_header_batch(folder, &rows, &list_ids, &priorities)?;
+            }
             total = total.saturating_add(rows.len());
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });

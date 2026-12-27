@@ -228,7 +228,9 @@ impl FolderSyncer<'_> {
             .filter(|uid| !known.contains(uid))
             .collect();
         missing.truncate(MAX_NEW);
-        let stored = self.fetch_batches(folder, &missing).await?;
+        // Stored as search rows: an old match mustn't move the floor loading
+        // older mail pages below (#3116).
+        let stored = self.fetch_search_batches(folder, &missing).await?;
         let matches = self.stored_matches(folder, &found, query)?;
         Ok(ServerSearch {
             asked: true,

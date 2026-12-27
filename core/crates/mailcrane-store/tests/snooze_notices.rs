@@ -871,6 +871,7 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE imap_search_rows;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
@@ -1229,6 +1230,7 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE imap_search_rows;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -1331,7 +1333,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 83);
+    assert_eq!(store.schema_version()?, 84);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

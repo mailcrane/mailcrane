@@ -7,7 +7,9 @@ use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::search::{local_search, parse_query};
 use mailcrane_core::sync::{drop_other_copies, FolderSyncer, ServerSearch, SyncConfig, SyncError};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
-use mailcrane_store::{AccountId, BodyState, FolderId, MessageId, NewAccount, Security, Store};
+use mailcrane_store::{
+    AccountId, BodyState, FolderId, MessageId, NewAccount, OpKind, OpMessage, Security, Store,
+};
 use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use std::time::Duration;
 
@@ -957,4 +959,137 @@ async fn flag_only_candidates_do_not_crowd_out_the_servers_own_match() {
         .expect("ids")
         .remove(0);
     assert_eq!(outcome.matches[0], old);
+}
+
+/// #3116: a server search that stores an old match doesn't move the floor that
+/// loading older mail pages below, so paging down to the end skips nothing.
+/// Mirrors JMAP's `loading_older_mail_after_a_search_skips_nothing` (#1572).
+#[tokio::test]
+async fn loading_older_mail_after_a_search_skips_nothing() {
+    let messages: Vec<Vec<u8>> = (1..=300)
+        .map(|n| {
+            let body = if n == 5 { "zebrafish" } else { "plain" };
+            raw(&format!("Note {n}"), body)
+        })
+        .collect();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", messages)
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let config = SyncConfig {
+        initial_count: 20,
+        ..SyncConfig::default()
+    };
+    let (account, inbox) = setup_with(&imap, &store, config).await;
+    assert_eq!(
+        store.list_uids(inbox).expect("uids"),
+        (281..=300).collect::<Vec<u32>>()
+    );
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert_eq!(found.stored, 1, "the old match is stored");
+
+    let mut session = connect(&imap).await;
+    let mut rounds = 0;
+    loop {
+        let loaded = {
+            let mut syncer = FolderSyncer::new(&store, &mut session, &Quiet, account, config);
+            syncer.load_older(inbox, 50).await.expect("load older")
+        };
+        if loaded == 0 {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 20, "paging ends");
+    }
+    session.logout().await;
+    assert_eq!(
+        store.list_uids(inbox).expect("uids"),
+        (1..=300).collect::<Vec<u32>>(),
+        "every UID came down"
+    );
+}
+
+/// #3116 review: loading older mail that reaches rows a server search stored
+/// takes them off the search's list without fetching their headers again.
+/// Their flags are read again as a sync reads them: a change made here and
+/// still queued for the server is kept, and a change made on the server comes
+/// down. A page of only such rows doesn't end the paging.
+#[tokio::test]
+async fn loading_older_mail_keeps_a_search_rows_local_flags() {
+    let messages: Vec<Vec<u8>> = (1..=30)
+        .map(|n| {
+            let body = if n == 5 || n == 7 {
+                "zebrafish"
+            } else {
+                "plain"
+            };
+            raw(&format!("Note {n}"), body)
+        })
+        .collect();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", messages)
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let config = SyncConfig {
+        initial_count: 20,
+        ..SyncConfig::default()
+    };
+    let (account, inbox) = setup_with(&imap, &store, config).await;
+    server_search(&imap, &store, account, inbox, "zebrafish").await;
+    let five = id_of(&store, inbox, 5);
+    let seven = id_of(&store, inbox, 7);
+    let header = |id| store.get_message_header(id).expect("get").expect("row");
+    assert!(!header(five).details.flags.seen, "unread on the server");
+    // Read here, and still queued for the server.
+    store
+        .queue_op(
+            account,
+            OpKind::MarkRead,
+            inbox,
+            None,
+            &[OpMessage {
+                message_id: five,
+                uid: 5,
+            }],
+            0,
+        )
+        .expect("queue")
+        .expect("queued");
+    assert!(header(five).details.flags.seen, "read here");
+    // Starred in another client.
+    imap.mailbox().add_flag("INBOX", 7, "\\Flagged").await;
+
+    // One message a page: the pages that reach UIDs 7 and 5 hold only them.
+    let mut session = connect(&imap).await;
+    let mut pages = Vec::new();
+    loop {
+        let loaded = {
+            let mut syncer = FolderSyncer::new(&store, &mut session, &Quiet, account, config);
+            syncer.load_older(inbox, 1).await.expect("load older")
+        };
+        if loaded == 0 {
+            break;
+        }
+        pages.push(loaded);
+        assert!(pages.len() < 40, "paging ends");
+    }
+    session.logout().await;
+    assert_eq!(
+        store.list_uids(inbox).expect("uids"),
+        (1..=30).collect::<Vec<u32>>(),
+        "every UID came down"
+    );
+    assert_eq!(pages.len(), 10, "UIDs 10 down to 1, one a page");
+    assert!(header(five).details.flags.seen, "the queued read is kept");
+    assert_eq!(id_of(&store, inbox, 5), five, "the same row");
+    assert!(
+        header(seven).details.flags.flagged,
+        "the server's star came down"
+    );
 }
