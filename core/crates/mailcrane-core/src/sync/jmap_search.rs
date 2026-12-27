@@ -164,7 +164,8 @@ impl JmapSyncer<'_> {
             0
         } else {
             self.store_into_with(folder, &mailbox, &missing, false, true)
-                .await?
+                .await
+                .map_err(|cut| cut.error)?
                 .stored
         };
         if query.unread || query.flagged || !query.labels.is_empty() {
