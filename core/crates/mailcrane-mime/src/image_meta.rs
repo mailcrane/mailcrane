@@ -5,6 +5,8 @@
 //! colour profile and orientation, and leaves out everything else a camera or
 //! an editor writes: Exif (GPS, make and model, owner, the embedded
 //! thumbnail), XMP, IPTC, comments, text chunks and bytes after the image.
+//! A HEIC, HEIF or AVIF photo loses its Exif and XMP items and its movie's
+//! user data the same way (`bmff`, #3024).
 //! The format comes from the file's first bytes, never from its name or
 //! declared type, and the bytes are hostile: every length is checked against
 //! what is left, nothing indexes or overflows, and the copy is never more
@@ -14,6 +16,8 @@
 
 use std::fmt;
 
+mod bmff;
+
 /// Whether a file holds details [`strip_photo_details`] would remove, for
 /// the app to show next to an attachment (#3023).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +26,9 @@ pub enum PhotoDetails {
     Has,
     /// Nothing to remove: an image without them, or not an image.
     Clean,
-    /// It starts like an image but couldn't be read, or it's a format this
-    /// can't check yet (HEIC, HEIF, AVIF: #3024). It's sent unchanged.
+    /// It starts like an image but couldn't be read, or it's laid out in a
+    /// way this doesn't follow (such as a HEIC whose items are in another
+    /// file). It's sent unchanged.
     Unreadable,
 }
 
@@ -34,8 +39,9 @@ pub enum Stripped {
     Removed(Vec<u8>),
     /// Nothing to remove: send the file as it is.
     Clean,
-    /// It starts like an image but couldn't be read, or its format can't be
-    /// checked yet: send it as it is (the user chose to attach it).
+    /// It starts like an image but couldn't be read, or it's laid out in a
+    /// way this doesn't follow: send it as it is (the user chose to attach
+    /// it).
     Unreadable,
 }
 
@@ -62,7 +68,7 @@ pub fn strip_photo_details(bytes: &[u8]) -> Stripped {
         Kind::Jpeg => jpeg(bytes),
         Kind::Png => png(bytes),
         Kind::Webp => webp(bytes),
-        Kind::Heif => return Stripped::Unreadable,
+        Kind::Heif => bmff::strip(bytes),
         Kind::Other => return Stripped::Clean,
     };
     match out {
@@ -91,8 +97,8 @@ enum Kind {
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-/// HEIF and AVIF major brands (ISO/IEC 23008-12 Annex B, AV1 Image File
-/// Format §6): not read yet (#3024).
+/// HEIF and AVIF brands (ISO/IEC 23008-12 Annex B, AV1 Image File Format
+/// §6), as an `ftyp`'s major or compatible brand.
 const HEIF_BRANDS: [&[u8]; 10] = [
     b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis",
 ];
@@ -104,11 +110,7 @@ fn kind(bytes: &[u8]) -> Kind {
         Kind::Png
     } else if bytes.get(0..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         Kind::Webp
-    } else if bytes.get(4..8) == Some(b"ftyp")
-        && bytes
-            .get(8..12)
-            .is_some_and(|brand| HEIF_BRANDS.contains(&brand))
-    {
+    } else if bmff::sniff(bytes) {
         Kind::Heif
     } else {
         Kind::Other

@@ -130,3 +130,10 @@ path = "fuzz_targets/photo_details.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "photo_details_heif"
+path = "fuzz_targets/photo_details_heif.rs"
+test = false
+doc = false
+bench = false

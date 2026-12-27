@@ -4,7 +4,7 @@ use super::*;
 use proptest::prelude::*;
 
 /// A fixture from `tests/fixtures/photos`, made by its `make-fixtures.py`.
-fn fixture(name: &str) -> Vec<u8> {
+pub(super) fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
         "{}/../../../tests/fixtures/photos/{name}",
         env!("CARGO_MANIFEST_DIR")
@@ -13,7 +13,7 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// The fake details the generator wrote: none may survive.
-const FORBIDDEN: [&str; 7] = [
+pub(super) const FORBIDDEN: [&str; 7] = [
     "ExampleCam",
     "EC-1 Mark II",
     "Ann Example",
@@ -25,18 +25,18 @@ const FORBIDDEN: [&str; 7] = [
 
 /// The GPS latitude's rationals as the generator wrote them (12° 20'
 /// 44.4408"), so a GPS IFD can't survive without its strings.
-fn gps_latitude() -> Vec<u8> {
+pub(super) fn gps_latitude() -> Vec<u8> {
     [12u32, 1, 20, 1, 444_408, 10_000]
         .iter()
         .flat_map(|v| v.to_be_bytes())
         .collect()
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn assert_no_details(bytes: &[u8]) {
+pub(super) fn assert_no_details(bytes: &[u8]) {
     for value in FORBIDDEN {
         assert!(!contains(bytes, value.as_bytes()), "{value} survived");
     }
@@ -46,7 +46,7 @@ fn assert_no_details(bytes: &[u8]) {
     );
 }
 
-fn removed(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn removed(bytes: &[u8]) -> Vec<u8> {
     match strip_photo_details(bytes) {
         Stripped::Removed(out) => out,
         other => panic!("expected Removed, got {other:?}"),
@@ -699,8 +699,9 @@ fn image_meta_not_an_image_is_left_alone() {
     }
 }
 
+/// An `ftyp` with nothing after it has no items to read.
 #[test]
-fn image_meta_heif_and_avif_are_not_checked_yet() {
+fn image_meta_heif_and_avif_without_items_are_unreadable() {
     for brand in [&b"heic"[..], b"mif1", b"avif"] {
         let mut bytes = b"\0\0\0\x18ftyp".to_vec();
         bytes.extend_from_slice(brand);
