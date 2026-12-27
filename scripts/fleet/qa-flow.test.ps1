@@ -263,6 +263,17 @@ foreach ($bad in 'text in:Archive;ls', 'text a:$(id)', 'text a:`id`') {
     $r = Run "tap 1 2`n$bad"
     CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch 'input') "a colon doesn't let shell characters through: '$bad'"
 }
+# a slash (a JMAP session URL) is typed as is, by text and text-env (#3122); every other refused character stays refused
+$r = Run "text https://a/b`ntext-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'https://127.0.0.1:1443/jmap/session' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text https://a/b\r?\n' -and $r.Log -match 'input text https://127.0.0.1:1443/jmap/session\r?\n') 'text and text-env type a slash unquoted'
+foreach ($c in ';', '&', '|', "'", '"', '`', '$', '\', '<', '>', '(', ')') {
+    $r = Run "tap 1 2`ntext a/b${c}c"
+    CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch 'input') "a slash doesn't let $c through in text"
+    $r = Run "text-env QA_TEST_SECRET" @{ QA_TEST_SECRET = "a/b${c}c" }
+    CheckRun $r ($r.Code -eq 1 -and $r.Log -notmatch 'input text' -and $r.Out -notmatch [regex]::Escape("b${c}c")) "a slash doesn't let $c through in text-env"
+}
+$r = Run "text-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'a/b c' }
+CheckRun $r ($r.Code -eq 1 -and $r.Log -notmatch 'input text') 'text-env still refuses a space'
 
 # 14. the dump comes from `exec-out`, and a dump with no node is an error naming its bytes (#2211)
 $r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = $dump }

@@ -6,7 +6,8 @@ Tests qa/account.ps1 and qa-flow.ps1's tap-text against a fake adb whose uiautom
 Checks that account.ps1 refuses a non-emulator before any other adb call, takes the details from
 docs/dev-mail.md, taps the centre of each label's bounds (first or last for the doubled IMAP and SMTP fields),
 types the account and the password, never prints the password, and fails with qa-flow's clear line when a
-label never shows. qa-account-grant.test.ps1 covers the POST_NOTIFICATIONS grant (#3092), qa-flow.test.ps1 the
+label never shows. -Account jmap (#3122) reads the JMAP section of the doc and fails by name without it.
+qa-account-grant.test.ps1 covers the POST_NOTIFICATIONS grant (#3092), qa-flow.test.ps1 the
 step parsing; the shared fakes are in qa-account.fakes.ps1.
 
 .EXAMPLE
@@ -47,6 +48,34 @@ $ix = @(0..($r.Log.Count - 1) | Where-Object { $r.Log[$_] -match 'keyevent KEYCO
 Check ($r.Log[$ix[0] - 2] -match 'input text test@example.org' -and $r.Log[$ix[0] - 1] -match 'dumpsys input_method' -and $r.Log[$ix[0] + 1] -match 'exec-out uiautomator') 'BACK comes after typing and the keyboard check, before the next tap-text'
 $r = Run @('-Serial', $S) @{ FAKE_NO_IME = '1' }
 CheckRun $r ($r.Code -eq 0 -and ($r.Log -join "`n") -notmatch 'KEYCODE_BACK') 'with no keyboard showing, BACK is never sent'
+
+# The JMAP account (#3122): its own rows, from the JMAP section of docs/dev-mail.md, not the IMAP table above it.
+$r = Run @('-Serial', $S, '-Account', 'jmap')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'jmap@example.org added') "-Account jmap adds the JMAP account (exit $($r.Code))"
+$taps = @($r.Log | Where-Object { $_ -match 'input tap' } | ForEach-Object { ($_ -replace '^.*input tap ', '').Trim() })
+Check (($taps -join '|') -eq '100 120|100 220|100 1320|100 320|100 420|100 1020|100 1420|100 1220') "it chooses JMAP, then taps Email address, Server, Username, Password or API token and Sign in (got $($taps -join '|'))"
+$typed = @($r.Log | Where-Object { $_ -match 'input text' } | ForEach-Object { ($_ -replace '^.*input text ', '').Trim() })
+Check (($typed -join '|') -eq 'jmap@example.org|https://127.0.0.1:1443/jmap/session|jmap@example.org|password') "it types the JMAP email, the session URL without the cell's note, the user name and the password (got $($typed -join '|'))"
+Check ($r.Out -cnotmatch 'password') 'the JMAP password is not printed'
+
+# A doc without the JMAP section, or without one of its rows: a copy of the scripts reads a changed copy of the doc.
+$tree = Join-Path $dir 'tree'
+$fleet = Join-Path $tree 'scripts/fleet'
+New-Item -ItemType Directory -Force (Join-Path $fleet 'qa'), (Join-Path $tree 'docs') | Out-Null
+foreach ($f in 'qa-flow.ps1', 'emu-guard.ps1', 'qa-emulators.json', 'qa/account.ps1', 'qa/common.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination (Join-Path $fleet $f) }
+$realDoc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../docs/dev-mail.md')
+$copy = @{ ACCOUNT_SCRIPT = (Join-Path $fleet 'qa/account.ps1') }
+Set-Content -LiteralPath (Join-Path $tree 'docs/dev-mail.md') -Value ($realDoc -replace '(?m)^## The JMAP account\s*$', '## JMAP')
+$r = Run @('-Serial', $S, '-Account', 'jmap') $copy
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "no '## The JMAP account' section" -and ($r.Log -join "`n") -notmatch 'input') 'a doc without the JMAP section fails by name before any input'
+$r = Run @('-Serial', $S) $copy
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'test@example.org added') 'the IMAP accounts do not need the JMAP section'
+Set-Content -LiteralPath (Join-Path $tree 'docs/dev-mail.md') -Value ($realDoc -replace '(?m)^\| Server \|.*$', '')
+$r = Run @('-Serial', $S, '-Account', 'jmap') $copy
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "no 'Server' row in docs/dev-mail.md's JMAP account section" -and ($r.Log -join "`n") -notmatch 'input') 'a JMAP section without its Server row fails by name'
+Set-Content -LiteralPath (Join-Path $tree 'docs/dev-mail.md') -Value ($realDoc -replace '`https://127.0.0.1:1443/jmap/session`', '`https://127.0.0.1:1443/jmap/session;id`')
+$r = Run @('-Serial', $S, '-Account', 'jmap') $copy
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'the Server in .* holds characters the text step cannot type' -and ($r.Log -join "`n") -notmatch 'input') 'a Server value with a character outside the set is refused by name, not typed'
 
 $noInbox = (Get-Content -Raw (Join-Path $dir 'dump.xml')) -replace '<node text="Sign in"[^>]*/>', ''
 Set-Content -LiteralPath (Join-Path $dir 'nosignin.xml') -Value $noInbox

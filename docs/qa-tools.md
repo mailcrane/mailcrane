@@ -8,7 +8,7 @@ Paths are `<trusted>/qa/<name>.ps1` and `<trusted>/<name>.ps1`, as in [fleet.md]
 
 ## Helpers in `qa/`
 
-- `account.ps1`: adds the dev-mail test account to the debug app through the real setup screens (#722).
+- `account.ps1`: adds the dev-mail test account to the debug app through the real setup screens (#722). `-Account test2` adds the second IMAP account, and `-Account jmap` adds the JMAP account (#3122).
 - `account-signout.ps1`: signs one dev-mail account out of the app from the server's side, and lets it back in with `-Restore` (#3047).
 - `clear-data.ps1`: clears the debug app's data (`pm clear`) to get a clean app, for example when stuck on the lock screen (#3062).
 - `deliver.ps1`: delivers a PR's `.eml` fixtures, read from the PR's head commit, into dev-mail's mailbox (#2962).
