@@ -133,7 +133,8 @@ pub enum ImportFailure {
         report: ImportReport,
     },
     /// Connecting or talking to the server failed. The message being sent
-    /// when it failed may or may not have arrived.
+    /// when it failed may or may not have arrived. Also `Protocol` when the
+    /// server refuses mail for now (over quota, at a limit).
     #[error("sync failed: {kind:?}")]
     Sync {
         /// How.
@@ -170,6 +171,10 @@ impl From<core::ImportStopped> for ImportFailure {
             core::ImportError::Unreadable => Self::Unreadable { report },
             core::ImportError::TooMany => Self::TooMany { report },
             core::ImportError::FolderGone => Self::FolderGone { report },
+            core::ImportError::ServerRefused => Self::Sync {
+                kind: SyncErrorKind::Protocol,
+                report,
+            },
             core::ImportError::Store(_) => Self::Storage { report },
             core::ImportError::Imap(e) => Self::Sync {
                 kind: SyncError::from(e).kind().into(),

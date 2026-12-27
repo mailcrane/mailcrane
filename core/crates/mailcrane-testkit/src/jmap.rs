@@ -1534,6 +1534,19 @@ fn email_import(
                     .map(|o| o.keys().cloned().collect())
                     .unwrap_or_default()
             };
+            // A mailbox that doesn't exist (deleted by another client) is
+            // an invalid `mailboxIds` (RFC 8621 §4.8, RFC 8620 §5.3).
+            let mailboxes = keys("mailboxIds");
+            if !mailboxes
+                .iter()
+                .all(|m| state.mailboxes.iter().any(|b| &b.id == m))
+            {
+                not_created.insert(
+                    cid.clone(),
+                    json!({"type": "invalidProperties", "properties": ["mailboxIds"]}),
+                );
+                continue;
+            }
             let new_id = state.next_id("imp");
             state.emails.push(Stored {
                 id: new_id.clone(),
@@ -1547,7 +1560,7 @@ fn email_import(
                 subject: header(&raw, "Subject"),
                 from: header(&raw, "From"),
                 raw: raw.clone(),
-                mailboxes: keys("mailboxIds"),
+                mailboxes,
                 keywords: keys("keywords"),
             });
             created_ids.insert(cid.clone(), new_id.clone());

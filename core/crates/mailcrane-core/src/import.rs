@@ -132,6 +132,11 @@ pub enum ImportError {
     /// The folder was deleted on the server.
     #[error("the folder is gone")]
     FolderGone,
+    /// The server refuses mail into the folder for now: the account is over
+    /// its quota, or the server is busy or at a limit (RFC 5530 §3). Every
+    /// later message would get the same answer.
+    #[error("the server refuses mail for now")]
+    ServerRefused,
     /// The local database failed.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -522,7 +527,12 @@ impl Upload for ImapUpload<'_> {
         match self.session.append_with(&self.name, &options, &raw).await {
             Ok(_) => Ok(Uploaded::Done),
             Err(AppendError::TooBig) => Ok(Uploaded::TooLarge),
-            Err(AppendError::Refused { .. }) => Ok(Uploaded::Refused),
+            // Over quota or refused only for now (`LIMIT`, `UNAVAILABLE`...):
+            // every later message would be refused the same way.
+            Err(AppendError::OverQuota | AppendError::Refused { transient: true }) => {
+                Err(ImportError::ServerRefused)
+            }
+            Err(AppendError::Refused { transient: false }) => Ok(Uploaded::Refused),
             Err(AppendError::NoFolder) => Err(ImportError::FolderGone),
             Err(AppendError::Imap(e)) => Err(ImportError::Imap(e)),
         }
@@ -578,6 +588,9 @@ impl Upload for JmapUpload<'_, '_> {
             // A SetError for this message (RFC 8620 §5.3, RFC 8621 §4.8).
             Ok(Imported::NotCreated(kind)) => Ok(match kind.as_str() {
                 "tooLarge" => Uploaded::TooLarge,
+                // We send only valid keywords and dates, so an invalid
+                // property is the mailbox: deleted on the server.
+                "invalidProperties" => return Err(ImportError::FolderGone),
                 // Every later message would be refused the same way.
                 "overQuota" | "rateLimit" | "forbidden" => {
                     return Err(ImportError::Jmap(JmapError::Method(kind)))

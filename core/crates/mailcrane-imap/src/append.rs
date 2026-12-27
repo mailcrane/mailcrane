@@ -134,6 +134,9 @@ pub enum AppendError {
     /// `[NONEXISTENT]` (RFC 5530 §3).
     #[error("the folder is gone")]
     NoFolder,
+    /// The account is over its storage quota: `[OVERQUOTA]` (RFC 5530 §3).
+    #[error("the account is over its quota")]
+    OverQuota,
     /// Any other `NO` or `BAD`; `transient` as for [`ChangeError`].
     #[error("the server refused the message")]
     Refused {
@@ -273,6 +276,8 @@ impl Session {
             AppendError::TooBig
         } else if code_is(code, "TRYCREATE") || code_is(code, "NONEXISTENT") {
             AppendError::NoFolder
+        } else if code_is(code, "OVERQUOTA") {
+            AppendError::OverQuota
         } else {
             AppendError::Refused {
                 transient: refused_for_now(&done),

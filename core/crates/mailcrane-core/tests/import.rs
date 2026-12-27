@@ -508,6 +508,26 @@ async fn a_folder_gone_mid_run_stops() {
 }
 
 #[tokio::test]
+async fn over_quota_or_a_limit_stops_at_the_first_refusal() {
+    for code in ["OVERQUOTA", "LIMIT"] {
+        let s = Imap::start(builder().fault(Fault::RefuseCommandWithCode {
+            text: "APPEND".into(),
+            code: code.into(),
+        }))
+        .await;
+        let Err(stopped) = s.import("Archive", mbox(THREE), &Watch::default()).await else {
+            panic!("went on after {code}");
+        };
+        assert!(
+            matches!(*stopped.error, ImportError::ServerRefused),
+            "{code}"
+        );
+        assert_eq!(stopped.report, ImportReport::default(), "{code}");
+        assert_eq!(s.appends().await.len(), 1, "{code}");
+    }
+}
+
+#[tokio::test]
 async fn too_large_for_the_server_is_skipped() {
     let s = Imap::start(builder().fault(Fault::RefuseCommandWithCode {
         text: "03-Jan-2024".into(),
@@ -670,4 +690,21 @@ async fn jmap_imports_with_received_at_keywords_and_the_mailbox() {
     };
     assert!(matches!(*stopped.error, ImportError::BadTarget));
     assert_eq!(server.method_calls("Email/import").len(), 3);
+
+    // Archive deleted by another client: the first import is refused for
+    // its mailbox, and the run stops.
+    assert!(server.remove_mailbox("mb-archive"));
+    let Err(stopped) = import_jmap(
+        &mut syncer,
+        account,
+        folder("Archive"),
+        emls(&[EML[0]]),
+        &Watch::default(),
+    )
+    .await
+    else {
+        panic!("imported into a deleted mailbox");
+    };
+    assert!(matches!(*stopped.error, ImportError::FolderGone));
+    assert_eq!(server.method_calls("Email/import").len(), 4);
 }
