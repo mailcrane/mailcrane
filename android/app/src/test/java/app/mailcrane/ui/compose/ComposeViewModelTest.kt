@@ -2536,6 +2536,8 @@ class ComposeViewModelTest {
         assertTrue(ComposeResult.Scheduled(1).isSendOutcome())
         assertFalse(ComposeResult.Closed.isSendOutcome())
         assertFalse(ComposeResult.SavedDraft.isSendOutcome())
+        assertFalse(ComposeResult.LeftWithoutFiles(true).isSendOutcome())
+        assertFalse(ComposeResult.LeftWithoutFiles(false).isSendOutcome())
     }
 
     @Test
