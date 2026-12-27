@@ -300,6 +300,13 @@ fn in_database(
     Ok(Arc::new(DatabaseSecrets::for_store(installed, store)?))
 }
 
+/// The key the platform store holds `key` under for the database `store`
+/// has open (#437), for tests that fill a platform store by hand.
+#[cfg(test)]
+pub(crate) fn platform_key(store: &mailcrane_store::Store, key: &SecretKey) -> String {
+    format!("db/{}/{}", store.database_id().expect("database id"), key.as_str())
+}
+
 /// The store the app installed, with keys as given: only through
 /// [`secret_store_at`] or [`secret_store_for`], which name the database.
 fn installed_store() -> Result<Arc<dyn SecretStore>, SecretError> {

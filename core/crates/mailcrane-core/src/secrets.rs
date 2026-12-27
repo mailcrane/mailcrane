@@ -154,15 +154,18 @@ pub fn delete_account_secrets(store: &dyn SecretStore, account_id: i64) -> Resul
 /// per app, and account ids start at 1 in every database, so every key is
 /// stored under the database's id ([`mailcrane_store::Store::database_id`]):
 /// `db/{id}/account/{n}/password`. Another database open in the same process
-/// can't read, replace or delete this one's.
+/// can't read, replace or delete this one's. A copy of the database file
+/// keeps its id, and so shares its secrets: the copy is the same database.
 ///
 /// Secrets stored before the change are under `account/{n}/...` alone. Only
 /// a database that had accounts then may take them, and only one: the first
-/// to find one claims them all, in the store itself, so a second database
-/// never does, in this process or a later one. A read that misses moves the
-/// old key: the new one is put first, then the old one deleted, so a failure
-/// between leaves both and never neither; a later read (or the account's
-/// removal) deletes what is left.
+/// whose read finds one claims them all, in the store itself, so another
+/// database never does afterwards. One app process uses the store: the claim
+/// is a read then a write, guarded in this process only. A read that misses
+/// moves the old key: the new one is put first, then the old one deleted, so
+/// a failure between leaves both and never neither; a later read (or the
+/// account's removal) deletes what is left. Removal and that clean-up only
+/// touch old keys once this database has claimed them.
 pub struct DatabaseSecrets {
     inner: Arc<dyn SecretStore>,
     database_id: String,
@@ -173,9 +176,34 @@ pub struct DatabaseSecrets {
 /// never claim them for two databases, or move one key twice.
 static LEGACY: Mutex<()> = Mutex::new(());
 
-/// The keys whose old copies this process has already looked for, so a
-/// read looks once, not every time.
-static SWEPT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// What this process already knows, so a read doesn't look again: the keys
+/// whose old copies are gone (`db/{id}/...`), and the databases another
+/// claimed the old keys for (their ids).
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Known {
+    swept: HashSet<String>,
+    not_adopters: HashSet<String>,
+}
+
+fn known<T>(f: impl FnOnce(&mut Known) -> T) -> T {
+    f(KNOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(Known::default))
+}
+
+/// Who holds the old keys, as far as one database is concerned.
+#[derive(PartialEq, Eq)]
+enum Adopter {
+    /// No database has claimed them yet.
+    Nobody,
+    /// This database.
+    This,
+    /// Another database: never this one's.
+    Another,
+}
 
 impl DatabaseSecrets {
     /// `inner`'s secrets for the database named `database_id`, which may
@@ -201,59 +229,44 @@ impl DatabaseSecrets {
         Ok(Self::new(inner, database_id, legacy))
     }
 
-    /// Whether this database takes the old keys, claiming them if no
-    /// database has. Call with [`LEGACY`] held.
-    fn adopts_legacy(&self) -> Result<bool, SecretError> {
-        if !self.legacy {
-            return Ok(false);
-        }
-        let marker = SecretKey::legacy_adopter();
-        match self.inner.get(&marker)? {
-            Some(adopter) => Ok(adopter.expose() == self.database_id.as_bytes()),
-            None => {
-                self.inner
-                    .put(&marker, &Secret::new(self.database_id.as_bytes().to_vec()))?;
-                Ok(true)
-            }
-        }
+    /// Whether this database may still look at the old keys.
+    fn may_hold_legacy(&self) -> bool {
+        self.legacy && !known(|k| k.not_adopters.contains(&self.database_id))
     }
 
-    /// Deletes the old copy of `key` if this database owns it, once per
-    /// key and process. Best effort: a failure is tried again next time.
+    /// Who holds the old keys. Call with [`LEGACY`] held.
+    fn adopter(&self) -> Result<Adopter, SecretError> {
+        let adopter = match self.inner.get(&SecretKey::legacy_adopter())? {
+            None => Adopter::Nobody,
+            Some(id) if id.expose() == self.database_id.as_bytes() => Adopter::This,
+            Some(_) => Adopter::Another,
+        };
+        if adopter == Adopter::Another {
+            known(|k| k.not_adopters.insert(self.database_id.clone()));
+        }
+        Ok(adopter)
+    }
+
+    /// Deletes the old copy of `key` if this database has claimed the old
+    /// keys, once per key and process. Best effort: a failure is tried
+    /// again next time.
     fn sweep(&self, key: &SecretKey, scoped: &SecretKey) {
-        if !self.legacy || swept(scoped) {
+        if !self.may_hold_legacy() || known(|k| k.swept.contains(scoped.as_str())) {
             return;
         }
         let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
-        let deleted = match self.inner.get(key) {
-            Ok(None) => true,
-            Ok(Some(_)) => match self.adopts_legacy() {
-                Ok(true) => self.inner.delete(key).is_ok(),
-                Ok(false) => true,
-                Err(_) => false,
-            },
+        let done = match self.adopter() {
+            Ok(Adopter::This) => self.inner.delete(key).is_ok(),
+            // Unclaimed, the old key may be another database's: left for
+            // the read that needs it, and looked at again in a later
+            // process.
+            Ok(Adopter::Nobody | Adopter::Another) => true,
             Err(_) => false,
         };
-        if deleted {
-            mark_swept(scoped);
+        if done {
+            known(|k| k.swept.insert(scoped.as_str().to_owned()));
         }
     }
-}
-
-fn swept(scoped: &SecretKey) -> bool {
-    SWEPT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|keys| keys.contains(scoped.as_str()))
-}
-
-fn mark_swept(scoped: &SecretKey) {
-    SWEPT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert_with(HashSet::new)
-        .insert(scoped.as_str().to_owned());
 }
 
 impl SecretStore for DatabaseSecrets {
@@ -267,7 +280,7 @@ impl SecretStore for DatabaseSecrets {
             self.sweep(key, &scoped);
             return Ok(Some(value));
         }
-        if !self.legacy {
+        if !self.may_hold_legacy() || known(|k| k.swept.contains(scoped.as_str())) {
             return Ok(None);
         }
         let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -275,37 +288,42 @@ impl SecretStore for DatabaseSecrets {
         if let Some(value) = self.inner.get(&scoped)? {
             return Ok(Some(value));
         }
+        let adopter = self.adopter()?;
+        if adopter == Adopter::Another {
+            return Ok(None);
+        }
         let Some(value) = self.inner.get(key)? else {
+            // Nothing writes the old keys any more: none will turn up.
+            known(|k| k.swept.insert(scoped.as_str().to_owned()));
             return Ok(None);
         };
-        if !self.adopts_legacy()? {
-            return Ok(None);
+        if adopter == Adopter::Nobody {
+            // Claimed only now, by a read that uses what it found.
+            self.inner.put(
+                &SecretKey::legacy_adopter(),
+                &Secret::new(self.database_id.as_bytes().to_vec()),
+            )?;
         }
         self.inner.put(&scoped, &value)?;
         // After the put, so a failure here leaves the secret under both
         // keys; the next read deletes the old one.
         if self.inner.delete(key).is_ok() {
-            mark_swept(&scoped);
+            known(|k| k.swept.insert(scoped.as_str().to_owned()));
         }
         Ok(Some(value))
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
-        let scoped = self.inner.delete(&key.in_database(&self.database_id));
-        if !self.legacy {
-            return scoped;
+        self.inner.delete(&key.in_database(&self.database_id))?;
+        if self.may_hold_legacy() {
+            // Best effort, as an old key that can't be read or deleted
+            // (after a restore to another device) mustn't keep the account.
+            let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(Adopter::This) = self.adopter() {
+                let _ = self.inner.delete(key);
+            }
         }
-        let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
-        let legacy = match self.inner.get(key) {
-            Ok(Some(_)) => match self.adopts_legacy() {
-                Ok(true) => self.inner.delete(key),
-                Ok(false) => Ok(()),
-                Err(err) => Err(err),
-            },
-            Ok(None) => Ok(()),
-            Err(err) => Err(err),
-        };
-        scoped.and(legacy)
+        Ok(())
     }
 
     fn shared(&self) -> Option<Arc<dyn SecretStore>> {

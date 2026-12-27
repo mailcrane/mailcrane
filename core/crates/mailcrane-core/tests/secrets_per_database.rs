@@ -101,15 +101,63 @@ fn the_older_keys_move_to_one_database_only() -> R {
 }
 
 /// Removing an account of the database that took the older keys removes
-/// its older ones too, even if never read.
+/// its older ones too, even if never read; before a claim, or from another
+/// database, it leaves them.
 #[test]
-fn removing_an_account_removes_its_older_keys() -> R {
+fn removing_an_account_removes_its_older_keys_once_claimed() -> R {
     let platform = Arc::new(MemorySecretStore::new());
-    platform.put(&SecretKey::account_password(4), &secret("pw"))?;
-    platform.put(&SecretKey::oauth_refresh_token(4), &secret("t"))?;
+    platform.put(&SecretKey::account_password(1), &secret("pw-1"))?;
+    platform.put(&SecretKey::account_password(4), &secret("pw-4"))?;
+    platform.put(&SecretKey::oauth_refresh_token(4), &secret("t-4"))?;
     let a = DatabaseSecrets::new(platform.clone(), "rm-a".into(), true);
+    let b = DatabaseSecrets::new(platform.clone(), "rm-b".into(), true);
+    delete_account_secrets(&b, 4)?;
     delete_account_secrets(&a, 4)?;
-    assert_eq!(platform.keys(), ["legacy/adopted-by"]);
+    assert_eq!(platform.keys().len(), 3, "unclaimed: kept");
+    assert_eq!(read(&a, &SecretKey::account_password(1))?, Some(b"pw-1".to_vec()));
+    delete_account_secrets(&b, 4)?;
+    assert_eq!(platform.keys().len(), 4, "not B's");
+    delete_account_secrets(&a, 4)?;
+    assert_eq!(
+        platform.keys(),
+        ["db/rm-a/account/1/password", "legacy/adopted-by"]
+    );
+    Ok(())
+}
+
+/// A database with secrets of its own never claims the older keys just by
+/// reading its own: they may be another database's.
+#[test]
+fn reading_its_own_secret_claims_nothing() -> R {
+    let platform = Arc::new(MemorySecretStore::new());
+    platform.put(&SecretKey::account_password(1), &secret("a-old"))?;
+    let b = DatabaseSecrets::new(platform.clone(), "own-b".into(), true);
+    b.put(&SecretKey::account_password(1), &secret("b-new"))?;
+    assert_eq!(read(&b, &SecretKey::account_password(1))?, Some(b"b-new".to_vec()));
+    assert_eq!(
+        platform.keys(),
+        ["account/1/password", "db/own-b/account/1/password"]
+    );
+    let a = DatabaseSecrets::new(platform.clone(), "own-a".into(), true);
+    assert_eq!(read(&a, &SecretKey::account_password(1))?, Some(b"a-old".to_vec()));
+    Ok(())
+}
+
+/// An older key that can no longer be deleted (app data restored to another
+/// device) never keeps an account from being removed.
+#[test]
+fn an_older_key_that_cant_be_deleted_never_blocks_a_removal() -> R {
+    let platform = Arc::new(FailingLegacyDelete {
+        inner: MemorySecretStore::new(),
+        fail: AtomicBool::new(false),
+    });
+    platform.put(&SecretKey::account_password(1), &secret("pw"))?;
+    let a = DatabaseSecrets::new(platform.clone(), "unread-a".into(), true);
+    assert!(read(&a, &SecretKey::account_password(1))?.is_some(), "claimed");
+    a.put(&SecretKey::account_password(2), &secret("new"))?;
+    platform.fail.store(true, Ordering::SeqCst);
+    delete_account_secrets(&a, 2)?;
+    assert!(read(&a, &SecretKey::account_password(2))?.is_none());
     Ok(())
 }
 
@@ -117,6 +165,12 @@ fn removing_an_account_removes_its_older_keys() -> R {
 struct FailingLegacyDelete {
     inner: MemorySecretStore,
     fail: AtomicBool,
+}
+
+impl FailingLegacyDelete {
+    fn fails(&self, key: &SecretKey) -> bool {
+        self.fail.load(Ordering::SeqCst) && key.as_str().starts_with("account/")
+    }
 }
 
 impl SecretStore for FailingLegacyDelete {
@@ -127,8 +181,8 @@ impl SecretStore for FailingLegacyDelete {
         self.inner.get(key)
     }
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
-        if self.fail.load(Ordering::SeqCst) && key.as_str().starts_with("account/") {
-            return Err(SecretError::Unavailable);
+        if self.fails(key) {
+            return Err(SecretError::Invalidated);
         }
         self.inner.delete(key)
     }
