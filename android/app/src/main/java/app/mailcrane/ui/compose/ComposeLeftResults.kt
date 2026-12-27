@@ -107,6 +107,7 @@ fun ComposeResult.isSendOutcome(): Boolean =
         -> true
         ComposeResult.Closed,
         ComposeResult.SavedDraft,
+        is ComposeResult.LeftWithoutFiles,
         -> false
     }
 
