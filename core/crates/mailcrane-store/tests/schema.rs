@@ -134,6 +134,7 @@ fn every_table_and_index_exists() -> R {
         // What deleted messages were (#2940).
         "idx_gone_copies_folder",
         "idx_gone_copies_gone_at",
+        "idx_gone_copies_seq",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
