@@ -7,6 +7,7 @@
 pub mod account;
 pub mod actions;
 pub mod attachments;
+pub mod blocked;
 pub mod calendar;
 pub mod compose;
 pub mod contacts;
@@ -17,6 +18,7 @@ pub mod fixtures;
 pub mod flags;
 pub mod folder_admin;
 pub mod folder_match;
+pub mod freemail;
 pub mod links;
 pub mod lookalike;
 pub mod mdn;

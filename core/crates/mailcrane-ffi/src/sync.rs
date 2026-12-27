@@ -1233,14 +1233,18 @@ impl SyncEngine {
             self.run_jmap_user(account, |s| {
                 Box::pin(async move {
                     let _ = s.replay_actions(clock.now()).await;
-                    s.sync_folder(FolderId(folder_id)).await
+                    let synced = s.sync_folder(FolderId(folder_id)).await;
+                    s.run_block_list(clock.now()).await;
+                    synced
                 })
             })
         } else {
             self.run_jmap(account, |s| {
                 Box::pin(async move {
                     let _ = s.replay_actions(clock.now()).await;
-                    s.sync_folder(FolderId(folder_id)).await
+                    let synced = s.sync_folder(FolderId(folder_id)).await;
+                    s.run_block_list(clock.now()).await;
+                    synced
                 })
             })
         };

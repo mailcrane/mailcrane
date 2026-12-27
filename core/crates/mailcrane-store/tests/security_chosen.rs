@@ -161,6 +161,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
              ALTER TABLE outbox DROP COLUMN keep_photo_details;
              ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              DROP TABLE templates;
+             DROP TABLE blocked_senders;
              PRAGMA user_version = 75;",
         )?;
         db.execute("UPDATE drafts SET pgp_sign = 1 WHERE id = ?1", [signed.0])?;
@@ -170,7 +171,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 82);
+    assert_eq!(store.schema_version()?, 83);
     let chosen = |id| -> Result<bool, Box<dyn std::error::Error>> {
         Ok(store.get_draft(id)?.ok_or("draft")?.fields.security.chosen)
     };

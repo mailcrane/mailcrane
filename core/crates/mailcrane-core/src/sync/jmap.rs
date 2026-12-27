@@ -623,6 +623,21 @@ impl<'a> JmapSyncer<'a> {
         .await
     }
 
+    /// Runs the account's block list (#3017) on new inbox mail, then sends
+    /// the moves it queued. Never fails: a failure leaves the mail for the
+    /// next sync, and its notification waits for that.
+    pub async fn run_block_list(&mut self, now: i64) {
+        match crate::rules::apply_block_list(self.store, self.account, now, self.listener) {
+            Ok(report) if report.blocked > 0 => {
+                if self.replay_actions(now).await.is_err() {
+                    tracing::warn!("the block list's moves were not sent");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "the block list did not run"),
+        }
+    }
+
     /// Carries the account's queued message actions out on the server,
     /// oldest first (RFC 8621 §4.6 `Email/set`): read and flag states as
     /// keywords, moves as `mailboxIds`, deletion for good as `destroy`. Stops
