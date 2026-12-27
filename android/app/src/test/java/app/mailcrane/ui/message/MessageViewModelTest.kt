@@ -2455,6 +2455,62 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aVeryLongPlainLinkStopsAtThePreviewAndNeverOpens() =
+        runTest {
+            // #3127: one tap on a 600,000-character link crashed the app (the binder refused the intent).
+            val link = "https://example.org/" + "a".repeat(600_000)
+            val vm = messageViewModel(FakeMessageCore(plain = true))
+            ready(vm)
+            vm.onLinkTapped(link)
+            val preview = vm.linkPreview.value
+            assertEquals(link, preview?.url)
+            assertEquals(true, preview?.tooLong)
+            vm.openPreviewedLink()
+            assertNull(vm.linkPreview.value)
+            vm.onLinkTapped("mailto:a@example.org")
+            // The only effect is the mailto: the long link never opened.
+            assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
+
+    @Test
+    fun aVeryLongLinkStopsInHtmlWithTheSettingOffAndKeepsTheCoresWarnings() =
+        runTest {
+            val link = "https://example.org/" + "a".repeat(600_000)
+            val html = messageViewModel(settings = FakeAppSettings(confirmLinks = false))
+            assertTrue(ready(html).message.body is MessageBody.Html)
+            html.onLinkTapped(link)
+            assertEquals(true, html.linkPreview.value?.tooLong)
+
+            val ip = "https://192.0.2.1/" + "a".repeat(600_000)
+            val plainIp = messageViewModel(FakeMessageCore(plain = true), checker = warning(LinkWarning.IpAddress))
+            ready(plainIp)
+            plainIp.onLinkTapped(ip)
+            val preview = plainIp.linkPreview.value
+            assertEquals(true, preview?.tooLong)
+            assertEquals(listOf(LinkWarning.IpAddress), preview?.check?.warnings)
+        }
+
+    @Test
+    fun aLinkAtTheCapOpensAndOnePastItStops() =
+        runTest {
+            val base = "https://example.org/"
+            val atCap = base + "a".repeat(MAX_WEB_LINK_CHARS - base.length)
+            assertEquals(8_192, atCap.length)
+            val vm = messageViewModel(FakeMessageCore(plain = true))
+            ready(vm)
+            vm.onLinkTapped(atCap)
+            assertNull(vm.linkPreview.value)
+            assertEquals(MessageEffect.OpenLink(atCap), vm.effects.first())
+
+            val pastCap = atCap + "a"
+            val other = messageViewModel(FakeMessageCore(plain = true))
+            ready(other)
+            other.onLinkTapped(pastCap)
+            assertEquals(pastCap, other.linkPreview.value?.url)
+            assertEquals(true, other.linkPreview.value?.tooLong)
+        }
+
+    @Test
     fun theCoreGetsTheTappedUrlTheCleanedUrlAndTheBodyLinks() =
         runTest {
             val seen = mutableListOf<Triple<String, String, List<LinkText>>>()

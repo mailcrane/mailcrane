@@ -1,6 +1,5 @@
 package app.mailcrane.ui.message
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -342,10 +341,19 @@ fun MessageScreen(
             MessageEffect.TrustFailed ->
                 snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
             is MessageEffect.OpenLink ->
-                followLink(effect.url, open?.message?.accountId, context, composeTo) {
+                followLink(
+                    effect.url,
+                    open?.message?.accountId,
+                    context,
+                    composeTo,
+                    cantOpen = { snackbar.showSnackbar(resources.getString(R.string.link_cant_open)) },
+                ) {
                     snackbar.showSnackbar(resources.getString(R.string.share_link_refused))
                 }
-            is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
+            is MessageEffect.OpenUnsubscribePage ->
+                if (!openLink(context, Uri.parse(effect.url))) {
+                    snackbar.showSnackbar(resources.getString(R.string.link_cant_open))
+                }
             is MessageEffect.Unsubscribed ->
                 snackbar.showSnackbar(
                     resources.getString(
@@ -388,6 +396,9 @@ fun MessageScreen(
             preview = preview,
             onOpen = viewModel::openPreviewedLink,
             onDismiss = viewModel::dismissLinkPreview,
+            onCopyFailed = {
+                snackbarScope.launch { snackbar.showSnackbar(resources.getString(R.string.link_cant_copy)) }
+            },
         )
     }
     var snoozing by rememberSaveable { mutableStateOf(false) }
@@ -1667,36 +1678,46 @@ internal fun mailtoIn(url: String): MailtoResult? =
 /**
  * Follows a tapped link, in the reader and in a conversation card alike (#2359). A mail link opens Mailcrane's own
  * Compose from [accountId], the message's account (#1341): sent out, it would come back as a second Mailcrane on top
- * of this one. One past the share's limits calls [refused]. A web link opens the browser; any other does nothing.
+ * of this one. One past the share's limits calls [refused]. A web link opens the browser, or calls [cantOpen] when
+ * [openLink] couldn't (#3127); any other does nothing.
  */
 internal suspend fun followLink(
     url: String,
     accountId: Long?,
     context: Context,
     composeTo: (ComposePrefill) -> Unit,
+    cantOpen: suspend () -> Unit,
     refused: suspend () -> Unit,
 ) {
     when (val mail = mailtoIn(url)) {
-        null -> openLink(context, Uri.parse(url))
+        null -> if (!openLink(context, Uri.parse(url))) cantOpen()
         is MailtoResult.Prefill -> composeTo(mail.prefill.copy(accountId = accountId?.takeIf { it > 0 }))
         MailtoResult.Refused -> refused()
     }
 }
 
-/** Opens a tapped web link in the browser; never inside Mailcrane. A mail link is [mailtoIn]'s. */
+/**
+ * Opens a tapped web link in the browser; never inside Mailcrane. A mail link is [mailtoIn]'s, and any other scheme
+ * does nothing (true: nothing failed). False when a web link couldn't be opened (#3127): one over
+ * [MAX_WEB_LINK_CHARS] is never handed over, and whatever `startActivity` throws is caught (no app for it, or the
+ * platform's `RuntimeException` for a transaction the binder refused), so a sender's link can't crash the app.
+ */
 internal fun openLink(
     context: Context,
     uri: Uri,
-) {
+): Boolean {
     val intent =
         when (uri.scheme?.lowercase()) {
             "https", "http" -> Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
-            else -> return
+            else -> return true
         }
-    try {
+    if (tooLongToOpen(uri.toString())) return false
+    return try {
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    } catch (_: ActivityNotFoundException) {
-        // No app can open it; nothing to do.
+        true
+    } catch (_: RuntimeException) {
+        // ActivityNotFoundException included.
+        false
     }
 }
 

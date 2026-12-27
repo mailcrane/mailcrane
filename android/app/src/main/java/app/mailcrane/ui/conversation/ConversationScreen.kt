@@ -43,6 +43,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -1713,11 +1714,15 @@ private fun LoadedMessageBody(
     }
     val attachments = rememberAttachmentHandlers(viewModel)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
+    val copyFailedScope = rememberCoroutineScope()
     linkPreview?.let { preview ->
         LinkPreviewDialog(
             preview = preview,
             onOpen = viewModel::openPreviewedLink,
             onDismiss = viewModel::dismissLinkPreview,
+            onCopyFailed = {
+                copyFailedScope.launch { snackbar.showSnackbar(resources.getString(R.string.link_cant_copy)) }
+            },
         )
     }
     // Per message, kept while it scrolls away, while it is held and across a rotation: the lazy list saves each item's
@@ -1781,7 +1786,13 @@ internal suspend fun cardEffect(
     when (effect) {
         // A mail link opens Compose from the message's account, as in the reader (#1341).
         is MessageEffect.OpenLink ->
-            followLink(effect.url, accountId, context, composeTo) {
+            followLink(
+                effect.url,
+                accountId,
+                context,
+                composeTo,
+                cantOpen = { notify(resources.getString(R.string.link_cant_open)) },
+            ) {
                 notify(resources.getString(R.string.share_link_refused))
             }
         is MessageEffect.ActionRefused ->
