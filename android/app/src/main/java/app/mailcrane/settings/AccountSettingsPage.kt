@@ -80,7 +80,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** What an account's page can open in its place (#775); its trusted picture senders since #2024. */
-enum class AccountSubPage { RULES, SERVER, SIGNATURE, TRUSTED_IMAGES }
+enum class AccountSubPage { RULES, SERVER, SIGNATURE, TRUSTED_IMAGES, RECIPIENT_CHECKS }
 
 /**
  * Lets the page's sections open its Rules, Server settings, Signature (#775, #1284) and trusted picture senders
@@ -169,6 +169,11 @@ internal fun AccountSettingsPage(
                     onBack = { subPage = null },
                     key = trustedImagesKey(account.id),
                 )
+                return@PageViewModels
+            }
+            AccountSubPage.RECIPIENT_CHECKS -> {
+                BackHandler { subPage = null }
+                RecipientChecksScreen(accountId = account.id, onBack = { subPage = null })
                 return@PageViewModels
             }
             null -> Unit
@@ -452,6 +457,7 @@ private fun AccountPageScope.AccountRows(
             DisplayNameSection(account, onChanged = onChanged, jmap = state.details?.protocol == AccountProtocol.JMAP)
         },
         signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
+        recipientChecks = { RecipientChecksRow(account.id, onOpen = { open(AccountSubPage.RECIPIENT_CHECKS) }) },
         sentCopies = { SaveSentSection(account.id) },
         readReceipts = { ReadReceiptsSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
@@ -477,6 +483,8 @@ internal fun AccountRowsContent(
     yourName: @Composable () -> Unit,
     signature: @Composable () -> Unit,
     sentCopies: @Composable () -> Unit,
+    /** The own domains for Compose's outside note and the Reply all question (#3020). */
+    recipientChecks: @Composable () -> Unit = {},
     /** Ask or Never for the read receipts other senders ask for (#264). */
     readReceipts: @Composable () -> Unit = {},
     colour: @Composable () -> Unit,
@@ -493,6 +501,7 @@ internal fun AccountRowsContent(
     }
     Highlightable(listOf(DISPLAY_NAME_KEY)) { yourName() }
     Highlightable(listOf(SIGNATURE_KEY)) { signature() }
+    recipientChecks()
     OpeningRow(
         title = stringResource(R.string.account_page_notifications_header),
         summary = stringResource(R.string.account_page_notifications_summary),

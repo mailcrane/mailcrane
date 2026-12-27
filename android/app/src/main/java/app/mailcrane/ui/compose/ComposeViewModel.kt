@@ -233,6 +233,20 @@ data class KeyQuery(
     val round: Int,
 )
 
+/** What the outside note was checked for (#3020): the From account and the To and Cc chips. */
+internal data class OutsideQuery(
+    val accountId: Long?,
+    val to: List<String>,
+    val cc: List<String>,
+)
+
+internal fun ComposeUiState.outsideQuery() =
+    OutsideQuery(
+        accountId = fromAccountId,
+        to = to.chips.filter { it.isValid }.map { it.text },
+        cc = cc.chips.filter { it.isValid }.map { it.text },
+    )
+
 internal fun ComposeUiState.keyQuery() =
     KeyQuery(fromAccountId, keyAddresses, originalEncrypted, securityScheme, adviceRound)
 
@@ -471,7 +485,17 @@ data class ComposeUiState(
     val forgotAttachment: ForgotAttachmentPrompt? = null,
     /** Asking whether to turn encryption off on a reply to encrypted mail (#529, amendment 6). */
     val confirmingPlainReply: Boolean = false,
+    /**
+     * The To and Cc recipients outside the From account's own domains (#3020), in the order written, for the note
+     * under the fields and the chips' tint. Empty when the note is off for the account or it has no own domains.
+     */
+    val outsideRecipients: List<String> = emptyList(),
+    /** The own domains [outsideRecipients] was checked against, as the note names them (#3020). */
+    val outsideOf: List<String> = emptyList(),
 ) {
+    /** [outsideRecipients] in lower case, to mark each chip (#3020). */
+    val outsideSet: Set<String> get() = outsideRecipients.mapTo(HashSet()) { it.lowercase() }
+
     fun field(which: RecipientField) =
         when (which) {
             RecipientField.TO -> to
@@ -2714,7 +2738,39 @@ class ComposeViewModel
 
         // Last in the class (rule 122): everything it reads is declared above. With the crypto flag off, nothing is
         // asked (#529).
+
+        /** Each From account's own domains for the outside note (#3020), read once per Compose. */
+        private val ownDomains = mutableMapOf<Long, List<String>>()
+
+        /**
+         * Checks the To and Cc chips against the From account's own domains (#3020) whenever either changes: a
+         * changed From checks again with its own list. Only finished chips count, not text still being typed.
+         */
+        private suspend fun refreshOutside(query: OutsideQuery) {
+            val account = query.accountId
+            val domains =
+                if (account == null) {
+                    emptyList()
+                } else {
+                    ownDomains[account] ?: runCatching { core.outsideNoteDomains(account) }
+                        .getOrDefault(emptyList())
+                        .also { ownDomains[account] = it }
+                }
+            val outside =
+                if (domains.isEmpty() || query.to.isEmpty() && query.cc.isEmpty()) {
+                    emptyList()
+                } else {
+                    runCatching { core.outsideRecipients(domains, query.to, query.cc) }.getOrDefault(emptyList())
+                }
+            _state.update {
+                if (it.outsideQuery() == query) it.copy(outsideRecipients = outside, outsideOf = domains) else it
+            }
+        }
+
         init {
+            viewModelScope.launch {
+                _state.map { it.outsideQuery() }.distinctUntilChanged().collectLatest { refreshOutside(it) }
+            }
             if (CryptoUi.enabled) {
                 viewModelScope.launch {
                     _state.map { it.keyQuery() }.distinctUntilChanged().collectLatest { refreshAdvice(it) }

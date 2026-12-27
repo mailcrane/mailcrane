@@ -388,6 +388,33 @@ class ComposeViewModelTest {
             forgotGate?.await()
             return forgot(draft)
         }
+
+        /** Each account's own domains for the outside note (#3020), and the accounts they were read for. */
+        var ownDomains: Map<Long, List<String>> = emptyMap()
+        val ownDomainsRead = mutableListOf<Long>()
+
+        override suspend fun outsideNoteDomains(accountId: Long): List<String> {
+            ownDomainsRead += accountId
+            return ownDomains[accountId].orEmpty()
+        }
+
+        /** As the core: the address's domain, or a subdomain of it, is inside; each address once. */
+        override fun outsideRecipients(
+            ownDomains: List<String>,
+            to: List<String>,
+            cc: List<String>,
+        ): List<String> =
+            (to + cc)
+                .map { if ('<' in it) it.substringAfter('<').substringBefore('>') else it.trim() }
+                .filter { address ->
+                    val domain = address.substringAfterLast('@').lowercase()
+                    ownDomains.none { domain == it || domain.endsWith(".$it") }
+                }.distinctBy { it.lowercase() }
+
+        /** What [replyAllToConfirm] answers (#3020). */
+        var replyAllCount: Int? = null
+
+        override suspend fun replyAllToConfirm(messageId: Long): Int? = replyAllCount
     }
 
     @Before

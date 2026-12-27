@@ -48,6 +48,8 @@ import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ComposeScreen
 import app.mailcrane.ui.compose.DraftRequest
 import app.mailcrane.ui.compose.LeftSendsViewModel
+import app.mailcrane.ui.compose.ReplyAllConfirmViewModel
+import app.mailcrane.ui.compose.ReplyAllDialog
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
@@ -128,6 +130,22 @@ fun MailHome(
     // (#1130 review). Saved, so a rotation doesn't lose one.
     val undoNotes = rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val undoer: UndoSendViewModel = hiltViewModel()
+    val replyAll: ReplyAllConfirmViewModel = hiltViewModel()
+    val replyToOpen by replyAll.open.collectAsStateWithLifecycle()
+    LaunchedEffect(replyToOpen) {
+        replyToOpen?.let {
+            openCompose(newReply = it)
+            replyAll.opened()
+        }
+    }
+    replyAll.asking.collectAsStateWithLifecycle().value?.let { ask ->
+        ReplyAllDialog(
+            count = ask.count,
+            onReplyAll = replyAll::replyAll,
+            onSenderOnly = replyAll::senderOnly,
+            onDismiss = replyAll::cancel,
+        )
+    }
     UndoSendOffers(
         offer = undoable,
         snackbar = undoSnackbar,
@@ -285,9 +303,8 @@ fun MailHome(
                     onCompose = {
                         openCompose()
                     },
-                    onReply = {
-                        openCompose(newReply = it)
-                    },
+                    // A Reply all to many people asks first (#3020); every other reply opens at once.
+                    onReply = replyAll::request,
                     onOpenDraft = {
                         openCompose(newDraft = it)
                     },
