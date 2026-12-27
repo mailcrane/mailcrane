@@ -1107,7 +1107,8 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
     assert_eq!(on(), HashSet::from([id]));
     let script = server.scripts()[SCRIPT_NAME].clone();
     let test = "anyof(header :matches \"list-id\" \"*<*shop.example*>*\", \
-                allof(not header :contains \"list-id\" \"<\", header :contains \"list-id\" \"shop.example\"))";
+                allof(not header :contains \"list-id\" [\"<\", \">\", \" \"], \
+                header :contains \"list-id\" \".\", header :contains \"list-id\" \"shop.example\"))";
     assert!(script.contains(test), "{script}");
     // The script an older version (before #1734) uploaded for the same rule.
     let old = script.replace(test, "header :matches \"list-id\" \"*<*shop.example*>*\"");

@@ -268,10 +268,11 @@ fn domain_tests(domains: &[&str], comparator: &str) -> Vec<String> {
 /// character can't match on the device either, so it is `false`, never a
 /// live wildcard. A List-Id without brackets (`List-Id: deals.shop.example.com`,
 /// which RFC 2919 §3 doesn't allow but some senders write) is the id on the
-/// device, so the second test matches the text anywhere in a value that holds
-/// no `<` (#1734). The device also wants that bare value to be one id (no
-/// space, at least one dot); Sieve can't say so, so a bare value the device
-/// refuses can still match here.
+/// device, so the second test matches the text anywhere in a value that is
+/// one id as `list_id_of` reads it: no `<`, `>` or space, and a dot (#1734).
+/// A bare value with another character outside the id's set (a tab, `é`)
+/// still matches here and not on the device: Sieve has no character
+/// classes, and such a value is rarer still.
 fn list_id_test(text: &str, comparator: &str) -> String {
     let id = text.trim_start_matches('<').trim_end_matches('>');
     let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=');
@@ -281,7 +282,8 @@ fn list_id_test(text: &str, comparator: &str) -> String {
     let header = "\"list-id\"";
     format!(
         "anyof(header :matches{comparator} {header} {}, \
-         allof(not header :contains{comparator} {header} \"<\", header :contains{comparator} {header} {}))",
+         allof(not header :contains{comparator} {header} [\"<\", \">\", \" \"], \
+         header :contains{comparator} {header} \".\", header :contains{comparator} {header} {}))",
         quote(&format!("*<*{id}*>*")),
         quote(id)
     )
@@ -521,7 +523,8 @@ mod tests {
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  fileinto \"Bills\";\r\n}}\r\n\
              elsif anyof(header :matches \"list-id\" \"*<*news.example.net*>*\", \
-             allof(not header :contains \"list-id\" \"<\", header :contains \"list-id\" \"news.example.net\")) \
+             allof(not header :contains \"list-id\" [\"<\", \">\", \" \"], \
+             header :contains \"list-id\" \".\", header :contains \"list-id\" \"news.example.net\")) \
              {{\r\n  discard;\r\n}}\r\n"
         );
         assert_eq!(script, want);
@@ -627,7 +630,8 @@ mod tests {
     fn list_id_want(c: &str, id: &str) -> String {
         format!(
             "anyof(header :matches{c} \"list-id\" \"*<*{id}*>*\", \
-             allof(not header :contains{c} \"list-id\" \"<\", header :contains{c} \"list-id\" \"{id}\"))"
+             allof(not header :contains{c} \"list-id\" [\"<\", \">\", \" \"], \
+             header :contains{c} \"list-id\" \".\", header :contains{c} \"list-id\" \"{id}\"))"
         )
     }
 
@@ -659,7 +663,7 @@ mod tests {
 
     /// #1734: a List-Id written without brackets (`List-Id: deals.shop.example.com`,
     /// which RFC 2919 §3 doesn't allow) is the id on the device (`list_id_of`), so
-    /// on the server too the text may be anywhere in a value that holds no `<`.
+    /// on the server too the text may be anywhere in a value that is one bare id.
     #[test]
     fn a_list_id_test_also_matches_a_value_without_brackets() {
         let bare = list_id_want;
