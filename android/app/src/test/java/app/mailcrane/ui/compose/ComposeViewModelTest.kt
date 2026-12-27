@@ -4079,7 +4079,7 @@ class ComposeViewModelTest {
         // #2873 review: the files left out still counted, so an empty draft was saved, "Draft saved" with it.
         val core = identityCore()
         val vm = viewModel(core)
-        vm.start(1, prefill = ComposePrefill(attachments = shared.attachments))
+        vm.start(1, prefill = ComposePrefill(to = "", attachments = shared.attachments))
         vm.requestClose()
         vm.requestClose()
         assertEquals(ComposeResult.LeftWithoutFiles(false), vm.state.value.result)
