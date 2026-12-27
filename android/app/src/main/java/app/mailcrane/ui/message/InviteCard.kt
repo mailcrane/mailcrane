@@ -474,5 +474,8 @@ private fun addToCalendar(
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(context, R.string.invite_no_calendar, Toast.LENGTH_SHORT).show()
+    } catch (_: RuntimeException) {
+        // The sender wrote the title and place: a binder refusal of the intent mustn't crash the app (#3127).
+        Toast.makeText(context, R.string.invite_cant_add, Toast.LENGTH_SHORT).show()
     }
 }

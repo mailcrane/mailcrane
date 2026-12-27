@@ -1,6 +1,5 @@
 package app.mailcrane.ui.message
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -89,7 +88,10 @@ internal fun sentAsDiffers(
     savedName: String,
 ): Boolean = senderName.isNotBlank() && senderName != savedName.replace(NUMBER_SUFFIX, "")
 
-/** Opens [file] in another app through the file provider. Returns false if no app can open it. */
+/**
+ * Opens [file] in another app through the file provider. Returns false if no app can open it, or if the system
+ * refused the intent with a `RuntimeException` (#3127): the reader stays open either way.
+ */
 fun openAttachment(
     context: Context,
     file: File,
@@ -103,7 +105,8 @@ fun openAttachment(
     return try {
         context.startActivity(Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         true
-    } catch (_: ActivityNotFoundException) {
+    } catch (_: RuntimeException) {
+        // ActivityNotFoundException included.
         false
     }
 }

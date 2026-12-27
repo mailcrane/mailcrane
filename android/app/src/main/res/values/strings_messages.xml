@@ -107,6 +107,8 @@
     <string name="invite_decline">Decline</string>
     <string name="invite_add_to_calendar">Add to calendar</string>
     <string name="invite_no_calendar">No calendar app can add this event</string>
+    <!-- #3127: the calendar app refused the event (a toast: 40 characters at most). -->
+    <string name="invite_cant_add">Couldn\'t add this event</string>
     <string name="invite_you_accepted">You accepted</string>
     <string name="invite_you_maybe">You said maybe</string>
     <string name="invite_you_declined">You declined</string>
@@ -161,4 +163,10 @@
     <string name="attachment_needs_unlock_save">Unlock your phone to save this attachment, then try again.</string>
     <!-- A tap that asks for the screen lock while another message's unlock prompt is still up (#2777). -->
     <string name="unlock_busy">Another unlock is still open. Finish it, then try again.</string>
+    <!-- #3127: a web link over 8,192 characters. The link preview shows it cut short, with no Open or Copy. -->
+    <string name="link_warning_too_long_to_open">This link is too long to open safely.</string>
+    <!-- #3127: a tapped web link the phone couldn't open (no browser, or the system refused it). -->
+    <string name="link_cant_open">Couldn\'t open this link.</string>
+    <!-- #3127: the clipboard refused a link from the link preview's Copy link. -->
+    <string name="link_cant_copy">Couldn\'t copy this link.</string>
 </resources>

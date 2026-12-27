@@ -286,7 +286,10 @@ data class PendingOpen(
 data class LinkPreview(
     val url: String,
     val check: LinkCheck,
-)
+) {
+    /** Over [MAX_WEB_LINK_CHARS]: shown cut, with no Open or Copy (#3127). */
+    val tooLong: Boolean get() = tooLongToOpen(url)
+}
 
 /** How "Unsubscribe" will work for a message, best first (M4-10). */
 enum class UnsubscribeMethod {
@@ -1983,7 +1986,8 @@ class MessageViewModel
          * The user tapped [url]. `mailto:` opens at once. A web link opens at once too, unless the
          * core found a warning or the setting asks for confirmation (HTML messages only): then it
          * waits in [linkPreview] until [openPreviewedLink]. Plain-text messages only stop for a
-         * link that hides its real host (IP address, user info, mixed script).
+         * link that hides its real host (IP address, user info, mixed script). Any web link over
+         * [MAX_WEB_LINK_CHARS] stops too, and never opens (#3127).
          */
         fun onLinkTapped(url: String) {
             val body = (_state.value as? MessageState.Ready)?.message?.body
@@ -2035,11 +2039,13 @@ class MessageViewModel
             }
             val target = linkToOpen(url)
             val check = linkChecker.check(url, target, (body as? MessageBody.Html)?.links.orEmpty())
+            // A link too long to hand to the browser always stops, whatever the body (#3127): the preview says why.
             val stop =
-                when (body) {
-                    is MessageBody.Html -> settings.confirmLinks.first() || check.warnings.isNotEmpty()
-                    else -> check.warnings.any { it.hidesHost() }
-                }
+                tooLongToOpen(target) ||
+                    when (body) {
+                        is MessageBody.Html -> settings.confirmLinks.first() || check.warnings.isNotEmpty()
+                        else -> check.warnings.any { it.hidesHost() }
+                    }
             if (stop) {
                 _linkPreview.value = LinkPreview(target, check)
             } else {
@@ -2047,10 +2053,10 @@ class MessageViewModel
             }
         }
 
-        /** The user tapped Open in the preview. Unsupported links never open. */
+        /** The user tapped Open in the preview. Unsupported links never open, nor do links too long to (#3127). */
         fun openPreviewedLink() {
             val preview = _linkPreview.getAndUpdate { null } ?: return
-            if (LinkWarning.UnsupportedScheme !in preview.check.warnings) {
+            if (LinkWarning.UnsupportedScheme !in preview.check.warnings && !preview.tooLong) {
                 effects.post(MessageEffect.OpenLink(preview.url))
             }
         }
