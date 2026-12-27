@@ -90,7 +90,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0082_templates.sql"),
     include_str!("../migrations/0083_blocked_senders.sql"),
     include_str!("../migrations/0084_imap_search_rows.sql"),
-    include_str!("../migrations/0085_gone_copies.sql"),
+    include_str!("../migrations/0085_one_time_fixup_failures.sql"),
+    include_str!("../migrations/0086_gone_copies.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference

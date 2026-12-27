@@ -76,6 +76,8 @@ fn every_table_and_index_exists() -> R {
             // New-mail notifications (M4-05).
             "notified",
             "notify_accounts",
+            // When a once-only clean-up last failed (#2916).
+            "one_time_fixup_failures",
             // Once-only clean-ups that have run (#2577).
             "one_time_fixups",
             "outbox",
@@ -163,7 +165,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 85);
+    assert_eq!(store.schema_version()?, 86);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -174,7 +176,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 85);
+    assert_eq!(store.schema_version()?, 86);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

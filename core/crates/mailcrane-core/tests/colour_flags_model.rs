@@ -576,6 +576,7 @@ impl Harness {
                  ALTER TABLE drafts DROP COLUMN upload_uidnext;
                  ALTER TABLE drafts DROP COLUMN upload_version;
                  ALTER TABLE drafts DROP COLUMN upload_hashes;
+            DROP TABLE one_time_fixup_failures;
             DROP TABLE one_time_fixups;
             ALTER TABLE drafts DROP COLUMN upload_field_hashes;
             ALTER TABLE drafts DROP COLUMN keep_photo_details;

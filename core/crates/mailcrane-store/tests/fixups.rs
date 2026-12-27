@@ -5,6 +5,16 @@ use rusqlite::Connection;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
+/// Taken by every test here. The rewrite skips an open while another store
+/// of this process migrates (#2916), and each test's first open migrates.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn account(store: &Store, n: usize, url: &str) -> Result<(), Box<dyn std::error::Error>> {
     store.insert_jmap_account(
         &NewAccount {
@@ -68,6 +78,7 @@ fn old_database(path: &std::path::Path) -> R {
 
 #[test]
 fn opening_drops_credentials_from_saved_session_urls_once() -> R {
+    let _serial = serial();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     old_database(&path)?;
@@ -110,6 +121,7 @@ fn opening_drops_credentials_from_saved_session_urls_once() -> R {
 
 #[test]
 fn a_database_with_many_accounts_is_cleaned_in_one_open() -> R {
+    let _serial = serial();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
@@ -135,6 +147,7 @@ fn a_database_with_many_accounts_is_cleaned_in_one_open() -> R {
 /// is rolled back whole and runs again at the next open (#2907 self-review).
 #[test]
 fn a_failed_clean_up_still_opens_and_runs_again_next_time() -> R {
+    let _serial = serial();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     old_database(&path)?;
@@ -200,6 +213,7 @@ fn accounts_checksum(path: &std::path::Path) -> Result<String, Box<dyn std::erro
 
 #[test]
 fn opening_rewrites_the_pages_that_held_a_stripped_password_once() -> R {
+    let _serial = serial();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     database_with_a_freed_password(&path)?;
@@ -236,5 +250,37 @@ fn opening_rewrites_the_pages_that_held_a_stripped_password_once() -> R {
         holds_needle(&path)?,
         "the second open rewrote the file again"
     );
+    Ok(())
+}
+
+#[test]
+fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
+    // #2916: a database from before the table of failure times.
+    let _serial = serial();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    database_with_a_freed_password(&path)?;
+    Connection::open(&path)?.execute_batch(
+        "DELETE FROM one_time_fixups WHERE name = 'vacuum_after_v72';
+         DROP TABLE one_time_fixup_failures;
+         DROP TRIGGER gone_copies_remember;
+         DROP TABLE gone_copies;
+         PRAGMA user_version = 84;",
+    )?;
+    assert!(holds_needle(&path)?, "the setup left no password to find");
+
+    let store = Store::open(&path)?;
+    assert_eq!(store.schema_version()?, 86);
+    drop(store);
+
+    assert!(!holds_needle(&path)?);
+    let conn = Connection::open(&path)?;
+    let (marks, failures): (i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM one_time_fixups WHERE name = 'vacuum_after_v72'), \
+                (SELECT count(*) FROM one_time_fixup_failures)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!((marks, failures), (1, 0));
     Ok(())
 }

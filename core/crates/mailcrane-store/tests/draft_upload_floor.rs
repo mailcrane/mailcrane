@@ -365,6 +365,7 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
              DROP INDEX idx_messages_text_bytes;
              ALTER TABLE messages DROP COLUMN text_dropped;
              ALTER TABLE messages DROP COLUMN text_bytes;
+             DROP TABLE one_time_fixup_failures;
              DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN keep_photo_details;
              ALTER TABLE outbox DROP COLUMN keep_photo_details;
@@ -384,7 +385,7 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 85);
+    assert_eq!(store.schema_version()?, 86);
     let left = store.draft_upload_leftovers(account)?;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].message_id_header, "old@example.org");
