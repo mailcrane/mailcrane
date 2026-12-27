@@ -14,13 +14,15 @@
 //!
 //! An image sequence's movie (`moov`: a burst, or a photo with a video
 //! track) loses its user data (`udta`) and metadata (`meta`) boxes, where a
-//! location is kept. Top-level `free`, `skip`, `wide`, `uuid` and `jumb`
-//! boxes, which the image doesn't need but which can hold old details, are
-//! dropped. Anything else this can't follow (another top-level box, an item
-//! whose bytes are in another file or built by `iloc` construction method 2,
-//! a reference into the removed bytes, a size past its container) makes it
-//! `None`, and the file is sent as it is with the note that its details
-//! couldn't be checked.
+//! location is kept, and the dates in its headers. Top-level `free`, `skip`,
+//! `wide`, `uuid` and `jumb` boxes, which the image doesn't need but which
+//! can hold old details, are dropped. Anything else this can't follow (a box
+//! it doesn't know, a timed metadata track, a `udes` description, bytes in
+//! `mdat` or `idat` that no item or track chunk claims, an item whose bytes
+//! are in another file or built by `iloc` construction method 2, a reference
+//! into the removed bytes, a size past its container) makes it `None`, and
+//! the file is sent as it is with the note that its details couldn't be
+//! checked.
 
 use std::collections::BTreeSet;
 
@@ -35,6 +37,36 @@ const MAX_ITEMS: usize = 4096;
 
 /// The top-level boxes this drops: nothing in them is part of the image.
 const DROPPED_TOP: [&[u8; 4]; 5] = [b"free", b"skip", b"wide", b"uuid", b"jumb"];
+
+/// The boxes in `meta` this drops: XML (XMP), padding and vendor boxes.
+const DROPPED_META: [&[u8; 4]; 7] = [
+    b"xml ", b"bxml", b"free", b"skip", b"uuid", b"keys", b"ilst",
+];
+
+/// The boxes in `meta` this reads or copies; any other makes the file
+/// unreadable, since it could hold details.
+const KNOWN_META: [&[u8; 4]; 9] = [
+    b"hdlr", b"pitm", b"iloc", b"iinf", b"iref", b"iprp", b"idat", b"dinf", b"grpl",
+];
+
+/// The boxes in a movie (`moov`) this drops: user data, metadata, padding
+/// and vendor boxes.
+const DROPPED_MOVIE: [&[u8; 4]; 7] = [
+    b"udta", b"meta", b"free", b"skip", b"uuid", b"keys", b"ilst",
+];
+
+/// The movie boxes this copies as they are (ISO/IEC 14496-12 §8): headers,
+/// edits and the sample tables. Any other makes the file unreadable.
+const KNOWN_MOVIE: [&[u8; 4]; 25] = [
+    b"hdlr", b"iods", b"edts", b"tref", b"vmhd", b"smhd", b"nmhd", b"sthd", b"stsd", b"stts",
+    b"ctts", b"cslg", b"stss", b"stsh", b"stps", b"sdtp", b"sgpd", b"sbgp", b"stsc", b"stsz",
+    b"subs", b"padb", b"tapt", b"load", b"elng",
+];
+
+/// The track handlers whose samples are pictures or sound (ISO/IEC 14496-12
+/// §8.4.3, ISO/IEC 23008-12 §7). A timed metadata track (`meta`) can hold a
+/// location for each frame.
+const KEPT_TRACKS: [&[u8; 4]; 4] = [b"pict", b"vide", b"auxv", b"soun"];
 
 /// One box: its type, and where it starts, where its payload (after the
 /// size, the type and any 64-bit size) starts, and where it ends.
@@ -171,6 +203,7 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
                 mdats.push(Mdat {
                     at: *b,
                     removed: Vec::new(),
+                    covered: Vec::new(),
                     new_payload: 0,
                 });
                 continue;
@@ -189,6 +222,25 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
         Some(at) => Some(Meta::read(bytes, at, &mut mdats)?),
         None => None,
     };
+    // Bytes no item or chunk claims (an old Exif an editor left behind)
+    // can't be told apart from the picture, so they'd go out as they are.
+    if let Some(moov) = moov {
+        let mut chunks = Vec::new();
+        track_chunks(bytes, moov, 1, &mut chunks)?;
+        for (start, end) in chunks {
+            mdats
+                .iter_mut()
+                .find(|m| m.at.payload <= start && end <= m.at.end)?
+                .covered
+                .push((start, end));
+        }
+    }
+    if !mdats
+        .iter()
+        .all(|m| covers(&m.covered, m.at.payload, m.at.end))
+    {
+        return None;
+    }
     let Layout { mdats, sizes } = Layout::new(bytes, &top, meta.as_ref(), mdats)?;
     let map = |at: usize| map_in_mdats(&mdats, at);
     let mut out = Vec::with_capacity(bytes.len());
@@ -217,6 +269,8 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
 struct Mdat {
     at: BoxAt,
     removed: Vec<(usize, usize)>,
+    /// What items and track chunks say is theirs: every byte must be.
+    covered: Vec<(usize, usize)>,
     new_payload: usize,
 }
 
@@ -259,6 +313,18 @@ fn cut_before(ranges: &[(usize, usize)], at: usize) -> Option<usize> {
         }
     }
     Some(cut)
+}
+
+/// Whether `ranges` together cover every byte from `start` to `end`.
+fn covers(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    for (s, e) in merge(ranges.to_vec()) {
+        if s > pos {
+            break;
+        }
+        pos = pos.max(e);
+    }
+    pos >= end
 }
 
 fn overlaps(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
@@ -497,9 +563,9 @@ impl Meta {
                     primary = Some(r.id(wide)?);
                 }
                 b"grpl" => groups.extend(group_entities(bytes, *child)?),
-                // Protected items can't be read.
-                b"ipro" => return None,
-                _ => {}
+                kind if KNOWN_META.contains(&kind) || DROPPED_META.contains(&kind) => {}
+                // Protected items (`ipro`) and anything else can't be read.
+                _ => return None,
             }
         }
         // The image itself, or an item a group names, can't go.
@@ -524,9 +590,13 @@ impl Meta {
     /// in an `mdat` or in `idat`, and that no kept item shares bytes with a
     /// removed one.
     fn plan(&mut self, mdats: &mut [Mdat]) -> Option<()> {
+        let idat_len = match self.idat {
+            Some(idat) => Some(idat.end.checked_sub(idat.payload)?),
+            None => None,
+        };
         let Some(iloc) = &self.iloc else {
-            // Nothing says where a removed item's bytes are.
-            return self.removed.is_empty().then_some(());
+            // Nothing says where a removed item's bytes, or idat's, are.
+            return (self.removed.is_empty() && idat_len.unwrap_or(0) == 0).then_some(());
         };
         if self
             .removed
@@ -535,11 +605,8 @@ impl Meta {
         {
             return None;
         }
-        let idat_len = match self.idat {
-            Some(idat) => Some(idat.end.checked_sub(idat.payload)?),
-            None => None,
-        };
         let mut idat_removed = Vec::new();
+        let mut idat_covered = Vec::new();
         for pass in [true, false] {
             for loc in &iloc.entries {
                 let removed = self.removed.contains(&loc.id);
@@ -558,6 +625,9 @@ impl Meta {
                             let mdat = mdats
                                 .iter_mut()
                                 .find(|m| m.at.payload <= start && end <= m.at.end)?;
+                            if pass {
+                                mdat.covered.push((start, end));
+                            }
                             if pass && removed {
                                 mdat.removed.push((start, end));
                             } else if !pass && !removed && overlaps(&mdat.removed, start, end) {
@@ -567,6 +637,9 @@ impl Meta {
                         1 => {
                             if end > idat_len? {
                                 return None;
+                            }
+                            if pass {
+                                idat_covered.push((start, end));
                             }
                             if pass && removed {
                                 idat_removed.push((start, end));
@@ -584,6 +657,9 @@ impl Meta {
                 }
                 idat_removed = merge(idat_removed);
             }
+        }
+        if !covers(&idat_covered, 0, idat_len.unwrap_or(0)) {
+            return None;
         }
         self.idat_removed = idat_removed;
         Some(())
@@ -623,7 +699,7 @@ impl Meta {
                     &iprp(bytes, *child, &self.removed)?,
                 )?,
                 b"idat" => put_box(&mut payload, child.kind, &cut(data, &self.idat_removed, 0)?)?,
-                b"xml " | b"bxml" | b"free" | b"skip" => {}
+                kind if DROPPED_META.contains(&kind) => {}
                 _ => put_box(&mut payload, child.kind, data)?,
             }
         }
@@ -647,10 +723,22 @@ fn item_entry(payload: &[u8]) -> Option<(u32, bool)> {
     r.string()?; // name
     let metadata = match kind {
         b"Exif" => true,
-        b"mime" => r.string()? == b"application/rdf+xml",
+        b"mime" => is_xmp(r.string()?),
         _ => false,
     };
     Some((id, metadata))
+}
+
+/// Whether an item's content type is XMP's: compared without regard to
+/// case, and without parameters such as a charset (RFC 6838 §4.2, RFC 2045
+/// §5.1).
+fn is_xmp(content_type: &[u8]) -> bool {
+    content_type
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+        .eq_ignore_ascii_case(b"application/rdf+xml")
 }
 
 /// The IDs of the Exif and XMP items an `iinf` box lists.
@@ -758,6 +846,15 @@ fn iprp(bytes: &[u8], at: BoxAt, removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
         if &b.kind == b"ipma" {
             put_box(&mut out, b.kind, &ipma(data, removed)?)?;
         } else {
+            // A user description (`udes`, ISO/IEC 23008-12 §6.5.20) is
+            // written text: a name, a description and tags.
+            if &b.kind == b"ipco"
+                && boxes(bytes, b.payload, b.end)?
+                    .iter()
+                    .any(|p| &p.kind == b"udes")
+            {
+                return None;
+            }
             put_box(&mut out, b.kind, data)?;
         }
     }
@@ -1006,11 +1103,13 @@ impl Iloc {
 
 // ---------------------------------------------------------------- moov
 
-/// A box of an image sequence's movie, written again: `udta` and `meta`
-/// dropped wherever they are, the containers on the way to the sample
-/// tables read, and each chunk offset (`stco`, `co64`) moved with `map`.
-/// Fragments (`mvex`) and sample auxiliary offsets (`saio`), which point
-/// into the file too, are not followed.
+/// A box of an image sequence's movie, written again: `udta`, `meta` and
+/// the other [`DROPPED_MOVIE`] boxes dropped wherever they are, the
+/// containers on the way to the sample tables read, the creation and
+/// modification times set to 0, and each chunk offset (`stco`, `co64`)
+/// moved with `map`. A track that isn't pictures or sound, fragments
+/// (`mvex`), sample auxiliary offsets (`saio`) and any box not in
+/// [`KNOWN_MOVIE`] are not followed.
 fn movie(
     bytes: &[u8],
     at: BoxAt,
@@ -1022,7 +1121,19 @@ fn movie(
     }
     let children = boxes(bytes, at.payload, at.end)?;
     if &at.kind == b"stbl" {
-        whole_chunks(bytes, &children, map)?;
+        for (start, end) in chunk_ranges(bytes, &children)? {
+            let last = end.checked_sub(start)?.checked_sub(1)?;
+            if map(start.checked_add(last)?)?.checked_sub(map(start)?)? != last {
+                return None;
+            }
+        }
+    }
+    if &at.kind == b"mdia" {
+        let hdlr = children.iter().find(|c| &c.kind == b"hdlr")?;
+        let handler = hdlr.payload(bytes)?.get(8..12)?;
+        if !KEPT_TRACKS.iter().any(|k| k.as_slice() == handler) {
+            return None;
+        }
     }
     let mut payload = Vec::new();
     for child in children {
@@ -1035,7 +1146,8 @@ fn movie(
             b"trak" | b"mdia" | b"minf" | b"stbl" => {
                 payload.extend_from_slice(&movie(bytes, child, depth.checked_add(1)?, map)?);
             }
-            b"udta" | b"meta" => {}
+            kind if DROPPED_MOVIE.contains(&kind) => {}
+            b"mvhd" | b"tkhd" | b"mdhd" => put_box(&mut payload, child.kind, &undated(data)?)?,
             b"stco" | b"co64" => {
                 put_box(
                     &mut payload,
@@ -1043,13 +1155,53 @@ fn movie(
                     &chunk_offsets(data, &child.kind == b"co64", map)?,
                 )?;
             }
-            b"mvex" | b"saio" => return None,
-            _ => put_box(&mut payload, child.kind, data)?,
+            kind if KNOWN_MOVIE.contains(&kind) => put_box(&mut payload, child.kind, data)?,
+            // `mvex`, `saio` and anything else.
+            _ => return None,
         }
     }
     let mut out = Vec::with_capacity(payload.len().checked_add(16)?);
     put_box(&mut out, at.kind, &payload)?;
     Some(out)
+}
+
+/// A movie, track or media header's payload (ISO/IEC 14496-12 §8.2.2,
+/// §8.3.2, §8.4.2) with its creation and modification times, when the
+/// burst was taken, set to 0: 32 bits each in version 0, 64 in version 1.
+fn undated(payload: &[u8]) -> Option<Vec<u8>> {
+    let width = match payload.first()? {
+        0 => 4usize,
+        1 => 8,
+        _ => return None,
+    };
+    let mut out = payload.to_vec();
+    out.get_mut(4..4usize.checked_add(width.checked_mul(2)?)?)?
+        .fill(0);
+    Some(out)
+}
+
+/// Every track chunk's bytes (absolute, from its offset to its end) in a
+/// movie box, read down to the sample tables.
+fn track_chunks(
+    bytes: &[u8],
+    at: BoxAt,
+    depth: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> Option<()> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let children = boxes(bytes, at.payload, at.end)?;
+    if &at.kind == b"stbl" {
+        out.extend(chunk_ranges(bytes, &children)?);
+        return Some(());
+    }
+    for child in children {
+        if matches!(&child.kind, b"trak" | b"mdia" | b"minf" | b"stbl") {
+            track_chunks(bytes, child, depth.checked_add(1)?, out)?;
+        }
+    }
+    Some(())
 }
 
 /// `Some` when every data reference in a track's `dinf` (ISO/IEC 14496-12
@@ -1077,18 +1229,16 @@ fn in_this_file(bytes: &[u8], dinf: BoxAt) -> Option<()> {
     Some(())
 }
 
-/// `Some` when each chunk of a track's samples (ISO/IEC 14496-12 §8.7.4,
-/// §8.7.3 and §8.7.5: samples per chunk, sample sizes and chunk offsets)
-/// keeps its bytes together under `map`: nothing removed from inside it, so
-/// moving its offset moves every sample in it.
-fn whole_chunks(
-    bytes: &[u8],
-    children: &[BoxAt],
-    map: &dyn Fn(usize) -> Option<usize>,
-) -> Option<()> {
+/// Where each chunk of a track's samples is (ISO/IEC 14496-12 §8.7.4,
+/// §8.7.3 and §8.7.5: samples per chunk, sample sizes and chunk offsets),
+/// from a sample table's children: absolute, from its offset to its end,
+/// empty chunks left out. A chunk keeps its bytes together only if nothing
+/// is removed from inside it, so that moving its offset moves every sample.
+fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>> {
     let find = |kind: &[u8; 4]| children.iter().find(|c| &c.kind == kind);
+    let mut out = Vec::new();
     let Some(offsets) = find(b"stco").or_else(|| find(b"co64")) else {
-        return Some(());
+        return Some(out);
     };
     if find(b"stz2").is_some() {
         return None;
@@ -1136,15 +1286,12 @@ fn whole_chunks(
             (0..per_chunk).try_fold(0u64, |n, _| n.checked_add(u64::from(sizes.u32()?)))?
         };
         let start = usize::try_from(chunks.uint(if wide { 8 } else { 4 })?).ok()?;
-        let Some(last) = usize::try_from(len).ok()?.checked_sub(1) else {
-            continue;
-        };
-        let end = start.checked_add(last)?;
-        if map(end)?.checked_sub(map(start)?)? != last {
-            return None;
+        let len = usize::try_from(len).ok()?;
+        if len > 0 {
+            out.push((start, start.checked_add(len)?));
         }
     }
-    Some(())
+    Some(out)
 }
 
 /// A chunk offset box's payload (ISO/IEC 14496-12 §8.7.5) with each offset

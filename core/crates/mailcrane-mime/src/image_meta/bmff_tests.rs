@@ -462,6 +462,106 @@ fn image_meta_bmff_tracks_it_cant_follow_are_unreadable() {
 }
 
 #[test]
+fn image_meta_bmff_matches_xmp_by_its_media_type() {
+    assert!(super::is_xmp(b"application/rdf+xml"));
+    assert!(super::is_xmp(b"Application/RDF+XML"));
+    assert!(super::is_xmp(b"application/rdf+xml; charset=utf-8"));
+    assert!(super::is_xmp(b" application/rdf+xml ;charset=\"utf-8\""));
+    assert!(!super::is_xmp(b"application/rdf+xmlx"));
+    assert!(!super::is_xmp(b"text/plain"));
+
+    // The XMP item of gps-xmp.heic, its type in capitals, still goes.
+    let mut bytes = fixture("gps-xmp.heic");
+    let ty = at(&bytes, b"application/rdf+xml");
+    bytes[ty..ty + 19].copy_from_slice(b"Application/RDF+XML");
+    let out = removed(&bytes);
+    assert_no_details(&out);
+    assert!(!items(&out).values().any(|(kind, _)| is_metadata(kind)));
+}
+
+#[test]
+fn image_meta_bmff_bytes_no_item_claims_are_unreadable() {
+    // The Exif's location ends early: its last bytes (the GPS) would be
+    // left in mdat with no item pointing at them.
+    let original = fixture("gps-xmp.heic");
+    let mut bytes = original.clone();
+    let len = iloc_entry(&original, 0) + 12;
+    let n = u32::from_be_bytes(original[len..len + 4].try_into().unwrap());
+    bytes[len..len + 4].copy_from_slice(&(n - 10).to_be_bytes());
+    unreadable(&bytes, "the end of an Exif no item claims");
+
+    // The same in idat: the grid description a byte short.
+    let original = fixture("exif-in-idat.heic");
+    let iloc = one(&meta_children(&original), b"iloc");
+    // Entries of 16 bytes, as in gps-xmp.heic: the grid is the second.
+    let len = iloc.payload + 8 + 16 + 12;
+    let mut bytes = original.clone();
+    assert_eq!(&original[len..len + 4], &[0, 0, 0, 8]);
+    bytes[len + 3] = 7;
+    unreadable(&bytes, "an idat byte no item claims");
+}
+
+#[test]
+fn image_meta_bmff_metadata_tracks_and_descriptions_are_unreadable() {
+    // A timed metadata track: a location for every frame.
+    let original = fixture("sequence.heic");
+    let mut bytes = original.clone();
+    let hdlr = at(&original, b"vide");
+    bytes[hdlr..hdlr + 4].copy_from_slice(b"meta");
+    unreadable(&bytes, "a timed metadata track");
+
+    // A user description property: written text.
+    let original = fixture("gps-xmp.heic");
+    let mut bytes = original.clone();
+    let irot = at(&original, b"irot");
+    bytes[irot..irot + 4].copy_from_slice(b"udes");
+    unreadable(&bytes, "a user description");
+
+    // A box this doesn't know, in meta and in a sample table.
+    let mut bytes = original.clone();
+    let iref = one(&meta_children(&original), b"iref");
+    bytes[iref.start + 4..iref.start + 8].copy_from_slice(b"abcd");
+    unreadable(&bytes, "an unknown box in meta");
+    let original = fixture("sequence.heic");
+    let (_, stbl) = track(&original, 0);
+    let stsd = one(&stbl, b"stsd");
+    let mut bytes = original.clone();
+    bytes[stsd.start + 4..stsd.start + 8].copy_from_slice(b"abcd");
+    unreadable(&bytes, "an unknown box in a track");
+}
+
+#[test]
+fn image_meta_bmff_drops_vendor_boxes_in_meta() {
+    let original = fixture("gps-xmp.heic");
+    let mut bytes = original.clone();
+    let iref = one(&meta_children(&original), b"iref");
+    bytes[iref.start + 4..iref.start + 8].copy_from_slice(b"uuid");
+    let out = removed(&bytes);
+    assert!(find(&meta_children(&out), b"uuid").is_none());
+}
+
+#[test]
+fn image_meta_bmff_clears_a_burst_s_dates() {
+    let original = fixture("sequence.heic");
+    let mut bytes = original.clone();
+    let headers = [b"mvhd", b"tkhd", b"mdhd"];
+    for kind in headers {
+        let mut from = 0;
+        while let Some(n) = bytes[from..].windows(4).position(|w| w == kind) {
+            let payload = from + n + 4;
+            bytes[payload + 4..payload + 12]
+                .copy_from_slice(&[0x5e, 0x12, 0x34, 0x56, 0x5e, 0x12, 0x34, 0x57]);
+            from = payload;
+        }
+    }
+    assert!(contains(&bytes, &[0x5e, 0x12, 0x34, 0x56]));
+    let out = removed(&bytes);
+    assert!(!contains(&out, &[0x5e, 0x12, 0x34, 0x56]));
+    assert!(!contains(&out, &[0x5e, 0x12, 0x34, 0x57]));
+    assert_eq!(chunk_offsets(&out).len(), 3);
+}
+
+#[test]
 fn image_meta_bmff_sniffs_a_64_bit_ftyp() {
     let mut bytes = b"\0\0\0\x01ftyp\0\0\0\0\0\0\0\x18heic\0\0\0\0".to_vec();
     assert!(super::sniff(&bytes));
