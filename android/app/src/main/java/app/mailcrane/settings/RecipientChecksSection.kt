@@ -356,7 +356,11 @@ internal fun RecipientChecksContent(
                     IconButton(onClick = { onRemove(domain) }, modifier = Modifier.testTag("own-domain-remove")) {
                         Icon(
                             painterResource(R.drawable.ic_mc_close),
-                            contentDescription = stringResource(R.string.settings_own_domains_remove, ltrIsolate(domain)),
+                            contentDescription =
+                                stringResource(
+                                    R.string.settings_own_domains_remove,
+                                    ltrIsolate(domain),
+                                ),
                         )
                     }
                 },

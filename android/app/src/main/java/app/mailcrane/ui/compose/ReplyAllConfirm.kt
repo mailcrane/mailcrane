@@ -63,17 +63,17 @@ class ReplyAllConfirmViewModel
             }
             counting =
                 viewModelScope.launch {
-                val count =
-                    try {
-                        core.replyAllToConfirm(request.messageId)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-                if (count == null) _open.value = request else _asking.value = ReplyAllAsk(request, count)
-                counting = null
-            }
+                    val count =
+                        try {
+                            core.replyAllToConfirm(request.messageId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    if (count == null) _open.value = request else _asking.value = ReplyAllAsk(request, count)
+                    counting = null
+                }
         }
 
         /** "Reply all": the reply as asked. */
