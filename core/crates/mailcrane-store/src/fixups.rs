@@ -37,21 +37,24 @@ fn free_space() -> Option<u64> {
     None
 }
 
-/// Rewrites the whole file once, under the name `name` (#2569): `VACUUM`,
-/// then an emptied write-ahead log, then the name in `one_time_fixups`, which
-/// is written only when both worked. `SQLite` frees the pages of a stripped
-/// value without clearing them, and the old text stays in the file and in the
-/// log until then.
+/// Rewrites the whole file once, under the name `name` (#2569): `VACUUM`
+/// (then `name` plus [`VACUUMED`] in `one_time_fixups`), then an emptied
+/// write-ahead log (then `name`). `SQLite` frees the pages of a stripped value
+/// without clearing them, and the old text stays in the file and in the log
+/// until then.
 ///
-/// Housekeeping, so nothing here stops the open: a failure leaves no name.
-/// Less `room` than the files take (a copy of the database is needed), a full
-/// disk or an I/O error also writes its time `now` in
-/// `one_time_fixup_failures`, and the step is not tried again for
-/// [`VACUUM_RETRY_AFTER`] (#2916): each try rewrites the whole file. Any other
-/// failure, such as a busy or read-only file, fails before that I/O, so the
-/// step stays due at the next open: a back-off would keep the stripped
-/// secrets in the file for days (#3118 review, AGENTS.md §4.3). A store of this process that is migrating
-/// or rewriting makes this one skip the step, not wait. An in-memory database
+/// Housekeeping, so nothing here stops the open, nor waits for another
+/// connection's lock: a failure leaves no name. Less `room` than the files
+/// take (a copy of the database is needed), or a `VACUUM` that failed after
+/// it started (a full disk, an I/O error, a corrupt page), also writes its
+/// time `now` in `one_time_fixup_failures`, and the step is not tried again
+/// for [`VACUUM_RETRY_AFTER`] (#2916): each try rewrites the whole file. A
+/// `VACUUM` that couldn't start (a busy, locked or read-only file) costs no
+/// rewrite, so the step stays due at the next open: a back-off would keep
+/// the stripped secrets in the file for days (#3118 review, AGENTS.md §4.3).
+/// A log a reader still holds after a `VACUUM` that worked is emptied at a
+/// later open, without a second `VACUUM`. A store of this process that is
+/// migrating or rewriting makes this one skip the step, not wait. An in-memory database
 /// has no file and is skipped. Nothing is logged: an error could name a path
 /// or a value.
 fn vacuum_once(
@@ -96,46 +99,63 @@ fn vacuum_locked(
         .iter()
         .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
         .sum::<u64>();
-    // The usual wait for other connections (#2916), not a migration's: a
-    // busy file gives up after it.
-    conn.busy_timeout(crate::BUSY_TIMEOUT)?;
-    let failed = if room.is_some_and(|room| room < size) {
-        Some(true)
-    } else {
-        rewrite(conn).err().map(|e| backs_off(&e))
-    };
-    match failed {
-        None => {}
-        Some(true) => {
-            // A time that can't be written (a full or read-only disk) only
-            // means the step is tried again at the next open.
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO one_time_fixup_failures (name, failed_at) VALUES (?1, ?2)",
-                rusqlite::params![name, now],
-            );
-            return Ok(());
+    // No wait for another connection's lock (#2916): a busy file is tried
+    // at the next open, which a wait at every open would stall (#3118
+    // self-review). `Store::open` puts the usual timeout back.
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    let vacuumed = format!("{name}{VACUUMED}");
+    if !done(conn, &vacuumed)? {
+        let failed = if room.is_some_and(|room| room < size) {
+            Some(true)
+        } else {
+            conn.execute_batch("VACUUM").err().map(|e| backs_off(&e))
+        };
+        match failed {
+            None => {}
+            Some(true) => {
+                // A time that can't be written (a full or read-only disk)
+                // only means the step is tried again at the next open.
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO one_time_fixup_failures (name, failed_at) VALUES (?1, ?2)",
+                    rusqlite::params![name, now],
+                );
+                return Ok(());
+            }
+            // Due again at the next open (#3118 review).
+            Some(false) => return Ok(()),
         }
-        // Due again at the next open (#3118 review).
-        Some(false) => return Ok(()),
+        #[cfg(test)]
+        tests::REWRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.to_owned());
+        // A name that can't be written only means the rewrite runs once more.
+        let _ = mark_done(conn, &vacuumed);
     }
-    #[cfg(test)]
-    tests::REWRITES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(name.to_owned());
-    // A name that can't be written only means the rewrite runs once more.
-    let _ = mark_done(conn, name);
+    // The log still holds the old pages until it is emptied; a reader's
+    // snapshot keeps it, and a later open tries again (#3118 self-review).
+    if empty_log(conn) {
+        let _ = mark_done(conn, name);
+    }
     Ok(())
 }
 
-/// Whether a failed rewrite waits [`VACUUM_RETRY_AFTER`]: only a full disk
-/// or an I/O error, the heavy failures #2916 is about. A busy or locked file
-/// (a `VACUUM` that couldn't start, or a log a reader still holds) costs no
-/// rewrite, so it is tried again at the next open.
+/// The suffix of the name a `VACUUM` that worked writes, so that a log a
+/// reader kept is emptied later without a second `VACUUM`.
+const VACUUMED: &str = ":vacuumed";
+
+/// Whether a failed `VACUUM` waits [`VACUUM_RETRY_AFTER`]: every failure
+/// but those that stop it before it starts (a busy, locked or read-only
+/// file), since the others may come after it read or copied the whole file
+/// (#3118 self-review).
 fn backs_off(e: &rusqlite::Error) -> bool {
-    matches!(
+    !matches!(
         e.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::SystemIoFailure)
+        Some(
+            rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::ReadOnly
+        )
     )
 }
 
@@ -164,12 +184,17 @@ fn due(conn: &Connection, name: &str, now: i64) -> Result<bool, StoreError> {
     Ok(failed_at.is_none_or(|at| at > now || now.saturating_sub(at) > wait))
 }
 
-/// Writes the name of a step that worked, and forgets its last failure.
+/// Writes the name of a step that worked, and forgets its last failure and
+/// its [`VACUUMED`] name, which only a step half done needs.
 fn mark_done(conn: &mut Connection, name: &str) -> Result<(), rusqlite::Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT OR IGNORE INTO one_time_fixups (name) VALUES (?1)",
         [name],
+    )?;
+    tx.execute(
+        "DELETE FROM one_time_fixups WHERE name = ?1",
+        [format!("{name}{VACUUMED}")],
     )?;
     tx.execute(
         "DELETE FROM one_time_fixup_failures WHERE name = ?1",
@@ -178,20 +203,14 @@ fn mark_done(conn: &mut Connection, name: &str) -> Result<(), rusqlite::Error> {
     tx.commit()
 }
 
-/// `VACUUM`, then the log emptied; a reader that still holds a snapshot
-/// keeps the log, which is tried once more before it counts as a failure.
-fn rewrite(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch("VACUUM")?;
-    for _ in 0..2 {
-        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if busy == 0 {
-            return Ok(());
-        }
-    }
-    Err(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-        None,
-    ))
+/// Empties the write-ahead log; false while a reader still holds a
+/// snapshot in it, or on any error.
+fn empty_log(conn: &Connection) -> bool {
+    matches!(
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
+            .get::<_, i64>(0)),
+        Ok(0)
+    )
 }
 
 /// Drops the query parameters that carry a credential, and a fragment, from
@@ -377,25 +396,21 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_file_gives_up_after_the_usual_timeout_and_stays_due() -> R {
+    fn a_busy_file_is_left_at_once_and_stays_due() -> R {
         // #2916: the step waited up to the migration's 600 s for the write
-        // lock. The holder lets go a little after the usual timeout, so a
-        // longer wait would have rewritten the file. A busy file costs no
-        // rewrite, so it records no failure and is tried at the next open
-        // (#3118 review): no back-off keeps the stripped secrets for days.
+        // lock. It doesn't wait at all now: a wait would stall every open
+        // while another connection writes (#3118 self-review). A busy file
+        // costs no rewrite, so it records no failure and is tried at the next
+        // open (#3118 review): a back-off keeps the stripped secrets for days.
         let (_dir, path, mut conn) = file_db()?;
         let holder = Connection::open(&path)?;
         holder.execute_batch("BEGIN IMMEDIATE")?;
-        let release = std::thread::spawn(move || -> Result<(), rusqlite::Error> {
-            std::thread::sleep(crate::BUSY_TIMEOUT + Duration::from_secs(3));
-            holder.execute_batch("COMMIT")
-        });
         let started = Instant::now();
         vacuum_locked(&mut conn, NAME, None, T)?;
         let took = started.elapsed();
-        release.join().map_err(|_| "holder thread")??;
-        assert!(!marked(&conn)?, "waited past the usual timeout");
-        assert!(took < Duration::from_secs(60), "took {took:?}");
+        holder.execute_batch("COMMIT")?;
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert!(!marked(&conn)?);
         assert_eq!(failed_at(&conn)?, None);
         assert!(due(&conn, NAME, T + 1)?, "not due at the next open");
         // And the next open does it.
@@ -405,11 +420,54 @@ mod tests {
     }
 
     #[test]
-    fn only_a_full_disk_or_an_io_error_backs_off() {
+    fn a_log_a_reader_holds_is_emptied_later_without_a_second_vacuum() -> R {
+        // #3118 self-review: a reader's snapshot kept the log busy after a
+        // `VACUUM` that worked, and every open rewrote the whole file again.
+        let (_dir, path, mut conn) = file_db()?;
+        free_a_needle(&conn)?;
+        let reader = Connection::open(&path)?;
+        reader.execute_batch("BEGIN")?;
+        let _: i64 = reader.query_row("SELECT count(*) FROM t", [], |r| r.get(0))?;
+        // Its own name: REWRITES is shared with the tests running alongside.
+        const N: &str = "reader_snapshot_rewrite";
+        let ran = || {
+            REWRITES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|n| *n == N)
+                .count()
+        };
+        vacuum_locked(&mut conn, N, None, T)?;
+        assert_eq!(ran(), 1);
+        assert!(!done(&conn, N)?, "marked with the log still full");
+        // Another open while the reader still holds it: no second `VACUUM`.
+        vacuum_locked(&mut conn, N, None, T + 1)?;
+        assert_eq!(ran(), 1, "vacuumed again");
+        assert!(!done(&conn, N)?);
+        // Once the reader is done, the next open empties the log.
+        reader.execute_batch("COMMIT")?;
+        drop(reader);
+        vacuum_locked(&mut conn, N, None, T + 2)?;
+        assert_eq!(ran(), 1, "vacuumed again");
+        assert!(done(&conn, N)?);
+        assert!(!holds_needle(&path), "the needle is still in a file");
+        assert!(
+            !done(&conn, &format!("{N}{VACUUMED}"))?,
+            "the half-done name stayed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_vacuum_that_could_not_start_is_tried_at_the_next_open() {
         let err = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         assert!(backs_off(&err(rusqlite::ffi::SQLITE_FULL)));
         assert!(backs_off(&err(rusqlite::ffi::SQLITE_IOERR)));
-        // A log a reader still holds comes back as SQLITE_BUSY from `rewrite`.
+        // After a read of the whole file (#3118 self-review).
+        assert!(backs_off(&err(rusqlite::ffi::SQLITE_CORRUPT)));
+        assert!(backs_off(&err(rusqlite::ffi::SQLITE_NOMEM)));
+        // Before it starts.
         assert!(!backs_off(&err(rusqlite::ffi::SQLITE_BUSY)));
         assert!(!backs_off(&err(rusqlite::ffi::SQLITE_LOCKED)));
         assert!(!backs_off(&err(rusqlite::ffi::SQLITE_READONLY)));
