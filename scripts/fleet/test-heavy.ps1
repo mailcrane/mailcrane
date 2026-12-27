@@ -62,6 +62,13 @@ function Format-Runs($Runs, [string[]] $Files) {
 # so a quiet machine pays nothing for the larger budget.
 $slow = 60
 # Polls $Condition every 300 ms until it is true or $Seconds pass; returns whether it held.
+# Cleanup kill (#3143): an empty or unset PID reaches Stop-Process as 0 (the Idle process, "Access is
+# denied") and a failed kill must never fail the suite, so skip PID <= 0 or null and ignore errors.
+function Stop-Quiet($ProcessId) {
+    $id = 0
+    if ($null -eq $ProcessId -or -not [int]::TryParse("$ProcessId", [ref]$id) -or $id -le 0) { return }
+    Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+}
 function Wait-Until([scriptblock] $Condition, [int] $Seconds = $slow) {
     $until = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $until) {
@@ -70,6 +77,11 @@ function Wait-Until([scriptblock] $Condition, [int] $Seconds = $slow) {
     }
     return [bool](& $Condition)
 }
+
+# Cleanup with an empty, null or 0 PID neither throws nor kills anything (#3143).
+$threw = $false
+try { Stop-Quiet $null; Stop-Quiet ''; Stop-Quiet 0; Stop-Quiet -1; Stop-Quiet 'x' } catch { $threw = $true }
+Check (-not $threw -and [bool](Get-Process -Id $PID -ErrorAction SilentlyContinue)) 'cleanup with an empty or 0 PID neither throws nor kills anything'
 
 # 1. Two runs started at once run one after the other.
 $log = Join-Path $tmp "heavy-test-$PID.log"
@@ -235,8 +247,8 @@ Check $childUp 'the killed run started its child before the wrapper was killed'
 # Kill the wrapper first, as a crash or a closed window would, so it never releases the mutex; then its
 # child.
 $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)")
-Stop-Process -Id $holder.Id -Force
-$children | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Stop-Quiet $holder.Id
+$children | ForEach-Object { Stop-Quiet $_.ProcessId }
 $started = Get-Date
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
 $waited = ((Get-Date) - $started).TotalSeconds
@@ -420,7 +432,7 @@ $lockSeen = Wait-Until {
 }
 Check $lockSeen 'an orphan test run takes the lock' (Format-Runs @() @($env:MAILCRANE_HEAVY_LOCK_FILE))
 if ($lockSeen -and $runPid) {
-    Stop-Process -Id $parent.Id -Force
+    Stop-Quiet $parent.Id
     $gone = Wait-Until { -not (Get-Process -Id $runPid -ErrorAction SilentlyContinue) }
     $detail = @(
         "     run pid $runPid alive: $([bool](Get-Process -Id $runPid -ErrorAction SilentlyContinue))",
@@ -436,7 +448,7 @@ if ($lockSeen -and $runPid) {
     $mutexFree = Wait-Until { Test-MutexFree } $rest
     Check $mutexFree "an orphan's mutex is free at once"
 } else {
-    Stop-Process -Id $parent.Id -Force -ErrorAction SilentlyContinue
+    Stop-Quiet $parent.Id
 }
 
 # 10. -Release: the lead only, a stale holder only.
@@ -463,7 +475,11 @@ Check ($releaseCode -eq 0 -and $out -match 'its process is gone' -and -not (Test
 #     running for at least one poll (a real build runs for minutes). On a slow CI runner one poll's
 #     process query can take a few seconds, so wait until the build exists, then several polls.
 $holder = Start-Holder
-$runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid)
+$runPid = 0
+$null = Wait-Until {
+    try { $script:runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid) } catch { $script:runPid = 0 }
+    $script:runPid -gt 0
+}
 $build = $null
 $until = (Get-Date).AddSeconds(20)
 while (-not $build -and (Get-Date) -lt $until) {
@@ -471,12 +487,12 @@ while (-not $build -and (Get-Date) -lt $until) {
     if (-not $build) { Start-Sleep -Milliseconds 300 }
 }
 Start-Sleep -Seconds 6
-Stop-Process -Id $runPid -Force
+Stop-Quiet $runPid
 $until = (Get-Date).AddSeconds(20)
 while ($build -and (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
 $why = if (-not $build) { 'the build never showed up as a child of the run' } else { "build pid $($build.ProcessId)" }
 Check ($build -and -not (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue)) "killing the run stops the build it started ($why)"
-if ($build) { Stop-Process -Id $build.ProcessId -Force -ErrorAction SilentlyContinue }
+if ($build) { Stop-Quiet $build.ProcessId }
 Check (Test-MutexFree) "a killed run's mutex is free at once"
 
 # 12. Run from inside a long-lived shell (as the PowerShell tool does), the work still runs in a child
