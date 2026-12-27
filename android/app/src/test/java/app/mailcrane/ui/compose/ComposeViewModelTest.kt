@@ -4075,6 +4075,107 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aSecondBackOnAShareOfOnlyFilesSavesNothing() {
+        // #2873 review: the files left out still counted, so an empty draft was saved, "Draft saved" with it.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = ComposePrefill(attachments = shared.attachments))
+        vm.requestClose()
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(false), vm.state.value.result)
+        assertTrue("no draft: ${core.drafts}", core.drafts.isEmpty())
+    }
+
+    /** A core whose draft saves wait for [gate] when one is set, and then fail when [fail] says so. */
+    private class GatedSaves(
+        val fake: FakeCore,
+    ) : ComposeCore by fake {
+        var gate: CompletableDeferred<Unit>? = null
+        var fail = false
+
+        override suspend fun saveDraft(
+            draftId: Long?,
+            draft: ComposeDraft,
+        ): Long {
+            gate?.await()
+            if (fail) throw DraftFailure.Storage()
+            return fake.saveDraft(draftId, draft)
+        }
+    }
+
+    @Test
+    fun aReadEndingWhileTheSecondBacksSaveWaitsIsNotAdded() {
+        // #2873 review: the reads stayed until the save ended, so one ending meanwhile was attached and saved under
+        // "The files were not added".
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        val links = vm.state.value.sharedFiles!!
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.gate = CompletableDeferred()
+        vm.requestClose()
+        assertNull("the save waits", vm.state.value.result)
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        val attached = vm.state.value.attachments
+        assertTrue("ignored", attached.isEmpty())
+        core.gate!!.complete(Unit)
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        assertTrue(
+            "saved without them",
+            core.fake.drafts.values
+                .single()
+                .attachments
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun aThirdBackDuringTheSecondBacksSaveDoesNotWaitAgain() {
+        // #2873 review: it armed the wait again, so a failed save left the discard question and a waiting close both on.
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.gate = CompletableDeferred()
+        core.fail = true
+        vm.requestClose()
+        vm.requestClose()
+        assertFalse("no wait again", vm.state.value.closeWhenRead)
+        assertTrue(
+            vm.notices.items.value
+                .none { it.value == ComposeNotice.CLOSE_AFTER_FILES },
+        )
+        core.gate!!.complete(Unit)
+        assertTrue(vm.state.value.confirmingDiscard)
+        assertFalse("never both", vm.state.value.closeWhenRead)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun anEditThatChangesNothingKeepsTheCloseThatWaitsForFiles() {
+        // #2873 review: a stale echo of the body, a late edit that couldn't be placed, or a blank address committed
+        // as focus left a field took back the close the person asked for, so Compose stayed open.
+        val edits: List<(ComposeViewModel) -> Unit> =
+            listOf(
+                { it.onBodyChange(it.state.value.body) },
+                { it.onBodyChange("x", baseRevision = -1) },
+                { it.commitRecipient(RecipientField.TO) },
+                { it.commitRecipient(RecipientField.CC) },
+            )
+        for ((i, edit) in edits.withIndex()) {
+            val vm = viewModel(identityCore())
+            vm.start(1, prefill = shared)
+            vm.requestClose()
+            edit(vm)
+            assertTrue("edit $i keeps the wait", vm.state.value.closeWhenRead)
+            vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+            assertNotNull("edit $i: closes", vm.state.value.result)
+        }
+    }
+
+    @Test
     fun keepingEditingAfterDiscardTakesBackACloseThatWaitsForFiles() {
         // #2041: Back, then More options > Discard > Keep editing: the end of the read closed Compose mid-sentence.
         val core = identityCore()
