@@ -2,7 +2,7 @@
 .SYNOPSIS
 Tests qa-flow.ps1 (#2016) against a fake adb: a clean flow with screenshots, a failing step, a wait-text
 timeout, a wait-text that succeeds after some polls, a non-emulator refusal (before any other call), bad
-flow lines, restoring light and 1.0 after a failure, and the 1 KB output limit.
+flow lines, restoring light and 1.0 after a failure, the 1 KB output limit, and the font step (#3070).
 
 .EXAMPLE
 scripts/fleet/qa-flow.test.ps1
@@ -45,8 +45,37 @@ elseif ($j -like 'exec-out uiautomator dump*') {
     if ($after -ne 'never' -and $n -ge [int]$after) { $x += '<node text="Reply &amp; forward" /><node content-desc="Reply" />' }
     $x
 }
+elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_FONT0) { $env:FAKE_FONT0 } }
+elseif ($j -like 'shell settings put system font_scale*' -and $env:FAKE_FONT_PUT_FAIL) { exit 1 }
 elseif ($j -eq 'shell settings get system accelerometer_rotation') { if ($env:FAKE_ACCEL_NULL) { 'null' } else { '1' } }
 elseif ($j -like 'shell settings put system user_rotation*') { Set-Content (Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt') $rest[-1] }
+elseif ($j -eq 'shell dumpsys window' -and $env:FAKE_APP) {
+    # The app's state lives in app.txt once FAKE_APP seeds it: running (focused), background, dead. FAKE_FOCUS_STUCK keeps the focus after HOME.
+    $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
+    $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
+    if ($st -eq 'running' -and $env:FAKE_DIALOG) { '  mCurrentFocus=Window{3c u0 app.mailcrane.debug}' }
+    elseif ($st -eq 'running') { '  mCurrentFocus=Window{1a u0 app.mailcrane.debug/app.mailcrane.MainActivity}' } else { '  mCurrentFocus=Window{2b u0 com.android.launcher3/com.android.launcher3.Launcher}' }
+}
+elseif ($j -eq 'shell input keyevent KEYCODE_HOME' -and $env:FAKE_APP) {
+    $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
+    $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
+    if ($st -eq 'running' -and -not $env:FAKE_FOCUS_STUCK) { Set-Content $c 'background' } elseif (-not (Test-Path $c)) { Set-Content $c $st }
+}
+elseif ($j -eq 'shell pidof app.mailcrane.debug' -and $env:FAKE_APP) {
+    $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
+    $st = if (Test-Path $c) { (Get-Content $c).Trim() } else { $env:FAKE_APP }
+    if ($env:FAKE_PIDOF_ERR -eq 'always' -or ($env:FAKE_PIDOF_ERR -eq 'after' -and (Test-Path (Join-Path (Split-Path $env:FAKE_LOG) 'killed.txt')))) { exit 255 }
+    if ($st -eq 'dead') { exit 1 } else { '4242' }
+}
+elseif ($j -eq 'shell am kill app.mailcrane.debug') {
+    $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'
+    $k = Join-Path (Split-Path $env:FAKE_LOG) 'killed.txt'
+    $n = if (Test-Path $k) { [int](Get-Content $k) } else { 0 }
+    Set-Content $k ($n + 1)
+    # FAKE_KILL_FIRST_NOOP: the first kill does nothing (the activity had not stopped yet), a second one works.
+    if (-not $env:FAKE_KILL_FAILS -and -not ($env:FAKE_KILL_FIRST_NOOP -and $n -eq 0)) { Set-Content $c 'dead' }
+}
+elseif ($j -like 'shell monkey -p app.mailcrane.debug*') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if (-not $env:FAKE_LAUNCH_FAILS) { Set-Content $c 'running' } }
 elseif ($j -eq 'shell dumpsys window') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt'
     $v = if ($env:FAKE_ROT_STUCK) { 0 } elseif (Test-Path $c) { [int](Get-Content $c) } else { 0 }
@@ -77,7 +106,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'FAKE_DIALOG', 'FAKE_PIDOF_ERR', 'FAKE_KILL_FIRST_NOOP', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S', 'FAKE_FONT0', 'FAKE_FONT_PUT_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -227,6 +256,13 @@ $r = Run "text-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'bad;value' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -notmatch 'bad;value') 'a value text cannot type fails without printing it'
 $r = Run "text-env lower" @{}
 CheckRun $r ($r.Code -eq 2) 'a lower-case variable name is refused'
+# a colon (a search operator such as in:Archive) is typed as is, by text and text-env (#3001)
+$r = Run "text in:Archive report`ntext-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'is:unread' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text in:Archive%sreport\r?\n' -and $r.Log -match 'input text is:unread\r?\n') 'text and text-env type a colon unquoted'
+foreach ($bad in 'text in:Archive;ls', 'text a:$(id)', 'text a:`id`') {
+    $r = Run "tap 1 2`n$bad"
+    CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch 'input') "a colon doesn't let shell characters through: '$bad'"
+}
 
 # 14. the dump comes from `exec-out`, and a dump with no node is an error naming its bytes (#2211)
 $r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = $dump }
@@ -287,7 +323,7 @@ Check ($r.Log.TrimEnd().EndsWith('accelerometer_rotation 1')) 'auto-rotate is pu
 $r = Run "rotate landscape`nkey BACK"
 Check ($r.Log -match 'user_rotation 1[\s\S]*user_rotation 0[\s\S]*accelerometer_rotation 1\s*$') 'a flow that ends in landscape gets portrait back, then auto-rotate'
 $r = Run "rotate sideways" 
-CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate needs portrait or landscape \(got ''sideways''\)' -and $r.Log -notmatch 'user_rotation') 'an unknown rotate value is refused before any setting'
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate needs portrait or landscape and optionally seconds, 1 to 10 \(got ''sideways''\)' -and $r.Log -notmatch 'user_rotation') 'an unknown rotate value is refused before any setting'
 $r = Run "rotate" 
 Check ($r.Code -eq 2) 'rotate with no value is refused'
 $r = Run "rotate landscape" @{ FAKE_PHONE = '1' }
@@ -302,6 +338,82 @@ foreach ($fmt in 'mRotation', 'number') {
 }
 $r = Run "rotate landscape" @{ FAKE_ACCEL_NULL = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read accelerometer_rotation' -and $r.Log -notmatch 'accelerometer_rotation (null|1)\s*$') 'an unreadable auto-rotate setting is warned about, not guessed'
+
+# 13. rotate with its own timeout (#2957)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run "rotate landscape 5`nrotate portrait 5"
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 2 steps') 'rotate takes optional seconds'
+Check ($sw.Elapsed.TotalSeconds -lt 20) 'a rotation that shows at once returns without waiting for the full seconds'
+foreach ($bad in 'rotate landscape 0', 'rotate landscape 11') {
+    $r = Run $bad
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'rotate' -and $r.Log -notmatch 'user_rotation') "'$bad' is refused before any setting"
+}
+$r = Run "rotate landscape 2" @{ FAKE_ROT_STUCK = '1'; QA_FLOW_ROTATE_S = '60' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'timeout after 2 s: dumpsys window never reported rotation 1') 'the seconds given, not the default, bound the wait'
+
+# 14. kill-app and relaunch (#2974)
+$r = Run "kill-app`nrelaunch" @{ FAKE_APP = 'running' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'qa-flow: ok, 2 steps') "kill-app then relaunch runs (got $($r.Code))"
+$h = $r.Log.IndexOf('keyevent KEYCODE_HOME'); $k = $r.Log.IndexOf('am kill app.mailcrane.debug'); $m = $r.Log.IndexOf('monkey -p app.mailcrane.debug')
+Check ($h -ge 0 -and $k -gt $h -and $m -gt $k) 'HOME comes before am kill, and the relaunch after it'
+Check ($r.Log -match 'pidof app.mailcrane.debug' -and ([regex]::Matches($r.Log, 'am kill')).Count -eq 1) 'pidof confirms the process is gone; am kill runs once'
+Check (@($r.Log -split "`n" | Where-Object { $_ -match '\bam kill' -and $_ -notmatch 'am kill app\.mailcrane\.debug\s*$' }).Count -eq 0) 'am kill only ever names the debug package'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds the process') 'a process pidof still finds after am kill fails the step'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_FOCUS_STUCK = '1'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still has the focus after HOME' -and $r.Log -notmatch 'am kill') 'an app that keeps the focus after HOME is never killed'
+$r = Run "kill-app" @{ FAKE_APP = 'dead' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not running' -and $r.Log -notmatch 'am kill') 'kill-app on an app that is not running fails and kills nothing'
+$r = Run "relaunch" @{ FAKE_APP = 'dead'; FAKE_LAUNCH_FAILS = '1'; QA_FLOW_LAUNCH_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'never got the focus after the relaunch') 'a relaunch that never gets the focus fails'
+# #2976 review: an adb failure is never "the process is gone"; a dialog has the focus; the first am kill can be a no-op.
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_PIDOF_ERR = 'always'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'pidof failed' -and $r.Log -notmatch 'am kill') 'pidof failing before the kill fails the step and kills nothing'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_PIDOF_ERR = 'after'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'pidof failed \d+ time' -and $r.Out -match 'could not be confirmed gone') 'pidof failing after the kill (exit 255) is unknown, not gone: the step fails'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FIRST_NOOP = '1' }
+CheckRun $r ($r.Code -eq 0 -and ([regex]::Matches($r.Log, 'am kill')).Count -eq 2) 'a first am kill that did nothing is sent once more and the step passes'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '2' }
+Check (([regex]::Matches($r.Log, 'am kill')).Count -eq 2) 'the kill is retried once, not on every poll'
+$r = Run "relaunch" @{ FAKE_APP = 'dead'; FAKE_DIALOG = '1' }
+CheckRun $r ($r.Code -eq 0) 'a relaunch whose focus is a dialog (pkg}) counts as the app having the focus'
+foreach ($bad in 'kill-app app.other', 'kill-app --user 0', 'relaunch x') {
+    $r = Run $bad @{ FAKE_APP = 'running' }
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'takes no argument' -and $r.Log -notmatch 'am kill|monkey') "an argument is refused at parse time: $bad"
+}
+foreach ($st in 'kill-app', 'relaunch') {
+    $r = Run $st @{ FAKE_PHONE = '1'; FAKE_APP = 'running' }
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not an emulator' -and $r.Log -notmatch 'am kill|monkey|KEYCODE_HOME') "$st on a phone is refused before any change"
+}
+
+# 12. the font step (#3070): holds a scale, reads the original once, puts it back at the end, even after a failure
+$r = Run "font 1.5`ntap 1 2`nfont 2.0`nshot big" @{ FAKE_FONT0 = '1.15' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'qa-flow: ok, 4 steps, 1 shots') "font steps parse and run (got $($r.Code))"
+Check (([regex]::Matches($r.Log, 'settings get system font_scale')).Count -eq 1) 'the original font scale is read once, at the first font step'
+$p15 = $r.Log.IndexOf('font_scale 1.5'); $tap = $r.Log.IndexOf('input tap'); $p20 = $r.Log.IndexOf('font_scale 2.0'); $cap = $r.Log.IndexOf('screencap')
+Check ($p15 -ge 0 -and $p15 -lt $tap -and $tap -lt $p20 -and $p20 -lt $cap) 'each font step sets its scale before the steps after it'
+Check ($r.Log.TrimEnd().EndsWith('settings put system font_scale 1.15')) 'the original scale (1.15) is put back at the end'
+Check ($r.Log -notmatch 'night') 'a font step does not touch the night mode'
+$r = Run "font 1.3`ntap 1 2`nshot never" @{ FAKE_FONT0 = '1.0'; FAKE_TAP_FAIL = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Log.TrimEnd().EndsWith('settings put system font_scale 1.0')) 'the original scale is put back after a failure'
+$r = Run "font 1.3" @{ FAKE_FONT0 = 'null' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log.TrimEnd().EndsWith('settings delete system font_scale')) 'no scale set before (null): the end deletes it'
+$r = Run "font 1.3"
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: could not read the font scale' -and ([regex]::Matches($r.Log, 'put system font_scale')).Count -eq 1) 'an unreadable original is not guessed: a warning, no restore'
+$r = Run "font 1.3`nshot never" @{ FAKE_FONT0 = '1.0'; FAKE_FONT_PUT_FAIL = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1' -and $r.Out -match 'could not put the font scale back') 'a failing put fails the step and the end warns'
+$r = Run "tap 1 2"
+Check ($r.Log -notmatch 'font_scale') 'a flow without a font step never reads or sets the font scale'
+foreach ($bad in 'font 3.0', 'font 1,3', 'font none', 'font 1.30', 'font 1', 'font', 'font 1.0 1.3', 'font 1.0;ls') {
+    $r = Run "tap 1 2`n$bad" @{ FAKE_FONT0 = '1.0' }
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'flow line 2' -and $r.Log -notmatch 'input|font_scale') "bad font line '$bad' is refused before any adb change"
+}
+$r = Run "font 1.5`nshot a`nshots b" @{ FAKE_FONT0 = '1.0' }
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'flow line 3' -and $r.Out -match 'shots resets the font scale; use shot' -and $r.Log -notmatch 'font_scale|screencap') 'shots after a font step is refused before anything runs'
+$r = Run "shots a`nfont 1.5`nshot b" @{ FAKE_FONT0 = '1.0' }
+CheckRun $r ($r.Code -eq 0) 'shots before a font step is fine'
+$r = Run "font 1.5`nshot a" @{ FAKE_PHONE = '1'; FAKE_FONT0 = '1.0' }
+CheckRun $r ($r.Code -eq 2 -and $r.Log -notmatch 'font_scale') 'a font step on a phone is refused before any change'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

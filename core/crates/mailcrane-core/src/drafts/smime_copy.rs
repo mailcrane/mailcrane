@@ -215,6 +215,7 @@ pub(crate) fn fields_from_smime_copy(
                 apply_content(&mut fields, &content);
             }
             if encrypted {
+                fields.security.chosen = true;
                 fields.security.encrypt = true;
                 fields.security.scheme = SecurityScheme::Smime;
             }

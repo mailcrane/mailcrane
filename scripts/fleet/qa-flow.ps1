@@ -9,7 +9,8 @@ spends one turn on it, not one per tap and per sleep.
 The flow file has one step per line; blank lines and lines starting with # are ignored:
   tap <x> <y>                  adb input tap
   swipe <x1> <y1> <x2> <y2> [ms]
-  text <words>                 adb input text; only letters, digits, space and @ . _ - are allowed
+  text <words>                 adb input text; only letters, digits, space and @ . _ - : are allowed (a colon, as in
+                               in:Archive, has no meaning to the device shell, so it goes through unquoted, #3001)
   key <name>                   BACK, HOME, ENTER, TAB or DEL (or a KEYCODE_ name, or a number such as 111, ESCAPE,
                                which hides the keyboard)
   sleep <seconds>              at most 60
@@ -33,13 +34,32 @@ The flow file has one step per line; blank lines and lines starting with # are i
                                file and out of every message: only the name is printed); it takes the same
                                characters as text, and fails when NAME is unset or has others. The value is on the adb
                                command line while it is typed, so use it for the public dev-mail password only
-  rotate portrait|landscape    turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
+  rotate portrait|landscape [seconds]
+                               turns the screen (#2878): auto-rotate off (`settings put system accelerometer_rotation 0`),
                                then user_rotation 0 (portrait) or 1 (landscape), then polls `dumpsys window` until it
-                               reports that rotation; fails after 10 s (QA_FLOW_ROTATE_S for tests). Portrait is put
+                               reports that rotation; fails after the timeout: 10 s, or the 1 to 10
+                               seconds given (QA_FLOW_ROTATE_S sets the default for tests). The number only shortens the
+                               timeout; the step returns as soon as dumpsys shows the turn. Add `sleep` to hold it. Portrait is put
                                back, and auto-rotate as it was, when the flow ends, even after a failure.
+  kill-app                     process death (#2974): HOME, polls `dumpsys window` until the debug app has no focus, then
+                               `am kill app.mailcrane.debug` (sent once more if the process survives; that package only, fixed in the script: no argument, and
+                               nothing from the flow file reaches it), then polls `pidof` until the process is gone.
+                               Fails when it is still there after 10 s (QA_FLOW_KILL_S for tests). `am kill` only
+                               kills a background process, which is why HOME comes first. Saved state stays on disk.
+  relaunch                     starts the debug app again (`monkey -p app.mailcrane.debug -c LAUNCHER 1`) and polls
+                               until it has the focus (up to 20 s, QA_FLOW_LAUNCH_S), so it restores its saved state
+                               after a kill-app. Fails when it never comes up; waits until the screen settles.
+  font 1.0|1.15|1.3|1.5|2.0    holds that font scale (`settings put system font_scale`) for the steps after it, until the
+                               flow ends or another font step (#3070): for a screen that needs several steps at a large
+                               scale (a snackbar, a dialog) and then `shot`. Only those five values; anything else (3.0,
+                               1,3, none) refuses the flow. The first font step reads the scale as it was, and the flow
+                               puts it back when it ends, even after a failure (`settings delete` when none was set; a
+                               scale that couldn't be read isn't guessed: a warning says so). Waits for the screen to
+                               settle after each change. `shots` after a font step is refused, as it resets the scale.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
-                               -large.png; light and 1.0 are put back afterwards, even after a failure.
+                               -large.png; light and 1.0 are put back afterwards, even after a failure. It resets the
+                               font scale, so it can't follow a font step: use font and shot to hold a scale.
 
 Safety: the device must be an emulator (`getprop ro.kernel.qemu` or `ro.boot.qemu` is 1, like emu.ps1 and
 qa-batch.ps1); anything else is refused before any other adb call. Without -Serial the first enabled
@@ -78,6 +98,7 @@ if (-not (Test-Path -LiteralPath $Flow -PathType Leaf)) { Exit-Refused "no flow 
 # ---- parse the whole flow first, so a typo fails before the first tap
 $steps = @()
 $n = 0
+$sawFont = $false
 foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     $line = "$raw".Trim()
     if (-not $line -or $line.StartsWith('#')) { continue }
@@ -91,7 +112,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     switch ($name) {
         'tap' { if ($rest -notmatch '^\d+ \d+$') { $bad = 'tap needs <x> <y>' } else { $arg = $rest -split ' ' } }
         'swipe' { if ($rest -notmatch '^\d+ \d+ \d+ \d+( \d+)?$') { $bad = 'swipe needs <x1> <y1> <x2> <y2> [ms]' } else { $arg = $rest -split ' ' } }
-        'text' { if ($rest -notmatch '^[A-Za-z0-9 @._-]+$') { $bad = 'text takes only letters, digits, space and @ . _ -' } else { $arg = $rest } }
+        'text' { if ($rest -notmatch '^[A-Za-z0-9 @._:-]+$') { $bad = 'text takes only letters, digits, space and @ . _ - :' } else { $arg = $rest } }
         'key' { if ($rest -notmatch '^[A-Za-z0-9_]+$') { $bad = 'key needs a name such as BACK' } else { $arg = $rest } }
         'sleep' { if ($rest -notmatch '^\d{1,2}(\.\d+)?$' -or [double]$rest -gt 60) { $bad = 'sleep needs seconds, at most 60' } else { $arg = [double]$rest } }
         'wait-text' {
@@ -106,11 +127,24 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'tap-text-if needs "<text>" [seconds]' }
             else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { 3 }), 'first') }
         }
-        'rotate' { if ($rest -cnotmatch '^(portrait|landscape)$') { $bad = "rotate needs portrait or landscape (got '$rest')" } else { $arg = $rest } }
+        'rotate' {
+            if ($rest -cnotmatch '^(portrait|landscape)(?: ([1-9]|10))?$') { $bad = "rotate needs portrait or landscape and optionally seconds, 1 to 10 (got '$rest')" }
+            else { $arg = @($Matches[1], $(if ($Matches[2]) { [int]$Matches[2] } else { $null })) }
+        }
+        'kill-app' { if ($rest) { $bad = 'kill-app takes no argument' } else { $arg = '' } }
+        'relaunch' { if ($rest) { $bad = 'relaunch takes no argument' } else { $arg = '' } }
         'hide-keyboard' { if ($rest) { $bad = 'hide-keyboard takes no argument' } else { $arg = '' } }
         'clear' { if ($rest) { $bad = 'clear takes no argument' } else { $arg = '' } }
         'text-env' { if ($rest -cnotmatch '^[A-Z][A-Z0-9_]{0,63}$') { $bad = 'text-env needs the NAME of an environment variable (capitals, digits, _)' } else { $arg = $rest } }
-        { $_ -in 'shot', 'shots' } { if ($rest -notmatch '^[A-Za-z0-9_-]+$') { $bad = "$name needs a plain name" } else { $arg = $rest } }
+        'font' {
+            if ($rest -cnotmatch '\A(1\.0|1\.15|1\.3|1\.5|2\.0)\z') { $bad = "font needs one of 1.0, 1.15, 1.3, 1.5, 2.0 (got '$rest')" }
+            else { $arg = $rest; $sawFont = $true }
+        }
+        { $_ -in 'shot', 'shots' } {
+            if ($rest -notmatch '^[A-Za-z0-9_-]+$') { $bad = "$name needs a plain name" }
+            elseif ($name -eq 'shots' -and $sawFont) { $bad = 'shots resets the font scale; use shot' }
+            else { $arg = $rest }
+        }
         default { $bad = "unknown step '$name'" }
     }
     if ($bad) { Exit-Refused "flow line $n ($line): $bad." }
@@ -249,8 +283,72 @@ function Set-Rotation([int] $Want, [int] $Seconds) {
 $rotateSeconds = 10
 if ($env:QA_FLOW_ROTATE_S -match '^\d+$') { $rotateSeconds = [int]$env:QA_FLOW_ROTATE_S }
 
+# #2974: process death. The package is fixed here: a flow line can't name another one.
+$debugPackage = 'app.mailcrane.debug'
+$killSeconds = 10
+if ($env:QA_FLOW_KILL_S -match '^\d+$') { $killSeconds = [int]$env:QA_FLOW_KILL_S }
+$launchSeconds = 20
+if ($env:QA_FLOW_LAUNCH_S -match '^\d+$') { $launchSeconds = [int]$env:QA_FLOW_LAUNCH_S }
+# Whether the debug app holds the window focus, from `dumpsys window` (mCurrentFocus=Window{... u0 app.mailcrane.debug/...}).
+function Test-AppFocused {
+    $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
+    # A failed call or a transient mCurrentFocus=null is "unknown", not "left the app": a caller waiting for the app to
+    # go away keeps polling on $null.
+    if ($r.Code -ne 0 -or $r.Out -match 'mCurrentFocus=null' -or $r.Out -notmatch 'mCurrentFocus=') { return $null }
+    # The same match as qa/common.ps1's Test-Foreground: an activity window is `pkg/Activity`, a dialog or popup is `pkg}` (#2976 review).
+    return [bool]($r.Out -match ('mCurrentFocus=[^\r\n]*[ /{]' + [regex]::Escape($debugPackage) + '[/}]'))
+}
+# The debug app's process id; '' when there is none (`pidof` exits 1 with no output); $null when it can't be told, such as an adb
+# transport error or any other exit code (#2976 review): unknown is never read as "gone".
+function Get-AppPid {
+    $r = Invoke-Adb $Serial @('shell', 'pidof', $debugPackage)
+    if ($r.Code -eq 0 -and $r.Out -match '^\d+(\s+\d+)*$') { return $r.Out }
+    if ($r.Code -eq 1 -and -not $r.Out) { return '' }
+    return $null
+}
+function Stop-AppProcess {
+    Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_HOME')
+    $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
+    while ($null -eq ($f = Test-AppFocused) -or $f) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "timeout after $killSeconds s: $debugPackage still has the focus after HOME" }
+        Start-Sleep -Milliseconds $pollMs
+    }
+    $oldPid = Get-AppPid
+    if ($null -eq $oldPid) { throw "could not tell whether $debugPackage is running: pidof failed (adb error)" }
+    if (-not $oldPid) { throw "$debugPackage is not running, so there is no process to kill (start it first)" }
+    Invoke-Step @('shell', 'am', 'kill', $debugPackage)
+    $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
+    $retried = $false
+    $unknown = 0
+    do {
+        $now = Get-AppPid
+        if ($null -eq $now) { $unknown++ }
+        # Gone, or only a new process (the system restarted it): the one that was running is dead. An unknown reading is neither.
+        elseif ($now -eq '' -or $now -ne $oldPid) { return }
+        elseif (-not $retried) {
+            # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
+            $retried = $true
+            Invoke-Step @('shell', 'am', 'kill', $debugPackage)
+        }
+        Start-Sleep -Milliseconds $pollMs
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone" }
+    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill (am kill spares a process with a foreground service or a visible window)"
+}
+function Start-AppAgain {
+    Invoke-Step @('shell', 'monkey', '-p', $debugPackage, '-c', 'android.intent.category.LAUNCHER', '1')
+    $deadline = [DateTime]::UtcNow.AddSeconds($launchSeconds)
+    do {
+        if (Test-AppFocused) { Wait-Settled; return }
+        Start-Sleep -Milliseconds $pollMs
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "timeout after $launchSeconds s: $debugPackage never got the focus after the relaunch"
+}
+
 $script:shotCount = 0
 $touchedLook = $false
+$touchedFont = $false
+$fontWas = $null
 $touchedRotation = $false
 $autoRotateWas = $null
 $autoRotateUnknown = $false
@@ -278,7 +376,7 @@ try {
                 }
                 'text-env' {
                     $v = [Environment]::GetEnvironmentVariable($s.Arg)
-                    if (-not $v -or $v -notmatch '^[A-Za-z0-9@._-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }
+                    if (-not $v -or $v -notmatch '^[A-Za-z0-9@._:-]+$') { throw "environment variable $($s.Arg) is unset, or holds characters text can't type" }
                     Invoke-Step @('shell', 'input', 'text', $v)
                 }
                 'rotate' {
@@ -287,7 +385,20 @@ try {
                         $was = (Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'accelerometer_rotation')).Out.Trim()
                         if ($was -match '^[01]$') { $autoRotateWas = $was } else { $autoRotateUnknown = $true }
                     }
-                    Set-Rotation $(if ($s.Arg -eq 'landscape') { 1 } else { 0 }) $rotateSeconds
+                    Set-Rotation $(if ($s.Arg[0] -eq 'landscape') { 1 } else { 0 }) $(if ($s.Arg[1]) { $s.Arg[1] } else { $rotateSeconds })
+                    Wait-Settled
+                }
+                'kill-app' { Stop-AppProcess }
+                'relaunch' { Start-AppAgain }
+                'font' {
+                    if (-not $touchedFont) {
+                        $touchedFont = $true
+                        # The scale as it was: a number, or 'null' (nothing set, so the end deletes it). $null: unreadable, not written back.
+                        $f = Invoke-Adb $Serial @('shell', 'settings', 'get', 'system', 'font_scale')
+                        $vals = @("$($f.Out)" -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(\d+(\.\d+)?|null)$' })
+                        if ($f.Code -eq 0 -and $vals.Count -eq 1) { $fontWas = $vals[0] }
+                    }
+                    Invoke-Step @('shell', 'settings', 'put', 'system', 'font_scale', $s.Arg)
                     Wait-Settled
                 }
                 'shot' { Save-Shot $s.Arg }
@@ -330,6 +441,14 @@ finally {
         $a = Invoke-Adb $Serial @('shell', 'cmd', 'uimode', 'night', 'no')
         $b = Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
         if ($a.Code -ne 0 -or $b.Code -ne 0) { Write-Output "qa-flow: WARNING: could not put light and 1.0 back on $Serial; do it by hand." }
+    }
+    if ($touchedFont) {
+        if ($null -eq $fontWas) { Write-Output "qa-flow: WARNING: could not read the font scale before the first font step, so it is left as the flow set it on $Serial; set it by hand." }
+        else {
+            $c = if ($fontWas -eq 'null') { Invoke-Adb $Serial @('shell', 'settings', 'delete', 'system', 'font_scale') }
+            else { Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', $fontWas) }
+            if ($c.Code -ne 0) { Write-Output "qa-flow: WARNING: could not put the font scale back to $(if ($fontWas -eq 'null') { 'the default' } else { $fontWas }) on $Serial; do it by hand." }
+        }
     }
 }
 Write-Output "qa-flow: ok, $done steps, $($script:shotCount) shots"

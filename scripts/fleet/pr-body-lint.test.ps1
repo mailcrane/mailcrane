@@ -45,7 +45,7 @@ Check ($p.Count -eq 1 -and $p[0] -match '#12') 'with two closed issues, the bug 
 
 # Self-review.
 $p = Lint "Closes #10`nSelf-review: done (medium 5 findings)`n"
-Check ($p.Count -eq 1 -and $p[0] -match "no 'Self-review: done \(<n> findings, <m> fixed\)' line") "a malformed Self-review line (got $($p -join ' | '))"
+Check ($p.Count -eq 1 -and $p[0] -match "no 'Self-review: done \(medium, <n> findings, <m> fixed\)' line") "a malformed Self-review line (got $($p -join ' | '))"
 Check ((Lint "Closes #10`nSelf-review: done (medium, 5 findings, 4 fixed)`n").Count -eq 0) 'the level word is what self-review.pattern allows, so it passes'
 Check ((Lint "Closes #10`nSelf-review: done (<n> findings, <m> fixed)`n").Count -eq 1) 'the template placeholder is not a line'
 Check ((Lint "Closes #10`n<!-- Self-review: done (5 findings, 4 fixed) -->`n").Count -eq 1) 'a line inside an HTML comment does not count'

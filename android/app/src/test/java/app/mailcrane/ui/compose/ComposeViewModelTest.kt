@@ -375,6 +375,19 @@ class ComposeViewModelTest {
             forwardedReads += own.map { it.filename }
             return forwarded(own)
         }
+
+        /** What [forgotAttachment] answers (#3019), and the drafts it was asked about. */
+        var forgot: (ComposeDraft) -> Boolean = { false }
+        val forgotAsked = mutableListOf<ComposeDraft>()
+
+        /** When set, [forgotAttachment] waits for it: a slow check (#3019 review). */
+        var forgotGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun forgotAttachment(draft: ComposeDraft): Boolean {
+            forgotAsked += draft
+            forgotGate?.await()
+            return forgot(draft)
+        }
     }
 
     @Before
@@ -2182,6 +2195,26 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun anUnsubscribeEditOfAnotherAccountsMessageStartsFromThatAccount() {
+        // #1856 item 5 (guard): the unsubscribe dialog's Edit and the compose fallback hand compose a prefill with
+        // the message's account (#1785); it starts From that account, with its default identity, not the screen's.
+        val core =
+            FakeCore(
+                accounts =
+                    listOf(
+                        AccountSummary(1, "ann@example.org", "Ann"),
+                        AccountSummary(2, "bo@example.net", "Bo"),
+                    ),
+            ).apply {
+                defaultIdentities = mapOf(1L to annId, 2L to boId)
+            }
+        val vm = viewModel(core)
+        vm.start(1, prefill = ComposePrefill("unsub@lists.example.org", "stop", "remove me", accountId = 2))
+        assertEquals(2L, vm.state.value.fromAccountId)
+        assertEquals(boId, vm.state.value.identity)
+    }
+
+    @Test
     fun anEmptyComposeLeftOpenSavesNothing() {
         // #1989: nothing typed on account 1, so the switch keeps nothing, and the next Compose is From 2.
         val core = twoAccounts()
@@ -3915,6 +3948,7 @@ class ComposeViewModelTest {
 
     private val annId = ComposeIdentity("i-ann", "ann@example.org")
     private val adminId = ComposeIdentity("i-admin", "admin@example.org")
+    private val boId = ComposeIdentity("i-bo", "bo@example.net")
 
     private fun identity(
         id: ComposeIdentity,
@@ -4074,6 +4108,39 @@ class ComposeViewModelTest {
         val refused = listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.TOO_MANY))
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(refused = refused))
         assertEquals(refused, vm.state.value.attachNotice)
+    }
+
+    @Test
+    fun aSharesLeftOutLinksAreCountedInTheNoticeUntilDismissed() {
+        // #1956: 9 links never reached Compose; the notice says so, with or without a refused file of its own.
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(9, vm.state.value.attachDropped)
+        assertNull(vm.state.value.attachNotice)
+        // A rotation starts the same share again: the count is the same, not added again.
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.dismissAttachNotice()
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aShareWithNothingLeftOutHasNoCount() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared)
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aLaterPickReplacesTheLeftOutCountWithTheNotice() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.filesPicked(listOf("content://picker/1"))
+        vm.pickedFilesRead(vm.state.value.pickedFiles!!, picked(pickedFile()))
+        assertEquals(0, vm.state.value.attachDropped)
     }
 
     @Test
