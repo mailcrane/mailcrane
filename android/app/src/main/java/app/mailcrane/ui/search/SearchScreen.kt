@@ -71,6 +71,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
@@ -1834,7 +1835,11 @@ internal fun SearchChips(
                         .then(described?.let { Modifier.semantics { contentDescription = it } } ?: Modifier),
             )
             DropdownMenu(expanded = pickingLabel, onDismissRequest = { pickingLabel = false }) {
-                DropdownMenuItem(
+                // A check and the selected state mark the chosen items, not the dots' hue alone (#1780, P8). With a
+                // count but no colours known, nothing can be marked, and "Any colour" would be wrong.
+                val anyColour = colours.isEmpty() && filters.label == null && filters.labelCount == 0u
+                ChoiceMenuItem(
+                    chosen = anyColour,
                     text = { Text(stringResource(R.string.search_chip_any_colour)) },
                     onClick = {
                         pickingLabel = false
@@ -1842,7 +1847,8 @@ internal fun SearchChips(
                     },
                 )
                 ColourFlag.entries.forEach { flag ->
-                    DropdownMenuItem(
+                    ChoiceMenuItem(
+                        chosen = flag in colours,
                         leadingIcon = { ColourFlagDots(listOf(flag)) },
                         text = { Text(stringResource(colourFlagName(flag))) },
                         onClick = {
@@ -1870,7 +1876,9 @@ internal fun SearchChips(
                     modifier = Modifier.testTag("chip-account"),
                 )
                 DropdownMenu(expanded = pickingAccount, onDismissRequest = { pickingAccount = false }) {
-                    DropdownMenuItem(
+                    val searched = searchedAccount(actions.accounts, chosen)
+                    ChoiceMenuItem(
+                        chosen = chosen == null,
                         text = { Text(stringResource(R.string.search_chip_all_accounts)) },
                         onClick = {
                             pickingAccount = false
@@ -1878,7 +1886,8 @@ internal fun SearchChips(
                         },
                     )
                     actions.accounts.forEach { account ->
-                        DropdownMenuItem(
+                        ChoiceMenuItem(
+                            chosen = account.id == searched?.id,
                             leadingIcon = { AccountDot(account.color.toInt()) },
                             text = { AddressText(account.email) },
                             onClick = {
@@ -1901,6 +1910,77 @@ internal fun SearchChips(
             },
         )
     }
+}
+
+/**
+ * The one account an `account:` [query] searches, to tick in the Account chip's menu (#1780). Both searches keep
+ * every account whose address or name contains the query, but they fold case differently: the local store uses
+ * SQLite's `lower`, which folds ASCII letters only (`repo/search.rs`), and "Search server" folds all of Unicode
+ * (`sync/search.rs`). So this ticks an account only when both foldings pick that same one account: "ÉMILE" finds
+ * "émile" on the server but not in the store, and a tick there would be wrong for one of them. A query that matches
+ * several accounts, or none, ticks none: a tick on one would hide the others it also searches.
+ *
+ * [AccountSummary]'s name is the shown one; both searches also match the raw stored name, which differs only for
+ * names saved before #1775 (#3151).
+ */
+internal fun searchedAccount(
+    accounts: List<AccountSummary>,
+    query: String?,
+): AccountSummary? {
+    if (query == null) return null
+    val local = onlyMatch(accounts, query) { it.asciiLowercase() }
+    val server = onlyMatch(accounts, query) { it.lowercase() }
+    return local?.takeIf { it == server }
+}
+
+private fun onlyMatch(
+    accounts: List<AccountSummary>,
+    query: String,
+    fold: (String) -> String,
+): AccountSummary? {
+    val q = fold(query)
+    return accounts.filter { q in fold(it.email) || q in fold(it.displayName) }.singleOrNull()
+}
+
+/** Lower case for A to Z only, as SQLite's `lower` without ICU. */
+private fun String.asciiLowercase(): String =
+    String(
+        CharArray(length) { i ->
+            this[i].let {
+                if (it in
+                    'A'..'Z'
+                ) {
+                    it + ('a' - 'A')
+                } else {
+                    it
+                }
+            }
+        },
+    )
+
+/**
+ * A chip menu's item that may be the current choice (#1780): a check at the row's end, in the menu's own content
+ * colour so it isn't told by colour, and the selected state, which TalkBack reads as "<name>, selected".
+ */
+@Composable
+private fun ChoiceMenuItem(
+    chosen: Boolean,
+    text: @Composable () -> Unit,
+    onClick: () -> Unit,
+    leadingIcon: (@Composable () -> Unit)? = null,
+) {
+    DropdownMenuItem(
+        text = text,
+        onClick = onClick,
+        leadingIcon = leadingIcon,
+        trailingIcon =
+            if (chosen) {
+                { Icon(painterResource(R.drawable.ic_mc_check), null, Modifier.testTag(MENU_CHECK)) }
+            } else {
+                null
+            },
+        modifier = Modifier.semantics { selected = chosen },
+    )
 }
 
 @Composable
@@ -1932,6 +2012,9 @@ private fun dateRangeLabel(filters: SearchFilters): String {
 }
 
 private const val MILLIS_PER_DAY = 86_400_000L
+
+/** The check a chip menu draws on its chosen items (#1780), for tests. */
+internal const val MENU_CHECK = "menu-check"
 
 /** Picks the first and last day to search; "Clear" removes the dates. */
 @OptIn(ExperimentalMaterial3Api::class)
