@@ -156,6 +156,8 @@ fun MailboxScreen(
             var ruleFrom by rememberSaveable { mutableStateOf<RuleDraft?>(null) }
             // The message "Create rule" was tapped on: its quick sheet shows while this is set (#2334).
             var ruleMessage by rememberSaveable { mutableStateOf<Long?>(null) }
+            // The open message it was asked on (#2860 review): another one opened, or none, closes the sheet.
+            var ruleOpenedOn by rememberSaveable { mutableStateOf<Long?>(null) }
             val ruleSnackbar = remember { SnackbarHostState() }
             val ruleScope = rememberCoroutineScope()
             val resources = LocalResources.current
@@ -332,6 +334,9 @@ fun MailboxScreen(
                 return
             }
             val messageId = openMessage
+            // Here, before any screen returns early, so a notification's message or a leave closes it in every
+            // layout; a rotation keeps both (#2860 review).
+            LaunchedEffect(messageId) { if (ruleOpenedOn != messageId) ruleMessage = null }
             // The message the open screen shows: the copy once it followed a move (#1025).
             var shownId by remember(messageId) { mutableStateOf(messageId) }
             val layout = mailLayoutFor(LocalConfiguration.current.screenWidthDp.dp)
@@ -489,9 +494,12 @@ fun MailboxScreen(
                             onComposeTo = onComposeTo,
                             accounts = accounts,
                             foldersOf = viewModel::foldersFlow,
-                            onCreateRule = { id -> ruleMessage = id },
+                            onCreateRule = { id ->
+                                ruleMessage = id
+                                ruleOpenedOn = messageId
+                            },
                         )
-                        ruleMessage?.let { forMessage ->
+                        ruleMessage?.takeIf { ruleOpenedOn == messageId }?.let { forMessage ->
                             CreateRuleFromMessage(
                                 messageId = forMessage,
                                 onClose = { note ->

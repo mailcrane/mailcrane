@@ -648,40 +648,44 @@ class RulesViewModel
             inboxId: Long?,
             madeUpName: String = "",
         ) {
-            if (_quick.value != QuickSave.Idle) return
+            // A save left running by a sheet that closed still counts (#2860 review): a second rule would be made.
+            if (_quick.value != QuickSave.Idle || quickJob?.isActive == true) return
             val input = draft.toInput(accountId, madeUpName) ?: return
+            val sheet = quickSheet
             _quick.value = QuickSave.Saving
-            viewModelScope.launch {
-                val id =
-                    try {
-                        core.saveRule(null, input)
-                    } catch (_: RulesFailure.TargetCantTakeMessages) {
-                        results.post(R.string.rules_target_refused to -1)
-                        _quick.value = QuickSave.Idle
-                        return@launch
-                    } catch (_: RulesFailure.RuleGone) {
-                        results.post(R.string.rules_gone to -1)
-                        _quick.value = QuickSave.Idle
-                        return@launch
-                    } catch (_: RulesFailure.Invalid) {
-                        results.post(R.string.rules_incomplete to -1)
-                        _quick.value = QuickSave.Idle
-                        return@launch
-                    } catch (_: RulesFailure) {
-                        results.post(R.string.rules_failed to -1)
-                        _quick.value = QuickSave.Idle
-                        return@launch
-                    }
-                val note =
-                    if (applyNow && inboxId != null) {
-                        applyQuick(id, input, inboxId)
-                    } else {
-                        R.string.rules_quick_saved to -1
-                    }
-                // The sheet may have closed while this ran: then nothing waits for the note.
-                if (_quick.value == QuickSave.Saving) _quick.value = QuickSave.Done(note)
-                reload()
-            }
+            quickJob =
+                viewModelScope.launch {
+                    val id =
+                        try {
+                            core.saveRule(null, input)
+                        } catch (_: RulesFailure.TargetCantTakeMessages) {
+                            results.post(R.string.rules_target_refused to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        } catch (_: RulesFailure.RuleGone) {
+                            results.post(R.string.rules_gone to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        } catch (_: RulesFailure.Invalid) {
+                            results.post(R.string.rules_incomplete to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        } catch (_: RulesFailure) {
+                            results.post(R.string.rules_failed to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        }
+                    val note =
+                        if (applyNow && inboxId != null) {
+                            applyQuick(id, input, inboxId)
+                        } else {
+                            R.string.rules_quick_saved to -1
+                        }
+                    // The sheet may have closed while this ran: then nothing waits for the note, and a later sheet's
+                    // state is its own (#2860 review).
+                    if (sheet == quickSheet && _quick.value == QuickSave.Saving) _quick.value = QuickSave.Done(note)
+                    reload()
+                }
         }
 
         /** Runs the just-saved rule [id] on the inbox, and says what happened (#2334). */
@@ -692,7 +696,10 @@ class RulesViewModel
         ): Pair<Int, Int> =
             try {
                 val saved = core.listRules().firstOrNull { it.id == id }
-                if (saved == null || RuleDraft.of(saved).toInput(accountId) != input) {
+                // The name is left out (#2860 review): the core cleans it (hidden and control characters), so a
+                // name made from a subject or folder may come back different with the rule unchanged.
+                val stored = saved?.let { RuleDraft.of(it).toInput(accountId) }
+                if (stored?.copy(name = input.name) != input) {
                     R.string.rules_quick_saved_changed to -1
                 } else if (mailbox.countRuleMatches(id, inboxId) == 0) {
                     R.string.rules_quick_saved_none to -1
@@ -705,8 +712,15 @@ class RulesViewModel
 
         /** The quick sheet closed, or finished: a later one starts fresh (#2334). */
         fun quickClosed() {
+            quickSheet++
             _quick.value = QuickSave.Idle
         }
+
+        /** The quick sheet's save, which outlives a sheet closed while it runs (#2860 review). */
+        private var quickJob: Job? = null
+
+        /** Counts the quick sheets closed: a save's note goes only to the sheet that asked for it. */
+        private var quickSheet = 0
 
         fun delete(id: Long) = act { core.deleteRule(id) }
 

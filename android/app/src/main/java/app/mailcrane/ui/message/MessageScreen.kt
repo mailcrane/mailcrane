@@ -143,7 +143,6 @@ import app.mailcrane.security.CryptoUi
 import app.mailcrane.security.DeviceAuth
 import app.mailcrane.security.PROMPT_SHOWS_WITHIN_MS
 import app.mailcrane.settings.MarkReadMode
-import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.pgpRetryRefusedText
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
@@ -496,16 +495,9 @@ fun MessageScreen(
                         {
                             // The stored address, also where the header hides it for claiming another
                             // organisation by itself (#2672 review), so such mail can still be filed.
-                            (state as? MessageState.Ready)?.message?.let { ready ->
-                                // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
-                                if (RuleDraft.canMatchSender(ready.ruleSender)) {
-                                    create(ready.id)
-                                } else {
-                                    snackbarScope.launch {
-                                        snackbar.showSnackbar(resources.getString(R.string.rules_sender_hidden_chars))
-                                    }
-                                }
-                            }
+                            // A sender with hidden characters leaves only the sender out (#2860 review): the sheet
+                            // can still match the list or the subject.
+                            (state as? MessageState.Ready)?.message?.let { ready -> create(ready.id) }
                         }
                     },
             ),

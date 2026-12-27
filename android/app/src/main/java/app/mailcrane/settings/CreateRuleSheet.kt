@@ -79,7 +79,9 @@ enum class QuickMatch {
             DOMAIN -> prefill.fromDomain
             LIST -> prefill.listId
             SUBJECT -> prefill.subject
-        }?.takeIf { it.isNotBlank() }
+            // A sender shown with U+FFFD can't be matched (#2585): not offered, while the list or subject still is
+            // (#2860 review).
+        }?.takeIf { it.isNotBlank() && (this == LIST || this == SUBJECT || RuleDraft.canMatchSender(it)) }
 
     /** The condition this match makes of [prefill]'s value (empty text when the message lacks it). */
     fun condition(prefill: RulePrefill): ConditionDraft {

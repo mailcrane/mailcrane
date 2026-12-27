@@ -164,4 +164,12 @@ class RuleDraftTest {
         val nothing = plain.copy(fromAddress = null, subject = "  ")
         assertNull(QuickMatch.default(nothing))
     }
+
+    @Test
+    fun aSenderWithHiddenCharactersLeavesOnlyTheSenderOut() {
+        // #2860 review: it blocked the whole sheet, the list rule too.
+        val hidden = prefill.copy(fromAddress = "news\uFFFD@shop.example", fromDomain = "@shop\uFFFD.example")
+        assertEquals(listOf(QuickMatch.LIST, QuickMatch.SUBJECT), QuickMatch.offered(hidden))
+        assertEquals(QuickMatch.LIST, QuickMatch.default(hidden))
+    }
 }
