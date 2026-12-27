@@ -39,7 +39,7 @@ $lines = @("$($r.Out)" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Obj
 $said = ($lines -join ' | ')
 if ($said.Length -gt 400) { $said = $said.Substring(0, 400) + '...' }
 if ($r.Code -eq 0 -and ($lines -ccontains 'Success')) {
-    [Console]::Out.WriteLine("${QaName}: $QaPackage data cleared on ${Serial}; the app starts at the first-run screen, so add the account again (qa/account.ps1).")
+    [Console]::Out.WriteLine("${QaName}: $QaPackage data cleared on ${Serial}; the app starts at the first-run screen, so add the account again with qa/account.ps1, which grants POST_NOTIFICATIONS again (pm clear revoked it).")
     exit 0
 }
 if ($lines.Count -eq 0) {

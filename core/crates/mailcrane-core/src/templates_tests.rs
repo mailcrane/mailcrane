@@ -269,15 +269,27 @@ fn nul_bytes_and_control_characters_in_the_name_are_refused() -> R {
 }
 
 #[test]
-fn a_javascript_link_is_kept_as_a_draft_keeps_it_and_never_built_into_html() -> R {
+fn a_link_safe_link_refuses_is_not_stored_and_its_text_stays() -> R {
     let store = store();
     let doc = RichDoc {
-        blocks: vec![Block::Paragraph(vec![span(
-            "click",
-            false,
-            false,
-            Some("javascript:alert(1)"),
-        )])],
+        blocks: vec![
+            Block::Paragraph(vec![
+                span("click", false, false, Some("javascript:alert(1)")),
+                span(" site", false, false, Some("https://example.org/")),
+            ]),
+            Block::BulletList(vec![vec![span("x", true, false, Some("data:text/html,x"))]]),
+            Block::NumberedList(vec![vec![span("y", false, true, Some("JavaScript:y"))]]),
+        ],
+    };
+    let kept = RichDoc {
+        blocks: vec![
+            Block::Paragraph(vec![
+                span("click", false, false, None),
+                span(" site", false, false, Some("https://example.org/")),
+            ]),
+            Block::BulletList(vec![vec![span("x", true, false, None)]]),
+            Block::NumberedList(vec![vec![span("y", false, true, None)]]),
+        ],
     };
     let id = create(
         &store,
@@ -288,11 +300,27 @@ fn a_javascript_link_is_kept_as_a_draft_keeps_it_and_never_built_into_html() -> 
         1,
     )?;
     let t = get(&store, id)?;
-    // The same document a draft with that link keeps (drafts::fields).
-    assert_eq!(t.rich.as_ref(), Some(&doc));
-    let html = mailcrane_mime::richtext::to_html(t.rich.as_ref().ok_or("rich")?);
-    assert!(html.contains("click"), "{html}");
-    assert!(!html.contains("javascript"), "{html}");
+    assert_eq!(t.rich.as_ref(), Some(&kept));
+    // Nor in the stored row itself, which a backup reads (#254).
+    let raw = store
+        .get_template(id)?
+        .ok_or("stored")?
+        .fields
+        .body_rich
+        .ok_or("rich")?;
+    assert!(!raw.to_ascii_lowercase().contains("javascript"), "{raw}");
+    assert!(!raw.contains("data:"), "{raw}");
+    // An update drops it too.
+    update(
+        &store,
+        id,
+        &TemplateInput {
+            rich: Some(doc),
+            ..input("J")
+        },
+        2,
+    )?;
+    assert_eq!(get(&store, id)?.rich.as_ref(), Some(&kept));
     Ok(())
 }
 
@@ -424,6 +452,8 @@ proptest! {
         let t = get(&store, id).expect("read");
         prop_assert_eq!(t.name, name.trim());
         prop_assert_eq!(t.subject, subject);
-        prop_assert_eq!(t.rich, rich);
+        // Links `safe_link` refuses are dropped on the way in; the rest is
+        // kept as given.
+        prop_assert_eq!(t.rich, rich.as_ref().map(safe_links));
     }
 }

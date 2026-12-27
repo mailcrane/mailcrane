@@ -51,7 +51,10 @@ function Get-PrHead {
     if ($null -eq $raw) { Exit-Refused "can't read PR #$Pr (gh failed)." }
     try { $o = ($raw -join "`n") | ConvertFrom-Json } catch { Exit-Refused "can't read PR #$Pr." }
     if ("$($o.state)" -ne 'OPEN') { Exit-Refused "PR #$Pr is not open." }
-    if ($o.isCrossRepository -eq $true) { Exit-Refused "PR #$Pr comes from a fork: its APK isn't installed." }
+    # Fail closed (#3097): only a real boolean false means "a branch of this repository"; a missing, null or
+    # non-boolean answer (a gh error, an older gh) is not enough to install. The raw value isn't echoed.
+    if ($o.isCrossRepository -isnot [bool]) { Exit-Refused "can't tell whether PR #$Pr is from a fork: its APK isn't installed." }
+    if ($o.isCrossRepository) { Exit-Refused "PR #$Pr comes from a fork: its APK isn't installed." }
     if ("$($o.headRefOid)" -notmatch '^[0-9a-f]{40}$') { Exit-Refused "PR #$Pr has no readable head SHA." }
     return "$($o.headRefOid)"
 }

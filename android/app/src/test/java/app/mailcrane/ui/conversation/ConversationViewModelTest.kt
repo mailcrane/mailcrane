@@ -1087,6 +1087,70 @@ class ConversationViewModelTest {
             assertTrue("back after leaving", vm.cardOn(2))
         }
 
+    /** #1869: a card not composed again after a rotation counts as back later; one that was composed is kept. */
+    @Test
+    fun aCardLeftOffAfterARotationIsBackLater() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            assertTrue(vm.cardOn(1))
+            assertTrue(vm.cardOn(2))
+            vm.cardsRotated()
+            assertFalse("composed again straight after the rotation: kept, no reread", vm.cardOn(1))
+            vm.rotationSettled()
+            assertTrue("not composed after the rotation, so back", vm.cardOn(2))
+            assertFalse("still on screen", vm.cardOn(1))
+        }
+
+    /** #1869: two rotations before any scroll keep the cards of the first one that the second one didn't compose. */
+    @Test
+    fun twoRotationsInARowKeepWhatWasOnBeforeBoth() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(1)
+            vm.cardOn(2)
+            vm.cardsRotated()
+            assertFalse(vm.cardOn(1))
+            vm.cardsRotated()
+            assertFalse("first rotation's card 2, still before the first frame", vm.cardOn(2))
+            assertFalse(vm.cardOn(1))
+            vm.rotationSettled()
+        }
+
+    /** #1869: a card collapsed while rotated is off for good, so expanded again it is back. */
+    @Test
+    fun aCardCollapsedAfterARotationIsBackWhenExpanded() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            assertFalse(vm.cardOn(2))
+            vm.rotationSettled()
+            vm.cardOff(2)
+            assertTrue(vm.cardOn(2))
+        }
+
+    /** #1869 self-review: a card collapsed before the new composition settles is back when expanded again. */
+    @Test
+    fun aCardCollapsedBeforeTheRotationSettlesIsBackWhenExpanded() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            vm.cardOff(2)
+            assertTrue(vm.cardOn(2))
+        }
+
+    /** #1869: a close empties the bookkeeping, as on any close. */
+    @Test
+    fun aCloseWhileRotatedForgetsTheCards() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            vm.close()
+            assertTrue(vm.cardOn(2))
+        }
+
     /** #2150: a conversation held only in Trash, opened from its Trash row, shows the Trash messages. */
     @Test
     fun aTrashConversationShowsItsTrashMessages() =

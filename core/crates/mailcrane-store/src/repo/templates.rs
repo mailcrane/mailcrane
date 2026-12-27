@@ -92,7 +92,10 @@ impl Store {
     /// Deletes a template and returns it as it was (for Undo), or `None` if
     /// there was none.
     pub fn delete_template(&self, id: TemplateId) -> Result<Option<StoredTemplate>, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        // A write transaction from the start: a deferred one would take a
+        // read snapshot and fail at once on the upgrade if sync committed
+        // in between (see `write_tx`).
+        let tx = self.write_tx()?;
         let found = tx
             .query_row(
                 &format!("SELECT {COLUMNS} FROM templates WHERE id = ?1"),
@@ -140,7 +143,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Every template, by name ignoring ASCII case, then oldest first among
+    /// Every template, by name ignoring ASCII case (`COLLATE NOCASE`), then oldest first among
     /// equal names. One query.
     pub fn list_templates(&self) -> Result<Vec<StoredTemplate>, StoreError> {
         let mut stmt = self.conn.prepare(&format!(

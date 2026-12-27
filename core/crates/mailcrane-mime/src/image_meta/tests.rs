@@ -379,6 +379,101 @@ fn image_meta_jpeg_jfif_loses_its_thumbnail() {
 }
 
 #[test]
+fn image_meta_jpeg_with_stray_bytes_between_segments_still_loses_its_details() {
+    let original = fixture("gps-camera-owner.jpg");
+    let clean = removed(&original);
+    // Garbage, and an FF 00, before every marker after the first segment
+    // outside the scan, as some writers leave them; libjpeg only warns.
+    let jpeg = read_jpeg(&original);
+    let mut bytes = vec![0xFF, 0xD8];
+    for (code, data) in &jpeg.segments {
+        bytes.extend_from_slice(&[0xFF, *code]);
+        bytes.extend_from_slice(&((data.len() + 2) as u16).to_be_bytes());
+        bytes.extend_from_slice(data);
+        if *code == 0xDA {
+            bytes.extend_from_slice(&jpeg.scans);
+        } else {
+            bytes.extend_from_slice(&[0x00, 0x7A, 0xFF, 0x00, 0x34]);
+        }
+    }
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    let out = removed(&bytes);
+    assert_no_details(&out);
+    assert_eq!(
+        out, clean,
+        "the stray bytes dropped, the image as without them"
+    );
+}
+
+#[test]
+fn image_meta_jpeg_short_jfif_segments_never_grow_the_copy() {
+    let original = fixture("gps-camera-owner.jpg");
+    // 30 JFIF APP0 of length 14: too short for a thumbnail, copied as they are.
+    let mut bytes = vec![0xFF, 0xD8];
+    for _ in 0..30 {
+        bytes.extend_from_slice(b"\xFF\xE0\x00\x0EJFIF\0\x01\x02\x01\x00\x48\x00");
+    }
+    bytes.extend_from_slice(&original[2..]);
+    let out = removed(&bytes);
+    assert!(
+        out.len() <= bytes.len() + MAX_GROWTH,
+        "{} > {} + {MAX_GROWTH}",
+        out.len(),
+        bytes.len()
+    );
+    assert_eq!(strip_photo_details(&out), Stripped::Clean);
+}
+
+#[test]
+fn image_meta_png_keeps_hdr_chunks_by_their_final_and_draft_names() {
+    let original = fixture("gps-text-xmp.png");
+    let chunks = png_chunks(&original);
+    let hdr: Vec<Vec<u8>> = [b"mDCV", b"cLLI", b"mDCv", b"cLLi"]
+        .iter()
+        .map(|kind| png_chunk(kind, &[1, 2, 3, 4]))
+        .collect();
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    for chunk in &chunks {
+        bytes.extend_from_slice(chunk);
+        if &chunk[4..8] == b"IHDR" {
+            for c in &hdr {
+                bytes.extend_from_slice(c);
+            }
+        }
+    }
+    let after = png_chunks(&removed(&bytes));
+    for c in &hdr {
+        assert!(
+            after.contains(c),
+            "{:?} dropped",
+            std::str::from_utf8(&c[4..8])
+        );
+    }
+}
+
+#[test]
+fn image_meta_png_reads_an_exif_with_its_exif_header() {
+    let original = fixture("gps-text-xmp.png");
+    let chunks = png_chunks(&original);
+    let mut exif = b"Exif\0\0".to_vec();
+    exif.extend_from_slice(&tiff(false, 0x0112, 3, 1, 6));
+    exif.extend_from_slice(b"Ann Example");
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    for chunk in chunks.iter().filter(|c| &c[4..8] != b"eXIf") {
+        if &chunk[4..8] == b"IEND" {
+            bytes.extend_from_slice(&png_chunk(b"eXIf", &exif));
+        }
+        bytes.extend_from_slice(chunk);
+    }
+    let out = removed(&bytes);
+    assert_no_details(&out);
+    assert_eq!(
+        png_chunks(&out)[1],
+        png_chunk(b"eXIf", &orientation_tiff(6))
+    );
+}
+
+#[test]
 fn image_meta_png_loses_exif_text_xmp_and_time_and_keeps_its_image_chunks() {
     let original = fixture("gps-text-xmp.png");
     let out = removed(&original);

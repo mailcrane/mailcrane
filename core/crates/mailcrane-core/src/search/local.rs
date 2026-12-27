@@ -130,6 +130,35 @@ pub fn unsearched_count(
     })
 }
 
+/// [`unsearched_count`] for a search of `account` (or every account), counting
+/// only the rows stored in `folder` (#2144): the part of the count a download
+/// of that folder can bring down. The copy check keeps the search's own scope,
+/// so a message whose copy in another folder is searched is left out, as it is
+/// from the search's count.
+pub fn unsearched_count_in_folder(
+    store: &Store,
+    account: Option<AccountId>,
+    folder: FolderId,
+    q: &SearchQuery,
+) -> Result<u64, StoreError> {
+    if !q
+        .words
+        .iter()
+        .chain(&q.phrases)
+        .any(|t| quoted(t).is_some())
+    {
+        return Ok(0);
+    }
+    let headers = header_parts(q);
+    store.count_unsearched_text_in(
+        &SearchFilter {
+            fts: (!headers.is_empty()).then(|| headers.join(" ")),
+            ..filter(account, None, q, 0)
+        },
+        folder,
+    )
+}
+
 fn search(
     store: &Store,
     account: Option<AccountId>,

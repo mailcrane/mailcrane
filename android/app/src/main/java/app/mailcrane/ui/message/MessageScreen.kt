@@ -164,6 +164,7 @@ import app.mailcrane.ui.text.visibleName
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -196,6 +197,11 @@ fun MessageScreen(
     onShownId: (Long) -> Unit = {},
     /** Opens folder [Long], where the message was found to have moved (#979). */
     onOpenFolder: (Long) -> Unit = {},
+    /**
+     * Opens folder [Long] of account [Long] (#1856), where a message of another account than the screen's was found
+     * to have moved.
+     */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     /**
@@ -203,9 +209,13 @@ fun MessageScreen(
      * from and name in the confirm.
      */
     accounts: List<AccountSummary> = emptyList(),
-    /** Reads another account's folders (#1786), for Move on a message of that account. */
-    foldersOf: suspend (Long) -> List<FolderSummary> = { emptyList() },
-    onCreateRule: ((String) -> Unit)? = null,
+    /**
+     * Another account's folders (#1786), for Move and the Moved-to notice of a message of that account: read, then
+     * again as they change (#1856).
+     */
+    foldersOf: (Long) -> Flow<List<FolderSummary>> = { emptyFlow() },
+    /** Create rule, from the message's sender, for the account [Long] (the message's own, #1856). */
+    onCreateRule: ((Long, String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
             key = "message-$messageId",
@@ -259,13 +269,24 @@ fun MessageScreen(
     // Move offers the message's own account's folders (#1786), read for a message of another account. The list is
     // kept with its account and used only for that account's message, so another account's never shows, not even
     // for the frame before the next read starts.
-    val messageAccount = open?.message?.accountId ?: 0L
+    // The same for the Moved-to notice of a message that moved (#1856): its folder is in the message's account.
+    val failed = state as? MessageState.Failed
+    val messageAccount = open?.message?.accountId ?: failed?.account ?: 0L
     val readFolders by produceState<Pair<Long, List<FolderSummary>>?>(null, messageAccount, accountId) {
         value = null
-        if (messageAccount > 0 && messageAccount != accountId) value = messageAccount to foldersOf(messageAccount)
+        if (messageAccount > 0 && messageAccount != accountId) {
+            foldersOf(messageAccount).collect { value = messageAccount to it }
+        }
     }
     val ownFolders = foldersReadFor(messageAccount, readFolders)
-    val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
+    val messageFolders =
+        when {
+            open != null -> moveFoldersFor(open.message, accountId, folders, ownFolders)
+            failed != null -> listOfNotNull(movedToFolder(failed, accountId, folders, ownFolders))
+            else -> folders
+        }
+    // Create rule files under the message's own account (#1856).
+    val ruleAccount = open?.let { ruleAccountFor(it.message, accountId, folders, accounts) }
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
     val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
@@ -443,7 +464,9 @@ fun MessageScreen(
         onUnlockBody = attachments.unlockBody,
         snackbar = snackbar,
         folders = messageFolders,
-        onOpenFolder = onOpenFolder,
+        onOpenFolder = { account, folder ->
+            if (account == null || account == accountId) onOpenFolder(folder) else onOpenAccountFolder(account, folder)
+        },
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
             onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
@@ -466,14 +489,14 @@ fun MessageScreen(
                         { viewModel.print(printLabels(resources, ready.message.date)) }
                     },
                 onCreateRule =
-                    onCreateRule?.let { create ->
+                    onCreateRule?.takeIf { ruleAccount != null }?.let { create ->
                         {
                             // The stored address, also where the header hides it for claiming another
                             // organisation by itself (#2672 review), so such mail can still be filed.
                             (state as? MessageState.Ready)?.message?.ruleSender?.let { sender ->
                                 // A sender shown with U+FFFD can't be matched (#2585): say so, not a dead rule.
                                 if (RuleDraft.canMatchSender(sender)) {
-                                    create(sender)
+                                    ruleAccount?.let { create(it, sender) }
                                 } else {
                                     snackbarScope.launch {
                                         snackbar.showSnackbar(resources.getString(R.string.rules_sender_hidden_chars))
@@ -515,8 +538,11 @@ fun MessageContent(
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
-    /** Opens the folder the message was found to have moved to (#979). */
-    onOpenFolder: (Long) -> Unit = {},
+    /**
+     * Opens the folder the message was found to have moved to (#979): the message's account when it isn't the
+     * screen's (#1856, null when it is), and the folder.
+     */
+    onOpenFolder: (Long?, Long) -> Unit = { _, _ -> },
     /**
      * The message whose quoted text is shown, and its toggle (#1376). The screen passes its view model's, which
      * outlives the move into or out of the two-pane layout (#1603 QA). Without a toggle, it's held here.
@@ -612,7 +638,7 @@ fun MessageContent(
                                     }
                                 Text(stringResource(text, isolate(name)))
                                 // Opens that folder's list, never the message there (#979, #980).
-                                TextButton(onClick = { onOpenFolder(movedTo.id) }) {
+                                TextButton(onClick = { onOpenFolder(state.account, movedTo.id) }) {
                                     Text(stringResource(R.string.message_go_to_folder, isolate(name)))
                                 }
                             } else {
@@ -1230,18 +1256,26 @@ private fun PlainBody(
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     // One Text per piece (#2250): one Text holding a long unbroken line froze the app while it was laid out.
-    val chunks = remember(text) { chunkPlain(text) }
+    // Each block of lines takes the direction of its first strong character, so a hard-wrapped right-to-left
+    // paragraph doesn't flip at a line that starts with a Latin word (#1867): a block whose lines would disagree is a
+    // piece of its own, laid out in the block's direction.
+    val cut = remember(text) { plainPieces(text) }
+    val chunks = cut.pieces
+    val directions = cut.directions
     if (chunks.size <= 1) {
         // An ordinary body is one piece and renders exactly as before, one Text tagged [tag].
         SelectionContainer {
             val annotated = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
             // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest
             // line's (#1859 QA).
-            PlainText(annotated, TextDirection.Content, Modifier.fillMaxWidth().padding(16.dp).testTag(tag))
+            PlainText(
+                annotated,
+                textDirection(directions.firstOrNull()),
+                Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
+            )
         }
         return
     }
-    val directions = remember(chunks) { continuedDirections(chunks) }
     // Links are found in the whole text once and each piece takes its slice, so a link a cut runs through is
     // tappable in both pieces and opens the whole URL, not the half in one piece.
     val annotatedText = remember(text, links, linkColor) { plainAnnotated(text, links, linkColor, onOpenLink) }
@@ -1262,15 +1296,9 @@ private fun PlainBody(
                             remember(annotatedText, i) {
                                 annotatedText.subSequence(starts[i], starts[i] + chunks[i].length)
                             }
-                        val direction =
-                            when (directions[i]) {
-                                true -> TextDirection.Rtl
-                                false -> TextDirection.Ltr
-                                null -> TextDirection.Content
-                            }
                         PlainText(
                             annotated,
-                            direction,
+                            textDirection(directions[i]),
                             Modifier.testTag("$tag-$i").fillMaxWidth(),
                             dropTrailingBreak = true,
                         )
@@ -1293,6 +1321,14 @@ private fun PlainBody(
     }
 }
 
+/** A piece's direction from [plainPieces]: right to left, left to right, or each paragraph its own (null). */
+private fun textDirection(rtl: Boolean?): TextDirection =
+    when (rtl) {
+        true -> TextDirection.Rtl
+        false -> TextDirection.Ltr
+        null -> TextDirection.Content
+    }
+
 /** [text] as a plain body shows it: with its links made tappable unless [links] is false (#667). */
 private fun plainAnnotated(
     text: String,
@@ -1311,9 +1347,9 @@ private fun plainAnnotated(
 /**
  * One Text of a plain body, with [modifier]. [direction] is [TextDirection.Content], so each paragraph takes its
  * direction from its own first strong character, not the device's (#1344), unless the Text continues a paragraph cut
- * in pieces (#2250). With [dropTrailingBreak], a piece that ends with its paragraph's line
- * break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the empty line a trailing
- * break adds: the next piece starts on the next line anyway.
+ * in pieces (#2250) or is a block of lines that would disagree (#1867). With [dropTrailingBreak], a piece that ends
+ * with its paragraph's line break keeps it, so copying a selection across pieces keeps the break, but doesn't draw the
+ * empty line a trailing break adds: the next piece starts on the next line anyway.
  */
 @Composable
 private fun PlainText(
