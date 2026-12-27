@@ -13,6 +13,7 @@ import app.mailcrane.core.UnsubscribeInfo
 import app.mailcrane.core.UnsubscribeMailto
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -164,4 +165,36 @@ class UnsubscribeDialogTest {
 
     @Test
     fun aUrlWithNoHostDoesNotCrash() = assertNoHostShown("https:///x")
+
+    /** #3127: a browser page over the cap can't be opened, so there's nothing to confirm, and the reason is shown. */
+    @Test
+    fun aWebPageOverTheCapCantBeConfirmed() {
+        showWeb("https://lists.example.net/" + "a".repeat(MAX_WEB_LINK_CHARS), UnsubscribeMethod.WEB, plainCheck)
+        compose.onNodeWithText("This link is too long to open safely.").assertIsDisplayed()
+        compose.onAllNodesWithText("Unsubscribe").assertCountEquals(0)
+        compose.onAllNodesWithText("in your browser", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun aWebPageAtTheCapCanStillBeConfirmed() {
+        val url = "https://lists.example.net/u/"
+        showWeb(url + "a".repeat(MAX_WEB_LINK_CHARS - url.length), UnsubscribeMethod.WEB, plainCheck)
+        compose.onNodeWithText("Unsubscribe").assertIsDisplayed()
+        compose.onAllNodesWithText("too long to open", substring = true).assertCountEquals(0)
+    }
+
+    /** #3127: the sender writes the host too, so a very long one is cut before it's laid out. */
+    @Test
+    fun aVeryLongHostIsCut() {
+        val longHost = "a".repeat(600_000) + ".example"
+        val check: (String) -> LinkCheck = { LinkCheck(longHost, "", false, emptyList()) }
+        showWeb("https://lists.example.net/u", UnsubscribeMethod.ONE_CLICK, check)
+        val texts =
+            compose
+                .onAllNodesWithText("a".repeat(100), substring = true)
+                .fetchSemanticsNodes()
+                .flatMap { node -> node.config[androidx.compose.ui.semantics.SemanticsProperties.Text].map { it.text } }
+        assertTrue(texts.isNotEmpty())
+        assertTrue(texts.all { it.length < LINK_PREVIEW_SHOWN_CHARS + 200 })
+    }
 }

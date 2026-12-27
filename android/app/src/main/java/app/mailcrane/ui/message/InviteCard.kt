@@ -464,7 +464,7 @@ private fun InviteAnswerPart(
     }
 }
 
-private fun addToCalendar(
+internal fun addToCalendar(
     context: Context,
     card: InviteCard,
     here: ZoneId,

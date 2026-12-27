@@ -49,6 +49,15 @@ fun LinkPreviewDialog(
         title = { Text(stringResource(R.string.link_preview_title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                // First, so the reason there's no Open or Copy isn't scrolled away under the cut URL (#3127 self-review).
+                if (preview.tooLong) {
+                    Text(
+                        stringResource(R.string.link_warning_too_long_to_open),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
+                }
                 Text(stringResource(R.string.link_preview_host_label), style = MaterialTheme.typography.labelMedium)
                 // A host and a URL are always LTR, whatever the layout (#1449).
                 Text(
@@ -60,14 +69,6 @@ fun LinkPreviewDialog(
                     style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     modifier = Modifier.padding(top = 8.dp),
                 )
-                if (preview.tooLong) {
-                    Text(
-                        stringResource(R.string.link_warning_too_long_to_open),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(top = 12.dp),
-                    )
-                }
                 for (warning in warnings) {
                     Text(
                         warningText(warning, host),

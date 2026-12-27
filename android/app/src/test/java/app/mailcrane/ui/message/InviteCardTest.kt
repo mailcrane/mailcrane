@@ -1,6 +1,7 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import android.content.ContextWrapper
 import android.content.Intent
 import android.provider.CalendarContract
 import androidx.compose.runtime.getValue
@@ -11,6 +12,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.core.EventTime
 import app.mailcrane.core.InviteAnswer
 import app.mailcrane.core.InviteCard
@@ -27,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 import java.time.ZoneId
 import java.util.Locale
 
@@ -413,5 +416,22 @@ class InviteCardTest {
         var reads = 0
         compose.setContent { RereadOnInviteChange(replies, 42) { reads++ } }
         compose.runOnIdle { assertEquals(1, reads) }
+    }
+
+    /** #3127: the sender writes the title and place, and a binder refusal of the intent mustn't crash the app. */
+    @Test
+    fun aRefusedCalendarIntentSaysSoInsteadOfCrashing() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        var asked = 0
+        val refusing =
+            object : ContextWrapper(app) {
+                override fun startActivity(intent: Intent?) {
+                    asked++
+                    throw RuntimeException("android.os.TransactionTooLargeException")
+                }
+            }
+        addToCalendar(refusing, card(), newYork)
+        assertEquals(1, asked)
+        assertEquals("Couldn't add this event", ShadowToast.getTextOfLatestToast())
     }
 }
