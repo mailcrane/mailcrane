@@ -273,7 +273,7 @@ pub async fn add_account_manual(
 ) -> Result<i64, AddAccountError> {
     crate::worker::on_worker_thread(move || async move {
         // Fail before contacting a server if the app isn't set up.
-        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| AddAccountError::NotReady)?;
         add_with(
             &db_path,
             secrets.as_ref(),
@@ -335,7 +335,7 @@ pub async fn add_account_manual_reporting(
     password: String,
 ) -> AddAccountOutcome {
     let result = crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| (AddAccountError::NotReady, None))?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| (AddAccountError::NotReady, None))?;
         add_with_reporting(
             &db_path,
             secrets.as_ref(),
@@ -383,7 +383,7 @@ pub async fn add_account_jmap(
     password: String,
 ) -> Result<i64, AddAccountError> {
     crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| AddAccountError::NotReady)?;
         add_jmap_with(
             &db_path,
             secrets.as_ref(),
@@ -426,7 +426,7 @@ pub async fn add_account_google(
     display_name: String,
 ) -> Result<i64, AddAccountError> {
     crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| AddAccountError::NotReady)?;
         add_google_with(
             &db_path,
             secrets.as_ref(),
@@ -654,7 +654,7 @@ pub async fn sign_in_again(
     account_id: i64,
 ) -> Result<(), AddAccountError> {
     crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| AddAccountError::NotReady)?;
         sign_in_again_with(
             &db_path,
             secrets.as_ref(),
@@ -891,7 +891,7 @@ pub async fn update_password(
     password: String,
 ) -> Result<(), AddAccountError> {
     crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| AddAccountError::NotReady)?;
         update_password_with(
             &db_path,
             secrets.as_ref(),

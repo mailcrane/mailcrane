@@ -251,7 +251,7 @@ impl SyncEngine {
 /// rejection.
 pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, events::SyncErrorKind> {
     jmap_auth_with(store, account, |key| {
-        crate::secrets::secret_store().and_then(|s| s.get(key))
+        crate::secrets::secret_store_for(store).and_then(|s| s.get(key))
     })
 }
 

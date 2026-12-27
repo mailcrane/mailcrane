@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use mailcrane_core::secrets::{Secret, SecretError, SecretKey, SecretStore};
+use mailcrane_core::secrets::{DatabaseSecrets, Secret, SecretError, SecretKey, SecretStore};
 
 /// Secure storage, implemented in Kotlin and Swift.
 ///
@@ -94,13 +94,16 @@ pub fn install_secret_store(store: Arc<dyn PlatformSecretStore>) {
     }
 }
 
-/// The installed store for a sync or a send, which report a
+/// [`secret_store_for`] for a sync or a send, which report a
 /// `SyncErrorKind` (#2347). None installed yet (a background job started
 /// before the app's setup) is temporary, like no network, and never a
 /// refused login.
 pub(crate) fn secret_store_for_sync(
+    store: &mailcrane_store::Store,
 ) -> Result<Arc<dyn SecretStore>, mailcrane_core::events::SyncErrorKind> {
-    secret_store().map_err(|_| mailcrane_core::events::SyncErrorKind::Network)
+    let installed =
+        installed_store().map_err(|_| mailcrane_core::events::SyncErrorKind::Network)?;
+    in_database(installed, store).map_err(|_| mailcrane_core::events::SyncErrorKind::Storage)
 }
 
 /// Held by every test that uses the process-wide slot, for its whole body
@@ -218,7 +221,7 @@ pub(crate) fn share_for_test() -> SecretStoreLease {
 }
 
 /// The store the tests sharing the lease use: `pw` for
-/// `account/<id>/password` (every id, as each test's database numbers its
+/// `db/<database>/account/<id>/password` (every database and id, as each test's database numbers its
 /// accounts from 1), nothing else. Read-only, as the tests sharing it run
 /// at the same time: a change fails, so a test that makes one shows it
 /// needs [`install_for_test`].
@@ -231,6 +234,11 @@ impl SharedPasswords {
     const PASSWORD: &'static [u8] = b"pw";
 
     fn is_password(key: &str) -> bool {
+        // Under any database's id (#437), or none (the keys before it).
+        let key = key
+            .strip_prefix("db/")
+            .and_then(|rest| rest.split_once('/'))
+            .map_or(key, |(_, rest)| rest);
         key.strip_prefix("account/")
             .and_then(|rest| rest.strip_suffix("/password"))
             .is_some_and(|id| id.parse::<i64>().is_ok())
@@ -266,9 +274,35 @@ impl PlatformSecretStore for SharedPasswords {
     }
 }
 
-/// The store installed by the app, for the rest of the core to use.
-/// `Unavailable` if the app hasn't installed one yet.
-pub(crate) fn secret_store() -> Result<Arc<dyn SecretStore>, SecretError> {
+/// The secrets of the database at `db_path`, in the store the app
+/// installed (#437): keys name that database as well as the account, so a
+/// second database open in the process never reaches them. `Unavailable` if
+/// the app hasn't installed one yet; `Other` if the database can't be opened.
+pub(crate) fn secret_store_at(db_path: &str) -> Result<Arc<dyn SecretStore>, SecretError> {
+    let installed = installed_store()?;
+    let store = mailcrane_store::Store::open(db_path).map_err(|_| SecretError::Other {
+        reason: "the database can't be opened".to_owned(),
+    })?;
+    in_database(installed, &store)
+}
+
+/// [`secret_store_at`] for a database already open.
+pub(crate) fn secret_store_for(
+    store: &mailcrane_store::Store,
+) -> Result<Arc<dyn SecretStore>, SecretError> {
+    in_database(installed_store()?, store)
+}
+
+fn in_database(
+    installed: Arc<dyn SecretStore>,
+    store: &mailcrane_store::Store,
+) -> Result<Arc<dyn SecretStore>, SecretError> {
+    Ok(Arc::new(DatabaseSecrets::for_store(installed, store)?))
+}
+
+/// The store the app installed, with keys as given: only through
+/// [`secret_store_at`] or [`secret_store_for`], which name the database.
+fn installed_store() -> Result<Arc<dyn SecretStore>, SecretError> {
     let slot = match SECRET_STORE.read() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
@@ -401,10 +435,38 @@ mod tests {
         );
     }
 
+    /// #437: two databases open in one process, each with account 1,
+    /// share the app's one secure storage; neither reads, replaces or
+    /// deletes the other's password or refresh token.
+    #[test]
+    fn databases_never_share_an_accounts_secrets() -> Result<(), Box<dyn std::error::Error>> {
+        let _lease = install_for_test(Arc::new(FakePlatform::default()));
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("a.db"), dir.path().join("b.db")];
+        for path in &paths {
+            mailcrane_store::Store::open(path)?;
+        }
+        let [a, b] = paths.map(|path| secret_store_at(&path.to_string_lossy()));
+        let (a, b) = (a?, b?);
+        fn read(store: &Arc<dyn SecretStore>, key: &SecretKey) -> Result<Option<Vec<u8>>, SecretError> {
+            Ok(store.get(key)?.map(|s| s.expose().to_vec()))
+        }
+        for key in SecretKey::all_for_account(1) {
+            a.put(&key, &Secret::new(b"a-secret".to_vec()))?;
+            assert_eq!(read(&b, &key)?, None, "B read A's {key:?}");
+            b.put(&key, &Secret::new(b"b-secret".to_vec()))?;
+            assert_eq!(read(&a, &key)?, Some(b"a-secret".to_vec()), "B replaced A's {key:?}");
+            b.delete(&key)?;
+            assert_eq!(read(&a, &key)?, Some(b"a-secret".to_vec()), "B deleted A's {key:?}");
+            assert_eq!(read(&b, &key)?, None);
+        }
+        Ok(())
+    }
+
     #[test]
     fn installed_store_is_used() -> Result<(), SecretError> {
         let _lease = install_for_test(Arc::new(FakePlatform::default()));
-        let store = secret_store()?;
+        let store = installed_store()?;
         let key = SecretKey::oauth_refresh_token(4);
         store.put(&key, &Secret::new(b"t".to_vec()))?;
         assert!(store.get(&key)?.is_some());
@@ -412,9 +474,14 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_store_gives_every_password_and_changes_nothing() -> Result<(), SecretError> {
+    fn the_shared_store_gives_every_password_and_changes_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let _lease = share_for_test();
-        let store = secret_store()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        mailcrane_store::Store::open(&path)?;
+        // As a database's secrets (#437), which is how the engine reads them.
+        let store = secret_store_at(&path.to_string_lossy())?;
         let password = SecretKey::account_password(7);
         let token = SecretKey::oauth_refresh_token(7);
         assert_eq!(

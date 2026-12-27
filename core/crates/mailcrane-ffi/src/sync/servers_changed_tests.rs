@@ -44,7 +44,7 @@ fn servers_changed_moves_only_that_account_to_its_new_server() {
 
     // The same host on a new port, as checked by `update_account_servers`
     // (the check itself is covered in `account.rs`).
-    let secrets = crate::secrets::secret_store().expect("secrets");
+    let secrets = crate::secrets::secret_store_at(&path).expect("secrets");
     let server = |port, security| ServerConfig {
         host: "localhost".into(),
         port,
