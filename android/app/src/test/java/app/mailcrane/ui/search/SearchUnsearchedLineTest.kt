@@ -38,6 +38,13 @@ class SearchUnsearchedLineTest {
         count,
     )
 
+    private fun dropped(count: Int) = resources.getQuantityString(R.plurals.search_dropped_text, count, count)
+
+    private fun both(
+        toCome: String,
+        dropped: String,
+    ) = resources.getString(R.string.search_unsearched_and_dropped, toCome, dropped)
+
     private fun show(
         state: SearchState,
         onSearchServer: () -> Unit = {},
@@ -112,6 +119,28 @@ class SearchUnsearchedLineTest {
         compose.onNodeWithText(line(3)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_the_server)).performClick()
         compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun textDroppedForTheBudgetIsSaidApartFromTextStillToCome() {
+        // #2890: 3 messages searched without their text, 1 of them dropped for the budget: 2 still to come, 1 not
+        // kept, each counted once, and "Getting their text now." only for the 2.
+        show(found.copy(dropped = 1, indexing = true))
+        compose.onNodeWithText(both(line(2, indexing = true), dropped(1))).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed()
+    }
+
+    @Test
+    fun onlyDroppedTextSaysNothingOfGettingIt() {
+        show(found.copy(dropped = 3, indexing = true))
+        compose.onNodeWithText(dropped(3)).assertIsDisplayed()
+        compose.onNodeWithText(line(3, indexing = true)).assertDoesNotExist()
+    }
+
+    @Test
+    fun withNothingFoundTheEmptyStateSaysTheDroppedPartToo() {
+        show(found.copy(results = emptyList(), dropped = 1))
+        compose.onNodeWithText(both(line(2), dropped(1)), substring = true).assertIsDisplayed()
     }
 
     /** [n] results, newest first. */

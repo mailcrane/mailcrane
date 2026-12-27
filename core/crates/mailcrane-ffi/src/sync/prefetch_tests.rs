@@ -1437,6 +1437,17 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
     assert!(store
         .store_body(searched_copy, b"Subject: x\r\n\r\nlunch\r\n", 1)
         .expect("body"));
+    // An inbox whose one unsearched message had its text dropped for the
+    // budget (#2890): a run for it won't index that text.
+    let di = account("di@example.org");
+    let di_inbox = folder(di, "INBOX", Some(FolderRole::Inbox));
+    let dropped = message(di_inbox, 1);
+    assert_eq!(
+        store
+            .mark_text_over_budget(di_inbox, &[dropped])
+            .expect("over budget"),
+        1
+    );
     drop(store);
     let _lease = share_for_test();
     let engine = SyncEngine::new(path, Arc::new(Collect::default()));
@@ -1488,4 +1499,20 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
     assert!(!any(Some(cy.0), "lunch"), "the Archive copy is searched");
     assert!(!any(None, "lunch"));
     drop(cy_run);
+
+    // A dropped text is unsearched, but no run brings it while the budget
+    // is full: the line says nothing about getting it (#2890).
+    let path = engine.db_path.clone();
+    assert_eq!(
+        crate::search::search_unsearched_count(path.clone(), Some(di.0), None, "lunch".into()),
+        1
+    );
+    assert_eq!(
+        crate::search::search_budget_dropped_count(path, Some(di.0), None, "lunch".into()),
+        1
+    );
+    let di_run = engine.prefetch.hold_for_test(di, di_inbox);
+    assert!(!any(Some(di.0), "lunch"), "a dropped text isn't indexed");
+    assert!(!any(None, "lunch"));
+    drop(di_run);
 }

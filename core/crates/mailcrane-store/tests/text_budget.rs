@@ -463,3 +463,63 @@ fn text_budget_dropped_rows_count_as_searched_without_their_text() -> R {
     assert_eq!(f.store.count_unsearched_text(&all)?, 1);
     Ok(())
 }
+
+#[test]
+fn text_budget_dropped_count_is_the_dropped_part_of_the_unsearched_count() -> R {
+    // #2890: search says the dropped part apart from the part still to come,
+    // so the dropped count must be a part of the unsearched one, with the same
+    // copy rule, never counted twice.
+    let f = fixture()?;
+    let archive = f.store.upsert_folder(&folder(f.account, "Archive"))?;
+    let copy_of = |id: MessageId, uid: u32| -> Result<MessageId, Box<dyn std::error::Error>> {
+        let (mid, date): (String, i64) = f.conn()?.query_row(
+            "SELECT message_id_header, date FROM messages WHERE id = ?1",
+            [id.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(f.store.upsert_message_header(&NewMessageHeader {
+            message_id_header: Some(mid),
+            ..header(archive, uid, date)
+        })?)
+    };
+    let old = f.indexed(f.inbox, 1, 1, &"o".repeat(100))?;
+    let fresh = f.store.upsert_message_header(&header(f.inbox, 2, 2))?;
+    f.indexed(f.inbox, 3, 3, &"n".repeat(100))?;
+    let over = f.store.upsert_message_header(&header(f.inbox, 4, 0))?;
+    assert_eq!(f.store.mark_text_over_budget(f.inbox, &[over])?, 1);
+    assert_eq!(f.store.enforce_text_budget(f.account, 100)?, 1);
+    // The old message's copy was never indexed, the fresh one's is dropped:
+    // each message counts once, by its lowest-id copy (old: dropped; fresh:
+    // still to come).
+    copy_of(old, 1)?;
+    let fresh_copy = copy_of(fresh, 2)?;
+    assert_eq!(f.store.mark_text_over_budget(archive, &[fresh_copy])?, 1);
+    let scope = |folder: Option<FolderId>| SearchFilter {
+        account: Some(f.account),
+        account_name: None,
+        folder,
+        folder_name: None,
+        folder_role: None,
+        fts: None,
+        unread: false,
+        flagged: false,
+        has_attachment: false,
+        labels: Vec::new(),
+        after: None,
+        before: None,
+        limit: 0,
+    };
+    assert_eq!(f.store.count_unsearched_text(&scope(None))?, 3);
+    assert_eq!(f.store.count_dropped_text(&scope(None))?, 2);
+    assert_eq!(f.store.count_unsearched_text(&scope(Some(f.inbox)))?, 3);
+    assert_eq!(f.store.count_dropped_text(&scope(Some(f.inbox)))?, 2);
+    // Per row of one folder: the Archive's old copy is still to come, its
+    // fresh copy dropped.
+    assert_eq!(f.store.count_unsearched_text_in(&scope(None), archive)?, 2);
+    assert_eq!(f.store.count_dropped_text_in(&scope(None), archive)?, 1);
+    // A dropped text opened again is searched again, and leaves both counts.
+    assert!(f.parsed(old, 1, "back again")?);
+    assert_eq!(f.store.count_unsearched_text(&scope(None))?, 2);
+    assert_eq!(f.store.count_dropped_text(&scope(None))?, 1);
+    Ok(())
+}

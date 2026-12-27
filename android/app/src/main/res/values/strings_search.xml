@@ -25,6 +25,13 @@
         <item quantity="one">Text of %1$d message hasn\'t been searched on this phone yet. Getting its text now.</item>
         <item quantity="other">Text of %1$d messages hasn\'t been searched on this phone yet. Getting their text now.</item>
     </plurals>
+    <!-- Under the search results (#2890): the text of these older messages was dropped from this phone to stay within the space search may use, so a word only in their text can't find them here; it doesn't come back by itself, and Search the server still looks into it. %1$d is how many (1 or more). -->
+    <plurals name="search_dropped_text">
+        <item quantity="one">Text of %1$d older message isn\'t kept on this phone, to save space.</item>
+        <item quantity="other">Text of %1$d older messages isn\'t kept on this phone, to save space.</item>
+    </plurals>
+    <!-- Both parts of the line under the search results (#2890): %1$s is search_unsearched_text (or its "Getting their text now." form), %2$s is search_dropped_text. -->
+    <string name="search_unsearched_and_dropped">%1$s %2$s</string>
     <!-- From All inboxes, which can't ask one server (#2052): %1$s is search_unsearched_text (or its "Getting their text now." form), then how to search a server, as in search_only_downloaded_every_account. -->
     <string name="search_unsearched_every_account">%1$s Open one account\'s folder to search its server.</string>
     <!-- The button that asks the account's mail server for matches (#1339). -->

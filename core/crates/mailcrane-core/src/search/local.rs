@@ -105,58 +105,90 @@ pub fn local_search_all_from(
 /// How many of the messages a search for `q` looks at (those of `account`,
 /// or of one `folder`, or of every account for `None`, narrowed by `q` as
 /// [`local_search`] narrows them) it searches without their text, because
-/// none of it was downloaded or indexed (#2052). 0 when `q` has no text
-/// term (a word or a phrase): the text plays no part in such a search.
+/// none of it was downloaded or indexed (#2052), or it was dropped for the
+/// account's budget (#2124). 0 when `q` has no text term (a word or a
+/// phrase): the text plays no part in such a search.
 pub fn unsearched_count(
     store: &Store,
     account: Option<AccountId>,
     folder: Option<FolderId>,
     q: &SearchQuery,
 ) -> Result<u64, StoreError> {
-    if !q
-        .words
-        .iter()
-        .chain(&q.phrases)
-        .any(|t| quoted(t).is_some())
-    {
+    count(store, account, folder, q, false)
+}
+
+/// The part of [`unsearched_count`] whose text was dropped for the account's
+/// budget (#2890): those messages stay unsearched by their text while the
+/// budget is full, so a background download won't bring it. The rest of
+/// that count is the text still to come.
+pub fn dropped_count(
+    store: &Store,
+    account: Option<AccountId>,
+    folder: Option<FolderId>,
+    q: &SearchQuery,
+) -> Result<u64, StoreError> {
+    count(store, account, folder, q, true)
+}
+
+fn count(
+    store: &Store,
+    account: Option<AccountId>,
+    folder: Option<FolderId>,
+    q: &SearchQuery,
+    dropped: bool,
+) -> Result<u64, StoreError> {
+    let Some(filter) = count_filter(account, folder, q) else {
         return Ok(0);
+    };
+    if dropped {
+        store.count_dropped_text(&filter)
+    } else {
+        store.count_unsearched_text(&filter)
     }
-    // The headers of every message are indexed, so `from:`, `to:` and
-    // `subject:` narrow the count; the words and phrases can't.
-    let headers = header_parts(q);
-    store.count_unsearched_text(&SearchFilter {
-        fts: (!headers.is_empty()).then(|| headers.join(" ")),
-        ..filter(account, folder, q, 0)
-    })
 }
 
 /// [`unsearched_count`] for a search of `account` (or every account), counting
 /// only the rows stored in `folder` (#2144): the part of the count a download
-/// of that folder can bring down. The copy check keeps the search's own scope,
-/// so a message whose copy in another folder is searched is left out, as it is
-/// from the search's count.
+/// of that folder can bring down, its dropped rows (#2890) left out, as a
+/// download doesn't index them while the budget is full. The copy check keeps
+/// the search's own scope, so a message whose copy in another folder is
+/// searched is left out, as it is from the search's count.
 pub fn unsearched_count_in_folder(
     store: &Store,
     account: Option<AccountId>,
     folder: FolderId,
     q: &SearchQuery,
 ) -> Result<u64, StoreError> {
+    let Some(filter) = count_filter(account, None, q) else {
+        return Ok(0);
+    };
+    let all = store.count_unsearched_text_in(&filter, folder)?;
+    let dropped = store.count_dropped_text_in(&filter, folder)?;
+    Ok(all.saturating_sub(dropped))
+}
+
+/// The filter of an unsearched count for `q`: `None` when `q` has no text
+/// term (a word or a phrase), as there is nothing to count. The headers of
+/// every message are indexed, so `from:`, `to:` and `subject:` narrow the
+/// count; the words and phrases can't.
+fn count_filter(
+    account: Option<AccountId>,
+    folder: Option<FolderId>,
+    q: &SearchQuery,
+) -> Option<SearchFilter> {
     if !q
         .words
         .iter()
         .chain(&q.phrases)
         .any(|t| quoted(t).is_some())
     {
-        return Ok(0);
+        return None;
     }
     let headers = header_parts(q);
-    store.count_unsearched_text_in(
-        &SearchFilter {
-            fts: (!headers.is_empty()).then(|| headers.join(" ")),
-            ..filter(account, None, q, 0)
-        },
-        folder,
-    )
+    Some(SearchFilter {
+        fts: (!headers.is_empty()).then(|| headers.join(" ")),
+        ..filter(account, folder, q, 0)
+    })
 }
 
 fn search(

@@ -212,7 +212,18 @@ impl Store {
     /// counts once, as a search lists it once, and not at all when the text
     /// of one of its copies there is searched.
     pub fn count_unsearched_text(&self, filter: &SearchFilter) -> Result<u64, StoreError> {
-        self.count_unsearched(filter, None)
+        self.count_unsearched(filter, None, false)
+    }
+
+    /// The part of [`Store::count_unsearched_text`] whose text was dropped for
+    /// the account's budget (`text_dropped`, #2890), with the same filter and
+    /// the same copy rule: a message is counted here when the copy that count
+    /// counts (the lowest id of its unsearched copies) is dropped. So it never
+    /// exceeds that count, and the difference is the messages whose text is
+    /// still to come, which a background download can index; a dropped
+    /// text stays dropped until the budget has room again.
+    pub fn count_dropped_text(&self, filter: &SearchFilter) -> Result<u64, StoreError> {
+        self.count_unsearched(filter, None, true)
     }
 
     /// Like [`Store::count_unsearched_text`], but counts only the rows stored
@@ -226,13 +237,25 @@ impl Store {
         filter: &SearchFilter,
         counted: FolderId,
     ) -> Result<u64, StoreError> {
-        self.count_unsearched(filter, Some(counted))
+        self.count_unsearched(filter, Some(counted), false)
+    }
+
+    /// The part of [`Store::count_unsearched_text_in`] whose text was dropped
+    /// for the account's budget (#2890): rows a download of `counted` won't
+    /// index, as they stay dropped while the budget is full.
+    pub fn count_dropped_text_in(
+        &self,
+        filter: &SearchFilter,
+        counted: FolderId,
+    ) -> Result<u64, StoreError> {
+        self.count_unsearched(filter, Some(counted), true)
     }
 
     fn count_unsearched(
         &self,
         filter: &SearchFilter,
         counted: Option<FolderId>,
+        dropped_only: bool,
     ) -> Result<u64, StoreError> {
         let mut args: Vec<Value> = Vec::new();
         let conditions = conditions(filter, &mut args);
@@ -259,6 +282,13 @@ impl Store {
             }
             None => String::new(),
         };
+        // Only the copy counted above, when its text is the dropped kind
+        // (#2890): a subset of the whole count, so the two subtract.
+        let dropped = if dropped_only {
+            " AND m.text_dropped = 1"
+        } else {
+            ""
+        };
         // A copy is a row of the same account with the same Message-ID, date
         // and size, as `one_copy_each` groups them. Of a message's unsearched
         // copies, the one with the lowest id is counted.
@@ -267,7 +297,7 @@ impl Store {
              JOIN accounts a ON a.id = f.account_id \
              WHERE ((m.body_state = 'none' AND m.text_state = 0) OR m.text_dropped = 1) \
              AND a.local_only = 0 \
-             AND m.hidden = 0 AND m.deleted = 0{outer}{matched}{only_folder} \
+             AND m.hidden = 0 AND m.deleted = 0{outer}{matched}{only_folder}{dropped} \
              AND NOT EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
                WHERE m.message_id_header IS NOT NULL \
                AND c.message_id_header = m.message_id_header AND cf.account_id = f.account_id \

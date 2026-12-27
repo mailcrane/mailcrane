@@ -10,8 +10,8 @@ use crate::messages::{marker_color, marker_colors, MessageSummary};
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::events;
 use mailcrane_core::search::{
-    format_day, label_key, local_search_all_from, local_search_from, parse_query, unsearched_count,
-    with_filter, Filter,
+    dropped_count, format_day, label_key, local_search_all_from, local_search_from, parse_query,
+    unsearched_count, with_filter, Filter,
 };
 use mailcrane_core::sync::{drop_other_copies, server_match_keeps, server_search_would_ask};
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
@@ -76,6 +76,31 @@ pub fn search_unsearched_count(
         return 0;
     };
     unsearched_count(
+        &store,
+        account_id.map(AccountId),
+        folder_id.map(FolderId),
+        &parse_query(&query),
+    )
+    .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The part of [`search_unsearched_count`] (same arguments, same messages)
+/// whose text was dropped for the account's budget (#2890): older mail whose
+/// text isn't kept on the phone, so a background download won't index it,
+/// and only the server's search looks into it. The rest of that count is the
+/// text still to come. 0 if the database can't be read (a hint, never an
+/// error). Reads only the database.
+#[uniffi::export]
+pub fn search_budget_dropped_count(
+    db_path: String,
+    account_id: Option<i64>,
+    folder_id: Option<i64>,
+    query: String,
+) -> u32 {
+    let Ok(store) = Store::open(&db_path) else {
+        return 0;
+    };
+    dropped_count(
         &store,
         account_id.map(AccountId),
         folder_id.map(FolderId),
