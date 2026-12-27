@@ -159,13 +159,13 @@ pub fn delete_account_secrets(store: &dyn SecretStore, account_id: i64) -> Resul
 ///
 /// Secrets stored before the change are under `account/{n}/...` alone. Only
 /// a database that had accounts then may take them, and only one: the first
-/// whose read finds one claims them all, in the store itself, so another
-/// database never does afterwards. One app process uses the store: the claim
+/// whose read finds one, or that removes an account, claims them all, in the
+/// store itself, so another database never does afterwards. One app process uses the store: the claim
 /// is a read then a write, guarded in this process only. A read that misses
 /// moves the old key: the new one is put first, then the old one deleted, so
 /// a failure between leaves both and never neither; a later read (or the
-/// account's removal) deletes what is left. Removal and that clean-up only
-/// touch old keys once this database has claimed them.
+/// account's removal) deletes what is left. Reading a secret this database
+/// already has never claims the old keys.
 pub struct DatabaseSecrets {
     inner: Arc<dyn SecretStore>,
     database_id: String,
@@ -247,6 +247,16 @@ impl DatabaseSecrets {
         Ok(adopter)
     }
 
+    /// Claims the old keys for this database. Call with [`LEGACY`] held.
+    fn claim(&self) -> bool {
+        self.inner
+            .put(
+                &SecretKey::legacy_adopter(),
+                &Secret::new(self.database_id.as_bytes().to_vec()),
+            )
+            .is_ok()
+    }
+
     /// Deletes the old copy of `key` if this database has claimed the old
     /// keys, once per key and process. Best effort: a failure is tried
     /// again next time.
@@ -271,6 +281,11 @@ impl DatabaseSecrets {
 
 impl SecretStore for DatabaseSecrets {
     fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        // Never between a read's look at the new key and its move of the
+        // old one, which would put the older secret over this one.
+        let _one = self
+            .may_hold_legacy()
+            .then(|| LEGACY.lock().unwrap_or_else(PoisonError::into_inner));
         self.inner.put(&key.in_database(&self.database_id), value)
     }
 
@@ -297,14 +312,15 @@ impl SecretStore for DatabaseSecrets {
             known(|k| k.swept.insert(scoped.as_str().to_owned()));
             return Ok(None);
         };
-        if adopter == Adopter::Nobody {
-            // Claimed only now, by a read that uses what it found.
-            self.inner.put(
-                &SecretKey::legacy_adopter(),
-                &Secret::new(self.database_id.as_bytes().to_vec()),
-            )?;
+        // Claimed only now, by a read that uses what it found. The secret
+        // is read: a failure to claim or move it is tried again next time,
+        // and never fails the read.
+        if adopter == Adopter::Nobody && !self.claim() {
+            return Ok(Some(value));
         }
-        self.inner.put(&scoped, &value)?;
+        if self.inner.put(&scoped, &value).is_err() {
+            return Ok(Some(value));
+        }
         // After the put, so a failure here leaves the secret under both
         // keys; the next read deletes the old one.
         if self.inner.delete(key).is_ok() {
@@ -316,10 +332,18 @@ impl SecretStore for DatabaseSecrets {
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
         self.inner.delete(&key.in_database(&self.database_id))?;
         if self.may_hold_legacy() {
-            // Best effort, as an old key that can't be read or deleted
-            // (after a restore to another device) mustn't keep the account.
+            // A removed account's older secret mustn't stay behind: unless
+            // another database has claimed them, the removal claims the
+            // older keys, as a database removing account n had one. Best
+            // effort, as an old key that can't be deleted (after a restore
+            // to another device) mustn't keep the account.
             let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Ok(Adopter::This) = self.adopter() {
+            let mine = match self.adopter() {
+                Ok(Adopter::This) => true,
+                Ok(Adopter::Nobody) => self.claim(),
+                Ok(Adopter::Another) | Err(_) => false,
+            };
+            if mine {
                 let _ = self.inner.delete(key);
             }
         }
