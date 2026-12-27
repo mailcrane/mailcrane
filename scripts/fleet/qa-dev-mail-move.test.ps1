@@ -30,11 +30,13 @@ Write-Output 'emu: keeper: running'
 exit 0
 '@
 
-# Fake IMAP server. It starts from seed.txt (one message per line: user|uid|folder|subject; a folder with no message is a
-# line user||folder|) and keeps the mailbox in memory, writing it to state.txt (user|uid|folder|subject|deleted) after
+# Fake IMAP server. It starts from seed.txt (one message per line: user|uid|folder|subject, with |D after it for one
+# flagged \Deleted; a folder with no message is a line user||folder|) and keeps the mailbox in memory, writing it to state.txt (user|uid|folder|subject|deleted) after
 # each change. Every command after LOGIN goes to sent.txt as it came. LOGIN takes test@ and test2@example.org with the
 # password as atoms. SELECT and the target of MOVE and COPY must be a quoted folder that exists (INBOX in any case),
-# or NO [NONEXISTENT]. UID SEARCH SUBJECT "<text>" matches a subject holding the text, any case. FAKE_NOMOVE=1: UID MOVE
+# or NO [NONEXISTENT]. UID SEARCH HEADER Subject "<text>" matches a subject holding
+# the text, any case, and leaves out the messages flagged \Deleted only with UNDELETED after it; any other search, as
+# dev-mail's testkit does with a key it doesn't know, answers with every message in the folder (#3106 review). FAKE_NOMOVE=1: UID MOVE
 # answers BAD. FAKE_NOSEARCH=1: UID SEARCH answers NO. CAPABILITY names UIDPLUS unless FAKE_NOUIDPLUS=1.
 # FAKE_NOEXPUNGE=1: UID EXPUNGE answers NO.
 Set-Content -LiteralPath (Join-Path $dir 'server.ps1') -Encoding utf8 -Value @'
@@ -43,9 +45,9 @@ $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($Pfx, 'x'
 $msgs = New-Object Collections.Generic.List[object]
 $folders = @{}
 foreach ($line in @(Get-Content -LiteralPath (Join-Path $Dir 'seed.txt') -Encoding UTF8)) {
-    $u, $id, $f, $s = $line -split '\|', 4
+    $u, $id, $f, $s, $d = $line -split '\|', 5
     $folders["$u|$f"] = $true
-    if ($id) { $msgs.Add([pscustomobject]@{ User = $u; Uid = [int]$id; Folder = $f; Subject = $s; Deleted = $false }) }
+    if ($id) { $msgs.Add([pscustomobject]@{ User = $u; Uid = [int]$id; Folder = $f; Subject = $s; Deleted = ($d -ceq 'D') }) }
 }
 function Save-State { Set-Content -LiteralPath (Join-Path $Dir 'state.txt') -Encoding UTF8 -Value @($msgs | ForEach-Object { "$($_.User)|$($_.Uid)|$($_.Folder)|$($_.Subject)|$($_.Deleted)" }) }
 Save-State
@@ -97,11 +99,12 @@ while ($true) {
                 $inSet = @($msgs | Where-Object { $_.User -ceq $user -and $_.Folder -ceq $sel -and $set -contains $_.Uid })
                 if (-not $sel) { Send $s "$tag BAD no folder selected`r`n" }
                 elseif ($sub -eq 'SEARCH') {
-                    $q = [regex]::Match([string]$args2, '^SUBJECT "(.*)"$')
+                    $q = [regex]::Match([string]$args2, '^HEADER Subject "(.*?)"( UNDELETED)?$')
+                    $inFolder = @($msgs | Where-Object { $_.User -ceq $user -and $_.Folder -ceq $sel })
                     if ($env:FAKE_NOSEARCH) { Send $s "$tag NO [CANNOT] not today`r`n" }
-                    elseif (-not $q.Success) { Send $s "$tag BAD unsupported search`r`n" }
                     else {
-                        $hit = @($msgs | Where-Object { $_.User -ceq $user -and $_.Folder -ceq $sel -and -not $_.Deleted -and $_.Subject.IndexOf($q.Groups[1].Value, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { $_.Uid })
+                        $hit = @($inFolder | ForEach-Object { $_.Uid })
+                        if ($q.Success) { $hit = @($inFolder | Where-Object { -not ($q.Groups[2].Success -and $_.Deleted) -and $_.Subject.IndexOf($q.Groups[1].Value, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { $_.Uid }) }
                         Send $s "* SEARCH$(($hit | ForEach-Object { " $_" }) -join '')`r`n$tag OK SEARCH completed`r`n"
                     }
                 }
@@ -167,12 +170,14 @@ $pfxFile = Join-Path $dir 'server.pfx'
 $ports = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
 $ports.Start(); $port = $ports.LocalEndpoint.Port; $ports.Stop()
 
-# The mailbox every server starts from: three messages in INBOX (two about the report), one in Archive, and a spaces-only
-# folder; test2 has its own INBOX with one report.
+# The mailbox every server starts from: three messages in INBOX (two about the report), a fourth about lunch flagged
+# \Deleted and not expunged, which no run may move or unflag (#3106 review), one in Archive, and a spaces-only folder;
+# test2 has its own INBOX with one report.
 $seed = @(
     'test@example.org|1|INBOX|Quarterly report',
     'test@example.org|2|INBOX|Lunch on Friday',
     'test@example.org|3|INBOX|Re: quarterly REPORT',
+    'test@example.org|5|INBOX|Lunch plans, deleted|D',
     'test@example.org|4|Archive|Old report',
     'test@example.org||   |',
     'test2@example.org|7|INBOX|Quarterly report',
@@ -267,11 +272,16 @@ try {
 
     # ---- no match: no MOVE sent
     $r = Invoke-Move @('-Subject', 'nothing like it', '-From', 'INBOX', '-To', 'Archive')
-    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'nothing moved' -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH SUBJECT "nothing like it"'))) 'no match: exit 1, SELECT and SEARCH only, no MOVE'
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'nothing moved' -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH HEADER Subject "nothing like it" UNDELETED'))) 'no match: exit 1, SELECT and SEARCH only, no MOVE'
+    # ---- a deleted message matching is left alone
+    $r = Invoke-Move @('-Subject', 'lunch', '-From', 'INBOX', '-To', 'Archive')
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'moved 1 message' -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH HEADER Subject "lunch" UNDELETED', 'UID MOVE 2 "Archive"')) -and (Get-Folder 'Lunch plans, deleted') -ceq 'INBOX') 'a match flagged \Deleted is not moved: UNDELETED in the search (#3106 review)'
+    $r = Invoke-Move @('-Subject', 'lunch', '-From', 'Archive', '-To', 'INBOX')
+    CheckRun $r ($r.Code -eq 0 -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'moved back for the cases below'
 
     # ---- several matches go in one MOVE
     $r = Invoke-Move @('-Subject', 'quarterly', '-From', 'INBOX', '-To', 'Archive')
-    CheckRun $r ($r.Code -eq 0 -and $r.Out -match "qa/dev-mail-move: moved 2 message\(s\) from 'INBOX' to 'Archive' for test@example.org" -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH SUBJECT "quarterly"', 'UID MOVE 1,3 "Archive"'))) 'two matches: one UID MOVE 1,3, exit 0, one line with the count and both folders'
+    CheckRun $r ($r.Code -eq 0 -and $r.Out -match "qa/dev-mail-move: moved 2 message\(s\) from 'INBOX' to 'Archive' for test@example.org" -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH HEADER Subject "quarterly" UNDELETED', 'UID MOVE 1,3 "Archive"'))) 'two matches: one UID MOVE 1,3, exit 0, one line with the count and both folders'
     Check ((Get-Folder 'Quarterly report') -ceq 'Archive' -and (Get-Folder 'Re: quarterly REPORT') -ceq 'Archive' -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'the two moved, the other stayed'
     Check ((Get-Folder 'Quarterly report' 'test2@example.org') -ceq 'INBOX') 'the other account was not touched'
     $r = Invoke-Move @('-Subject', 'quarterly', '-From', 'INBOX', '-To', 'Archive')
@@ -279,9 +289,9 @@ try {
 
     # ---- a spaces-only folder, quoted; -From INBOX in another case, sent as given
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'inbox', '-To', '   ')
-    CheckRun $r ($r.Code -eq 0 -and (Test-Sent @('SELECT "inbox"', 'UID SEARCH SUBJECT "Lunch"', 'UID MOVE 2 "   "')) -and (Get-Folder 'Lunch on Friday') -ceq '   ') '-From inbox (another case) and a spaces-only -To: sent quoted, as given, exit 0'
+    CheckRun $r ($r.Code -eq 0 -and (Test-Sent @('SELECT "inbox"', 'UID SEARCH HEADER Subject "Lunch" UNDELETED', 'UID MOVE 2 "   "')) -and (Get-Folder 'Lunch on Friday') -ceq '   ') '-From inbox (another case) and a spaces-only -To: sent quoted, as given, exit 0'
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', '   ', '-To', 'INBOX')
-    CheckRun $r ($r.Code -eq 0 -and (Test-Sent @('SELECT "   "', 'UID SEARCH SUBJECT "Lunch"', 'UID MOVE 2 "INBOX"'))) 'a spaces-only -From: SELECT "   ", moved back'
+    CheckRun $r ($r.Code -eq 0 -and (Test-Sent @('SELECT "   "', 'UID SEARCH HEADER Subject "Lunch" UNDELETED', 'UID MOVE 2 "INBOX"'))) 'a spaces-only -From: SELECT "   ", moved back'
 
     # ---- a -To that does not exist: NO, exit 1, nothing moved
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Nowhere')
@@ -297,7 +307,7 @@ try {
     $env:FAKE_NOMOVE = '1'
     Start-Server
     $r = Invoke-Move @('-Subject', 'REPORT', '-From', 'INBOX', '-To', '   ')
-    $want = @('SELECT "INBOX"', 'UID SEARCH SUBJECT "REPORT"', 'UID MOVE 1,3 "   "', 'CAPABILITY', 'UID COPY 1,3 "   "', 'UID STORE 1,3 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 1,3')
+    $want = @('SELECT "INBOX"', 'UID SEARCH HEADER Subject "REPORT" UNDELETED', 'UID MOVE 1,3 "   "', 'CAPABILITY', 'UID COPY 1,3 "   "', 'UID STORE 1,3 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 1,3')
     CheckRun $r ($r.Code -eq 0 -and $r.Out -match "moved 2 message\(s\) from 'INBOX' to '   '" -and (Test-Sent $want)) 'MOVE gets BAD: UID COPY, UID STORE +FLAGS.SILENT (\Deleted), UID EXPUNGE, in that order'
     Check ((Get-Folder 'Quarterly report') -ceq '   ' -and (Get-Folder 'Re: quarterly REPORT') -ceq '   ' -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'after the fallback the two are in the new folder only, the other stayed'
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Nowhere')
@@ -306,15 +316,17 @@ try {
     $env:FAKE_NOEXPUNGE = '1'
     Start-Server
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Archive')
-    $want = @('SELECT "INBOX"', 'UID SEARCH SUBJECT "Lunch"', 'UID MOVE 2 "Archive"', 'CAPABILITY', 'UID COPY 2 "Archive"', 'UID STORE 2 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 2', 'UID STORE 2 -FLAGS.SILENT (\Deleted)')
+    $want = @('SELECT "INBOX"', 'UID SEARCH HEADER Subject "Lunch" UNDELETED', 'UID MOVE 2 "Archive"', 'CAPABILITY', 'UID COPY 2 "Archive"', 'UID STORE 2 +FLAGS.SILENT (\Deleted)', 'UID EXPUNGE 2', 'UID STORE 2 -FLAGS.SILENT (\Deleted)')
     $orig = @(Get-State | Where-Object { $_ -ceq 'test@example.org|2|INBOX|Lunch on Friday|False' })
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'refused to expunge' -and $r.Out -match 'unflagged' -and $r.Out -match 'by hand' -and (Test-Sent $want) -and $orig.Count -eq 1) 'the expunge gets NO: exit 1, the \Deleted flag taken back off, the copies named'
+    $kept = @(Get-State | Where-Object { $_ -ceq 'test@example.org|5|INBOX|Lunch plans, deleted|True' })
+    Check ($kept.Count -eq 1) 'a message the user had flagged \Deleted is not copied, and the undo leaves its flag on (#3106 review)'
     Remove-Item Env:\FAKE_NOEXPUNGE
     # ---- no MOVE and no UIDPLUS: nothing copied
     $env:FAKE_NOUIDPLUS = '1'
     Start-Server
     $r = Invoke-Move @('-Subject', 'Lunch', '-From', 'INBOX', '-To', 'Archive')
-    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'neither MOVE nor UIDPLUS' -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH SUBJECT "Lunch"', 'UID MOVE 2 "Archive"', 'CAPABILITY')) -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'no MOVE and no UIDPLUS: exit 1, no COPY, nothing changed'
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'neither MOVE nor UIDPLUS' -and (Test-Sent @('SELECT "INBOX"', 'UID SEARCH HEADER Subject "Lunch" UNDELETED', 'UID MOVE 2 "Archive"', 'CAPABILITY')) -and (Get-Folder 'Lunch on Friday') -ceq 'INBOX') 'no MOVE and no UIDPLUS: exit 1, no COPY, nothing changed'
     Remove-Item Env:\FAKE_NOMOVE, Env:\FAKE_NOUIDPLUS
 
     # ---- the server says NO to the search; an account it does not know

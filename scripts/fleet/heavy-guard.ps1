@@ -305,6 +305,7 @@ $script:FreeTextParams = @{
     'close-issue.ps1'        = @('Reason', 'Evidence')
     'qa/share.ps1'           = @('Text', 'Subject')
     'qa/dev-mail-thread.ps1' = @('Subject', 'Body')
+    'qa/dev-mail-move.ps1'   = @('Subject')
 }
 # The command with the value of each free-text parameter of a trusted script run blanked to "" (#3068), so a note
 # such as "just a note" or "covers clear.test.ps1" isn't read as command words. Only when the command is one part

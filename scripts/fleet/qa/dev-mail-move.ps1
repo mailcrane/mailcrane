@@ -9,8 +9,10 @@ QA's recipes need a message moved on the server, as another client would, to see
 interpreter or a raw socket, so this is the trusted way.
 
 How: it logs in to the local dev-mail server (IMAP over TLS on 127.0.0.1:1993) as the account with dev-mail's fixed test
-password, sends `SELECT "<From>"` and `UID SEARCH SUBJECT "<Subject>"` (the server's match: the subject holds the text,
-any case), then one `UID MOVE <uids> "<To>"` (RFC 6851) for every match. When the server answers MOVE with BAD (it has no
+password, sends `SELECT "<From>"` and `UID SEARCH HEADER Subject "<Subject>" UNDELETED` (the server's match: the
+subject holds the text, any case; a message flagged \Deleted is never moved, nor its flag touched), then one
+`UID MOVE <uids> "<To>"` (RFC 6851) for every match. HEADER, as qa/dev-mail-thread.ps1 sends it: dev-mail's SEARCH
+knows no SUBJECT key and answers it with every message in the folder (#3106 review). When the server answers MOVE with BAD (it has no
 MOVE), it sends `UID COPY`, `UID STORE <uids> +FLAGS.SILENT (\Deleted)` and `UID EXPUNGE` (RFC 4315) instead, in that order,
 when CAPABILITY names UIDPLUS (without it, nothing is copied: exit 1). When the expunge fails it takes the \Deleted flag
 back off and says the copies in -To are left to delete by hand.
@@ -68,7 +70,7 @@ Assert-DevMailRunning
 try {
     Connect-DevMail $port $Account
     try { $null = Invoke-Imap "SELECT `"$From`"" } catch { Say "dev-mail refused SELECT of '$From': $($_.Exception.Message)"; exit 1 }
-    try { $found = Invoke-Imap "UID SEARCH SUBJECT `"$Subject`"" } catch { Say "dev-mail refused the search in '$From': $($_.Exception.Message)"; exit 1 }
+    try { $found = Invoke-Imap "UID SEARCH HEADER Subject `"$Subject`" UNDELETED" } catch { Say "dev-mail refused the search in '$From': $($_.Exception.Message)"; exit 1 }
     $uids = New-Object Collections.Generic.List[string]
     foreach ($l in $found) {
         $m = [regex]::Match($l, '^\* SEARCH((?: \d+)*) *$')
