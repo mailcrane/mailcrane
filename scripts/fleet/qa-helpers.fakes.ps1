@@ -145,10 +145,12 @@ Set-Content -LiteralPath (Join-Path $dir 'gradlew.cmd') -Encoding ascii -Value @
 echo gradlew %*>>"%FAKE_LOG%"
 exit /b 0
 "@
-$env:QA_ADB = Join-Path $dir 'adb.cmd'
+# The helpers get the fake .ps1 itself (#2970): through the .cmd shim every adb and gh call started a second powershell,
+# about 1 s each. `& $adb` runs a script in process; the shim stays for a helper that starts adb as a process.
+$env:QA_ADB = Join-Path $dir 'adb.ps1'
 # teardown.ps1 restores a navigation mode navmode.ps1 saved (#3070): point it at an empty folder, never the real one.
 $env:QA_NAVMODE_STATE_DIR = Join-Path $dir 'navstate'
-$env:QA_GH = Join-Path $dir 'gh.cmd'
+$env:QA_GH = Join-Path $dir 'gh.ps1'
 $env:QA_SETTLE_MS = '0'
 
 $n = 0
