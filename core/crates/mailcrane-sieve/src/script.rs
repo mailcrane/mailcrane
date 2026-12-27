@@ -337,6 +337,12 @@ pub enum Blocked {
     Domain(String),
 }
 
+/// The flag a matching stop rule adds to the script's own flag variable
+/// (RFC 5232 §3), so later rules add none; removed before any move, so it
+/// never reaches a message. `$` keywords are free for clients (RFC 3501
+/// §2.3.2).
+const STOP_MARK: &str = "$MailcraneStop";
+
 /// Most block-list entries in one `if` of the script.
 pub const BLOCK_GROUP: usize = 50;
 
@@ -362,24 +368,19 @@ pub fn compile_with_blocked(
     }
     let rules: Vec<&ScriptRule> = rules.iter().filter(|r| r.does_something()).collect();
     let conds: Vec<String> = rules.iter().map(|r| condition(r, ext)).collect();
-    // guard[i]: rule i matches and no earlier stop-rule did.
-    let mut guards = Vec::with_capacity(rules.len());
-    let mut stops: Vec<&str> = Vec::new();
-    for (rule, cond) in rules.iter().zip(&conds) {
-        let guard = match stops.as_slice() {
-            [] => cond.clone(),
-            [one] => format!("allof({cond}, not {one})"),
-            many => format!("allof({cond}, not anyof({}))", many.join(", ")),
-        };
-        guards.push(guard);
-        if rule.stop {
-            stops.push(cond);
-        }
-        if stops.iter().map(|s| s.len()).sum::<usize>() > MAX_SCRIPT {
-            return Err(ScriptError::TooLarge);
-        }
-    }
-
+    // Whether a later rule adds flags or moves: only then does a stop rule
+    // need a place in the flags part or the move chain.
+    let flags_after: Vec<bool> = (0..rules.len())
+        .map(|i| rules[i + 1..].iter().any(|r| !r.flags.is_empty()))
+        .collect();
+    let moves_after: Vec<bool> = (0..rules.len())
+        .map(|i| rules[i + 1..].iter().any(|r| r.moving.is_some()))
+        .collect();
+    let marks: Vec<bool> = rules
+        .iter()
+        .zip(&flags_after)
+        .map(|(r, after)| r.stop && *after)
+        .collect();
     let uses_flags = rules.iter().any(|r| !r.flags.is_empty());
     let uses_fileinto = rules
         .iter()
@@ -433,10 +434,13 @@ pub fn compile_with_blocked(
             return Err(ScriptError::TooLarge);
         }
     }
-    for (rule, guard) in rules.iter().zip(&guards) {
-        if rule.flags.is_empty() {
-            continue;
-        }
+    // The flags part (RFC 5232 §4: `fileinto` and the implicit keep take
+    // the flags set so far, so every flag comes before every move). A stop
+    // rule that matched adds STOP_MARK, and the flags of every later rule
+    // wait for its absence (`hasflag`, §5), so each stop rule's condition
+    // is written once (#3112), not in the guard of every later rule.
+    let mut marked = false;
+    for (i, (rule, cond)) in rules.iter().zip(&conds).enumerate() {
         let mut flags: Vec<&str> = Vec::new();
         for f in &rule.flags {
             let name = match f {
@@ -447,26 +451,44 @@ pub fn compile_with_blocked(
                 flags.push(name);
             }
         }
-        let _ = write!(
-            out,
-            "if {guard} {{\r\n  addflag [{}];\r\n}}\r\n",
-            flags.join(", ")
-        );
+        let mark = quote(STOP_MARK);
+        if marks[i] {
+            flags.push(&mark);
+        }
+        if !flags.is_empty() {
+            let guard = if marked {
+                format!("allof({cond}, not hasflag {mark})")
+            } else {
+                cond.clone()
+            };
+            let _ = write!(
+                out,
+                "if {guard} {{\r\n  addflag [{}];\r\n}}\r\n",
+                flags.join(", ")
+            );
+        }
+        marked |= marks[i];
         if out.len() > MAX_SCRIPT {
             return Err(ScriptError::TooLarge);
         }
     }
+    if marked {
+        let _ = write!(out, "removeflag {};\r\n", quote(STOP_MARK));
+    }
+    // The move chain: the first match wins. A stop rule without a move
+    // takes its place in it as `stop;`, so no move of a later rule runs
+    // once it matched (RFC 5228 §3.3), while a move of an earlier rule
+    // still comes first.
     let mut first = true;
-    for (rule, guard) in rules.iter().zip(&guards) {
-        let Some(moving) = &rule.moving else {
-            continue;
-        };
-        let action = match moving {
-            Moving::FileInto(mailbox) => format!("fileinto {};", quote(mailbox)),
-            Moving::Discard => "discard;".into(),
+    for (i, (rule, cond)) in rules.iter().zip(&conds).enumerate() {
+        let action = match &rule.moving {
+            Some(Moving::FileInto(mailbox)) => format!("fileinto {};", quote(mailbox)),
+            Some(Moving::Discard) => "discard;".into(),
+            None if rule.stop && moves_after[i] => "stop;".into(),
+            None => continue,
         };
         let keyword = if first { "if" } else { "elsif" };
-        let _ = write!(out, "{keyword} {guard} {{\r\n  {action}\r\n}}\r\n");
+        let _ = write!(out, "{keyword} {cond} {{\r\n  {action}\r\n}}\r\n");
         first = false;
         if out.len() > MAX_SCRIPT {
             return Err(ScriptError::TooLarge);
@@ -474,6 +496,10 @@ pub fn compile_with_blocked(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "script_eval_tests.rs"]
+mod eval_tests;
 
 #[cfg(test)]
 mod tests {
@@ -574,12 +600,16 @@ mod tests {
             ),
         ];
         let script = compile(&rules, &ALL).expect("compiles");
-        assert!(script.contains(
-            "elsif allof(header :contains \"subject\" \"c\", not anyof(header :contains \"subject\" \"a\", header :contains \"subject\" \"b\")) {"
-        ));
-        assert!(script.contains(
-            "if allof(header :contains \"subject\" \"b\", not header :contains \"subject\" \"a\") {"
-        ));
+        // #3112: each condition once; a stop rule marks the run instead of
+        // guarding every later rule, and holds a place in the move chain.
+        let want = format!(
+            "{HEADER}require [\"fileinto\", \"imap4flags\"];\r\n\
+             if header :contains \"subject\" \"a\" {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
+             if header :contains \"subject\" \"a\" {{\r\n  stop;\r\n}}\r\n\
+             elsif header :contains \"subject\" \"b\" {{\r\n  fileinto \"B\";\r\n}}\r\n\
+             elsif header :contains \"subject\" \"c\" {{\r\n  fileinto \"C\";\r\n}}\r\n"
+        );
+        assert_eq!(script, want);
     }
 
     #[test]
@@ -737,42 +767,6 @@ mod tests {
         assert!(text.contains("not header :matches \"list-id\" [\"*? ?*\", \"*?\t?*\"]"));
         for c in ['.', '-', '_', '+', '=', 'a', '0'] {
             assert!(!not_id.contains(&quote(&c.to_string())), "{c:?} ruled out");
-        }
-    }
-
-    /// #1734 review: each List-Id stop rule's test is repeated in the guard
-    /// of every later rule, in the flags part and the elsif chain, so the
-    /// longer bare-value test multiplies: about 650 bytes per later rule for
-    /// each List-Id stop rule ahead of it. One ahead of the 199 others the
-    /// server takes still fits, and three ahead of 100; writing each guard
-    /// once is #3112.
-    #[test]
-    fn list_id_stop_rules_ahead_of_many_others_still_fit() {
-        let stop = |i: usize| {
-            rule(
-                vec![list_id(&format!("list{i}.newsletters.example.com"))],
-                vec![Flag::Seen],
-                None,
-                true,
-            )
-        };
-        let later = |i: usize| {
-            rule(
-                vec![subject(&format!("report {i}"))],
-                vec![Flag::Flagged],
-                Some(Moving::FileInto(format!("Reports/{i}"))),
-                false,
-            )
-        };
-        for (stops, others) in [(1, 199), (3, 100)] {
-            let rules: Vec<ScriptRule> =
-                (0..stops).map(stop).chain((0..others).map(later)).collect();
-            let script = compile(&rules, &ALL).expect("fits");
-            assert!(
-                script.len() <= MAX_SCRIPT,
-                "{stops} + {others}: {} bytes",
-                script.len()
-            );
         }
     }
 
