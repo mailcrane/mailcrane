@@ -1117,9 +1117,10 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
     let script = server.scripts()[SCRIPT_NAME].clone();
     let test = concat!(
         "anyof(header :matches \"list-id\" \"*<*shop.example*>*\", ",
-        "allof(not header :contains \"list-id\" [\"\t\", ",
-        r##"" ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
+        "allof(not header :contains \"list-id\" [",
+        r##""!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
         r##""[", "\\", "]", "^", "`", "{", "|", "}", "~"], "##,
+        "not header :matches \"list-id\" [\"*? ?*\", \"*?\t?*\"], ",
         "header :contains \"list-id\" \"shop.example\"))",
     );
     assert!(script.contains(test), "{script}");

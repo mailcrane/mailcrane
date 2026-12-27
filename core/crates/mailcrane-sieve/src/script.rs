@@ -270,20 +270,29 @@ fn domain_tests(domains: &[&str], comparator: &str) -> Vec<String> {
 /// which RFC 2919 §3 doesn't allow but some senders write) is the id on the
 /// device, so the second test matches the text anywhere in a value that is
 /// one id as `list_id_of` reads it: no ASCII character outside the id's set
-/// (a tab, a space, `<`, `@`, `(` and the rest), and a dot (#1734). A bare
+/// (`<`, `@`, `(` and the rest, and a space or a tab inside the value), and
+/// a dot (#1734). A bare
 /// value with a non-ASCII character (`é`) or longer than 255 characters
 /// still matches here and not on the device: Sieve has no character classes
 /// or lengths, and such a value is rarer still. The dot test is left out
 /// when the text holds one, as a value that contains the text then does
 /// too (#1734 review: each test is repeated in later rules' guards).
+/// A space or a tab with a character on each side. `list_id_of` trims the
+/// value, so whitespace at its edges (a folded `List-Id:` line, a trailing
+/// space) leaves the id whole on the device; a server that keeps it must not
+/// refuse the value for it (#1734 self-review). Two blanks in a row at an
+/// edge are refused here and not on the device: Sieve can't tell a blank
+/// from any other character.
+const INNER_SPACE: [&str; 2] = ["*? ?*", "*?\t?*"];
+
 fn list_id_test(text: &str, comparator: &str) -> String {
     let id = text.trim_start_matches('<').trim_end_matches('>');
     if id.is_empty() || !id.chars().all(is_list_id_char) {
         return "false".into();
     }
     let header = "\"list-id\"";
-    let not_id: Vec<String> = std::iter::once('\t')
-        .chain((' '..='~').filter(|c| !is_list_id_char(*c)))
+    let not_id: Vec<String> = (' '..='~')
+        .filter(|c| *c != ' ' && !is_list_id_char(*c))
         .map(|c| quote(&c.to_string()))
         .collect();
     let dot = if id.contains('.') {
@@ -294,9 +303,11 @@ fn list_id_test(text: &str, comparator: &str) -> String {
     format!(
         "anyof(header :matches{comparator} {header} {}, \
          allof(not header :contains{comparator} {header} [{}], \
+         not header :matches{comparator} {header} [{}], \
          {dot}header :contains{comparator} {header} {}))",
         quote(&format!("*<*{id}*>*")),
         not_id.join(", "),
+        INNER_SPACE.map(quote).join(", "),
         quote(id)
     )
 }
@@ -643,10 +654,10 @@ mod tests {
 
     /// What a List-Id test for `id` compiles to, with `c` the comparator part.
     fn list_id_want(c: &str, id: &str) -> String {
-        // Tab, then every printable ASCII character `list_id_of` refuses.
+        // Every printable ASCII character `list_id_of` refuses but a space,
+        // then a space or a tab inside the value.
         let not_id = concat!(
-            "[\"\t\", ",
-            r##"" ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
+            r##"["!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
             r##""[", "\\", "]", "^", "`", "{", "|", "}", "~"]"##,
         );
         // No dot test when the id holds a dot (#1734 review).
@@ -658,6 +669,7 @@ mod tests {
         format!(
             "anyof(header :matches{c} \"list-id\" \"*<*{id}*>*\", \
              allof(not header :contains{c} \"list-id\" {not_id}, \
+             not header :matches{c} \"list-id\" [\"*? ?*\", \"*?\t?*\"], \
              {dot}header :contains{c} \"list-id\" \"{id}\"))"
         )
     }
@@ -716,9 +728,13 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split(']').next())
             .expect("a key list");
-        for c in ["@", "(", ")", "\t", ";", ",", ":", "/", "<", ">", " "] {
+        for c in ["@", "(", ")", ";", ",", ":", "/", "<", ">"] {
             assert!(not_id.contains(&quote(c)), "{c:?} not ruled out");
         }
+        // #1734 self-review: whitespace only inside the value, as the device
+        // trims it (`List-Id:\r\n\tdeals.shop.example`, a trailing space).
+        assert!(!not_id.contains("\" \""), "a space at an edge ruled out");
+        assert!(text.contains("not header :matches \"list-id\" [\"*? ?*\", \"*?\t?*\"]"));
         for c in ['.', '-', '_', '+', '=', 'a', '0'] {
             assert!(!not_id.contains(&quote(&c.to_string())), "{c:?} ruled out");
         }
