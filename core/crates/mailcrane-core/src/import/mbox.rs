@@ -2,21 +2,21 @@
 //!
 //! A message starts at a `From ` line followed by a sender and a plausible
 //! asctime date (the "From_ line"); a body line that merely starts with
-//! `From ` is not a separator. Both quoting styles are read: mboxo, where a
-//! body `From ` line was written as `>From ` and can't be told from a real
-//! `>From ` (left as it is), and mboxrd, where every `>*From ` line got one
-//! more `>` (one is taken off again). The style is decided once, from the
-//! first separator: the `From MAILER-DAEMON` separators this app's export
-//! writes mean mboxrd, anything else mboxo. Deciding later, on a `>>From `
-//! line, would read the messages before it one way and those after it the
-//! other, and in an mboxo file such a line is just text. An mboxrd file from
-//! elsewhere is read as mboxo, which leaves one `>` too many on a quoted line
-//! and changes nothing else. Memory is bounded by one message: a longer one
-//! is skipped without keeping its bytes.
+//! `From ` is not a separator. Every file is read as mboxo: a `>From ` line
+//! is left as it is, never unquoted (#3131 review). Nothing in a file tells
+//! mboxrd apart for sure: the `From MAILER-DAEMON` separators an mboxrd
+//! export writes also start Postfix and sendmail mailboxes whose first
+//! message is a bounce, and every UW-IMAP, Pine and Alpine folder, and
+//! unquoting a real mboxo `>From ` line would change the message's bytes
+//! and break a signature on it. An mboxrd file keeps one `>` too many on a
+//! quoted line and nothing else changes; reading mboxrd is #3132 and #3135.
+//! A first message holding UW-IMAP's folder data (an `X-IMAP` or
+//! `X-IMAPbase` field) is no mail and is left out. Memory is bounded by one
+//! message: a longer one is skipped without keeping its bytes.
 
 use std::io::{self, BufRead};
 
-use super::{header_flags, Item, MAX_MESSAGE_BYTES};
+use super::{field_values, header_block, header_flags, Item, MAX_MESSAGE_BYTES};
 
 /// The longest line still looked at as a possible separator. Real ones
 /// are under 100 bytes.
@@ -27,8 +27,6 @@ const MAX_SEPARATOR_BYTES: usize = 1024;
 pub(crate) struct Separator {
     /// The date, Unix seconds, if it is a real time.
     pub(crate) date: Option<i64>,
-    /// The sender is `MAILER-DAEMON`, as in this app's mboxrd export.
-    pub(crate) daemon: bool,
 }
 
 /// Reads messages from an mbox stream.
@@ -40,8 +38,6 @@ pub(crate) struct MboxReader<R> {
     done: bool,
     /// The separator that starts the next message.
     pending: Option<Separator>,
-    /// The file is mboxrd.
-    rd: bool,
 }
 
 impl<R: BufRead> MboxReader<R> {
@@ -51,7 +47,6 @@ impl<R: BufRead> MboxReader<R> {
             started: false,
             done: false,
             pending: None,
-            rd: false,
         }
     }
 
@@ -62,8 +57,18 @@ impl<R: BufRead> MboxReader<R> {
 
     /// The next message, or `None` at the end. A file whose first line
     /// isn't a separator (an empty file included) gives one
-    /// [`Item::NotMail`] and then ends.
+    /// [`Item::NotMbox`] and then ends. A first message holding UW-IMAP's
+    /// folder data is skipped.
     pub(crate) fn next_item(&mut self) -> io::Result<Option<Item>> {
+        let first = !self.started;
+        let item = self.read_item()?;
+        if first && matches!(&item, Some(Item::Message(m)) if folder_data(&m.raw)) {
+            return self.read_item();
+        }
+        Ok(item)
+    }
+
+    fn read_item(&mut self) -> io::Result<Option<Item>> {
         if self.done {
             return Ok(None);
         }
@@ -75,16 +80,10 @@ impl<R: BufRead> MboxReader<R> {
                 .then(|| separator(&line))
                 .flatten()
             {
-                Some(sep) => {
-                    // Only this app's export counts as mboxrd: an mboxrd
-                    // file from another program is read as mboxo, so its
-                    // quoted `>From ` lines keep one `>` too many (#3132).
-                    self.rd = sep.daemon;
-                    self.pending = Some(sep);
-                }
+                Some(sep) => self.pending = Some(sep),
                 None => {
                     self.done = true;
-                    return Ok(Some(Item::NotMail));
+                    return Ok(Some(Item::NotMbox));
                 }
             }
         }
@@ -134,15 +133,13 @@ impl<R: BufRead> MboxReader<R> {
         } else if message.ends_with(b"\n\n") {
             message.truncate(message.len().saturating_sub(1));
         }
-        if self.rd {
-            unquote_rd(&mut message);
-        }
         Ok(Some(match header_flags(&message) {
             Some(found) => Item::Message(super::FileMessage {
                 raw: message,
                 flags: found.flags,
                 date: sep.date,
                 message_id: found.message_id,
+                bare_id: found.bare_id,
             }),
             None => Item::NotMail,
         }))
@@ -185,32 +182,13 @@ fn trim_end(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// Whether `line` starts with one or more `>` and then `From `.
-fn quoted_from(line: &[u8]) -> Option<usize> {
-    let quotes = line.iter().take_while(|&&b| b == b'>').count();
-    (quotes > 0 && line.get(quotes..)?.starts_with(b"From ")).then_some(quotes)
-}
-
-/// Takes one `>` off every `>*From ` line (mboxrd, RFC 4155 §2 notes).
-fn unquote_rd(message: &mut Vec<u8>) {
-    let mut out = 0usize;
-    let mut at_line_start = true;
-    let mut i = 0usize;
-    while let Some(&b) = message.get(i) {
-        if at_line_start && message.get(i..).and_then(quoted_from).is_some() {
-            // Skip this `>`.
-            i = i.saturating_add(1);
-            at_line_start = false;
-            continue;
-        }
-        if let Some(slot) = message.get_mut(out) {
-            *slot = b;
-        }
-        out = out.saturating_add(1);
-        i = i.saturating_add(1);
-        at_line_start = b == b'\n';
-    }
-    message.truncate(out);
+/// Whether `message` is the pseudo-message where UW-IMAP, Pine and Alpine
+/// keep a folder's data (`DON'T DELETE THIS MESSAGE -- FOLDER INTERNAL
+/// DATA`): its header has an `X-IMAP` or `X-IMAPbase` field.
+fn folder_data(message: &[u8]) -> bool {
+    header_block(message).is_some_and(|h| {
+        !field_values(h, b"X-IMAP").is_empty() || !field_values(h, b"X-IMAPbase").is_empty()
+    })
 }
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -225,7 +203,7 @@ const MONTHS: [&str; 12] = [
 pub(crate) fn separator(line: &[u8]) -> Option<Separator> {
     let text = std::str::from_utf8(trim_end(line).strip_prefix(b"From ")?).ok()?;
     let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
-    let sender = tokens.first()?;
+    tokens.first()?;
     // The sender may have spaces in it: the date starts at the first
     // weekday followed by a month.
     let at = (1..tokens.len()).find(|&i| {
@@ -269,10 +247,7 @@ pub(crate) fn separator(line: &[u8]) -> Option<Separator> {
         .and_then(|d| d.checked_mul(86_400))
         .and_then(|s| s.checked_add(hour * 3600 + minute * 60 + second))
         .and_then(|s| s.checked_sub(offset?));
-    Some(Separator {
-        date,
-        daemon: *sender == "MAILER-DAEMON",
-    })
+    Some(Separator { date })
 }
 
 /// `text` as a number of `min` to `max` ASCII digits.
@@ -392,11 +367,10 @@ mod tests {
         assert_eq!(date("From Mon Jan  1 10:00:00 2024"), None);
         assert_eq!(date(">From x Mon Jan  1 10:00:00 2024"), None);
         assert_eq!(date("from x Mon Jan  1 10:00:00 2024"), None);
-        assert!(separator(b"From MAILER-DAEMON Mon Jan  1 10:00:00 2024").is_some_and(|s| s.daemon));
     }
 
     #[test]
-    fn mboxo_keeps_quoted_from_lines_and_mboxrd_unquotes_them() {
+    fn quoted_from_lines_are_kept_in_every_file() {
         let mboxo =
             b"From x Mon Jan  1 10:00:00 2024\nSubject: a\n\n>From here\nFrom me to you\n\n";
         let found = items(mboxo);
@@ -413,9 +387,9 @@ mod tests {
         assert_eq!(raw(&found[0]), b"Subject: a\n\n>From you\n");
         assert_eq!(raw(&found[1]), b"Subject: b\n\n>>From me\n>From you\n");
 
-        // This app's export is mboxrd.
-        let export = b"From MAILER-DAEMON Mon Jan  1 10:00:00 2024\nSubject: a\n\n>From you\n\n";
-        assert_eq!(raw(&items(export)[0]), b"Subject: a\n\nFrom you\n");
+        // A mailbox that starts with a bounce is mboxo too.
+        let bounce = b"From MAILER-DAEMON Mon Jan  1 10:00:00 2024\nSubject: a\n\n>From you\n\n";
+        assert_eq!(raw(&items(bounce)[0]), b"Subject: a\n\n>From you\n");
     }
 
     #[test]
@@ -429,20 +403,32 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_mail_says_so_once() {
-        assert!(matches!(items(b"").as_slice(), [Item::NotMail]));
+        assert!(matches!(items(b"").as_slice(), [Item::NotMbox]));
         assert!(matches!(
             items(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00").as_slice(),
-            [Item::NotMail]
+            [Item::NotMbox]
         ));
         assert!(matches!(
             items(b"From me to you\nSubject: a\n\n").as_slice(),
-            [Item::NotMail]
+            [Item::NotMbox]
         ));
-        // A separator with no header block after it.
+        // A separator with no header block after it: that message isn't
+        // mail, and the next one is read.
         assert!(matches!(
-            items(b"From x Mon Jan  1 10:00:00 2024\nnot a header\n").as_slice(),
-            [Item::NotMail]
+            items(b"From x Mon Jan  1 10:00:00 2024\n>From x Mon Jan  1 2024\nSubject: a\n\nFrom y Tue Jan  2 10:00:00 2024\nSubject: b\n\n").as_slice(),
+            [Item::NotMail, Item::Message(_)]
         ));
+    }
+
+    #[test]
+    fn uw_imap_folder_data_is_left_out() {
+        let file = b"From MAILER-DAEMON Mon Jan  1 10:00:00 2024\nDate: Mon, 1 Jan 2024 10:00:00 +0000\nFrom: Mail System Internal Data <MAILER-DAEMON@example.org>\nSubject: DON'T DELETE THIS MESSAGE -- FOLDER INTERNAL DATA\nX-IMAP: 1704103200 0000000002\n\nThis text is part of the internal format of your mail folder.\n\nFrom x Tue Jan  2 10:00:00 2024\nSubject: a\n\n>From kept\n";
+        let found = items(file);
+        assert_eq!(found.len(), 1);
+        assert_eq!(raw(&found[0]), b"Subject: a\n\n>From kept\n");
+        // Only the first message is folder data.
+        let later = b"From x Mon Jan  1 10:00:00 2024\nSubject: a\n\nhi\n\nFrom y Tue Jan  2 10:00:00 2024\nX-IMAPbase: 1 2\nSubject: b\n\nhi\n";
+        assert_eq!(items(later).len(), 2);
     }
 
     #[test]

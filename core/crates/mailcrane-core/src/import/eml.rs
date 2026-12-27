@@ -35,6 +35,7 @@ pub(crate) fn read_eml(input: &mut dyn Read) -> io::Result<Item> {
         },
         date,
         message_id: found.message_id,
+        bare_id: found.bare_id,
     }))
 }
 

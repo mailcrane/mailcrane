@@ -26,6 +26,7 @@ const PASSWORD: &str = "s3cret-value";
 
 const THREE: &[u8] = include_bytes!("../../../../tests/fixtures/import/three.mbox");
 const MBOXO: &[u8] = include_bytes!("../../../../tests/fixtures/import/mboxo-crlf.mbox");
+const UW_IMAP: &[u8] = include_bytes!("../../../../tests/fixtures/import/uw-imap.mbox");
 const EXPECTED: &str = include_str!("../../../../tests/fixtures/import/expected.tsv");
 const EML: [&[u8]; 5] = [
     include_bytes!("../../../../tests/fixtures/import/eml-1.eml"),
@@ -267,9 +268,9 @@ async fn an_mbox_of_three_appends_three_and_a_second_run_none() {
     assert_eq!(watch.last.get(), report);
     assert_eq!(s.appends().await.len(), 3);
     check_against_oracle(&s, "Archive", "three.mbox", 0).await;
-    // mboxrd quoting undone, line ends made CRLF for the literal only.
+    // Read as mboxo: quoted lines kept; line ends made CRLF.
     let first = &s.imap.mailbox().messages("Archive").await[0].raw;
-    assert!(first.ends_with(b"\r\n\r\nHello\r\nFrom the start\r\n>From quoted twice\r\n"));
+    assert!(first.ends_with(b"\r\n\r\nHello\r\n>From the start\r\n>>From quoted twice\r\n"));
     let second = &s.imap.mailbox().messages("Archive").await[1].raw;
     assert!(second.ends_with(b"\r\n\r\nFrom me to you, a body line and no separator\r\n"));
 
@@ -324,6 +325,63 @@ async fn batches_go_on_where_the_last_one_stopped() {
     check_against_oracle(&s, "Archive", "three.mbox", 0).await;
 }
 
+/// A folder deleted by the sync between two batches stops the run as
+/// `FolderGone`, with what the earlier batches did (#3131 review).
+#[tokio::test]
+async fn a_folder_gone_between_batches_keeps_the_count() {
+    let s = Imap::start(builder()).await;
+    let folder = s.folder("Archive");
+    let mut run = ImportRun::with_batch(mbox(THREE), 2);
+    let mut session = s.connect().await;
+    let batch = run
+        .imap_batch(&s.store, &mut session, s.account, folder, &Watch::default())
+        .await
+        .expect("batch");
+    assert_eq!(batch, Batch::More);
+    assert!(s.store.delete_folder(folder).expect("delete"));
+    let Err(stopped) = run
+        .imap_batch(&s.store, &mut session, s.account, folder, &Watch::default())
+        .await
+    else {
+        panic!("went on");
+    };
+    session.logout().await;
+    assert!(matches!(*stopped.error, ImportError::FolderGone));
+    assert_eq!(stopped.report.imported, 2);
+}
+
+/// A Message-ID without angle brackets isn't what the server search looks
+/// for (`<id>`): the store tells, so a second import after a sync sends
+/// nothing (#3131 review).
+#[tokio::test]
+async fn a_bare_message_id_is_found_in_the_store() {
+    const BARE: &[u8] = b"From ann@example.org Mon Jan  1 10:00:00 2024\n\
+Message-ID: bare@example.org\n\
+From: ann@example.org\n\
+Subject: bare\n\
+\n\
+Hello\n";
+    let s = Imap::start(builder()).await;
+    let report = s
+        .import("Archive", mbox(BARE), &Watch::default())
+        .await
+        .expect("import");
+    assert_eq!(report.imported, 1);
+    s.sync("Archive").await;
+    let report = s
+        .import("Archive", mbox(BARE), &Watch::default())
+        .await
+        .expect("import again");
+    assert_eq!(
+        report,
+        ImportReport {
+            skipped_duplicate: 1,
+            ..ImportReport::default()
+        }
+    );
+    assert_eq!(s.appends().await.len(), 1, "nothing sent the second time");
+}
+
 /// Without a server search, the store tells, and a row deleted there
 /// doesn't count.
 #[tokio::test]
@@ -364,6 +422,30 @@ async fn without_a_search_the_store_tells_and_deleted_rows_dont_count() {
             ..ImportReport::default()
         }
     );
+}
+
+/// A UW-IMAP folder: its folder-data pseudo-message isn't uploaded, and a
+/// file starting `From MAILER-DAEMON` is mboxo, its `>From` line kept
+/// (#3131 review).
+#[tokio::test]
+async fn a_uw_imap_folder_uploads_only_its_real_message() {
+    let s = Imap::start(builder()).await;
+    let report = s
+        .import("Archive", mbox(UW_IMAP), &Watch::default())
+        .await
+        .expect("import");
+    assert_eq!(
+        report,
+        ImportReport {
+            imported: 1,
+            ..ImportReport::default()
+        }
+    );
+    let messages = s.imap.mailbox().messages("Archive").await;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0]
+        .raw
+        .ends_with(b"\r\n>From the original message\r\n"));
 }
 
 #[tokio::test]
@@ -672,9 +754,9 @@ async fn jmap_imports_with_received_at_keywords_and_the_mailbox() {
             "2024-01-03T10:00:00Z"
         ]
     );
-    // The blob is the file's message as it is: LF line ends kept.
+    // The blob is the message with CRLF line ends (RFC 5322 §2.1).
     let raw = server.email_raw(&ids[0]).expect("raw");
-    assert!(raw.ends_with(b"\n\nHello\nFrom the start\n>From quoted twice\n"));
+    assert!(raw.ends_with(b"\r\n\r\nHello\r\n>From the start\r\n>>From quoted twice\r\n"));
 
     // Trash is refused, before anything is uploaded.
     let Err(stopped) = import_jmap(

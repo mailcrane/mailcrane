@@ -9,10 +9,13 @@
 //! (an encrypted one stays encrypted), once each: one the server refuses is
 //! counted, never tried again. A message whose Message-ID the folder
 //! already holds is skipped (the IMAP server is asked; for JMAP, or when the
-//! server can't tell, the store and the server's `alreadyExists`), so
-//! importing the same file twice adds only the messages without a
-//! Message-ID again. The imported messages show after the folder's next
-//! sync; nothing is written to the store here.
+//! server can't tell, the store and the server's `alreadyExists`). Over
+//! IMAP, importing the same file twice adds only the messages without a
+//! Message-ID again (one without angle brackets: once the folder has
+//! synced); over JMAP that holds only once the folder has synced
+//! in between, as the store knows only synced mail (asking the server is
+//! #3136). The imported messages show after the folder's next sync;
+//! nothing is written to the store here.
 
 mod eml;
 mod mbox;
@@ -61,13 +64,15 @@ pub(crate) struct MailFlags {
 /// One message read from a file.
 #[derive(Debug)]
 pub(crate) struct FileMessage {
-    /// The bytes as in the file (mboxrd quoting undone).
+    /// The bytes as in the file.
     pub(crate) raw: Vec<u8>,
     pub(crate) flags: MailFlags,
     /// The date to give it, Unix seconds.
     pub(crate) date: Option<i64>,
     /// Its Message-ID, without angle brackets.
     pub(crate) message_id: Option<String>,
+    /// The Message-ID had no angle brackets in the file.
+    pub(crate) bare_id: bool,
 }
 
 /// What a file holds next.
@@ -76,8 +81,10 @@ pub(crate) enum Item {
     Message(FileMessage),
     /// Over [`MAX_MESSAGE_BYTES`].
     TooLarge,
-    /// No header block.
+    /// No header block: this message isn't mail.
     NotMail,
+    /// The mbox file doesn't start with a separator: none of it is mail.
+    NotMbox,
 }
 
 /// Where the messages come from. Each reader is read once, front to back.
@@ -306,7 +313,7 @@ impl<'a> ImportRun<'a> {
         folder: FolderId,
         watch: &dyn ImportWatch,
     ) -> Result<Batch, ImportStopped> {
-        let target = check_target(store, account, folder).map_err(|e| self.stop(e))?;
+        let target = check_target(store, account, folder).map_err(|e| self.target_stop(e))?;
         let mut upload = ImapUpload {
             session,
             name: target.details.remote_name,
@@ -325,14 +332,25 @@ impl<'a> ImportRun<'a> {
         watch: &dyn ImportWatch,
     ) -> Result<Batch, ImportStopped> {
         let store = syncer.import_store();
-        check_target(store, account, folder).map_err(|e| self.stop(e))?;
+        check_target(store, account, folder).map_err(|e| self.target_stop(e))?;
         let mailbox = store
             .jmap_mailbox(folder)
             .map_err(ImportError::from)
             .and_then(|m| m.ok_or(ImportError::BadTarget))
-            .map_err(|e| self.stop(e))?;
+            .map_err(|e| self.target_stop(e))?;
         let mut upload = JmapUpload { syncer, mailbox };
         self.batch(store, folder, &mut upload, watch).await
+    }
+
+    /// [`Self::stop`] for a folder check that failed. A folder that was
+    /// fine for an earlier batch and isn't now was deleted or changed by
+    /// the sync between two: [`ImportError::FolderGone`], which carries
+    /// what was done.
+    fn target_stop(&self, error: ImportError) -> ImportStopped {
+        match error {
+            ImportError::BadTarget if self.read > 0 => self.stop(ImportError::FolderGone),
+            e => self.stop(e),
+        }
     }
 
     fn stop(&self, error: ImportError) -> ImportStopped {
@@ -374,13 +392,11 @@ impl<'a> ImportRun<'a> {
             if self.read == MAX_MESSAGES {
                 return Err(self.stop(ImportError::TooMany));
             }
-            let first = self.read == 0;
             self.read = self.read.saturating_add(1);
             taken = taken.saturating_add(1);
-            self.message(store, folder, upload, item, first).await?;
+            self.message(store, folder, upload, item).await?;
         }
-        // Only `.eml` files get here with nothing but non-mail: nothing was
-        // sent.
+        // Nothing but non-mail: nothing was sent.
         if self.read > 0 && self.not_mail == self.read {
             return Err(self.stop(ImportError::NotMail));
         }
@@ -396,13 +412,10 @@ impl<'a> ImportRun<'a> {
         folder: FolderId,
         upload: &mut impl Upload,
         item: Item,
-        first: bool,
     ) -> Result<(), ImportStopped> {
         let report = &mut self.report;
         match item {
-            Item::NotMail if first && self.items.first_decides() => {
-                return Err(self.stop(ImportError::NotMail));
-            }
+            Item::NotMbox => return Err(self.stop(ImportError::NotMail)),
             Item::NotMail => {
                 self.not_mail = self.not_mail.saturating_add(1);
                 report.failed = report.failed.saturating_add(1);
@@ -416,7 +429,8 @@ impl<'a> ImportRun<'a> {
             Item::Message(message) => {
                 let id = message.message_id.as_deref().map(id_hash);
                 if let Some(id_text) = &message.message_id {
-                    match known(store, folder, upload, id_text, &self.ids).await {
+                    let search = !message.bare_id;
+                    match known(store, folder, upload, id_text, search, &self.ids).await {
                         Ok(true) => {
                             report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
                             return Ok(());
@@ -558,10 +572,10 @@ impl Upload for JmapUpload<'_, '_> {
         slow.timeout = config
             .timeout
             .saturating_add(Duration::from_secs(len / MIN_UPLOAD_RATE));
-        // A blob is the file's bytes exactly.
-        let blob = match mailcrane_jmap::upload(session, auth, &slow, message.raw, "message/rfc822")
-            .await
-        {
+        // A message is CRLF-ended (RFC 5322 §2.1, RFC 8621 §4.8); mbox
+        // files are mostly LF.
+        let raw = crlf(message.raw);
+        let blob = match mailcrane_jmap::upload(session, auth, &slow, raw, "message/rfc822").await {
             Ok(blob) => blob,
             Err(JmapError::TooLarge) => return Ok(Uploaded::TooLarge),
             Err(JmapError::BlobForbidden) => return Ok(Uploaded::Refused),
@@ -691,30 +705,28 @@ impl<'a> Items<'a> {
             Self::Eml { read, .. } => *read,
         }
     }
-
-    /// Whether a first message that isn't mail makes the whole source not
-    /// mail. Each `.eml` file stands alone: one that isn't mail is counted
-    /// failed, and only if none is mail is the import refused.
-    fn first_decides(&self) -> bool {
-        matches!(self, Self::Mbox(_))
-    }
 }
 
 /// Whether a message with Message-ID `id` is already in the folder: sent
 /// earlier in this run (`sent` holds their [`id_hash`]es), on the server, or,
-/// when the server can't tell, in the store and not deleted there.
+/// when the server can't tell, in the store and not deleted there. The
+/// server is asked only when `search`: its search looks for `<id>`, which
+/// misses an id written without angle brackets.
 async fn known(
     store: &Store,
     folder: FolderId,
     upload: &mut impl Upload,
     id: &str,
+    search: bool,
     sent: &HashSet<u64>,
 ) -> Result<bool, ImportError> {
     if sent.contains(&id_hash(id)) {
         return Ok(true);
     }
-    if let Some(on_server) = upload.has(id).await? {
-        return Ok(on_server);
+    if search {
+        if let Some(on_server) = upload.has(id).await? {
+            return Ok(on_server);
+        }
     }
     // The first row is a live one when there is one.
     let Some(row) = store.find_message_by_header(folder, id)? else {
@@ -738,6 +750,8 @@ fn id_hash(id: &str) -> u64 {
 pub(crate) struct HeaderFound {
     pub(crate) flags: MailFlags,
     pub(crate) message_id: Option<String>,
+    /// The Message-ID had no angle brackets.
+    pub(crate) bare_id: bool,
 }
 
 /// The header block of `message` without the blank line ending it, or
@@ -848,26 +862,33 @@ pub(crate) fn header_flags(message: &[u8]) -> Option<HeaderFound> {
             flags.deleted |= bits & 0x8 != 0;
         }
     }
-    let message_id = field_values(header, b"Message-ID")
+    let found = field_values(header, b"Message-ID")
         .into_iter()
         .next()
         .and_then(|v| message_id(&v));
-    Some(HeaderFound { flags, message_id })
+    let bare_id = found.as_ref().is_some_and(|&(_, bare)| bare);
+    Some(HeaderFound {
+        flags,
+        message_id: found.map(|(id, _)| id),
+        bare_id,
+    })
 }
 
 /// A Message-ID value without its angle brackets (RFC 5322 §3.6.4), as the
 /// store keeps it.
-fn message_id(value: &[u8]) -> Option<String> {
+fn message_id(value: &[u8]) -> Option<(String, bool)> {
     let value = value.trim_ascii();
-    let inner = match (
+    let (inner, bare) = match (
         value.iter().position(|&b| b == b'<'),
         value.iter().position(|&b| b == b'>'),
     ) {
-        (Some(open), Some(close)) if open < close => value.get(open.saturating_add(1)..close)?,
-        _ => value,
+        (Some(open), Some(close)) if open < close => {
+            (value.get(open.saturating_add(1)..close)?, false)
+        }
+        _ => (value, true),
     };
     let id = String::from_utf8_lossy(inner).trim().to_string();
-    (!id.is_empty() && id.len() <= 998).then_some(id)
+    (!id.is_empty() && id.len() <= 998).then_some((id, bare))
 }
 
 #[cfg(test)]

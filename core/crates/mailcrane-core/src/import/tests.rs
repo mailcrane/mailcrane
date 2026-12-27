@@ -70,6 +70,9 @@ fn message_ids_lose_their_brackets() {
         id(b"message-id: bare@example.org\n\n").as_deref(),
         Some("bare@example.org")
     );
+    let bare = |h: &[u8]| header_flags(h).is_some_and(|f| f.bare_id);
+    assert!(bare(b"message-id: bare@example.org\n\n"));
+    assert!(!bare(b"Message-ID: <a@example.org>\n\n"));
     assert_eq!(id(b"Message-ID: <>\n\n"), None);
     assert_eq!(id(b"Subject: none\n\n"), None);
     // Not UTF-8: kept, lossily, as an id still compares with itself.
