@@ -3,8 +3,13 @@ package app.mailcrane.ui.folders
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.PermanentNavigationDrawer
@@ -524,7 +529,17 @@ fun MailboxScreen(
                                 },
                             )
                         }
-                        SnackbarHost(ruleSnackbar, Modifier.align(Alignment.BottomCenter))
+                        // Not in a Scaffold, so it keeps clear of the navigation bar itself (#2860 QA).
+                        SnackbarHost(
+                            ruleSnackbar,
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .windowInsetsPadding(
+                                    WindowInsets.safeDrawing.only(
+                                        WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal,
+                                    ),
+                                ),
+                        )
                     }
                 } else {
                     // No message is open, so none can be asked about (#2334).
