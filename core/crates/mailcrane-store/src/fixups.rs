@@ -67,6 +67,11 @@ fn vacuum_once(
     let _one_at_a_time = crate::MIGRATING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A store opened at the same time may have done it while this one waited
+    // (#2917 review): each would rewrite the whole file otherwise.
+    if done(conn, name)? {
+        return Ok(());
+    }
     let mut wal = path.clone().into_os_string();
     wal.push("-wal");
     let size = [path.as_path(), std::path::Path::new(&wal)]
@@ -83,6 +88,11 @@ fn vacuum_once(
     if rewritten.is_err() {
         return Ok(());
     }
+    #[cfg(test)]
+    tests::REWRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(name.to_owned());
     // A name that can't be written (a full or read-only disk) only means the
     // rewrite runs once more at the next open.
     let _ = conn.execute(
@@ -170,6 +180,9 @@ mod tests {
 
     type R = Result<(), Box<dyn std::error::Error>>;
 
+    /// The name of each rewrite that ran, in this test process.
+    pub(super) static REWRITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
     fn file_db(
     ) -> Result<(tempfile::TempDir, std::path::PathBuf, Connection), Box<dyn std::error::Error>>
     {
@@ -224,6 +237,43 @@ mod tests {
         crate::migrate::run(&mut conn, crate::migrate::MIGRATIONS)?;
         vacuum_once(&mut conn, "test_rewrite", None, Duration::from_millis(50))?;
         assert!(!marked(&conn)?);
+        Ok(())
+    }
+
+    #[test]
+    fn two_stores_opened_together_rewrite_the_file_once() -> R {
+        // #2917 review: both passed the first check, then each rewrote the
+        // file in turn once it had the lock.
+        let name = "test_rewrite_together";
+        let (_dir, path, _conn) = file_db()?;
+        let waiting = {
+            // Both opens reach the lock before either has it.
+            let _held = crate::MIGRATING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let opens: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    std::thread::spawn(move || -> Result<(), String> {
+                        let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+                        vacuum_once(&mut conn, name, None, Duration::from_secs(5))
+                            .map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(300));
+            opens
+        };
+        for open in waiting {
+            open.join().map_err(|_| "panicked")??;
+        }
+        let ran = REWRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|n| *n == name)
+            .count();
+        assert_eq!(ran, 1);
         Ok(())
     }
 }
