@@ -1913,20 +1913,33 @@ internal fun SearchChips(
 }
 
 /**
- * The one account an `account:` [query] searches, to tick in the Account chip's menu (#1780). The store keeps every
- * account whose address or shown name contains the query, SQLite's `lower` folding ASCII letters only
- * (`repo/search.rs`), so this folds the same way: "ÉMILE" doesn't find "émile" there, nor here. [AccountSummary]'s
- * name is already the shown one. A query that matches several accounts, or none, ticks none: a tick on one would
- * hide the others it also searches.
+ * The one account an `account:` [query] searches, to tick in the Account chip's menu (#1780). Both searches keep
+ * every account whose address or name contains the query, but they fold case differently: the local store uses
+ * SQLite's `lower`, which folds ASCII letters only (`repo/search.rs`), and "Search server" folds all of Unicode
+ * (`sync/search.rs`). So this ticks an account only when both foldings pick that same one account: "ÉMILE" finds
+ * "émile" on the server but not in the store, and a tick there would be wrong for one of them. A query that matches
+ * several accounts, or none, ticks none: a tick on one would hide the others it also searches.
+ *
+ * [AccountSummary]'s name is the shown one; both searches also match the raw stored name, which differs only for
+ * names saved before #1775 (#3151).
  */
 internal fun searchedAccount(
     accounts: List<AccountSummary>,
     query: String?,
 ): AccountSummary? {
-    val q = query?.asciiLowercase() ?: return null
-    return accounts
-        .filter { q in it.email.asciiLowercase() || q in it.displayName.asciiLowercase() }
-        .singleOrNull()
+    if (query == null) return null
+    val local = onlyMatch(accounts, query) { it.asciiLowercase() }
+    val server = onlyMatch(accounts, query) { it.lowercase() }
+    return local?.takeIf { it == server }
+}
+
+private fun onlyMatch(
+    accounts: List<AccountSummary>,
+    query: String,
+    fold: (String) -> String,
+): AccountSummary? {
+    val q = fold(query)
+    return accounts.filter { q in fold(it.email) || q in fold(it.displayName) }.singleOrNull()
 }
 
 /** Lower case for A to Z only, as SQLite's `lower` without ICU. */

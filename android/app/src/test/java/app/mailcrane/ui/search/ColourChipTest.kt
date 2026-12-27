@@ -297,4 +297,15 @@ class ColourChipTest {
         assertNull(searchedAccount(accounts + emile, "ÉMILE"))
         assertNull(searchedAccount(accounts, null))
     }
+
+    @Test
+    fun noAccountIsTickedWhenTheServerSearchWouldMatchMoreThanTheStore() {
+        // The store finds only "émile" for `account:émile`; the server, folding all of Unicode, finds "Émile Home"
+        // too. A tick on B would hide A after "Search server" (review of #3144).
+        val home = AccountSummary(1, "home@example.org", "Émile Home")
+        val emile = AccountSummary(2, "e@example.com", "émile")
+        assertNull(searchedAccount(listOf(home, emile), "émile"))
+        // With only one account either way, it's ticked.
+        assertEquals(emile, searchedAccount(listOf(emile), "émile"))
+    }
 }
