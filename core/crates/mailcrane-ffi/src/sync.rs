@@ -1849,6 +1849,7 @@ fn sieve_login(
 
 mod deadline;
 mod folder_admin;
+mod import;
 mod jmap;
 mod pool;
 mod prefetch;
