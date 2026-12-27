@@ -4,7 +4,7 @@
 //! so it happens once per database, however many stores open it.
 
 use crate::StoreError;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// The step that drops a credential from each saved JMAP session URL.
 const JMAP_SESSION_URL_CREDENTIALS: &str = "jmap_session_url_credentials";
@@ -13,25 +13,26 @@ const JMAP_SESSION_URL_CREDENTIALS: &str = "jmap_session_url_credentials";
 /// secret from a stored value, so the old bytes leave the file (#2569).
 const VACUUM_AFTER_V72: &str = "vacuum_after_v72";
 
-/// Runs every step that has not run on this database. The scrub comes before
-/// the rewrite, so one `VACUUM` covers both.
-pub(crate) fn run(conn: &mut Connection) -> Result<(), StoreError> {
+/// How long the rewrite waits after a failure before it tries again
+/// (#2916): a nearly full disk can stay full for days, and each try rewrites
+/// the whole file.
+const VACUUM_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 60 * 60);
+
+/// Runs every step that has not run on this database, at `now` (seconds
+/// since the Unix epoch). The scrub comes before the rewrite, so one `VACUUM`
+/// covers both.
+pub(crate) fn run(conn: &mut Connection, now: i64) -> Result<(), StoreError> {
     scrub_jmap_session_urls(conn)?;
     // A later migration that strips a secret asks for its own rewrite with
     // one more `vacuum_once` line and a new name here.
-    vacuum_once(
-        conn,
-        VACUUM_AFTER_V72,
-        free_space(),
-        crate::MIGRATION_BUSY_TIMEOUT,
-    )
+    vacuum_once(conn, VACUUM_AFTER_V72, free_space(), now)
 }
 
 /// The free bytes on the volume that holds the database, when known. The
 /// standard library has no such call and the workspace has no crate for it
 /// (a new one needs the maintainer), so it is not known: a `VACUUM` that finds
 /// no room fails with `SQLITE_FULL`, leaves the file as it was, and is tried
-/// again at the next open (see [`vacuum_once`]).
+/// again after [`VACUUM_RETRY_AFTER`] (see [`vacuum_once`]).
 fn free_space() -> Option<u64> {
     None
 }
@@ -44,48 +45,64 @@ fn free_space() -> Option<u64> {
 ///
 /// Housekeeping, so nothing here stops the open: a file that is busy, full or
 /// read-only, or less `room` than the files take (a copy of the database is
-/// needed), leaves no name and the next open tries again. An in-memory
-/// database has no file and is skipped. Nothing is logged: an error could name
-/// a path or a value.
+/// needed), leaves no name, and its time `now` goes in
+/// `one_time_fixup_failures`; the step is not tried again for
+/// [`VACUUM_RETRY_AFTER`] (#2916). A store of this process that is migrating
+/// or rewriting makes this one skip the step, not wait. An in-memory database
+/// has no file and is skipped. Nothing is logged: an error could name a path
+/// or a value.
 fn vacuum_once(
     conn: &mut Connection,
     name: &str,
     room: Option<u64>,
-    wait: std::time::Duration,
+    now: i64,
 ) -> Result<(), StoreError> {
-    if done(conn, name)? {
+    // Two small reads on every open after the first: no file is scanned.
+    if !due(conn, name, now)? || file_of(conn).is_none() {
         return Ok(());
     }
-    let Some(path) = conn
-        .path()
-        .filter(|p| !p.is_empty())
-        .map(std::path::PathBuf::from)
-    else {
+    // One store of this process at a time; the others don't wait for it
+    // (#2916): the next open does it if this one doesn't.
+    let _one_at_a_time = match crate::MIGRATING.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+    };
+    vacuum_locked(conn, name, room, now)
+}
+
+/// [`vacuum_once`] once this store holds `MIGRATING`.
+fn vacuum_locked(
+    conn: &mut Connection,
+    name: &str,
+    room: Option<u64>,
+    now: i64,
+) -> Result<(), StoreError> {
+    // A store opened at the same time may have done it, or failed, before
+    // this one got the lock (#2917 review): each would rewrite the whole file
+    // otherwise.
+    if !due(conn, name, now)? {
+        return Ok(());
+    }
+    let Some(path) = file_of(conn) else {
         return Ok(());
     };
-    // One store of this process at a time, as a migration does.
-    let _one_at_a_time = crate::MIGRATING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A store opened at the same time may have done it while this one waited
-    // (#2917 review): each would rewrite the whole file otherwise.
-    if done(conn, name)? {
-        return Ok(());
-    }
     let mut wal = path.clone().into_os_string();
     wal.push("-wal");
     let size = [path.as_path(), std::path::Path::new(&wal)]
         .iter()
         .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
         .sum::<u64>();
-    if room.is_some_and(|room| room < size) {
-        return Ok(());
-    }
-    // Other connections wait for the rewrite, and this one for them.
-    conn.busy_timeout(wait)?;
-    let rewritten = rewrite(conn);
+    // The usual wait for other connections (#2916), not a migration's: a
+    // busy file fails after it and counts as a failure.
     conn.busy_timeout(crate::BUSY_TIMEOUT)?;
-    if rewritten.is_err() {
+    if room.is_some_and(|room| room < size) || rewrite(conn).is_err() {
+        // A time that can't be written (a full or read-only disk) only means
+        // the step is tried again at the next open.
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO one_time_fixup_failures (name, failed_at) VALUES (?1, ?2)",
+            rusqlite::params![name, now],
+        );
         return Ok(());
     }
     #[cfg(test)]
@@ -93,13 +110,48 @@ fn vacuum_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(name.to_owned());
-    // A name that can't be written (a full or read-only disk) only means the
-    // rewrite runs once more at the next open.
-    let _ = conn.execute(
+    // A name that can't be written only means the rewrite runs once more.
+    let _ = mark_done(conn, name);
+    Ok(())
+}
+
+/// The file behind `conn`; `None` in memory.
+fn file_of(conn: &Connection) -> Option<std::path::PathBuf> {
+    conn.path()
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Whether the rewrite `name` is still to do and not waiting after a failure
+/// (#2916). A failure later than `now` (a clock set back) has expired, so it
+/// can't put the step off for years.
+fn due(conn: &Connection, name: &str, now: i64) -> Result<bool, StoreError> {
+    if done(conn, name)? {
+        return Ok(false);
+    }
+    let failed_at: Option<i64> = conn
+        .query_row(
+            "SELECT failed_at FROM one_time_fixup_failures WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let wait = i64::try_from(VACUUM_RETRY_AFTER.as_secs()).unwrap_or(i64::MAX);
+    Ok(failed_at.is_none_or(|at| at > now || now.saturating_sub(at) > wait))
+}
+
+/// Writes the name of a step that worked, and forgets its last failure.
+fn mark_done(conn: &mut Connection, name: &str) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT OR IGNORE INTO one_time_fixups (name) VALUES (?1)",
         [name],
-    );
-    Ok(())
+    )?;
+    tx.execute(
+        "DELETE FROM one_time_fixup_failures WHERE name = ?1",
+        [name],
+    )?;
+    tx.commit()
 }
 
 /// `VACUUM`, then the log emptied; a reader that still holds a snapshot
@@ -176,12 +228,20 @@ fn done(conn: &Connection, name: &str) -> Result<bool, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     type R = Result<(), Box<dyn std::error::Error>>;
 
     /// The name of each rewrite that ran, in this test process.
     pub(super) static REWRITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    const NAME: &str = "test_rewrite";
+
+    /// A time chosen by the test, in seconds since the Unix epoch.
+    const T: i64 = 1_800_000_000;
+    const DAY: i64 = 24 * 60 * 60;
+
+    const NEEDLE: &[u8] = b"fixup-2916-s3cr3t";
 
     fn file_db(
     ) -> Result<(tempfile::TempDir, std::path::PathBuf, Connection), Box<dyn std::error::Error>>
@@ -194,40 +254,166 @@ mod tests {
         Ok((dir, path, conn))
     }
 
+    /// Leaves the needle in a freed cell of the file, which only a rewrite
+    /// clears: the oracle that a rewrite ran, read from the file itself.
+    fn free_a_needle(conn: &Connection) -> R {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS t (x TEXT);
+             INSERT INTO t VALUES ('kept'), ('fixup-2916-s3cr3t');
+             DELETE FROM t WHERE x <> 'kept';",
+        )?;
+        let _: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(())
+    }
+
+    /// Whether the main file or the write-ahead log still holds the needle.
+    fn holds_needle(path: &std::path::Path) -> bool {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        [path.to_path_buf(), std::path::PathBuf::from(wal)]
+            .iter()
+            .any(|file| {
+                std::fs::read(file)
+                    .unwrap_or_default()
+                    .windows(NEEDLE.len())
+                    .any(|w| w == NEEDLE)
+            })
+    }
+
     fn marked(conn: &Connection) -> Result<bool, StoreError> {
-        done(conn, "test_rewrite")
+        done(conn, NAME)
+    }
+
+    fn failed_at(conn: &Connection) -> Result<Option<i64>, rusqlite::Error> {
+        conn.query_row(
+            "SELECT failed_at FROM one_time_fixup_failures WHERE name = ?1",
+            [NAME],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    fn back_off() -> Result<i64, std::num::TryFromIntError> {
+        i64::try_from(VACUUM_RETRY_AFTER.as_secs())
     }
 
     #[test]
-    fn a_rewrite_with_less_room_than_the_files_take_is_left_for_the_next_open() -> R {
-        let (_dir, _path, mut conn) = file_db()?;
-        vacuum_once(
-            &mut conn,
-            "test_rewrite",
-            Some(1),
-            Duration::from_millis(50),
-        )?;
+    fn a_failed_rewrite_is_not_tried_again_until_the_back_off_has_passed() -> R {
+        // #2916: it was tried again at every open, a whole-file rewrite each
+        // time on a disk that stays full.
+        let (_dir, path, mut conn) = file_db()?;
+        free_a_needle(&conn)?;
+        assert!(holds_needle(&path), "the setup left no needle");
+
+        // Less room than the files take: a failure, with its time.
+        vacuum_locked(&mut conn, NAME, Some(1), T)?;
         assert!(!marked(&conn)?);
-        vacuum_once(
-            &mut conn,
-            "test_rewrite",
-            Some(u64::MAX),
-            Duration::from_millis(50),
-        )?;
+        assert_eq!(failed_at(&conn)?, Some(T));
+        assert!(holds_needle(&path));
+
+        // A day later, with room: nothing runs.
+        vacuum_once(&mut conn, NAME, None, T + DAY)?;
+        vacuum_locked(&mut conn, NAME, None, T + DAY)?;
+        vacuum_locked(&mut conn, NAME, None, T + back_off()?)?;
+        assert!(holds_needle(&path), "rewritten inside the back-off");
+        assert!(!marked(&conn)?);
+        assert_eq!(failed_at(&conn)?, Some(T));
+
+        // Once it has passed: rewritten, marked, the failure forgotten.
+        vacuum_locked(&mut conn, NAME, None, T + back_off()? + 1)?;
+        assert!(!holds_needle(&path), "not rewritten after the back-off");
         assert!(marked(&conn)?);
+        assert_eq!(failed_at(&conn)?, None);
+
+        // Done: later calls do nothing, a leftover failure row included.
+        conn.execute(
+            "INSERT INTO one_time_fixup_failures (name, failed_at) VALUES (?1, 0)",
+            [NAME],
+        )?;
+        free_a_needle(&conn)?;
+        vacuum_locked(&mut conn, NAME, None, T + 30 * DAY)?;
+        assert!(holds_needle(&path), "rewritten again once done");
         Ok(())
     }
 
     #[test]
-    fn a_rewrite_that_cannot_get_the_lock_leaves_no_name_and_no_error() -> R {
+    fn a_failure_time_after_now_has_expired() -> R {
+        // A clock set back must not put the step off for years.
+        let (_dir, path, mut conn) = file_db()?;
+        free_a_needle(&conn)?;
+        conn.execute(
+            "INSERT INTO one_time_fixup_failures (name, failed_at) VALUES (?1, ?2)",
+            rusqlite::params![NAME, T + 1000 * DAY],
+        )?;
+        vacuum_locked(&mut conn, NAME, None, T)?;
+        assert!(!holds_needle(&path));
+        assert!(marked(&conn)?);
+        assert_eq!(failed_at(&conn)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_file_fails_after_the_usual_timeout_and_backs_off() -> R {
+        // #2916: the step waited up to the migration's 600 s for the write
+        // lock. The holder lets go a little after the usual timeout, so a
+        // longer wait would have rewritten the file.
         let (_dir, path, mut conn) = file_db()?;
         let holder = Connection::open(&path)?;
         holder.execute_batch("BEGIN IMMEDIATE")?;
-        vacuum_once(&mut conn, "test_rewrite", None, Duration::from_millis(50))?;
+        let release = std::thread::spawn(move || -> Result<(), rusqlite::Error> {
+            std::thread::sleep(crate::BUSY_TIMEOUT + Duration::from_secs(3));
+            holder.execute_batch("COMMIT")
+        });
+        let started = Instant::now();
+        vacuum_locked(&mut conn, NAME, None, T)?;
+        let took = started.elapsed();
+        release.join().map_err(|_| "holder thread")??;
+        assert!(!marked(&conn)?, "waited past the usual timeout");
+        assert!(took < Duration::from_secs(60), "took {took:?}");
+        // Written once the holder let go.
+        assert_eq!(failed_at(&conn)?, Some(T));
+        Ok(())
+    }
+
+    #[test]
+    fn another_store_holding_the_lock_makes_the_step_skip_without_waiting() -> R {
+        // #2916: it waited for the lock, as long as a migration takes.
+        let (_dir, path, conn) = file_db()?;
+        let held = crate::MIGRATING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let other = std::thread::spawn(move || -> Result<Duration, String> {
+            let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            vacuum_once(&mut conn, NAME, Some(1), T).map_err(|e| e.to_string())?;
+            Ok(started.elapsed())
+        });
+        // Joined after a while with the lock still held: a wait would last
+        // until it is let go, below.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !other.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let finished = other.is_finished();
+        drop(held);
+        let took = other.join().map_err(|_| "panicked")??;
+        assert!(finished, "waited for the lock");
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        // Skipped, not failed: no name, no failure time.
         assert!(!marked(&conn)?);
-        holder.execute_batch("COMMIT")?;
-        vacuum_once(&mut conn, "test_rewrite", None, Duration::from_millis(50))?;
-        assert!(marked(&conn)?);
+        assert_eq!(failed_at(&conn)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_file_neither_fails_nor_writes() -> R {
+        let (_dir, path, conn) = file_db()?;
+        let mut read_only =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        vacuum_locked(&mut read_only, NAME, Some(1), T)?;
+        vacuum_locked(&mut read_only, NAME, None, T)?;
+        assert!(!marked(&conn)?);
+        assert_eq!(failed_at(&conn)?, None);
         Ok(())
     }
 
@@ -235,36 +421,30 @@ mod tests {
     fn an_in_memory_database_is_skipped() -> R {
         let mut conn = Connection::open_in_memory()?;
         crate::migrate::run(&mut conn, crate::migrate::MIGRATIONS)?;
-        vacuum_once(&mut conn, "test_rewrite", None, Duration::from_millis(50))?;
+        vacuum_once(&mut conn, NAME, Some(1), T)?;
+        vacuum_once(&mut conn, NAME, None, T)?;
         assert!(!marked(&conn)?);
+        assert_eq!(failed_at(&conn)?, None);
         Ok(())
     }
 
     #[test]
-    fn two_stores_opened_together_rewrite_the_file_once() -> R {
+    fn two_stores_opened_together_rewrite_the_file_at_most_once() -> R {
         // #2917 review: both passed the first check, then each rewrote the
-        // file in turn once it had the lock.
+        // file in turn once it had the lock. Now the second skips, or finds
+        // the name once the first is done.
         let name = "test_rewrite_together";
-        let (_dir, path, _conn) = file_db()?;
-        let waiting = {
-            // Both opens reach the lock before either has it.
-            let _held = crate::MIGRATING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let opens: Vec<_> = (0..2)
-                .map(|_| {
-                    let path = path.clone();
-                    std::thread::spawn(move || -> Result<(), String> {
-                        let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
-                        vacuum_once(&mut conn, name, None, Duration::from_secs(5))
-                            .map_err(|e| e.to_string())
-                    })
+        let (_dir, path, conn) = file_db()?;
+        let opens: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || -> Result<(), String> {
+                    let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+                    vacuum_once(&mut conn, name, None, T).map_err(|e| e.to_string())
                 })
-                .collect();
-            std::thread::sleep(Duration::from_millis(300));
-            opens
-        };
-        for open in waiting {
+            })
+            .collect();
+        for open in opens {
             open.join().map_err(|_| "panicked")??;
         }
         let ran = REWRITES
@@ -273,7 +453,8 @@ mod tests {
             .iter()
             .filter(|n| *n == name)
             .count();
-        assert_eq!(ran, 1);
+        assert!(ran <= 1, "rewrote {ran} times");
+        assert_eq!(ran == 1, done(&conn, name)?);
         Ok(())
     }
 }

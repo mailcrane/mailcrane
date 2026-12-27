@@ -146,9 +146,13 @@ impl Store {
         }
         // Once per database, whoever opens it first (#2577). Any failure (a
         // lock held past the timeout, a full disk, a read-only file) rolls
-        // the step back whole and only puts it off to the next open: a
-        // database that opened before it must still open (#2907 self-review).
-        let _put_off = fixups::run(&mut conn);
+        // the step back whole and only puts it off, to the next open (the
+        // rewrite: for some days, #2916): a database that opened before it
+        // must still open (#2907 self-review).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let _put_off = fixups::run(&mut conn, now);
         // After opening, so the file exists and its canonical path is known.
         let scope = if is_memory_path(path.as_ref()) {
             memory_scope()
