@@ -130,6 +130,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE imap_search_rows;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -174,7 +175,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 83);
+    assert_eq!(store.schema_version()?, 84);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -202,6 +203,7 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE imap_search_rows;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -424,6 +426,7 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
          ALTER TABLE outbox DROP COLUMN keep_photo_details;
          ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
          DROP TABLE templates;
+         DROP TABLE imap_search_rows;
          DROP TABLE blocked_senders;
          PRAGMA user_version = 76;",
     )?;

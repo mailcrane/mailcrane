@@ -563,6 +563,7 @@ impl Harness {
             db.execute_batch(
                 "DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE imap_search_rows;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
                  DROP TRIGGER drafts_upload_leftover;

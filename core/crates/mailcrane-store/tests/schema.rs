@@ -38,6 +38,8 @@ fn every_table_and_index_exists() -> R {
             "flags_owed",
             "folders",
             "held_syncs",
+            // Rows an IMAP server search stored (#3116).
+            "imap_search_rows",
             // Answers to calendar invites (#263).
             "invite_replies",
             // JMAP (M3-04).
@@ -156,7 +158,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 83);
+    assert_eq!(store.schema_version()?, 84);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -167,7 +169,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 83);
+    assert_eq!(store.schema_version()?, 84);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

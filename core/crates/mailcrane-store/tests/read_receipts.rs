@@ -173,6 +173,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE imap_search_rows;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -215,7 +216,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          PRAGMA user_version = 59;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 83);
+    assert_eq!(store.schema_version()?, 84);
     assert_eq!(store.read_receipt_policy(a)?, Some(ReadReceiptPolicy::Ask));
     let fields = store.get_draft(draft)?.ok_or("draft")?.fields;
     assert!(!fields.request_read_receipt);

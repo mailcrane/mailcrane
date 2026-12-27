@@ -958,3 +958,52 @@ async fn flag_only_candidates_do_not_crowd_out_the_servers_own_match() {
         .remove(0);
     assert_eq!(outcome.matches[0], old);
 }
+
+/// #3116: a server search that stores an old match doesn't move the floor that
+/// loading older mail pages below, so paging down to the end skips nothing.
+/// Mirrors JMAP's `loading_older_mail_after_a_search_skips_nothing` (#1572).
+#[tokio::test]
+async fn loading_older_mail_after_a_search_skips_nothing() {
+    let messages: Vec<Vec<u8>> = (1..=300)
+        .map(|n| {
+            let body = if n == 5 { "zebrafish" } else { "plain" };
+            raw(&format!("Note {n}"), body)
+        })
+        .collect();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", messages)
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let config = SyncConfig {
+        initial_count: 20,
+        ..SyncConfig::default()
+    };
+    let (account, inbox) = setup_with(&imap, &store, config).await;
+    assert_eq!(store.list_uids(inbox).expect("uids"), (281..=300).collect::<Vec<u32>>());
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert_eq!(found.stored, 1, "the old match is stored");
+
+    let mut session = connect(&imap).await;
+    let mut rounds = 0;
+    loop {
+        let loaded = {
+            let mut syncer =
+                FolderSyncer::new(&store, &mut session, &Quiet, account, config);
+            syncer.load_older(inbox, 50).await.expect("load older")
+        };
+        if loaded == 0 {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 20, "paging ends");
+    }
+    session.logout().await;
+    assert_eq!(
+        store.list_uids(inbox).expect("uids"),
+        (1..=300).collect::<Vec<u32>>(),
+        "every UID came down"
+    );
+}

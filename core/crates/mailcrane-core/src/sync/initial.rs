@@ -602,7 +602,10 @@ impl<'a> FolderSyncer<'a> {
             // The cache was just cleared: start again from the newest.
             return self.sync_folder_inner(folder).await;
         }
-        let below = match self.store.oldest_uid(folder)? {
+        // Below the oldest mail loaded in its own turn: an old match a server
+        // search stored doesn't move it, or the mail between would be skipped
+        // for good (#3116).
+        let below = match self.store.paging_floor_uid(folder)? {
             Some(oldest) => oldest.saturating_sub(1),
             None => info.uidnext.saturating_sub(1),
         };
@@ -650,6 +653,25 @@ impl<'a> FolderSyncer<'a> {
         &mut self,
         folder: FolderId,
         uids: &[u32],
+    ) -> Result<usize, SyncError> {
+        self.fetch_batches_as(folder, uids, false).await
+    }
+
+    /// [`Self::fetch_batches`] for a server search's matches: they are stored
+    /// as search rows, which loading older mail doesn't page below (#3116).
+    pub(super) async fn fetch_search_batches(
+        &mut self,
+        folder: FolderId,
+        uids: &[u32],
+    ) -> Result<usize, SyncError> {
+        self.fetch_batches_as(folder, uids, true).await
+    }
+
+    async fn fetch_batches_as(
+        &mut self,
+        folder: FolderId,
+        uids: &[u32],
+        by_search: bool,
     ) -> Result<usize, SyncError> {
         self.check_selected(folder)?;
         let mut total = 0usize;
@@ -700,8 +722,13 @@ impl<'a> FolderSyncer<'a> {
                     p => priorities.push((uid, p)),
                 }
             }
-            self.store
-                .store_header_batch(folder, &rows, &list_ids, &priorities)?;
+            if by_search {
+                self.store
+                    .store_search_header_batch(folder, &rows, &list_ids, &priorities)?;
+            } else {
+                self.store
+                    .store_header_batch(folder, &rows, &list_ids, &priorities)?;
+            }
             total = total.saturating_add(rows.len());
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });

@@ -348,6 +348,10 @@ impl Store {
     /// (that row would not be fetched again, and a List-Id rule would miss it). A batch with no
     /// List-Id and no priority costs what [`Self::upsert_message_headers`] does.
     /// Returns the row ids in the order of `headers`.
+    ///
+    /// The rows are stored in their own turn: any a server search stored
+    /// earlier are taken off its list ([`Self::store_search_header_batch`],
+    /// #3116), so they count for [`Self::paging_floor_uid`] again.
     pub fn store_header_batch(
         &self,
         folder: FolderId,
@@ -355,10 +359,45 @@ impl Store {
         list_ids: &[(u32, String)],
         priorities: &[(u32, crate::Priority)],
     ) -> Result<Vec<MessageId>, StoreError> {
+        self.store_header_batch_as(folder, headers, list_ids, priorities, false)
+    }
+
+    /// [`Self::store_header_batch`] for the matches a server search stores
+    /// (#3116): they come at any UID, so they are listed as search rows, in
+    /// the same transaction, and left out of [`Self::paging_floor_uid`] until
+    /// a sync or a load of older mail stores them in their own turn.
+    pub fn store_search_header_batch(
+        &self,
+        folder: FolderId,
+        headers: &[NewMessageHeader],
+        list_ids: &[(u32, String)],
+        priorities: &[(u32, crate::Priority)],
+    ) -> Result<Vec<MessageId>, StoreError> {
+        self.store_header_batch_as(folder, headers, list_ids, priorities, true)
+    }
+
+    fn store_header_batch_as(
+        &self,
+        folder: FolderId,
+        headers: &[NewMessageHeader],
+        list_ids: &[(u32, String)],
+        priorities: &[(u32, crate::Priority)],
+        by_search: bool,
+    ) -> Result<Vec<MessageId>, StoreError> {
         let tx = self.write_tx()?;
         let mut ids = Vec::with_capacity(headers.len());
         for h in headers {
             ids.push(Self::upsert_header_in(&tx, h)?);
+        }
+        {
+            let mut list = tx.prepare_cached(if by_search {
+                "INSERT OR IGNORE INTO imap_search_rows (message_id) VALUES (?1)"
+            } else {
+                "DELETE FROM imap_search_rows WHERE message_id = ?1"
+            })?;
+            for id in &ids {
+                list.execute([id.0])?;
+            }
         }
         if !list_ids.is_empty() {
             let mut set =
@@ -395,6 +434,20 @@ impl Store {
     pub fn oldest_uid(&self, folder: FolderId) -> Result<Option<u32>, StoreError> {
         let uid: Option<i64> = self.conn.query_row(
             "SELECT min(uid) FROM messages WHERE folder_id = ?1",
+            params![folder.0],
+            |r| r.get(0),
+        )?;
+        uid.map(|u| narrow(u, "uid")).transpose()
+    }
+
+    /// The lowest UID loaded in the folder's own turn, by a sync or a load of
+    /// older mail: [`Self::oldest_uid`] without the rows only a server search
+    /// stored (#3116). Loading older mail pages below it, so an old search
+    /// match doesn't make it skip the mail between.
+    pub fn paging_floor_uid(&self, folder: FolderId) -> Result<Option<u32>, StoreError> {
+        let uid: Option<i64> = self.conn.query_row(
+            "SELECT min(m.uid) FROM messages m WHERE m.folder_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM imap_search_rows s WHERE s.message_id = m.id)",
             params![folder.0],
             |r| r.get(0),
         )?;
