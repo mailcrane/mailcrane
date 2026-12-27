@@ -199,6 +199,22 @@ fun MessageRow(
                     }
                 }
         }
+    // The address, the template's separator and the preview, drawn as three Texts (#1824): one line that mixed the
+    // layout's direction with the preview's lost the start of a long LTR preview in an RTL layout off the screen's
+    // edge, as the cut was worked out for the line's order, not the preview's. Apart, each is a paragraph in its
+    // own direction, cut at its own end. Null when the template doesn't run address, separator, preview: that line
+    // is drawn whole, as before.
+    val previewSeparator =
+        remember(accountTemplate) { previewSeparatorOf(accountTemplate) }.takeIf { accountAndPreview != null }
+    // The preview drawn apart: a paragraph of its own takes its direction from its first strong letter, which an
+    // isolate around it would hide, so it has none, and no bidi controls of its own either.
+    val plainSnippet = remember(message.snippet) { withoutBidiControls(message.snippet) }
+    val drawnPreviewLines =
+        if (previewSeparator != null && account != null) {
+            listOf(account, previewSeparator, plainSnippet).filter { it.isNotEmpty() }
+        } else {
+            listOfNotNull(previewLine?.text)
+        }
     // Markers grow with the text, so they stay readable and aligned at large font sizes.
     val density = LocalDensity.current
     val iconSize = with(density) { 16.sp.toDp() }
@@ -230,7 +246,7 @@ fun MessageRow(
                             selecting -> RowLeading.CHECKBOX
                             else -> RowLeading.UNREAD_DOT
                         }
-                    rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
+                    rowLines = listOfNotNull(subjectLine.text, subjectAccount) + drawnPreviewLines
                     star?.let { drawnIcon = it }
                     priorityMark?.let { rowPriority = it }
                 }.then(
@@ -332,7 +348,7 @@ fun MessageRow(
                     // Cut in the middle, so both the mailbox and the domain stay readable (#1420).
                     Text(
                         text = subjectAccount,
-                        modifier = Modifier.padding(start = 6.dp).widthIn(max = COMPACT_ACCOUNT_MAX),
+                        modifier = Modifier.padding(start = 6.dp).widthIn(max = ACCOUNT_MAX_WIDTH),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
                         maxLines = 1,
@@ -377,7 +393,36 @@ fun MessageRow(
                     )
                 }
             }
-            if (previewLine != null) {
+            if (previewLine != null && previewSeparator != null && account != null) {
+                // The address on the layout's start side, capped and cut in the middle as in a compact row, so the
+                // preview always keeps most of the line; then the preview in what's left, cut at its own end
+                // (#1824). Each Text has one direction, so neither loses its start off the edge.
+                Row(Modifier.fillMaxWidth()) {
+                    Text(
+                        text = account,
+                        modifier = Modifier.alignByBaseline().widthIn(max = ACCOUNT_MAX_WIDTH),
+                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis,
+                    )
+                    Text(
+                        text = previewSeparator,
+                        modifier = Modifier.alignByBaseline().padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = plainSnippet,
+                        modifier = Modifier.weight(1f, fill = false).alignByBaseline(),
+                        style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (previewLine != null) {
                 // Ellipsised at the end: a long address at large text cuts the preview, never the date's line.
                 Text(
                     text = previewLine,
@@ -484,8 +529,11 @@ private val CORNER_DOT = 10.dp
 private val CORNER_DOT_RING = 14.dp
 private val CORNER_DOT_OFFSET = 4.dp
 
-/** The widest a compact row's account address gets, so the subject beside it keeps most of the line (#1420). */
-private val COMPACT_ACCOUNT_MAX = 120.dp
+/**
+ * The widest a row's account address gets beside the subject or the preview, so that keeps most of the line (#1420,
+ * #1824).
+ */
+private val ACCOUNT_MAX_WIDTH = 120.dp
 
 /** Which date a row shows: the list's short one, or a conversation's with the time (#399). */
 enum class RowDateStyle { LIST, CONVERSATION }
@@ -666,3 +714,18 @@ internal fun formatConversationDate(
     } catch (_: ArithmeticException) {
         ""
     }
+
+/**
+ * What [template] ("%1$s · %2$s") puts between the address and the preview, trimmed ("·"), for a row that draws
+ * them apart (#1824): null unless the template is the address, that separator and the preview, in that order.
+ */
+internal fun previewSeparatorOf(template: String): String? {
+    val account = "%1\$s"
+    val preview = "%2\$s"
+    if (!template.startsWith(account) || !template.endsWith(preview)) return null
+    if (template.length < account.length + preview.length) return null
+    val between = template.substring(account.length, template.length - preview.length)
+    // A literal "%" in the separator is written "%%"; any other format would need arguments it doesn't get.
+    if (between.replace("%%", "").contains('%')) return null
+    return between.replace("%%", "%").trim()
+}
