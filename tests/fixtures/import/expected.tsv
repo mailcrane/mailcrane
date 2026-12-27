@@ -1,0 +1,16 @@
+# The test oracle for the import fixtures (#3026), written by hand.
+# One line per message the import uploads, in order, tab-separated:
+# file, Message-ID (- for none), flags (- for none), internal date in Unix
+# seconds (- for none: the server uses its own time).
+# Messages left out are skipped: see README.md.
+three.mbox	one@example.org	\Seen \Answered	1704103200
+three.mbox	two@example.org	\Flagged	1704189600
+three.mbox	three@example.org	-	1704276000
+mboxo-crlf.mbox	twin@example.org	\Seen	1706781600
+mboxo-crlf.mbox	-	-	1706954400
+mboxo-crlf.mbox	old@example.org	-	-
+eml-1.eml	file1@example.net	\Seen	1704448800
+eml-2.eml	file2@example.net	\Seen	1704535200
+eml-3.eml	file3@example.net	\Seen	1704621600
+eml-4.eml	file4@example.net	\Seen	1704708000
+../pgp/encrypted.eml	encrypted@example.org	\Seen	1796299200

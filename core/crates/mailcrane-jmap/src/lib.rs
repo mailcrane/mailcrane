@@ -58,9 +58,10 @@ pub use request::{
 };
 pub use session::{discover, url_has_userinfo, Session, MAX_SESSION_BYTES};
 pub use submission::{
-    get_identities, get_identity_list, identity_changes, parse_identity_list, refresh_identities,
-    send_message, upload, Identity, IdentityList, IdentityUpdate, Outgoing, Sent, CAP_SUBMISSION,
-    MAX_IDENTITIES, MAX_SIGNATURE_CHARS, MAX_UPLOAD_RESPONSE_BYTES,
+    get_identities, get_identity_list, identity_changes, import_call, import_email,
+    parse_identity_list, parse_import, refresh_identities, send_message, upload, Identity,
+    IdentityList, IdentityUpdate, ImportKeywords, Imported, Outgoing, Sent, CAP_SUBMISSION,
+    MAX_IDENTITIES, MAX_SIGNATURE_CHARS, MAX_UPLOAD_BYTES, MAX_UPLOAD_RESPONSE_BYTES,
 };
 
 /// The name of this crate.

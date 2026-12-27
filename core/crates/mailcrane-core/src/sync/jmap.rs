@@ -198,6 +198,17 @@ pub struct JmapSyncer<'a> {
 }
 
 impl<'a> JmapSyncer<'a> {
+    /// The store, for an import into this account (#3026).
+    pub(crate) fn import_store(&self) -> &'a Store {
+        self.store
+    }
+
+    /// The session, credentials and client settings, for an import's
+    /// uploads (#3026).
+    pub(crate) fn import_parts(&self) -> (&Session, &Auth, &ClientConfig) {
+        (&self.session, &self.auth, &self.config)
+    }
+
     /// Fetches the session (RFC 8620 §2) and returns a syncer for it.
     pub async fn connect(
         store: &'a Store,

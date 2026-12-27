@@ -19,6 +19,7 @@ pub mod flags;
 pub mod folder_admin;
 pub mod folder_match;
 pub mod freemail;
+pub mod import;
 pub mod links;
 pub mod lookalike;
 pub mod mdn;

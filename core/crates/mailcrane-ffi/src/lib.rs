@@ -27,6 +27,7 @@ pub mod drafts;
 pub mod fixtures;
 pub mod folders;
 pub mod identities;
+pub mod import;
 pub mod key_wrap;
 pub mod links;
 pub mod logging;
