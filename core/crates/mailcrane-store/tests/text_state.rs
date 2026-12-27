@@ -295,6 +295,8 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          DROP TABLE jmap_search_rows;
              DROP TABLE templates;
              DROP TABLE imap_search_rows;
+             DROP TRIGGER gone_copies_remember;
+             DROP TABLE gone_copies;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -332,7 +334,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 85);
+    assert_eq!(store.schema_version()?, 86);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

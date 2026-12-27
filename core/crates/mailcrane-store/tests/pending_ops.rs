@@ -1614,6 +1614,8 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              DROP TABLE jmap_search_rows;
              DROP TABLE templates;
              DROP TABLE imap_search_rows;
+             DROP TRIGGER gone_copies_remember;
+             DROP TABLE gone_copies;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;

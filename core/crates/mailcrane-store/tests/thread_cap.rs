@@ -53,7 +53,11 @@ struct Mailbox {
 
 impl Mailbox {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let store = Store::open_in_memory()?;
+        Self::with(Store::open_in_memory()?)
+    }
+
+    /// [`Mailbox::new`] in `store`.
+    fn with(store: Store) -> Result<Self, Box<dyn std::error::Error>> {
         let account = store.insert_account(&NewAccount {
             display_name: "alice".into(),
             email: "alice@example.org".into(),
@@ -832,5 +836,57 @@ fn a_trash_origin_pages_its_own_messages() -> R {
     let (shown, pages) = m.page_all(None)?;
     assert!(pages.is_empty());
     assert_eq!(shown, inbox);
+    Ok(())
+}
+
+/// #2940: a shown message that moves to another folder of the conversation
+/// (its row deleted, a new row stored for it there) stays in a capped read
+/// that still keeps it by its old id: the screen showed it, so it mustn't
+/// drop out because it is read and older than the newest 500.
+#[test]
+fn a_shown_message_moved_to_another_folder_stays() -> R {
+    let m = Mailbox::new()?;
+    let shown = m.row(m.inbox, Some("old@example.org"), 0)?;
+    let newer = m.fill(m.inbox, 600, None)?;
+    assert_eq!(m.read_keeping(None, &[shown])?.first(), Some(&shown));
+
+    // Moved by another client: expunged from the Inbox, stored in All Mail.
+    let applied = m.store.apply_remote_changes(m.inbox, &[1], &[])?;
+    assert_eq!(applied.changed, 1, "the old row is deleted");
+    let moved = m.row(m.all_mail, Some("old@example.org"), 0)?;
+    assert_ne!(moved, shown);
+
+    let got = m.read_keeping(None, &[shown])?;
+    let mut expected = vec![moved];
+    expected.extend(newest(&newer));
+    assert_eq!(got, expected, "the moved copy is kept, then the newest 500");
+    Ok(())
+}
+
+/// #2940: what a deleted message was is kept with its folder only, so
+/// removing the folder or the account leaves none of it behind.
+#[test]
+fn a_gone_message_is_forgotten_with_its_folder_and_account() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let m = Mailbox::with(Store::open(&path)?)?;
+    let gone = || -> Result<i64, rusqlite::Error> {
+        rusqlite::Connection::open(&path)?
+            .query_row("SELECT COUNT(*) FROM gone_copies", [], |r| r.get(0))
+    };
+
+    let _ = m.row(m.inbox, Some("a@example.org"), 1)?;
+    let _ = m.row(m.inbox, None, 2)?;
+    m.store.apply_remote_changes(m.inbox, &[1, 2], &[])?;
+    assert_eq!(gone()?, 1, "only the message with a Message-ID is kept");
+    assert!(m.store.delete_folder(m.inbox)?);
+    assert_eq!(gone()?, 0, "gone with its folder");
+
+    let _ = m.row(m.trash, Some("b@example.org"), 3)?;
+    m.store.apply_remote_changes(m.trash, &[3], &[])?;
+    let _ = m.row(m.all_mail, Some("c@example.org"), 4)?;
+    assert_eq!(gone()?, 1);
+    assert!(m.store.delete_account(m.account)?);
+    assert_eq!(gone()?, 0, "gone with the account");
     Ok(())
 }

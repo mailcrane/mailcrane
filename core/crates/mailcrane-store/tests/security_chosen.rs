@@ -163,6 +163,8 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
              ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              DROP TABLE templates;
              DROP TABLE imap_search_rows;
+             DROP TRIGGER gone_copies_remember;
+             DROP TABLE gone_copies;
              DROP TABLE blocked_senders;
              PRAGMA user_version = 75;",
         )?;
@@ -173,7 +175,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 85);
+    assert_eq!(store.schema_version()?, 86);
     let chosen = |id| -> Result<bool, Box<dyn std::error::Error>> {
         Ok(store.get_draft(id)?.ok_or("draft")?.fields.security.chosen)
     };

@@ -263,12 +263,14 @@ fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
     Connection::open(&path)?.execute_batch(
         "DELETE FROM one_time_fixups WHERE name = 'vacuum_after_v72';
          DROP TABLE one_time_fixup_failures;
+         DROP TRIGGER gone_copies_remember;
+         DROP TABLE gone_copies;
          PRAGMA user_version = 84;",
     )?;
     assert!(holds_needle(&path)?, "the setup left no password to find");
 
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 85);
+    assert_eq!(store.schema_version()?, 86);
     drop(store);
 
     assert!(!holds_needle(&path)?);
