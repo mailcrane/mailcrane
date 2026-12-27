@@ -199,6 +199,18 @@ fun MessageRow(
                     }
                 }
         }
+    // The address's part of the preview line ("test2@example.org ·"), drawn apart from the preview (#1824): one
+    // line that mixes the layout's direction with the preview's lost the start of a long LTR preview in an RTL
+    // layout off the screen's edge, as the cut was worked out for the line's order, not the preview's. Apart, the
+    // preview is a paragraph in its own direction, cut at its own end. Null when the template doesn't end with the
+    // preview (or puts the address after it): that line is drawn whole, as before.
+    val accountPart =
+        remember(accountAndPreview, account, accountTemplate, accountStyle) {
+            accountPartOf(accountTemplate, account.takeIf { accountAndPreview != null }, accountStyle)
+        }
+    // The preview drawn beside it: a paragraph of its own takes its direction from its first strong letter, which
+    // an isolate around it would hide, so it has none, and no bidi controls of its own either.
+    val plainSnippet = remember(message.snippet) { withoutBidiControls(message.snippet) }
     // Markers grow with the text, so they stay readable and aligned at large font sizes.
     val density = LocalDensity.current
     val iconSize = with(density) { 16.sp.toDp() }
@@ -377,7 +389,28 @@ fun MessageRow(
                     )
                 }
             }
-            if (previewLine != null) {
+            if (previewLine != null && accountPart != null) {
+                // The address first, on the layout's start side, then the preview in what's left, each cut at its
+                // own end: a long address at large text leaves the preview no room, never adds a line (#1824).
+                Row(Modifier.fillMaxWidth()) {
+                    Text(
+                        text = accountPart,
+                        modifier = Modifier.alignByBaseline().padding(end = 4.dp),
+                        style = MaterialTheme.typography.bodySmall.copy(textDirection = previewDirection),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = plainSnippet,
+                        modifier = Modifier.weight(1f, fill = false).alignByBaseline(),
+                        style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (previewLine != null) {
                 // Ellipsised at the end: a long address at large text cuts the preview, never the date's line.
                 Text(
                     text = previewLine,
@@ -666,3 +699,25 @@ internal fun formatConversationDate(
     } catch (_: ArithmeticException) {
         ""
     }
+
+/**
+ * The part of [template] ("%1$s · %2$s") before the preview, with [account] in it in [style] and no trailing
+ * space (#1824): null without an account, or when the template doesn't end with the preview or puts the address
+ * after it.
+ */
+internal fun accountPartOf(
+    template: String,
+    account: String?,
+    style: SpanStyle,
+): AnnotatedString? {
+    if (account == null) return null
+    val previewAt = template.indexOf("%2\$s")
+    val accountAt = template.indexOf("%1\$s")
+    if (previewAt < 0 || previewAt + "%2\$s".length != template.length || accountAt !in 0 until previewAt) return null
+    val before = String.format(Locale.ROOT, template.substring(0, accountAt))
+    val part = String.format(Locale.ROOT, template.substring(0, previewAt), account).trimEnd()
+    return buildAnnotatedString {
+        append(part)
+        addStyle(style, before.length, before.length + account.length)
+    }
+}
