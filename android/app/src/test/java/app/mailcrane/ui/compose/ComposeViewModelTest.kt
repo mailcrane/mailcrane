@@ -2612,7 +2612,7 @@ class ComposeViewModelTest {
         vm.start(1, session = 1)
         // Not reset: a closed session is not started again, and would have no sender.
         assertEquals(1L, vm.state.value.fromAccountId)
-        assertEquals(1, vm.state.value.to.chips.size)
+        assertEquals("bob@example.net", vm.state.value.to.input)
         assertTrue(left.results().isEmpty())
     }
 
