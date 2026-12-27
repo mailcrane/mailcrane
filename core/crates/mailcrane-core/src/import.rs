@@ -21,7 +21,7 @@ mod eml;
 mod mbox;
 
 use std::collections::HashSet;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Read};
 use std::time::{Duration, Instant};
 
@@ -269,6 +269,9 @@ pub struct ImportRun<'a> {
     report: ImportReport,
     /// Hashes of the Message-IDs sent in this run, so memory stays small.
     ids: HashSet<u64>,
+    /// The keys of those hashes, random for each run so a crafted file
+    /// can't make two Message-IDs collide (#3131 review).
+    keys: RandomState,
     /// Messages read so far.
     read: u64,
     /// Of them, not mail.
@@ -290,6 +293,7 @@ impl<'a> ImportRun<'a> {
             items: Items::new(source),
             report: ImportReport::default(),
             ids: HashSet::new(),
+            keys: RandomState::new(),
             read: 0,
             not_mail: 0,
             last_progress: None,
@@ -427,10 +431,13 @@ impl<'a> ImportRun<'a> {
                 report.skipped_deleted = report.skipped_deleted.saturating_add(1);
             }
             Item::Message(message) => {
-                let id = message.message_id.as_deref().map(id_hash);
+                // A Message-ID's hash, kept instead of the text: 200,000 IDs
+                // of up to 998 bytes would be 200 MB.
+                let id = message.message_id.as_deref().map(|i| self.keys.hash_one(i));
                 if let Some(id_text) = &message.message_id {
                     let search = !message.bare_id;
-                    match known(store, folder, upload, id_text, search, &self.ids).await {
+                    let sent = id.is_some_and(|h| self.ids.contains(&h));
+                    match known(store, folder, upload, id_text, search, sent).await {
                         Ok(true) => {
                             report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
                             return Ok(());
@@ -600,11 +607,10 @@ impl Upload for JmapUpload<'_, '_> {
             Ok(Imported::Created(_)) => Ok(Uploaded::Done),
             Ok(Imported::AlreadyExists(_)) => Ok(Uploaded::AlreadyThere),
             // A SetError for this message (RFC 8620 §5.3, RFC 8621 §4.8).
+            // The mailbox was deleted on the server.
+            Ok(Imported::NoMailbox) => Err(ImportError::FolderGone),
             Ok(Imported::NotCreated(kind)) => Ok(match kind.as_str() {
                 "tooLarge" => Uploaded::TooLarge,
-                // We send only valid keywords and dates, so an invalid
-                // property is the mailbox: deleted on the server.
-                "invalidProperties" => return Err(ImportError::FolderGone),
                 // Every later message would be refused the same way.
                 "overQuota" | "rateLimit" | "forbidden" => {
                     return Err(ImportError::Jmap(JmapError::Method(kind)))
@@ -708,7 +714,7 @@ impl<'a> Items<'a> {
 }
 
 /// Whether a message with Message-ID `id` is already in the folder: sent
-/// earlier in this run (`sent` holds their [`id_hash`]es), on the server, or,
+/// earlier in this run (`sent`), on the server, or,
 /// when the server can't tell, in the store and not deleted there. The
 /// server is asked only when `search`: its search looks for `<id>`, which
 /// misses an id written without angle brackets.
@@ -718,9 +724,9 @@ async fn known(
     upload: &mut impl Upload,
     id: &str,
     search: bool,
-    sent: &HashSet<u64>,
+    sent: bool,
 ) -> Result<bool, ImportError> {
-    if sent.contains(&id_hash(id)) {
+    if sent {
         return Ok(true);
     }
     if search {
@@ -735,14 +741,6 @@ async fn known(
     Ok(store
         .get_message_header(row)?
         .is_some_and(|m| !m.details.flags.deleted))
-}
-
-/// A Message-ID's hash, kept instead of the text: 200,000 IDs of up to
-/// 998 bytes would be 200 MB.
-fn id_hash(id: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    id.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// What the header block says.

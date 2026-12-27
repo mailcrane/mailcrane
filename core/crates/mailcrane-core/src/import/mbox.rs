@@ -12,7 +12,10 @@
 //! quoted line and nothing else changes; reading mboxrd is #3132 and #3135.
 //! A first message holding UW-IMAP's folder data (an `X-IMAP` field and
 //! the `DON'T DELETE THIS MESSAGE` subject) is no mail and is left out; a
-//! real first message with `X-IMAPbase` (UW-IMAP's INBOX, Dovecot) is kept. Memory is bounded by one
+//! real first message with `X-IMAPbase` (UW-IMAP's INBOX, Dovecot) is kept.
+//! A message is dated by its separator (#3026's spec); a separator without
+//! a time zone is read as UTC, though `ctime` writers use local time, so
+//! such a date can be off by the writer's offset. Memory is bounded by one
 //! message: a longer one is skipped without keeping its bytes.
 
 use std::io::{self, BufRead};
@@ -77,8 +80,11 @@ impl<R: BufRead> MboxReader<R> {
             self.started = true;
             let mut line = Vec::new();
             let len = read_line(&mut self.input, &mut line, MAX_SEPARATOR_BYTES)?;
+            // A UTF-8 byte order mark before the first separator is no
+            // part of the file's mail.
+            let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&line);
             match (len <= MAX_SEPARATOR_BYTES)
-                .then(|| separator(&line))
+                .then(|| separator(line))
                 .flatten()
             {
                 Some(sep) => self.pending = Some(sep),
@@ -410,6 +416,9 @@ mod tests {
     #[test]
     fn a_file_that_is_not_mail_says_so_once() {
         assert!(matches!(items(b"").as_slice(), [Item::NotMbox]));
+        // A UTF-8 byte order mark before the first separator is left out.
+        let bom = items(b"\xEF\xBB\xBFFrom x Mon Jan  1 10:00:00 2024\nSubject: a\n\nhi\n");
+        assert_eq!(raw(&bom[0]), b"Subject: a\n\nhi\n");
         assert!(matches!(
             items(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00").as_slice(),
             [Item::NotMbox]

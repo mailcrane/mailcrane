@@ -760,6 +760,10 @@ pub enum Imported {
     /// such as `tooLarge`, `invalidEmail` or `overQuota`. An error for the
     /// whole call is an `Err` instead.
     NotCreated(String),
+    /// Not imported because the mailbox isn't there: `invalidProperties`
+    /// naming `mailboxIds` (RFC 8621 §4.8). Another invalid property is
+    /// [`Imported::NotCreated`].
+    NoMailbox,
 }
 
 /// Seconds from 1970 to the year 10000, the first a `UTCDate` can't hold.
@@ -818,6 +822,15 @@ pub fn parse_import(args: &Value) -> Result<Imported, JmapError> {
                 .filter(|id| !id.is_empty() && id.len() <= 255)
                 .map(str::to_owned),
         )),
+        Err(JmapError::Method(kind))
+            if kind == "invalidProperties"
+                && args
+                    .pointer("/notCreated/m/properties")
+                    .and_then(Value::as_array)
+                    .is_some_and(|p| p.iter().any(|v| v.as_str() == Some("mailboxIds"))) =>
+        {
+            Ok(Imported::NoMailbox)
+        }
         // `created_id` gives `Method` only for a `notCreated` entry.
         Err(JmapError::Method(kind)) => Ok(Imported::NotCreated(kind)),
         Err(e) => Err(e),
@@ -941,6 +954,15 @@ mod tests {
         assert_eq!(
             parse_import(&json!({"notCreated": {"m": {"type": "overQuota"}}})).ok(),
             Some(Imported::NotCreated("overQuota".into()))
+        );
+        // Only `mailboxIds` among the invalid properties means no mailbox.
+        assert_eq!(
+            parse_import(&json!({"notCreated": {"m": {"type": "invalidProperties", "properties": ["mailboxIds"]}}})).ok(),
+            Some(Imported::NoMailbox)
+        );
+        assert_eq!(
+            parse_import(&json!({"notCreated": {"m": {"type": "invalidProperties", "properties": ["receivedAt"]}}})).ok(),
+            Some(Imported::NotCreated("invalidProperties".into()))
         );
         assert!(matches!(
             parse_import(&json!({})),

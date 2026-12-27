@@ -22,6 +22,11 @@ pub(crate) fn read_eml(input: &mut dyn Read) -> io::Result<Item> {
     if raw.len() > MAX_MESSAGE_BYTES {
         return Ok(Item::TooLarge);
     }
+    // A UTF-8 byte order mark some Windows tools write is no part of the
+    // message (RFC 5322 §2.2: a header starts with a field name).
+    if raw.starts_with(b"\xEF\xBB\xBF") {
+        raw.drain(..3);
+    }
     drop_envelope(&mut raw);
     let Some(found) = header_flags(&raw) else {
         return Ok(Item::NotMail);
@@ -117,6 +122,10 @@ mod tests {
         assert!(matches!(read(saved), Item::Message(m) if m.raw == b"Subject: x\r\n\r\nbody\r\n"));
         // Not a separator: then it isn't mail either, and nothing is cut.
         assert!(matches!(read(b"From me to you\r\n\r\nbody"), Item::NotMail));
+        // A UTF-8 byte order mark before the header is left out (#3131 review).
+        assert!(
+            matches!(read(b"\xEF\xBB\xBFSubject: x\r\n\r\nbody\r\n"), Item::Message(m) if m.raw == b"Subject: x\r\n\r\nbody\r\n")
+        );
     }
 
     #[test]
