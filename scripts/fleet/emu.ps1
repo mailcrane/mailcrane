@@ -475,13 +475,15 @@ function Invoke-Capture {
             $r = Invoke-Adb $serial ($runAs + @('touch', $CaptureFlag)) -KeepErr
             if ($r.Code -ne 0) { Exit-Refused "capture on failed on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
             # The app reads the file once, at a cold start.
-            $null = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            $s = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            if ($s.Code -ne 0) { Exit-Refused "capture on: the flag file is written on $serial but the app was not stopped (am force-stop exit $($s.Code): $($s.Out.Trim())). It is not on until the app starts again: stop it by hand (or run capture on again)." }
             Write-Output "emu: capture on for $DebugAppId on $serial (app stopped; open it again). Run 'capture off' when done."
         }
         'off' {
             $r = Invoke-Adb $serial ($runAs + @('rm', '-f', $CaptureFlag)) -KeepErr
             if ($r.Code -ne 0) { Exit-Refused "capture off failed on $serial (exit $($r.Code)): $($r.Out.Trim())." }
-            $null = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            $s = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            if ($s.Code -ne 0) { Exit-Refused "capture off: the flag file is gone on $serial but the app is still running (am force-stop exit $($s.Code): $($s.Out.Trim())), so its windows keep FLAG_SECURE off until it restarts. Stop it (am force-stop $DebugAppId) before relying on the protection." }
             Write-Output "emu: capture off for $DebugAppId on $serial (app stopped)."
         }
         'status' {
