@@ -76,6 +76,9 @@ impl<R: BufRead> MboxReader<R> {
                 .flatten()
             {
                 Some(sep) => {
+                    // Only this app's export counts as mboxrd: an mboxrd
+                    // file from another program is read as mboxo, so its
+                    // quoted `>From ` lines keep one `>` too many (#3132).
                     self.rd = sep.daemon;
                     self.pending = Some(sep);
                 }

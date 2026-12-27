@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use mailcrane_core::events::NoListener;
 use mailcrane_core::import::{
-    import_imap, import_jmap, ImportError, ImportReport, ImportSource, ImportStopped, ImportWatch,
+    import_imap, import_jmap, Batch, ImportError, ImportReport, ImportRun, ImportSource,
+    ImportStopped, ImportWatch,
 };
 use mailcrane_core::sync::{FolderSyncer, JmapSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity};
@@ -285,6 +286,42 @@ async fn an_mbox_of_three_appends_three_and_a_second_run_none() {
         }
     );
     assert_eq!(s.appends().await.len(), 3, "nothing sent the second time");
+}
+
+/// A batch reads at most its size of messages and says whether the file
+/// goes on (#3131 review); the next batch, on a new connection as the app
+/// makes for each, goes on where the last one stopped, and the duplicate
+/// guard carries over.
+#[tokio::test]
+async fn batches_go_on_where_the_last_one_stopped() {
+    let s = Imap::start(builder()).await;
+    let watch = Watch::default();
+    let folder = s.folder("Archive");
+    let mut run = ImportRun::with_batch(mbox(THREE), 2);
+    let mut batches = Vec::new();
+    loop {
+        let mut session = s.connect().await;
+        let batch = run
+            .imap_batch(&s.store, &mut session, s.account, folder, &watch)
+            .await
+            .expect("batch");
+        session.logout().await;
+        batches.push((batch, run.report().imported));
+        if batch != Batch::More {
+            break;
+        }
+    }
+    let done = ImportReport {
+        imported: 3,
+        ..ImportReport::default()
+    };
+    assert_eq!(
+        batches,
+        vec![(Batch::More, 2), (Batch::Done(done), 3)],
+        "two messages, then the last one and the end"
+    );
+    assert_eq!(s.appends().await.len(), 3);
+    check_against_oracle(&s, "Archive", "three.mbox", 0).await;
 }
 
 /// Without a server search, the store tells, and a row deleted there

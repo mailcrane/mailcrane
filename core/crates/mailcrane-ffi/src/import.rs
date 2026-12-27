@@ -11,12 +11,12 @@ use mailcrane_core::import as core;
 
 use crate::sync::SyncErrorKind;
 
-/// The largest read asked of a [`ByteSource`].
+/// The largest read asked of an [`ImportByteSource`].
 const READ_BYTES: u32 = 256 * 1024;
 
 /// A file the app opened, read front to back from the core's thread.
 #[uniffi::export(with_foreign)]
-pub trait ByteSource: Send + Sync {
+pub trait ImportByteSource: Send + Sync {
     /// Up to `max` of the next bytes: empty at the end of the file, `None`
     /// when reading failed (the import then stops, `Unreadable`).
     fn read(&self, max: u32) -> Option<Vec<u8>>;
@@ -32,12 +32,12 @@ pub trait ImportProgress: Send + Sync {
 
 /// Stops an import between two messages: what came before stays imported.
 #[derive(Debug, Default, uniffi::Object)]
-pub struct CancelToken {
+pub struct ImportCancelToken {
     cancelled: AtomicBool,
 }
 
 #[uniffi::export]
-impl CancelToken {
+impl ImportCancelToken {
     /// A token not yet cancelled.
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
@@ -72,7 +72,7 @@ pub struct ImportReport {
     pub failed: u64,
     /// Imported without a Message-ID.
     pub without_message_id: u64,
-    /// Stopped with the [`CancelToken`].
+    /// Stopped with the [`ImportCancelToken`].
     pub cancelled: bool,
 }
 
@@ -183,16 +183,16 @@ impl From<core::ImportStopped> for ImportFailure {
     }
 }
 
-/// A [`ByteSource`] as [`Read`].
+/// An [`ImportByteSource`] as [`Read`].
 pub(crate) struct SourceReader {
-    source: Arc<dyn ByteSource>,
+    source: Arc<dyn ImportByteSource>,
     chunk: Vec<u8>,
     at: usize,
     ended: bool,
 }
 
 impl SourceReader {
-    pub(crate) fn new(source: Arc<dyn ByteSource>) -> Self {
+    pub(crate) fn new(source: Arc<dyn ImportByteSource>) -> Self {
         Self {
             source,
             chunk: Vec::new(),
@@ -230,9 +230,10 @@ impl Read for SourceReader {
 }
 
 /// The app's progress callback and cancel token, as the core's watch.
+#[derive(Clone)]
 pub(crate) struct Watch {
     pub(crate) progress: Arc<dyn ImportProgress>,
-    pub(crate) cancel: Arc<CancelToken>,
+    pub(crate) cancel: Arc<ImportCancelToken>,
 }
 
 impl core::ImportWatch for Watch {
@@ -258,7 +259,7 @@ mod tests {
         fail: bool,
     }
 
-    impl ByteSource for Pieces {
+    impl ImportByteSource for Pieces {
         fn read(&self, max: u32) -> Option<Vec<u8>> {
             let mut data = self.data.lock().ok()?;
             if data.is_empty() && self.fail {
@@ -269,7 +270,7 @@ mod tests {
         }
     }
 
-    fn source(data: &[u8], piece: usize, fail: bool) -> Arc<dyn ByteSource> {
+    fn source(data: &[u8], piece: usize, fail: bool) -> Arc<dyn ImportByteSource> {
         Arc::new(Pieces {
             data: Mutex::new(data.to_vec()),
             piece,
@@ -295,7 +296,7 @@ mod tests {
 
     #[test]
     fn import_cancel_token_and_failures() {
-        let token = CancelToken::new();
+        let token = ImportCancelToken::new();
         assert!(!token.is_cancelled());
         token.cancel();
         assert!(token.is_cancelled());

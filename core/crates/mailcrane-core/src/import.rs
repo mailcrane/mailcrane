@@ -195,9 +195,11 @@ pub fn check_target(
     Ok(target)
 }
 
-/// Imports `source` into `folder` over an IMAP session. The folder is
-/// checked first ([`check_target`]), and a source that isn't mail is
-/// refused before anything is sent.
+/// Imports `source` into `folder` over an IMAP session, all in one go. The
+/// folder is checked first ([`check_target`]), and a source that isn't
+/// mail is refused before anything is sent. A caller that holds the
+/// account's lock uses [`ImportRun::imap_batch`] instead, to let sync run
+/// between batches.
 pub async fn import_imap(
     store: &Store,
     session: &mut Session,
@@ -206,13 +208,15 @@ pub async fn import_imap(
     source: ImportSource<'_>,
     watch: &dyn ImportWatch,
 ) -> Result<ImportReport, ImportStopped> {
-    let target = check_target(store, account, folder)?;
-    let mut upload = ImapUpload {
-        session,
-        name: target.details.remote_name,
-        searchable: None,
-    };
-    run(store, folder, Items::new(source), &mut upload, watch).await
+    let mut run = ImportRun::new(source);
+    loop {
+        if let Batch::Done(report) = run
+            .imap_batch(store, session, account, folder, watch)
+            .await?
+        {
+            return Ok(report);
+        }
+    }
 }
 
 /// Imports `source` into `folder` of the syncer's JMAP account, as
@@ -224,14 +228,227 @@ pub async fn import_jmap(
     source: ImportSource<'_>,
     watch: &dyn ImportWatch,
 ) -> Result<ImportReport, ImportStopped> {
-    let store = syncer.import_store();
-    check_target(store, account, folder)?;
-    let mailbox = store
-        .jmap_mailbox(folder)
-        .map_err(ImportError::from)?
-        .ok_or(ImportError::BadTarget)?;
-    let mut upload = JmapUpload { syncer, mailbox };
-    run(store, folder, Items::new(source), &mut upload, watch).await
+    let mut run = ImportRun::new(source);
+    loop {
+        if let Batch::Done(report) = run.jmap_batch(syncer, account, folder, watch).await? {
+            return Ok(report);
+        }
+    }
+}
+
+/// How many messages of a file one batch reads (#3131 review): a caller
+/// takes the account's lock for each batch, not for the whole import, so
+/// the account's sync runs between two.
+pub const BATCH_MESSAGES: u64 = 200;
+
+/// Where a batch left the import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Batch {
+    /// [`BATCH_MESSAGES`] were read and the file goes on.
+    More,
+    /// The import is over (the end of the files, or cancelled).
+    Done(ImportReport),
+}
+
+/// An import under way, carried from one batch to the next: what is left
+/// of the files and what was done so far.
+pub struct ImportRun<'a> {
+    items: Items<'a>,
+    report: ImportReport,
+    /// Hashes of the Message-IDs sent in this run, so memory stays small.
+    ids: HashSet<u64>,
+    /// Messages read so far.
+    read: u64,
+    /// Of them, not mail.
+    not_mail: u64,
+    last_progress: Option<Instant>,
+    /// Messages one batch reads: [`BATCH_MESSAGES`], fewer in tests.
+    batch_size: u64,
+}
+
+impl<'a> ImportRun<'a> {
+    /// An import of `source` that hasn't started.
+    pub fn new(source: ImportSource<'a>) -> Self {
+        Self::with_batch(source, BATCH_MESSAGES)
+    }
+
+    /// [`Self::new`] with batches of `batch` messages (at least one).
+    pub fn with_batch(source: ImportSource<'a>, batch: u64) -> Self {
+        Self {
+            items: Items::new(source),
+            report: ImportReport::default(),
+            ids: HashSet::new(),
+            read: 0,
+            not_mail: 0,
+            last_progress: None,
+            batch_size: batch.max(1),
+        }
+    }
+
+    /// What was done so far.
+    pub fn report(&self) -> ImportReport {
+        self.report
+    }
+
+    /// Imports the next batch into `folder` over an IMAP session. The
+    /// folder is checked first ([`check_target`]), at every batch, and a
+    /// source that isn't mail is refused before anything is sent.
+    pub async fn imap_batch(
+        &mut self,
+        store: &Store,
+        session: &mut Session,
+        account: AccountId,
+        folder: FolderId,
+        watch: &dyn ImportWatch,
+    ) -> Result<Batch, ImportStopped> {
+        let target = check_target(store, account, folder).map_err(|e| self.stop(e))?;
+        let mut upload = ImapUpload {
+            session,
+            name: target.details.remote_name,
+            searchable: None,
+        };
+        self.batch(store, folder, &mut upload, watch).await
+    }
+
+    /// Imports the next batch into `folder` of the syncer's JMAP account,
+    /// as [`Self::imap_batch`] does.
+    pub async fn jmap_batch(
+        &mut self,
+        syncer: &mut JmapSyncer<'_>,
+        account: AccountId,
+        folder: FolderId,
+        watch: &dyn ImportWatch,
+    ) -> Result<Batch, ImportStopped> {
+        let store = syncer.import_store();
+        check_target(store, account, folder).map_err(|e| self.stop(e))?;
+        let mailbox = store
+            .jmap_mailbox(folder)
+            .map_err(ImportError::from)
+            .and_then(|m| m.ok_or(ImportError::BadTarget))
+            .map_err(|e| self.stop(e))?;
+        let mut upload = JmapUpload { syncer, mailbox };
+        self.batch(store, folder, &mut upload, watch).await
+    }
+
+    fn stop(&self, error: ImportError) -> ImportStopped {
+        ImportStopped {
+            error: Box::new(error),
+            report: self.report,
+        }
+    }
+
+    async fn batch(
+        &mut self,
+        store: &Store,
+        folder: FolderId,
+        upload: &mut impl Upload,
+        watch: &dyn ImportWatch,
+    ) -> Result<Batch, ImportStopped> {
+        let mut taken = 0u64;
+        loop {
+            if taken == self.batch_size {
+                return Ok(Batch::More);
+            }
+            if watch.cancelled() {
+                self.report.cancelled = true;
+                break;
+            }
+            // Here, so a run of skipped messages is shown too.
+            if self
+                .last_progress
+                .is_none_or(|at| at.elapsed() >= PROGRESS_EVERY)
+            {
+                watch.progress(&self.report, self.items.bytes_read());
+                self.last_progress = Some(Instant::now());
+            }
+            let item = match self.items.next_item() {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(_) => return Err(self.stop(ImportError::Unreadable)),
+            };
+            if self.read == MAX_MESSAGES {
+                return Err(self.stop(ImportError::TooMany));
+            }
+            let first = self.read == 0;
+            self.read = self.read.saturating_add(1);
+            taken = taken.saturating_add(1);
+            self.message(store, folder, upload, item, first).await?;
+        }
+        // Only `.eml` files get here with nothing but non-mail: nothing was
+        // sent.
+        if self.read > 0 && self.not_mail == self.read {
+            return Err(self.stop(ImportError::NotMail));
+        }
+        watch.progress(&self.report, self.items.bytes_read());
+        Ok(Batch::Done(self.report))
+    }
+
+    /// Handles one item read from the files: counts it, and uploads it
+    /// unless it is skipped.
+    async fn message(
+        &mut self,
+        store: &Store,
+        folder: FolderId,
+        upload: &mut impl Upload,
+        item: Item,
+        first: bool,
+    ) -> Result<(), ImportStopped> {
+        let report = &mut self.report;
+        match item {
+            Item::NotMail if first && self.items.first_decides() => {
+                return Err(self.stop(ImportError::NotMail));
+            }
+            Item::NotMail => {
+                self.not_mail = self.not_mail.saturating_add(1);
+                report.failed = report.failed.saturating_add(1);
+            }
+            Item::TooLarge => {
+                report.skipped_too_large = report.skipped_too_large.saturating_add(1);
+            }
+            Item::Message(message) if message.flags.deleted => {
+                report.skipped_deleted = report.skipped_deleted.saturating_add(1);
+            }
+            Item::Message(message) => {
+                let id = message.message_id.as_deref().map(id_hash);
+                if let Some(id_text) = &message.message_id {
+                    match known(store, folder, upload, id_text, &self.ids).await {
+                        Ok(true) => {
+                            report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
+                            return Ok(());
+                        }
+                        Ok(false) => {}
+                        Err(e) => return Err(self.stop(e)),
+                    }
+                }
+                match upload.upload(message).await {
+                    Ok(Uploaded::Done) => {
+                        report.imported = report.imported.saturating_add(1);
+                        match id {
+                            Some(id) => {
+                                self.ids.insert(id);
+                            }
+                            None => {
+                                report.without_message_id =
+                                    report.without_message_id.saturating_add(1);
+                            }
+                        }
+                    }
+                    Ok(Uploaded::AlreadyThere) => {
+                        report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
+                        self.ids.extend(id);
+                    }
+                    Ok(Uploaded::TooLarge) => {
+                        report.skipped_too_large = report.skipped_too_large.saturating_add(1);
+                    }
+                    Ok(Uploaded::Refused) => {
+                        report.failed = report.failed.saturating_add(1);
+                    }
+                    Err(e) => return Err(self.stop(e)),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the server did with one message.
@@ -468,105 +685,6 @@ impl<'a> Items<'a> {
     fn first_decides(&self) -> bool {
         matches!(self, Self::Mbox(_))
     }
-}
-
-async fn run(
-    store: &Store,
-    folder: FolderId,
-    mut items: Items<'_>,
-    upload: &mut impl Upload,
-    watch: &dyn ImportWatch,
-) -> Result<ImportReport, ImportStopped> {
-    let mut report = ImportReport::default();
-    // Hashes of the Message-IDs sent in this run, so memory stays small.
-    let mut ids: HashSet<u64> = HashSet::new();
-    let mut read = 0u64;
-    let mut not_mail = 0u64;
-    let mut last_progress: Option<Instant> = None;
-    let stop = |error: ImportError, report: ImportReport| ImportStopped {
-        error: Box::new(error),
-        report,
-    };
-    loop {
-        if watch.cancelled() {
-            report.cancelled = true;
-            break;
-        }
-        // Here, so a run of skipped messages is shown too.
-        if last_progress.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-            watch.progress(&report, items.bytes_read());
-            last_progress = Some(Instant::now());
-        }
-        let item = match items.next_item() {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(_) => return Err(stop(ImportError::Unreadable, report)),
-        };
-        if read == MAX_MESSAGES {
-            return Err(stop(ImportError::TooMany, report));
-        }
-        let first = read == 0;
-        read = read.saturating_add(1);
-        match item {
-            Item::NotMail if first && items.first_decides() => {
-                return Err(stop(ImportError::NotMail, report));
-            }
-            Item::NotMail => {
-                not_mail = not_mail.saturating_add(1);
-                report.failed = report.failed.saturating_add(1);
-            }
-            Item::TooLarge => {
-                report.skipped_too_large = report.skipped_too_large.saturating_add(1);
-            }
-            Item::Message(message) if message.flags.deleted => {
-                report.skipped_deleted = report.skipped_deleted.saturating_add(1);
-            }
-            Item::Message(message) => {
-                let id = message.message_id.as_deref().map(id_hash);
-                if let Some(id_text) = &message.message_id {
-                    let known = match known(store, folder, upload, id_text, &ids).await {
-                        Ok(known) => known,
-                        Err(e) => return Err(stop(e, report)),
-                    };
-                    if known {
-                        report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
-                        continue;
-                    }
-                }
-                match upload.upload(message).await {
-                    Ok(Uploaded::Done) => {
-                        report.imported = report.imported.saturating_add(1);
-                        match id {
-                            Some(id) => {
-                                ids.insert(id);
-                            }
-                            None => {
-                                report.without_message_id =
-                                    report.without_message_id.saturating_add(1);
-                            }
-                        }
-                    }
-                    Ok(Uploaded::AlreadyThere) => {
-                        report.skipped_duplicate = report.skipped_duplicate.saturating_add(1);
-                        ids.extend(id);
-                    }
-                    Ok(Uploaded::TooLarge) => {
-                        report.skipped_too_large = report.skipped_too_large.saturating_add(1);
-                    }
-                    Ok(Uploaded::Refused) => {
-                        report.failed = report.failed.saturating_add(1);
-                    }
-                    Err(e) => return Err(stop(e, report)),
-                }
-            }
-        }
-    }
-    // Only `.eml` files get here with nothing but non-mail: nothing was sent.
-    if read > 0 && not_mail == read {
-        return Err(stop(ImportError::NotMail, report));
-    }
-    watch.progress(&report, items.bytes_read());
-    Ok(report)
 }
 
 /// Whether a message with Message-ID `id` is already in the folder: sent
