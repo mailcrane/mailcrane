@@ -2684,10 +2684,13 @@ impl Depth {
     /// elements html5ever's stack certainly holds (not inert, dead or
     /// unnamed). The copies html5ever opened again, which `open` leaves
     /// out, only add to it, and so does a special element `open` holds and
-    /// html5ever doesn't (its round's furthest block is then higher). An
-    /// entry kept errs as before #1813. Inert ranges are skipped whole, and
-    /// what this passes over the caller makes inert, so each element is
-    /// looked at once while it is live.
+    /// html5ever doesn't (its round's furthest block is then higher). The
+    /// clones an earlier adoption left in inert ranges aren't counted, so a
+    /// count can come out short and keep an entry html5ever dropped: that
+    /// entry behaves as it did before #1813 (random oracle runs found no
+    /// input where that makes the estimate low). Inert ranges are skipped
+    /// whole, and what this passes over the caller makes inert, so each
+    /// element is looked at once while it is live.
     fn drop_far_entries(&mut self, from: usize) {
         let mut blocks = [0usize; 8];
         let mut found = 0;
@@ -5759,7 +5762,12 @@ mod tests {
     fn an_end_tag_in_foreign_content_over_a_copy_bounds_the_depth() {
         let divs = "<div>".repeat(8);
         let mut low = Vec::new();
-        for head in ["<p><b></p>", "<p><b><i></p>", "<b><p></b>x</p>", "<a><b></a>"] {
+        for head in [
+            "<p><b></p>",
+            "<p><b><i></p>",
+            "<b><p></b>x</p>",
+            "<a><b></a>",
+        ] {
             for foreign in [
                 "<svg>",
                 "<math>",
@@ -5770,7 +5778,9 @@ mod tests {
                 "<math><foreignObject><svg>",
                 "<svg><object>",
             ] {
-                for end in ["</b>", "</i>", "</a>", "</nobr>", "</span>", "</div>", "</svg>"] {
+                for end in [
+                    "</b>", "</i>", "</a>", "</nobr>", "</span>", "</div>", "</svg>",
+                ] {
                     for tail in ["<a><object><p>", "<mi><a>", "<span><sub><div>"] {
                         let html = format!("{head}{foreign}{end}{tail}{divs}");
                         let (got, real) = (estimate(&html), oracle(&html));
