@@ -13,6 +13,7 @@ Paths are `<trusted>/qa/<name>.ps1` and `<trusted>/<name>.ps1`, as in [fleet.md]
 - `clear-data.ps1`: clears the debug app's data (`pm clear`) to get a clean app, for example when stuck on the lock screen (#3062).
 - `deliver.ps1`: delivers a PR's `.eml` fixtures, read from the PR's head commit, into dev-mail's mailbox (#2962).
 - `dev-mail-folder.ps1`: creates or deletes one dev-mail folder under the exact name given (#2990).
+- `dev-mail-move.ps1`: moves the dev-mail messages whose subject holds the text given from one folder to another, on the server (#3104).
 - `dev-mail-thread.ps1`: puts N synthetic messages, some unseen, into one thread of the Inbox (#2948).
 - `device-state.ps1`: reboots the emulator, forces Doze, reads the app's notification and service state (#3044).
 - `foreground.ps1`: asserts the debug app is in the foreground before any tap or text (#722).

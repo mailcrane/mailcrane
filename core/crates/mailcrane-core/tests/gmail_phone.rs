@@ -228,6 +228,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
         conn.execute_batch(
             "DROP TABLE jmap_search_rows;
              DROP TABLE templates;
+             DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TRIGGER drafts_upload_leftover;
              DROP TABLE draft_upload_leftovers;
