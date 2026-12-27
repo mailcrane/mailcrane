@@ -725,6 +725,10 @@ impl FakeJmap {
             .email(id)
             .map(|e| e.keywords.iter().cloned().collect())
     }
+    /// An email's `receivedAt`, or `None` if it doesn't exist.
+    pub fn email_received_at(&self, id: &str) -> Option<String> {
+        lock(&self.state).email(id).map(|e| e.received_at.clone())
+    }
     /// An email's raw message, or `None` if it doesn't exist.
     pub fn email_raw(&self, id: &str) -> Option<Vec<u8>> {
         lock(&self.state).email(id).map(|e| e.raw.clone())
@@ -1534,7 +1538,12 @@ fn email_import(
             state.emails.push(Stored {
                 id: new_id.clone(),
                 blob_id: blob_id.to_owned(),
-                received_at: "2026-11-25T08:00:00Z".into(),
+                // The client's `receivedAt` (RFC 8621 §4.8), else a fixed now.
+                received_at: spec
+                    .get("receivedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2026-11-25T08:00:00Z")
+                    .into(),
                 subject: header(&raw, "Subject"),
                 from: header(&raw, "From"),
                 raw: raw.clone(),

@@ -1233,24 +1233,33 @@ async fn handle_imap_command(
             format!("* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n")
         }
         "APPEND" => {
-            // `APPEND <folder> [(<flags>)] {LITERAL}` (RFC 9051 §6.3.12).
+            // `APPEND <folder> [(<flags>)] ["<date-time>"] {LITERAL}` (RFC
+            // 9051 §6.3.12).
             let folder = parts
                 .get(2)
                 .copied()
                 .unwrap_or("")
                 .trim_matches('"')
                 .to_string();
-            let flags: Vec<String> = parts
+            let args: Vec<&str> = parts
                 .iter()
                 .skip(3)
                 .take_while(|p| **p != "{LITERAL}")
+                .copied()
+                .collect();
+            let date = args.iter().find(|p| p.starts_with('"'));
+            let internal_date = date.map(|d| parse_date_time(d.trim_matches('"')));
+            let flags: Vec<String> = args
+                .iter()
+                .filter(|p| !p.starts_with('"'))
                 .map(|p| p.trim_matches(|c| c == '(' || c == ')').to_string())
                 .filter(|p| !p.is_empty())
                 .collect();
-            match state.literal.take() {
-                None => format!("{tag} BAD APPEND needs a message\r\n"),
-                Some(raw) => match mailbox
-                    .append(
+            match (state.literal.take(), internal_date) {
+                (None, _) => format!("{tag} BAD APPEND needs a message\r\n"),
+                (Some(_), Some(None)) => format!("{tag} BAD invalid date-time\r\n"),
+                (Some(raw), internal_date) => match mailbox
+                    .append_dated(
                         &folder,
                         if quirks.contains(&Quirk::RewriteBodyOnAppend) {
                             rewrite_body_on_append(&raw)
@@ -1260,6 +1269,7 @@ async fn handle_imap_command(
                             raw
                         },
                         flags,
+                        internal_date.flatten(),
                     )
                     .await
                     .inspect(|_| arm_search_after_append(shared, faults, state))
@@ -2799,6 +2809,39 @@ fn partial_range(items: &str) -> Option<(usize, usize)> {
     Some((start.parse().ok()?, length.parse().ok()?))
 }
 
+/// An IMAP `date-time` (RFC 9051 §9, `DD-Mon-YYYY HH:MM:SS +HHMM`) as
+/// seconds since 1970, or `None` if it isn't one (or is before 1970).
+pub(crate) fn parse_date_time(text: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (date, rest) = text.trim().split_once(' ')?;
+    let (time, zone) = rest.split_once(' ')?;
+    let mut d = date.split('-');
+    let day: i64 = d.next()?.trim().parse().ok()?;
+    let month = d.next()?;
+    let month = MONTHS.iter().position(|m| *m == month)?;
+    let year: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (t.next()??, t.next()??, t.next()??);
+    let sign = match zone.get(..1)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let zone: i64 = zone.get(1..)?.parse().ok()?;
+    let offset = sign * (zone / 100 * 3600 + zone % 100 * 60);
+    // Days from civil (Howard Hinnant's algorithm).
+    let month = i64::try_from(month).ok()? + 1;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + m * 60 + s - offset).ok()
+}
+
 /// `secs` since 1970 as an IMAP `date-time` (RFC 3501 §9), in UTC.
 fn internal_date(secs: u64) -> String {
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
@@ -3331,5 +3374,30 @@ mod rewrite_tests {
              \r\n\
              Subject: in the body\r\nbye\r\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod append_date_tests {
+    use super::{internal_date, parse_date_time};
+
+    /// #3026: an APPEND's date-time is read for every month, and the zone
+    /// is applied.
+    #[test]
+    fn append_dates_read_back() {
+        for text in [
+            "01-Jan-2024 10:00:00 +0000",
+            "01-Feb-2024 10:00:00 +0000",
+            "29-Feb-2000 00:00:00 +0000",
+            "03-Dec-2026 12:00:00 +0000",
+        ] {
+            let secs = parse_date_time(text).expect(text);
+            assert_eq!(internal_date(secs), text);
+        }
+        assert_eq!(
+            parse_date_time(" 1-Feb-2024 12:00:00 +0200"),
+            parse_date_time("01-Feb-2024 10:00:00 +0000")
+        );
+        assert_eq!(parse_date_time("01-Foo-2024 10:00:00 +0000"), None);
     }
 }

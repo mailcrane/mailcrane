@@ -736,6 +736,111 @@ pub async fn send_message(
     }
 }
 
+/// The keywords an imported email may get (RFC 8621 §4.1.1): only these
+/// three, so a file can't set any other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportKeywords {
+    /// `$seen`.
+    pub seen: bool,
+    /// `$answered`.
+    pub answered: bool,
+    /// `$flagged`.
+    pub flagged: bool,
+}
+
+/// What `Email/import` did with one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Imported {
+    /// Imported as this new email id.
+    Created(String),
+    /// The server already has it (`alreadyExists`, RFC 8621 §4.8), as this
+    /// email id if it said which.
+    AlreadyExists(Option<String>),
+}
+
+/// Seconds from 1970 to the year 10000, the first a `UTCDate` can't hold.
+const YEAR_10000: i64 = 253_402_300_800;
+
+/// The `Email/import` call (RFC 8621 §4.8) for one uploaded message, filed
+/// in `mailbox_id` only. `received_at` is left out before 1970 or from the
+/// year 10000 on; the server then uses the time it imports it.
+pub fn import_call(
+    account_id: &str,
+    blob_id: &str,
+    mailbox_id: &str,
+    keywords: ImportKeywords,
+    received_at: Option<i64>,
+) -> MethodCall {
+    let mut set = serde_json::Map::new();
+    for (on, name) in [
+        (keywords.seen, "$seen"),
+        (keywords.answered, "$answered"),
+        (keywords.flagged, "$flagged"),
+    ] {
+        if on {
+            set.insert(name.into(), Value::Bool(true));
+        }
+    }
+    let mut email = json!({
+        "blobId": blob_id,
+        "mailboxIds": {mailbox_id: true},
+        "keywords": set,
+    });
+    if let (Some(at), Some(fields)) = (
+        received_at.filter(|t| (0..YEAR_10000).contains(t)),
+        email.as_object_mut(),
+    ) {
+        fields.insert(
+            "receivedAt".into(),
+            Value::String(crate::push::utc_date(at)),
+        );
+    }
+    MethodCall {
+        name: "Email/import".into(),
+        args: json!({"accountId": account_id, "emails": {"m": email}}),
+        id: "i0".into(),
+    }
+}
+
+/// The outcome for creation id `m` in an `Email/import` answer: created,
+/// already there (`alreadyExists` with its `existingId`, RFC 8621 §4.8), or
+/// the SetError type as [`JmapError::Method`].
+pub fn parse_import(args: &Value) -> Result<Imported, JmapError> {
+    match created_id(args, "m") {
+        Ok(id) => Ok(Imported::Created(id)),
+        Err(JmapError::Method(kind)) if kind == "alreadyExists" => Ok(Imported::AlreadyExists(
+            args.pointer("/notCreated/m/existingId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 255)
+                .map(str::to_owned),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Imports one uploaded message (`blob_id`) into `mailbox_id` with
+/// `keywords` and `received_at` (`Email/import`, RFC 8621 §4.8). The blob is
+/// uploaded first with [`upload`].
+pub async fn import_email(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    blob_id: &str,
+    mailbox_id: &str,
+    keywords: ImportKeywords,
+    received_at: Option<i64>,
+) -> Result<Imported, JmapError> {
+    let calls = [import_call(
+        &session.mail_account_id,
+        blob_id,
+        mailbox_id,
+        keywords,
+        received_at,
+    )];
+    let responses = call_using(session, auth, config, &[CAP_CORE, CAP_MAIL], &calls).await?;
+    parse_import(&find(responses, "Email/import", "i0")?)
+}
+
 /// Destroys one email (`Email/set`, RFC 8621 §4.6).
 async fn destroy_email(
     session: &Session,
@@ -764,6 +869,78 @@ async fn destroy_email(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_call_sends_only_the_asked_keywords_and_a_utc_date() {
+        let call = import_call(
+            "A1",
+            "b1",
+            "mb-archive",
+            ImportKeywords {
+                seen: true,
+                answered: false,
+                flagged: true,
+            },
+            Some(1_795_593_600),
+        );
+        assert_eq!(call.name, "Email/import");
+        assert_eq!(
+            call.args,
+            json!({"accountId": "A1", "emails": {"m": {
+                "blobId": "b1",
+                "mailboxIds": {"mb-archive": true},
+                "keywords": {"$seen": true, "$flagged": true},
+                "receivedAt": "2026-11-25T08:00:00Z",
+            }}})
+        );
+    }
+
+    #[test]
+    fn import_call_leaves_out_a_date_it_cannot_write() {
+        for at in [None, Some(-1), Some(YEAR_10000), Some(i64::MAX)] {
+            let call = import_call("A1", "b1", "m1", ImportKeywords::default(), at);
+            assert_eq!(call.args.pointer("/emails/m/receivedAt"), None, "{at:?}");
+            assert_eq!(call.args.pointer("/emails/m/keywords"), Some(&json!({})));
+        }
+        let last = import_call(
+            "A1",
+            "b1",
+            "m1",
+            ImportKeywords::default(),
+            Some(YEAR_10000 - 1),
+        );
+        assert_eq!(
+            last.args.pointer("/emails/m/receivedAt"),
+            Some(&json!("9999-12-31T23:59:59Z"))
+        );
+    }
+
+    #[test]
+    fn import_answer_tells_created_already_there_and_refused() {
+        assert_eq!(
+            parse_import(&json!({"created": {"m": {"id": "e9"}}})).ok(),
+            Some(Imported::Created("e9".into()))
+        );
+        assert_eq!(
+            parse_import(
+                &json!({"notCreated": {"m": {"type": "alreadyExists", "existingId": "e1"}}})
+            )
+            .ok(),
+            Some(Imported::AlreadyExists(Some("e1".into())))
+        );
+        assert_eq!(
+            parse_import(&json!({"notCreated": {"m": {"type": "alreadyExists"}}})).ok(),
+            Some(Imported::AlreadyExists(None))
+        );
+        assert!(matches!(
+            parse_import(&json!({"notCreated": {"m": {"type": "overQuota"}}})),
+            Err(JmapError::Method(kind)) if kind == "overQuota"
+        ));
+        assert!(matches!(
+            parse_import(&json!({})),
+            Err(JmapError::Malformed)
+        ));
+    }
 
     fn outgoing() -> Outgoing {
         Outgoing {
