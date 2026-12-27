@@ -1185,6 +1185,19 @@ class ComposeViewModel
             }
 
         /**
+         * The screen of [session] left for good, not for a rotation, without closing its message (#2853 review): an
+         * account switch or the app lock removed it. A message being sent, or sent with its result not yet handled,
+         * ends now, so its outcome reaches [leftResults] when the send ends, not at the next Compose's [start], after
+         * its Undo window. A message still being written is left to [start] (#1989): a home kept while Add account
+         * is in front gives the same session back, and its message stays open.
+         */
+        fun screenGone(session: Long) {
+            if (session != startedSession || session == closedSession) return
+            val s = _state.value
+            if (s.sending || s.result != null) finishLeft()
+        }
+
+        /**
          * Ends the message on screen when its screen left without closing it (#1989): what was typed is saved as a
          * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
          * waiting for the save. A message emptied has its draft deleted, as on Close. Nothing is kept of a reply or

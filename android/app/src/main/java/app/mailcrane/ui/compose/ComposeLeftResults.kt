@@ -1,6 +1,7 @@
 package app.mailcrane.ui.compose
 
 import androidx.lifecycle.ViewModel
+import app.mailcrane.ui.components.undoTimeLeft
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.scopes.ActivityRetainedScoped
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,27 +47,57 @@ class ComposeLeftResults
         }
     }
 
+/** A left outcome MailHome says now, with [result] as it is said: see [nextLeftOutcome]. */
+data class LeftSaying(
+    val outcome: LeftOutcome,
+    val result: ComposeResult,
+)
+
 /**
  * The outcome MailHome may say now: the oldest of [pending], once what it would replace on screen is gone, so a
- * second left message's notice or Undo never wipes the first's before it was seen (#1997). An Undo is held back
- * while another Undo is offered, any other result while a notice is up.
+ * second left message's notice or Undo never wipes the first's before it was seen (#1997). An Undo whose window had
+ * closed by [now] is said only as sent, and is a notice like any other (#2853 review): it is turned into one before
+ * the wait is chosen. An Undo is held back while another Undo is offered; a notice while one is up, and while
+ * Compose is open ([composing]), as the mailbox, its only reader, is hidden and that Compose's own result would
+ * replace it unseen (#2853 review). Undo's snackbar shows over Compose, so an Undo is not held for it.
  */
 fun nextLeftOutcome(
     pending: List<LeftOutcome>,
     noticeShowing: Boolean,
     undoOffered: Boolean,
-): LeftOutcome? {
+    composing: Boolean,
+    now: Long,
+): LeftSaying? {
     val next = pending.firstOrNull() ?: return null
-    val busy = if (next.result is ComposeResult.Undoable) undoOffered else noticeShowing
-    return next.takeUnless { busy }
+    val said = next.result.saidAt(now)
+    val busy = if (said is ComposeResult.Undoable) undoOffered else noticeShowing || composing
+    return LeftSaying(next, said).takeUnless { busy }
 }
 
-/** Whether a left message's [result] is worth saying: what a close or a saved draft gives is nothing new. */
+/** This result as said at [now]: an Undo whose window has closed is only a plain Sent (#1997). */
+private fun ComposeResult.saidAt(now: Long): ComposeResult =
+    if (this is ComposeResult.Undoable && undoTimeLeft(sentAt, now, seconds * 1_000L) <= 0) {
+        ComposeResult.Sent(emptyList())
+    } else {
+        this
+    }
+
+/**
+ * Whether a left message's result is worth saying: what a close or a saved draft gives is nothing new. Every
+ * result is named (#2853 review), so a new one can't be left out unseen as QueuedLocked was.
+ */
 fun ComposeResult.isSendOutcome(): Boolean =
-    this is ComposeResult.Sent ||
-        this is ComposeResult.Queued ||
-        this is ComposeResult.Undoable ||
-        this is ComposeResult.Scheduled
+    when (this) {
+        is ComposeResult.Sent,
+        ComposeResult.Queued,
+        ComposeResult.QueuedLocked,
+        is ComposeResult.Undoable,
+        is ComposeResult.Scheduled,
+        -> true
+        ComposeResult.Closed,
+        ComposeResult.SavedDraft,
+        -> false
+    }
 
 /** MailHome's handle on [ComposeLeftResults]. */
 @HiltViewModel

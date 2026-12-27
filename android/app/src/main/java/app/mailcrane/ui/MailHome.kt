@@ -209,15 +209,13 @@ fun MailHome(
     val leftSends: LeftSendsViewModel = hiltViewModel()
     val leftPending by leftSends.results.pending.collectAsStateWithLifecycle()
     val undoOffered = undoable.value != null
-    LaunchedEffect(leftPending, notice, undoOffered) {
-        val outcome = nextLeftOutcome(leftPending, notice != null, undoOffered) ?: return@LaunchedEffect
+    LaunchedEffect(leftPending, notice, undoOffered, composing) {
         // Its Undo window may have closed while it waited behind another: then it is only said as sent (#1997).
-        val result = outcome.result
-        val over =
-            result is ComposeResult.Undoable &&
-                PendingSend(result.outboxId, result.seconds, result.sentAt).timeLeft(SystemClock.elapsedRealtime()) <= 0
-        showResult(if (over) ComposeResult.Sent(emptyList()) else result)
-        leftSends.results.shown(outcome)
+        val saying =
+            nextLeftOutcome(leftPending, notice != null, undoOffered, composing, SystemClock.elapsedRealtime())
+                ?: return@LaunchedEffect
+        showResult(saying.result)
+        leftSends.results.shown(saying.outcome)
     }
     // A calendar invite's answer (#263): offered for Undo with the sends' own snackbar, which outlives the message
     // screen, so leaving the message or moving to the next one keeps the Undo, and a tap is never lost (#1135).

@@ -3,6 +3,7 @@ package app.mailcrane.ui.compose
 import android.Manifest
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -44,6 +45,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -112,6 +114,12 @@ fun ComposeScreen(
             viewModel.reset()
             onDone(it)
         }
+    }
+    // Gone for good without closing (an account switch, the app lock): a send still running is said by the host
+    // when it ends, not when the next Compose opens (#2853 review). A rotation keeps the message.
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel, session) {
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.screenGone(session) }
     }
     BackHandler(onBack = viewModel::requestClose)
     val askPermission =
