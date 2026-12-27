@@ -63,13 +63,18 @@ function Get-Descendants([int] $Id) {
         Get-Descendants ([int]$c.ProcessId)
     }
 }
-# The fake server process (the sleep) under a heavy.ps1 run.
-function Find-Serve([int] $Id) {
-    $until = (Get-Date).AddSeconds(20)
+# The fake server process (the sleep) under a heavy.ps1 run (#3011). It writes its own pid to a file as soon as it
+# runs, and this waits on that file, with a bound: a scan of the process tree (a CIM query per level) took over a
+# minute on a loaded runner, long enough for a server that sleeps a fixed time to end before -Cancel ran.
+function Find-Serve([string] $PidFile) {
+    $until = (Get-Date).AddSeconds(90)
     do {
-        $s = Get-Descendants $Id | Where-Object { $_.CommandLine -match 'Start-Sleep -Seconds 61' } | Select-Object -First 1
-        if ($s) { return $s }
-        Start-Sleep -Milliseconds 300
+        $text = if (Test-Path -LiteralPath $PidFile) { (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue) -join '' } else { '' }
+        if ($text -match '^\s*(\d+)\s*$') {
+            $proc = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
+            if ($proc) { return [pscustomobject]@{ ProcessId = $proc.Id } }
+        }
+        Start-Sleep -Milliseconds 200
     } while ((Get-Date) -lt $until)
     return $null
 }
@@ -92,7 +97,7 @@ $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
     'set "args= %* "',
     'if not "%args: build =%"=="%args%" goto build',
     'if defined MAILCRANE_FAKE_CARGO_QUICK exit 0',
-    'powershell.exe -NoProfile -Command "Start-Sleep -Seconds 61"',
+    'powershell.exe -NoProfile -Command "$PID | Set-Content \"%MAILCRANE_FAKE_SERVE_PIDFILE%\"; Start-Sleep -Seconds 600"',
     'exit 0',
     ':build',
     'if defined MAILCRANE_FAKE_CARGO_FAIL exit 1',
@@ -101,9 +106,11 @@ $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
 function Read-CargoLog { if (Test-Path $cargoLog) { @(Get-Content $cargoLog) } else { @() } }
 function Start-Server([string] $Seat) {
     Remove-Item -Force $cargoLog -ErrorAction SilentlyContinue
+    $script:servePidFile = Join-Path $lockDir "serve-$($script:runCount + 1).pid"
+    $env:MAILCRANE_FAKE_SERVE_PIDFILE = $script:servePidFile
     $env:DEV_SYNC_SEAT = $Seat
     $p = Start-HeavyRun @($fakeCargo, 'xtask', 'dev-mail', '--new-mail-every', '5')
-    Remove-Item Env:\DEV_SYNC_SEAT
+    Remove-Item Env:\DEV_SYNC_SEAT, Env:\MAILCRANE_FAKE_SERVE_PIDFILE
     $until = (Get-Date).AddSeconds(30)
     while (-not (Read-CargoLog | Where-Object { $_ -match '^xtask ' }) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
     return $p
@@ -123,7 +130,7 @@ try {
     Check ($r.Code -eq 0 -and $r.Out -match 'the slot is free' -and $r.Out -match 'server outside the slot: test-seat \(pid \d+\) running .*xtask dev-mail') "-Status shows the slot free and lists the server (exit $($r.Code)): $($r.Out)"
 
     # 2. -Cancel stops your own server, and only yours.
-    $serve = Find-Serve $server.Id
+    $serve = Find-Serve $servePidFile
     $env:DEV_SYNC_SEAT = 'other-seat'
     $r = Invoke-Heavy -Cancel
     Remove-Item Env:\DEV_SYNC_SEAT
@@ -138,7 +145,7 @@ try {
 
     # 3. Its caller going away still stops the server (the watchdog), so no orphan keeps the ports.
     $server = Start-Server 'test-seat'
-    $serve = Find-Serve $server.Id
+    $serve = Find-Serve $servePidFile
     Stop-Process -Id $server.Id -Force
     Check ($serve -and (Wait-Gone ([int]$serve.ProcessId))) 'the server stops when its caller goes away'
     if ($serve) { Stop-Process -Id $serve.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -221,7 +228,7 @@ try {
     $r = Invoke-Heavy -Status
     Check ($r.Code -eq 11 -and $r.Out -match "can't read the lock file") "-Status reports an unreadable lock file, not a free slot, exit 11 (exit $($r.Code))"
 } finally {
-    Remove-Item Env:\MAILCRANE_FAKE_CARGO_QUICK, Env:\MAILCRANE_FAKE_CARGO_FAIL, Env:\MAILCRANE_FAKE_CARGO_LOG, Env:\MAILCRANE_HEAVY_STUCK_MINUTES -ErrorAction SilentlyContinue
+    Remove-Item Env:\MAILCRANE_FAKE_CARGO_QUICK, Env:\MAILCRANE_FAKE_SERVE_PIDFILE, Env:\MAILCRANE_FAKE_CARGO_FAIL, Env:\MAILCRANE_FAKE_CARGO_LOG, Env:\MAILCRANE_HEAVY_STUCK_MINUTES -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match [regex]::Escape($lockDir) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

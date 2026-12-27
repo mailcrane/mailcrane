@@ -18,7 +18,7 @@ function Check([bool] $Ok, [string] $What) {
 
 # The fake gh: a .cmd that runs fake-gh.ps1 with the arguments. FAKE_GH_MODE: ok | hang-dispatch | hang-list |
 # no-new | fail-dispatch | notfound | ratelimit. FAKE_GH_RUN: success | failure | cancelled | running |
-# hang-view | no-download. A dispatch writes a flag file; the run list shows run 111, and 222 too once the flag exists.
+# hang-view | no-download. FAKE_GH_VIEW is the raw `pr view` answer. A dispatch writes a flag file; the run list shows run 111, and 222 too once the flag exists.
 $ghCmd = Join-Path $dir 'fake-gh.cmd'
 [IO.File]::WriteAllText($ghCmd, "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\fake-gh.ps1`" %*`r`n@exit /b %ERRORLEVEL%`r`n", (New-Object Text.ASCIIEncoding))
 $fake = @'
@@ -28,7 +28,7 @@ $flag = "$log.dispatched"
 $a = "$($args[0]) $($args[1])"
 $mode = $env:FAKE_GH_MODE
 switch ($a) {
-    'pr view' { '{"headRefName":"feat-x"}'; exit 0 }
+    'pr view' { if ($env:FAKE_GH_VIEW) { $env:FAKE_GH_VIEW } else { '{"headRefName":"feat-x","isCrossRepository":false}' }; exit 0 }
     'workflow run' {
         if ($mode -eq 'hang-dispatch') { Start-Sleep -Seconds 120 }
         if ($mode -eq 'fail-dispatch') { [Console]::Error.WriteLine('HTTP 422: nope'); exit 1 }
@@ -161,6 +161,19 @@ try {
     $r = Invoke-Script 'ok' 'hang-view' @('-Branch', 'feat-x', '-Android', 'A', '-CallTimeoutSeconds', '2')
     Check ($r.Ended -and $r.Code -eq 2 -and $r.Err -match 'reading the run timed out' -and $r.Err -match 'may still be going') "hung run view: exit 2 (got $($r.Code): $($r.Err))"
 
+    # isCrossRepository table (#3097): only a boolean false dispatches; true, missing, null, a string, a number, an
+    # empty string and an answer that is no object are refused, with no `workflow run` and no raw value echoed.
+    foreach ($v in @('{"headRefName":"feat-x","isCrossRepository":true}', '{"headRefName":"feat-x"}', '{"headRefName":"feat-x","isCrossRepository":null}', '{"headRefName":"feat-x","isCrossRepository":"false"}', '{"headRefName":"feat-x","isCrossRepository":0}', '{"headRefName":"feat-x","isCrossRepository":""}', 'null', '[]')) {
+        $env:FAKE_GH_VIEW = $v
+        $r = Invoke-Script 'ok' 'success' @('-Pr', '77', '-Android', 'A')
+        Check ($r.Code -eq 1 -and $r.Err -match 'fork' -and $r.Err -notmatch 'workflow run' -and $r.Log -notmatch 'workflow run') "refused, nothing dispatched, for pr view $v (got $($r.Code): $($r.Err); log: $($r.Log))"
+        if ($v -notmatch ':true\}') { Check ($r.Err -match "can't tell whether PR #77 is from a fork" -and $r.Err -notmatch '"false"') "says it can't tell for pr view $v (got: $($r.Err))" }
+    }
+    $env:FAKE_GH_VIEW = '{"headRefName":"feat-x","isCrossRepository":false}'
+    $r = Invoke-Script 'ok' 'success' @('-Pr', '77', '-Android', 'A')
+    Check ($r.Code -eq 0 -and $r.Log -match '(?m)^workflow run run-one-test\.yml --ref feat-x ') "isCrossRepository false dispatches (got $($r.Code): $($r.Err))"
+    Remove-Item Env:FAKE_GH_VIEW -ErrorAction SilentlyContinue
+
     # A failed dispatch, a 404 (rebase hint), the rate limit.
     $r = Invoke-Script 'fail-dispatch' 'success' @('-Branch', 'feat-x', '-Android', 'A')
     Check ($r.Code -eq 1 -and $r.Err -match 'dispatching the workflow failed' -and $r.Err -match 'HTTP 422') "failing dispatch: exit 1 (got $($r.Code): $($r.Err))"
@@ -170,7 +183,7 @@ try {
     Check ($r.Code -eq 3 -and $r.Err -match 'rate-limited') "rate limit: exit 3 (got $($r.Code): $($r.Err))"
     Check (@($r.Log -split "`n" | Where-Object { $_ -like 'workflow run*' }).Count -eq 2) "rate limit: the dispatch is tried twice, then stops (log: $($r.Log))"
 } finally {
-    Remove-Item Env:FAKE_GH_LOG, Env:FAKE_GH_MODE, Env:FAKE_GH_RUN, Env:FAKE_GH_KIND, Env:FLEET_GH_RATE_WAIT_SECONDS, Env:FLEET_GH_RETRY_SECONDS -ErrorAction SilentlyContinue
+    Remove-Item Env:FAKE_GH_VIEW, Env:FAKE_GH_LOG, Env:FAKE_GH_MODE, Env:FAKE_GH_RUN, Env:FAKE_GH_KIND, Env:FLEET_GH_RATE_WAIT_SECONDS, Env:FLEET_GH_RETRY_SECONDS -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

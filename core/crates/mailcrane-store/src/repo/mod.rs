@@ -3,6 +3,7 @@
 mod accounts;
 mod attachments;
 mod autocrypt;
+mod blocked;
 mod contacts;
 mod drafts;
 mod flags_owed;
@@ -23,6 +24,8 @@ mod settings;
 mod sign_in;
 mod smime;
 mod snooze;
+mod templates;
+mod text_budget;
 mod threads;
 mod trusted_images;
 
@@ -31,6 +34,7 @@ pub use autocrypt::{
     AutocryptPeer, AutocryptPeerKey, AutocryptSeen, PeerKeySource, PeerUpdate,
     MAX_AUTOCRYPT_KEY_BYTES, MAX_PEER_KEYS_PAGE,
 };
+pub use blocked::{BlockInsert, BlockKind, BlockedSender, MAX_BLOCKED_SENDERS};
 pub use contacts::Correspondent;
 pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, DraftUploadFloor,
@@ -68,6 +72,7 @@ pub use snooze::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
+pub use templates::{StoredTemplate, TemplateFields, TemplateId};
 pub use threads::{ThreadSummary, UnthreadedMessage};
 pub use trusted_images::{TrustKind, TrustedImageSender};
 

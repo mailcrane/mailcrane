@@ -293,6 +293,8 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
     Connection::open(&path)?.execute_batch(
         "DROP TRIGGER drafts_upload_leftover;
          DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
+             DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
          ALTER TABLE drafts DROP COLUMN upload_folder_id;
@@ -301,7 +303,11 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          ALTER TABLE drafts DROP COLUMN upload_uidnext;
          ALTER TABLE drafts DROP COLUMN upload_version;
          ALTER TABLE drafts DROP COLUMN upload_hashes;
+             DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
          ALTER TABLE pending_ops DROP COLUMN target_uidnext;
          ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
          ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -310,13 +316,21 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
          ALTER TABLE drafts DROP COLUMN security_scheme;
+         ALTER TABLE drafts DROP COLUMN security_chosen;
          ALTER TABLE outbox DROP COLUMN security_scheme;
+         ALTER TABLE outbox DROP COLUMN security_chosen;
          ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+         ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+         ALTER TABLE outbox DROP COLUMN give_up_from;
+         ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+         DROP INDEX idx_messages_text_bytes;
+         ALTER TABLE messages DROP COLUMN text_dropped;
+         ALTER TABLE messages DROP COLUMN text_bytes;
          DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 83);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(

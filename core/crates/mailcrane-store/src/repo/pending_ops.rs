@@ -2399,6 +2399,58 @@ impl Store {
         Ok(dropped)
     }
 
+    /// Takes `messages` out of the half-done `op` into an action of their
+    /// own at `step` (#2238): the ones of a step-0 move whose copy reached
+    /// the destination but that couldn't be finished after a renumber, so
+    /// the reset reports them as half-done and the rest of `op` as never
+    /// sent. The new action is `op`'s row as it is, with the step set, and
+    /// the messages keep their rows; a draft going with one of them goes
+    /// with the new action. Returns its id, or `None` when none of
+    /// `messages` is in `op`.
+    pub fn split_op_messages(
+        &self,
+        op: OpId,
+        messages: &[MessageId],
+        step: u8,
+    ) -> Result<Option<OpId>, StoreError> {
+        let tx = self.write_tx()?;
+        let mut taken = Vec::new();
+        for m in messages {
+            let in_op: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2)",
+                params![op.0, m.0],
+                |r| r.get(0),
+            )?;
+            if in_op {
+                taken.push(*m);
+            }
+        }
+        if taken.is_empty() {
+            return Ok(None);
+        }
+        let n = tx.execute(
+            "INSERT INTO pending_ops (account_id, kind, folder_id, dest_folder_id, step, attempts, \
+             next_attempt_at, created_at, last_error, keyword, target_uidvalidity, target_uidnext) \
+             SELECT account_id, kind, folder_id, dest_folder_id, ?2, attempts, next_attempt_at, \
+             created_at, last_error, keyword, target_uidvalidity, target_uidnext \
+             FROM pending_ops WHERE id = ?1",
+            params![op.0, step],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let new = tx.last_insert_rowid();
+        for m in &taken {
+            super::drafts::repoint_retired_in_tx(&tx, op.0, new, m.0)?;
+            tx.execute(
+                "UPDATE pending_op_messages SET op_id = ?2 WHERE op_id = ?1 AND message_id = ?3",
+                params![op.0, new, m.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(OpId(new)))
+    }
+
     /// Claims `op` just before it is sent (#655): counts the attempt now, in
     /// its own transaction, so from here on Undo and an opposite action see
     /// it as tried and leave it alone (`attempts = 0 AND step = 0` is the

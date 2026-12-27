@@ -239,8 +239,8 @@ fn search_finds_a_message_moved_into_an_unopened_folder() {
     assert_eq!(unified[0].account_id, m.account.0);
     assert_eq!(unified[0].folder_id, m.dest.0);
     // The conversation that showed it from the Inbox still lists it, in D.
-    let thread =
-        crate::threads::list_thread_messages(m.path.clone(), thread, None).expect("thread");
+    let thread = crate::threads::list_thread_messages(m.path.clone(), thread, None, Vec::new())
+        .expect("thread");
     assert!(thread.iter().any(|t| t.id == found[0].id), "{thread:?}");
 }
 

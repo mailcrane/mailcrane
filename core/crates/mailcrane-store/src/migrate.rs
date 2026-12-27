@@ -81,6 +81,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0073_snooze_kept_dots.sql"),
     include_str!("../migrations/0074_leftover_unread_spacing.sql"),
     include_str!("../migrations/0075_draft_upload_field_hashes.sql"),
+    include_str!("../migrations/0076_security_chosen.sql"),
+    include_str!("../migrations/0077_outbox_give_up_from.sql"),
+    include_str!("../migrations/0078_leftover_field_hashes.sql"),
+    include_str!("../migrations/0079_text_budget.sql"),
+    include_str!("../migrations/0080_one_time_fixups.sql"),
+    include_str!("../migrations/0081_keep_photo_details.sql"),
+    include_str!("../migrations/0082_templates.sql"),
+    include_str!("../migrations/0083_blocked_senders.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -408,12 +416,19 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668).
+        // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668), 0076's (#2492),
+        // 0077's (#2804), 0079's (#2124), 0081's (#3013).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
                 ", security_scheme INTEGER NOT NULL DEFAULT 0 \
                  CHECK (security_scheme IN (0, 1))",
+                "",
+            )
+            .replace(", give_up_from INTEGER NOT NULL DEFAULT 0", "")
+            .replace(
+                ", security_chosen INTEGER NOT NULL DEFAULT 0 \
+                 CHECK (security_chosen IN (0, 1))",
                 "",
             )
             .replace(
@@ -437,7 +452,17 @@ mod tests {
                 "",
             )
             .replace(
+                ", keep_photo_details INTEGER NOT NULL DEFAULT 0
+    CHECK (keep_photo_details IN (0, 1))",
+                "",
+            )
+            .replace(
                 ", text_state INTEGER NOT NULL DEFAULT 0 CHECK (text_state IN (0, 1, 2, 3))",
+                "",
+            )
+            .replace(", text_bytes INTEGER NOT NULL DEFAULT 0", "")
+            .replace(
+                ", text_dropped INTEGER NOT NULL DEFAULT 0 CHECK (text_dropped IN (0, 1))",
                 "",
             )
             .replace(
@@ -707,14 +732,21 @@ mod tests {
         // pending_ops (0031 adds its keyword column, with its own oracle),
         // drafts (0053 adds retired_by_op, #1476), the search index with its
         // triggers (0054 adds attachment_names, with its own oracle),
-        // and outbox (0055 adds the identity columns, #1661). accounts is
+        // outbox (0055 adds the identity columns, #1661) and rule_conditions
+        // (0083 adds the from_address and from_domain kinds, #3017, its own
+        // test in tests/schema.rs). accounts is
         // compared without the jmap_bearer column 0057 appends (#1194
         // review).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
-            if kind == "table" && matches!(name.as_str(), "pending_ops" | "drafts" | "outbox") {
+            if kind == "table"
+                && matches!(
+                    name.as_str(),
+                    "pending_ops" | "drafts" | "outbox" | "rule_conditions"
+                )
+            {
                 continue;
             }
             if name.starts_with("messages_fts") {
@@ -1529,6 +1561,42 @@ mod tests {
     }
 
     #[test]
+    fn the_text_budget_upgrade_counts_the_bytes_of_every_rows_text() -> R {
+        // #2124: the oracle is the table in the spec, bytes (not characters)
+        // of what messages_fts holds: a downloaded body with multi-byte text,
+        // a text part, and a row with no text. Nothing starts as dropped.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v79")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name, role) \
+             VALUES (1, 1, 'INBOX', 'Inbox', 'inbox'); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size, \
+             from_addr, body_state, text_state) VALUES \
+             (10, 1, 1, 'Fetched', 1, 1, 1, 'bob@example.com', 'fetched', 1), \
+             (11, 1, 2, 'Part', 1, 1, 1, 'bob@example.com', 'none', 2), \
+             (12, 1, 3, 'Headers only', 1, 1, 1, 'bob@example.com', 'none', 0); \
+             UPDATE messages_fts SET body_text = '\u{4f1a}\u{8b70} caf\u{e9} \u{1f600}' \
+             WHERE rowid = 10; \
+             UPDATE messages_fts SET body_text = 'plain words' WHERE rowid = 11;",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        let rows: Vec<(i64, i64, i64)> = conn
+            .prepare("SELECT id, text_bytes, text_dropped FROM messages ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        // 3 + 3 + 1 + 3 + 2 + 1 + 4 bytes; 11 bytes; none.
+        assert_eq!(rows, [(10, 17, 0), (11, 11, 0), (12, 0, 0)]);
+        // Only 0 and 1 can be stored as the flag.
+        assert!(conn
+            .execute("UPDATE messages SET text_dropped = 2 WHERE id = 10", [])
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_text_state_upgrade_marks_only_downloaded_bodies_as_searched() -> R {
         // #2052: the oracle is the Part A table. A message whose body was
         // downloaded had its text indexed with it (1); one without a body
@@ -1731,6 +1799,57 @@ mod tests {
                 .collect::<Result<_, _>>()?;
             assert_eq!(kept, want, "{table}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_block_list_rebuild_keeps_every_rule_condition() -> R {
+        // #3017: 0083 adds the from_address and from_domain kinds to
+        // rule_conditions. Every condition, in order, stays as it was, a
+        // rule's delete still takes its conditions, the new kinds can be
+        // stored and an unknown kind is still refused.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Blocked senders (#3017)")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO rules (id, account_id, name, position) VALUES \
+             (4, 1, 'r', 0), (5, NULL, 's', 1); \
+             INSERT INTO rule_conditions (rule_id, position, kind, value) VALUES \
+             (4, 0, 'from', 'ann'), (4, 1, 'to_cc', 'me'), (4, 2, 'subject', 'Hi'), \
+             (5, 0, 'has_attachment', ''), (5, 1, 'list_id', 'l.example'), \
+             (5, 2, 'older_than_days', '30');",
+        )?;
+        let rows = |c: &Connection| -> Result<Vec<(i64, i64, String, String)>, rusqlite::Error> {
+            c.prepare(
+                "SELECT rule_id, position, kind, value FROM rule_conditions \
+                 ORDER BY rule_id, position",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
+        };
+        let kept = rows(&conn)?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(rows(&conn)?, kept);
+        conn.execute_batch(
+            "INSERT INTO rule_conditions (rule_id, position, kind, value) VALUES \
+             (4, 3, 'from_address', 'ann@example.org'), (4, 4, 'from_domain', 'example.net');",
+        )?;
+        assert!(conn
+            .execute(
+                "INSERT INTO rule_conditions (rule_id, position, kind) VALUES (4, 5, 'nope')",
+                [],
+            )
+            .is_err());
+        conn.execute("DELETE FROM rules WHERE id = 4", [])?;
+        let left: i64 = conn.query_row(
+            "SELECT count(*) FROM rule_conditions WHERE rule_id = 4",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, 0, "the cascade still works");
         Ok(())
     }
 }

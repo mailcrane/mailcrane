@@ -569,6 +569,8 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
         db.execute_batch(
             "DROP TRIGGER drafts_upload_leftover;
              DROP TABLE jmap_search_rows;
+             DROP TABLE templates;
+             DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
              ALTER TABLE drafts DROP COLUMN upload_folder_id;
@@ -577,7 +579,11 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
              ALTER TABLE drafts DROP COLUMN upload_uidnext;
              ALTER TABLE drafts DROP COLUMN upload_version;
              ALTER TABLE drafts DROP COLUMN upload_hashes;
+             DROP TABLE one_time_fixups;
              ALTER TABLE drafts DROP COLUMN upload_field_hashes;
+             ALTER TABLE drafts DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox DROP COLUMN keep_photo_details;
+             ALTER TABLE outbox_deleted DROP COLUMN keep_photo_details;
              ALTER TABLE pending_ops DROP COLUMN target_uidnext;
              ALTER TABLE pending_ops DROP COLUMN target_uidvalidity;
              ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
@@ -608,8 +614,16 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
              DROP TABLE snippet_repairs;
              ALTER TABLE folders DROP COLUMN first_sync_failures;
              ALTER TABLE drafts DROP COLUMN security_scheme;
+             ALTER TABLE drafts DROP COLUMN security_chosen;
              ALTER TABLE outbox DROP COLUMN security_scheme;
+             ALTER TABLE outbox DROP COLUMN security_chosen;
              ALTER TABLE outbox_deleted DROP COLUMN security_scheme;
+             ALTER TABLE outbox_deleted DROP COLUMN security_chosen;
+             ALTER TABLE outbox DROP COLUMN give_up_from;
+             ALTER TABLE outbox_deleted DROP COLUMN give_up_from;
+             DROP INDEX idx_messages_text_bytes;
+             ALTER TABLE messages DROP COLUMN text_dropped;
+             ALTER TABLE messages DROP COLUMN text_bytes;
              DROP TABLE smime_cert_addresses; DROP TABLE smime_certs;
              PRAGMA user_version = 49;",
         )?;

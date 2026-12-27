@@ -15,14 +15,14 @@
 //! one. That can remove an image drawn at 2 px or less at most, which was
 //! not visible anyway.
 
-use super::visible::{font_attr_size, font_set, FontSet};
+use super::visible::{font_attr_size, tracker_font_set, FontSet};
 use super::{
     css_number, dimension_px_at, hidden, holds_open, html_dimension, split_important, unescape,
 };
 
 /// What a child of one element inherits or resolves against.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Context {
+pub(crate) struct Context {
     /// The computed font size in px.
     pub(super) font_px: f32,
     /// The definite width in px a `%` width resolves against, if any. A
@@ -38,10 +38,20 @@ pub(super) struct Context {
 impl Context {
     /// The root: the default 16 px font (a message can't set the root's), no
     /// definite size.
-    pub(super) const ROOT: Self = Self {
+    pub(crate) const ROOT: Self = Self {
         font_px: 16.0,
         width_px: None,
         height_px: None,
+    };
+
+    /// Ancestors the reader can't be sure of: a huge font and a huge box, so
+    /// only a size that is tiny whatever the ancestors are prices as tiny
+    /// (an `em` or a `%` never does). The quote split prices images in it
+    /// once its rough stack may differ from html5ever's (#2953 review).
+    pub(crate) const UNSURE: Self = Self {
+        font_px: 1.0e6,
+        width_px: Some(1.0e6),
+        height_px: Some(1.0e6),
     };
 }
 
@@ -256,9 +266,10 @@ pub(super) fn context_of(name: &str, attrs: &[(&str, &str)], parent: Context) ->
         })
         .collect();
 
-    // Read as the visible-text check reads it (#2945): `<font size>`, then the
-    // style's `font-size` and `font`, which win over it.
-    let font_px = match winning(&decls, |d| font_set(&d.prop, d.value)) {
+    // Read as the visible-text check reads it (#2945), but for a viewport unit
+    // (#2939): `<font size>`, then the style's `font-size` and `font`, which
+    // win over it.
+    let font_px = match winning(&decls, |d| tracker_font_set(&d.prop, d.value)) {
         Some(FontSet::Size(size) | FontSet::AtLeast(size)) => {
             css_number::saturate(size.px(parent.font_px))
         }

@@ -1306,6 +1306,38 @@ mod suite {
         server.shutdown().await;
     }
 
+    /// #3047: a user signed out on the server's side gets
+    /// `[AUTHENTICATIONFAILED]` for the right password, by LOGIN and by
+    /// AUTHENTICATE PLAIN; the other user still logs in; an empty list lets
+    /// them back in.
+    #[tokio::test]
+    async fn a_signed_out_user_is_refused_until_restored() {
+        let (server, _) = two_user_server().await;
+        server.set_signed_out(vec!["b@example.org".to_owned()]);
+        let (_, reply) = imap_login(&server, "b@example.org", "q").await;
+        assert!(reply.starts_with("l1 NO [AUTHENTICATIONFAILED]"), "{reply}");
+        let (_, wrong) = imap_login(&server, "b@example.org", "x").await;
+        assert!(wrong.starts_with("l1 NO authentication failed"), "{wrong}");
+        let (_, other) = imap_login(&server, "a@example.org", "p").await;
+        assert!(other.starts_with("l1 OK"), "{other}");
+
+        let mut stream = open_tls(server.addr(), server.root_cert_der()).await;
+        let _ = imap_read_line(&mut stream).await;
+        stream
+            .write_all(b"a1 AUTHENTICATE PLAIN\r\n")
+            .await
+            .expect("authenticate");
+        assert!(imap_read_line(&mut stream).await.starts_with('+'));
+        // "\0b@example.org\0q"
+        let plain = imap_exchange(&mut stream, "a1", b"AGJAZXhhbXBsZS5vcmcAcQ==\r\n").await;
+        assert!(plain.starts_with("a1 NO [AUTHENTICATIONFAILED]"), "{plain}");
+
+        server.set_signed_out(Vec::new());
+        let (_, back) = imap_login(&server, "b@example.org", "q").await;
+        assert!(back.starts_with("l1 OK"), "{back}");
+        server.shutdown().await;
+    }
+
     /// #1403: mail delivered to the second user wakes only their IDLE, and
     /// a session dropped mid-IDLE ends on their mailbox.
     #[tokio::test]
@@ -1344,6 +1376,55 @@ mod suite {
         assert_eq!(server.mailbox().live_connections().await, 1);
         server.shutdown().await;
     }
+
+    /// #3002: `DelayBodyFetch` holds each FETCH that carries bodies, and
+    /// leaves header and flag fetches at full speed.
+    #[tokio::test]
+    async fn delay_body_fetch_holds_only_body_fetches() {
+        let delay = Duration::from_millis(1500);
+        let server = FakeImap::builder()
+            .user("a@example.org", "p")
+            .folder(
+                "INBOX",
+                vec![b"From: x@example.com\r\nSubject: A\r\n\r\nBody text".to_vec()],
+            )
+            .fault(Fault::DelayBodyFetch(delay))
+            .start()
+            .await
+            .expect("server starts");
+        let (mut a, reply) = imap_login(&server, "a@example.org", "p").await;
+        assert!(reply.starts_with("l1 OK"), "{reply}");
+        let selected = imap_exchange(&mut a, "s1", b"s1 SELECT INBOX\r\n").await;
+        assert!(selected.contains("s1 OK"), "{selected}");
+
+        let started = std::time::Instant::now();
+        let flags = imap_exchange(&mut a, "f1", b"f1 UID FETCH 1:* (UID FLAGS)\r\n").await;
+        let headers = imap_exchange(
+            &mut a,
+            "f2",
+            b"f2 UID FETCH 1 (UID BODY.PEEK[HEADER.FIELDS (SUBJECT)])\r\n",
+        )
+        .await;
+        let quick = started.elapsed();
+        assert!(
+            flags.contains("f1 OK") && headers.contains("f2 OK"),
+            "{flags}{headers}"
+        );
+        assert!(
+            quick < delay,
+            "header and flag fetches aren't held: {quick:?}"
+        );
+
+        let started = std::time::Instant::now();
+        let body = imap_exchange(&mut a, "f3", b"f3 UID FETCH 1 (UID BODY.PEEK[])\r\n").await;
+        let held = started.elapsed();
+        assert!(
+            body.contains("Body text") && body.contains("f3 OK"),
+            "{body}"
+        );
+        assert!(held >= delay, "the body fetch waits: {held:?}");
+        server.shutdown().await;
+    }
 }
 
 /// #982: only bare LFs become CRLF; CRLF and 8-bit bytes are kept.
@@ -1354,4 +1435,32 @@ fn crlf_fixes_bare_line_feeds_only() {
     assert_eq!(crate::crlf(b"caf\xe9\r\n"), b"caf\xe9\r\n");
     assert_eq!(crate::crlf(b"lone\r"), b"lone\r");
     assert_eq!(crate::crlf(b""), b"");
+}
+
+/// #3002: which FETCH lines carry message bytes beyond the header.
+#[test]
+fn fetches_body_tells_body_fetches_from_header_and_flag_fetches() {
+    use crate::imap::fetches_body;
+    for body in [
+        "UID FETCH 1:50 (UID RFC822.SIZE BODY.PEEK[]<0.1048577>)",
+        "UID FETCH 7 (UID BODY.PEEK[1.2]<0.262144>)",
+        "FETCH 1 BODY[]",
+        "FETCH 1 (BODY[TEXT])",
+        "UID FETCH 3 (BINARY.PEEK[1])",
+        "FETCH 1:* RFC822",
+        "UID FETCH 2 (UID RFC822.TEXT)",
+    ] {
+        assert!(fetches_body(body), "a body fetch: {body}");
+    }
+    for other in [
+        "UID FETCH 1:* (UID FLAGS)",
+        "UID FETCH 1:50 (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])",
+        "FETCH 1 (BODY[HEADER] RFC822.HEADER BINARY.SIZE[1] BODYSTRUCTURE)",
+        "FETCH 1 (X-BODY[1])",
+        "UID SEARCH BODY[]",
+        "SELECT INBOX",
+        "UID STORE 1 +FLAGS (\\SEEN)",
+    ] {
+        assert!(!fetches_body(other), "not a body fetch: {other}");
+    }
 }

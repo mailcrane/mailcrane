@@ -2114,6 +2114,54 @@ async fn a_partly_copied_move_cut_off_keeps_the_uncopied_message() {
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
+/// #2238: a batch of two whose COPY reached Archive for the first only, and
+/// the renumbered inbox holds the first twice, so it can't be told apart
+/// and stays. The first is in both folders, so it is reported as unfinished
+/// (half-done); the second never reached the server and is reported as an
+/// action that never started, each with its own message.
+#[tokio::test]
+async fn a_copied_message_that_cant_be_finished_is_reported_unfinished_beside_one_never_copied() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let (first_id, second_id) = (s.message(1), s.message(2));
+    act_on(&s, &[1, 2], Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    // As if the server had copied the first message only.
+    imap.mailbox()
+        .replace_folder("Archive", vec![with_id(1)])
+        .await;
+    renumber_inbox_keeping_archive(&imap, &s, &[1, 1, 2]).await;
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(report.failed, 2, "both reported");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 2, "nothing deleted");
+    assert_eq!(copies_of(&imap, "INBOX", 2).await, 1);
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    let reported: Vec<(SyncErrorKind, Vec<MessageId>)> = events
+        .all()
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::ActionFailed {
+                reason,
+                message_ids,
+                ..
+            } => Some((*reason, message_ids.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported.len(), 2, "one report each: {reported:?}");
+    assert!(reported.contains(&(SyncErrorKind::FolderResetUnfinished, vec![first_id])));
+    assert!(reported.contains(&(SyncErrorKind::FolderReset, vec![second_id])));
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
 /// #2204 review: another op of the folder hits the renumber and the
 /// destination refuses the step-0 move's search for now every time. The
 /// tries are counted on the move, so after COPY_SEARCH_TRIES the folder is
