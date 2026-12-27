@@ -47,6 +47,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** The Reply all thresholds offered (#3020): 0 is Never ask, 10 the default. */
 internal val REPLY_ALL_THRESHOLDS = listOf(0, 5, 10, 20, 50)
@@ -113,40 +115,52 @@ class RecipientChecksViewModel
                 _state.update { it.copy(input = "", error = null) }
                 return
             }
-            save(settings.ownDomains + domain, clearInput = true)
+            save(clearInput = true) { list ->
+                if (list.any { it.equals(domain, ignoreCase = true) }) list else list + domain
+            }
         }
 
         fun remove(domain: String) {
-            val settings = _state.value.settings ?: return
-            save(settings.ownDomains - domain, clearInput = false)
+            if (_state.value.settings == null) return
+            save(clearInput = false) { it - domain }
         }
 
         /** Back to the default from the account's address: its domain, or none for a free-mail address. */
         fun reset() {
             if (_state.value.settings == null) return
-            save(null, clearInput = false)
+            save(clearInput = false) { null }
         }
 
+        /** One list save at a time, so each edit builds on the one before it (#3020 review). */
+        private val saving = Mutex()
+
+        /**
+         * Saves [edit] of the list as last saved, in turn: a quick second add or remove waits for the first and
+         * applies to its result, so neither is lost. [edit] gives null to go back to the default.
+         */
         private fun save(
-            domains: List<String>?,
             clearInput: Boolean,
+            edit: (List<String>) -> List<String>?,
         ) {
             viewModelScope.launch {
-                try {
-                    val saved = core.setOwnDomains(accountId, domains)
-                    _state.update {
-                        it.copy(settings = saved, input = if (clearInput) "" else it.input, error = null)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    val error =
-                        when (e) {
-                            is SettingsFailure.InvalidDomain -> OwnDomainError.NOT_A_DOMAIN
-                            is SettingsFailure.TooManyDomains -> OwnDomainError.TOO_MANY
-                            else -> OwnDomainError.NOT_SAVED
+                saving.withLock {
+                    val current = _state.value.settings ?: return@withLock
+                    try {
+                        val saved = core.setOwnDomains(accountId, edit(current.ownDomains))
+                        _state.update {
+                            it.copy(settings = saved, input = if (clearInput) "" else it.input, error = null)
                         }
-                    _state.update { it.copy(error = error) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val error =
+                            when (e) {
+                                is SettingsFailure.InvalidDomain -> OwnDomainError.NOT_A_DOMAIN
+                                is SettingsFailure.TooManyDomains -> OwnDomainError.TOO_MANY
+                                else -> OwnDomainError.NOT_SAVED
+                            }
+                        _state.update { it.copy(error = error) }
+                    }
                 }
             }
         }

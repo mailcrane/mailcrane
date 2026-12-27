@@ -246,8 +246,10 @@ impl Store {
 /// Most people a Reply all can be set to ask at (#3020); the column's check.
 pub const MAX_REPLY_ALL_THRESHOLD: u32 = 1000;
 
-/// Longest own-domain list text kept, in bytes (#3020): about 200 domains.
-pub const MAX_OWN_DOMAINS_BYTES: usize = 16 * 1024;
+/// Longest own-domain list text kept, in bytes (#3020): room for the core's
+/// 100 domains at DNS's longest name (253 bytes, RFC 1035 §2.3.4), each
+/// quoted with a comma, so a list the core allows is never refused here.
+pub const MAX_OWN_DOMAINS_BYTES: usize = 32 * 1024;
 
 /// An account's recipient checks in Compose (#3020), as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]

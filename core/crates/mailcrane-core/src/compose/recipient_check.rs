@@ -152,7 +152,7 @@ pub fn set_own_domains(
     let json = match list {
         Some(list) => {
             let cleaned = clean_own_domains(list)?;
-            Some(serde_json::to_string(&cleaned).map_err(|_| OwnDomainsError::TooMany)?)
+            Some(serde_json::to_string(&cleaned).map_err(|_| OwnDomainsError::Storage)?)
         }
         None => None,
     };
@@ -182,10 +182,11 @@ pub fn outside_recipients(own_domains: &[String], to: &[String], cc: &[String]) 
             let Some((_, domain)) = address.email.rsplit_once('@') else {
                 continue;
             };
-            let Some(domain) = normalize(BlockKind::Domain, domain) else {
-                continue;
-            };
-            let inside = own_domains.iter().any(|own| domain_in(&domain, own));
+            // A domain that parses but doesn't normalise (a bare IPv4
+            // address, a Punycode label that doesn't decode) can't be under
+            // any own domain, so it is outside, never skipped (#3020 review).
+            let inside = normalize(BlockKind::Domain, domain)
+                .is_some_and(|domain| own_domains.iter().any(|own| domain_in(&domain, own)));
             if !inside && seen.insert(address.email.to_lowercase()) {
                 out.push(address.email);
             }
@@ -202,9 +203,12 @@ pub fn needs_reply_all_confirm(count: usize, threshold: u32) -> bool {
 
 /// How many people a Reply all to `message` reaches: the To and Cc of the
 /// draft [`super::prepare_reply`] would make, so the count is the one
-/// Compose shows (the account's own addresses and identities left out).
-/// Before the body is downloaded, from the header row: the sender and every
-/// To and Cc address once, ignoring case, less the account's address.
+/// Compose shows (the account's address left out). Before the body is
+/// downloaded, an estimate from the header row: the sender and every To and
+/// Cc address once, ignoring case, less the account's address. The row has
+/// no Reply-To, so a message with one can count one more or one fewer than
+/// the draft will; the question is a reminder, and Compose shows the real
+/// list either way.
 pub fn reply_all_reach(store: &Store, message: MessageId) -> Result<usize, ReplyError> {
     match super::prepare_reply(store, message, ReplyKind::ReplyAll, "") {
         Ok(draft) => Ok(draft.to.len() + draft.cc.len()),

@@ -85,6 +85,21 @@ class ComposeOutsideRecipientsTest {
     }
 
     @Test
+    fun theNextMessageReadsTheOwnDomainsAgain() {
+        val core = core()
+        val vm = compose(core)
+        vm.onRecipientInput(RecipientField.TO, "eve@other.example,")
+        assertEquals(listOf("eve@other.example"), vm.state.value.outsideRecipients)
+        // Settings adds other.example while this view model lives on: the next message must see it.
+        core.ownDomains = mapOf(1L to listOf("corp.example", "other.example"))
+        vm.reset()
+        vm.start(1)
+        vm.onRecipientInput(RecipientField.TO, "eve@other.example,")
+        assertEquals(emptyList<String>(), vm.state.value.outsideRecipients)
+        assertEquals(listOf(1L, 1L), core.ownDomainsRead)
+    }
+
+    @Test
     fun replyAllUnderTheThresholdOpensAtOnce() {
         val core = core().apply { replyAllCount = null }
         val vm = views.make(ReplyAllConfirmViewModel::class) { ReplyAllConfirmViewModel(core) }

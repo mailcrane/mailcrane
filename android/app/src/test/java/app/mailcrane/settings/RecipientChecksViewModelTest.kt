@@ -4,6 +4,7 @@ import app.mailcrane.core.AccountSettingsCore
 import app.mailcrane.core.RecipientCheckSettings
 import app.mailcrane.core.SettingsFailure
 import app.mailcrane.ui.ViewModelsUnderTest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -43,6 +44,9 @@ class RecipientChecksViewModelTest {
         var noteFails = false
         val thresholds = mutableListOf<Int>()
 
+        /** When set, each list save waits for it, as a slow disk would. */
+        var gate: CompletableDeferred<Unit>? = null
+
         override suspend fun getRecipientChecks(accountId: Long): RecipientCheckSettings {
             if (readFails) throw SettingsFailure.Storage()
             return saved
@@ -59,6 +63,7 @@ class RecipientChecksViewModelTest {
             accountId: Long,
             domains: List<String>?,
         ): RecipientCheckSettings {
+            gate?.await()
             saveFails?.let { throw it }
             saved =
                 if (domains == null) {
@@ -86,6 +91,20 @@ class RecipientChecksViewModelTest {
     }
 
     private fun vm(core: Fake) = views.make(RecipientChecksViewModel::class) { RecipientChecksViewModel(core, 7) }
+
+    @Test
+    fun aSecondEditWhileTheFirstSavesKeepsBoth() {
+        val core = Fake().apply { gate = CompletableDeferred() }
+        val vm = vm(core)
+        vm.onInput("a.example")
+        vm.add()
+        vm.onInput("b.example")
+        vm.add()
+        vm.remove("corp.example")
+        core.gate!!.complete(Unit)
+        assertEquals(listOf("a.example", "b.example"), core.saved.ownDomains)
+        assertEquals(core.saved, vm.state.value.settings)
+    }
 
     @Test
     fun addsACleanedDomainAndRemovesOne() {

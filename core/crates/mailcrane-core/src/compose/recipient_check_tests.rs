@@ -79,6 +79,20 @@ fn outside_is_by_domain_label_by_label() {
     }
 }
 
+/// A domain that doesn't normalise can't be under an own domain: it is
+/// noted, never skipped (#3020 review). An entry that doesn't parse as an
+/// address at all (`ops@[192.0.2.1]`) is an invalid chip Compose won't send.
+#[test]
+fn an_unnormalisable_domain_is_outside() {
+    let domains = own(&["corp.example"]);
+    // A Punycode label that doesn't decode, and a bare IPv4 address: both
+    // parse as addresses, neither normalises as a domain.
+    for entry in ["x@xn--a.example", "y@1.2.3.4"] {
+        let got = outside_recipients(&domains, &strings(&[entry]), &[]);
+        assert_eq!(got, [entry], "{entry}");
+    }
+}
+
 #[test]
 fn outside_lists_to_and_cc_once_and_never_bcc() {
     let domains = own(&["corp.example"]);

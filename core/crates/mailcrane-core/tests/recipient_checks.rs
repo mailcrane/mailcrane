@@ -202,3 +202,27 @@ fn reply_all_reach_of_a_missing_message_is_not_found() {
         Err(mailcrane_core::compose::ReplyError::NotFound)
     );
 }
+
+/// The most domains the core allows, each as long as DNS allows, save:
+/// the store's size limit never refuses a list the core accepts (#3020 review).
+#[test]
+fn the_longest_allowed_list_saves() {
+    let (store, account) = store_with("ann@corp.example");
+    let label = "a".repeat(63);
+    let domains: Vec<String> = (0..MAX_OWN_DOMAINS)
+        .map(|i| {
+            format!(
+                "{i:03}{}.{label}.{label}.{}.example",
+                &label[3..],
+                &label[..53]
+            )
+        })
+        .collect();
+    assert!(
+        domains.iter().all(|d| d.len() == 253),
+        "{}",
+        domains[0].len()
+    );
+    let saved = set_own_domains(&store, account, Some(&domains)).expect("saved");
+    assert_eq!(saved.own_domains.len(), MAX_OWN_DOMAINS);
+}

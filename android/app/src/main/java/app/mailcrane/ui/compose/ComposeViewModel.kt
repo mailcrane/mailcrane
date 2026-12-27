@@ -2704,6 +2704,8 @@ class ComposeViewModel
         /** Clears the message once the screen has handled [ComposeUiState.result], ready for the next one. */
         fun reset() {
             closedSession = startedSession
+            // The next message reads the own domains again: Settings may have changed them meanwhile (#3020 review).
+            ownDomains.clear()
             startGeneration++
             messageGeneration++
             // A load still running belongs to the old message (#435): stop it, and its end mustn't unlock anything.
@@ -2739,7 +2741,10 @@ class ComposeViewModel
         // Last in the class (rule 122): everything it reads is declared above. With the crypto flag off, nothing is
         // asked (#529).
 
-        /** Each From account's own domains for the outside note (#3020), read once per Compose. */
+        /**
+         * Each From account's own domains for the outside note (#3020), read once per message: [reset] clears it, as
+         * this view model outlives one Compose. Only a read that worked is kept.
+         */
         private val ownDomains = mutableMapOf<Long, List<String>>()
 
         /**
@@ -2752,15 +2757,27 @@ class ComposeViewModel
                 if (account == null) {
                     emptyList()
                 } else {
-                    ownDomains[account] ?: runCatching { core.outsideNoteDomains(account) }
-                        .getOrDefault(emptyList())
-                        .also { ownDomains[account] = it }
+                    ownDomains[account] ?: try {
+                        core.outsideNoteDomains(account).also { ownDomains[account] = it }
+                    } catch (e: CancellationException) {
+                        // A newer query took over: its own read follows, and nothing is kept from this one.
+                        throw e
+                    } catch (_: Exception) {
+                        // Unreadable: no note this time, and the next change asks again.
+                        emptyList()
+                    }
                 }
             val outside =
                 if (domains.isEmpty() || query.to.isEmpty() && query.cc.isEmpty()) {
                     emptyList()
                 } else {
-                    runCatching { core.outsideRecipients(domains, query.to, query.cc) }.getOrDefault(emptyList())
+                    try {
+                        core.outsideRecipients(domains, query.to, query.cc)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
                 }
             _state.update {
                 if (it.outsideQuery() == query) it.copy(outsideRecipients = outside, outsideOf = domains) else it
