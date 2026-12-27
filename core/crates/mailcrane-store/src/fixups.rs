@@ -43,11 +43,14 @@ fn free_space() -> Option<u64> {
 /// value without clearing them, and the old text stays in the file and in the
 /// log until then.
 ///
-/// Housekeeping, so nothing here stops the open: a file that is busy, full or
-/// read-only, or less `room` than the files take (a copy of the database is
-/// needed), leaves no name, and its time `now` goes in
-/// `one_time_fixup_failures`; the step is not tried again for
-/// [`VACUUM_RETRY_AFTER`] (#2916). A store of this process that is migrating
+/// Housekeeping, so nothing here stops the open: a failure leaves no name.
+/// Less `room` than the files take (a copy of the database is needed), a full
+/// disk or an I/O error also writes its time `now` in
+/// `one_time_fixup_failures`, and the step is not tried again for
+/// [`VACUUM_RETRY_AFTER`] (#2916): each try rewrites the whole file. Any other
+/// failure, such as a busy or read-only file, fails before that I/O, so the
+/// step stays due at the next open: a back-off would keep the stripped
+/// secrets in the file for days (#3118 review, AGENTS.md §4.3). A store of this process that is migrating
 /// or rewriting makes this one skip the step, not wait. An in-memory database
 /// has no file and is skipped. Nothing is logged: an error could name a path
 /// or a value.
@@ -94,16 +97,26 @@ fn vacuum_locked(
         .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
         .sum::<u64>();
     // The usual wait for other connections (#2916), not a migration's: a
-    // busy file fails after it and counts as a failure.
+    // busy file gives up after it.
     conn.busy_timeout(crate::BUSY_TIMEOUT)?;
-    if room.is_some_and(|room| room < size) || rewrite(conn).is_err() {
-        // A time that can't be written (a full or read-only disk) only means
-        // the step is tried again at the next open.
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO one_time_fixup_failures (name, failed_at) VALUES (?1, ?2)",
-            rusqlite::params![name, now],
-        );
-        return Ok(());
+    let failed = if room.is_some_and(|room| room < size) {
+        Some(true)
+    } else {
+        rewrite(conn).err().map(|e| backs_off(&e))
+    };
+    match failed {
+        None => {}
+        Some(true) => {
+            // A time that can't be written (a full or read-only disk) only
+            // means the step is tried again at the next open.
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO one_time_fixup_failures (name, failed_at) VALUES (?1, ?2)",
+                rusqlite::params![name, now],
+            );
+            return Ok(());
+        }
+        // Due again at the next open (#3118 review).
+        Some(false) => return Ok(()),
     }
     #[cfg(test)]
     tests::REWRITES
@@ -113,6 +126,17 @@ fn vacuum_locked(
     // A name that can't be written only means the rewrite runs once more.
     let _ = mark_done(conn, name);
     Ok(())
+}
+
+/// Whether a failed rewrite waits [`VACUUM_RETRY_AFTER`]: only a full disk
+/// or an I/O error, the heavy failures #2916 is about. A busy or locked file
+/// (a `VACUUM` that couldn't start, or a log a reader still holds) costs no
+/// rewrite, so it is tried again at the next open.
+fn backs_off(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::SystemIoFailure)
+    )
 }
 
 /// The file behind `conn`; `None` in memory.
@@ -353,10 +377,12 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_file_fails_after_the_usual_timeout_and_backs_off() -> R {
+    fn a_busy_file_gives_up_after_the_usual_timeout_and_stays_due() -> R {
         // #2916: the step waited up to the migration's 600 s for the write
         // lock. The holder lets go a little after the usual timeout, so a
-        // longer wait would have rewritten the file.
+        // longer wait would have rewritten the file. A busy file costs no
+        // rewrite, so it records no failure and is tried at the next open
+        // (#3118 review): no back-off keeps the stripped secrets for days.
         let (_dir, path, mut conn) = file_db()?;
         let holder = Connection::open(&path)?;
         holder.execute_batch("BEGIN IMMEDIATE")?;
@@ -370,9 +396,23 @@ mod tests {
         release.join().map_err(|_| "holder thread")??;
         assert!(!marked(&conn)?, "waited past the usual timeout");
         assert!(took < Duration::from_secs(60), "took {took:?}");
-        // Written once the holder let go.
-        assert_eq!(failed_at(&conn)?, Some(T));
+        assert_eq!(failed_at(&conn)?, None);
+        assert!(due(&conn, NAME, T + 1)?, "not due at the next open");
+        // And the next open does it.
+        vacuum_locked(&mut conn, NAME, None, T + 1)?;
+        assert!(marked(&conn)?);
         Ok(())
+    }
+
+    #[test]
+    fn only_a_full_disk_or_an_io_error_backs_off() {
+        let err = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert!(backs_off(&err(rusqlite::ffi::SQLITE_FULL)));
+        assert!(backs_off(&err(rusqlite::ffi::SQLITE_IOERR)));
+        // A log a reader still holds comes back as SQLITE_BUSY from `rewrite`.
+        assert!(!backs_off(&err(rusqlite::ffi::SQLITE_BUSY)));
+        assert!(!backs_off(&err(rusqlite::ffi::SQLITE_LOCKED)));
+        assert!(!backs_off(&err(rusqlite::ffi::SQLITE_READONLY)));
     }
 
     #[test]
