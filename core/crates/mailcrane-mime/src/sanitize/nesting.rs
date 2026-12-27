@@ -5765,6 +5765,7 @@ mod tests {
         for head in [
             "<p><b></p>",
             "<p><b><i></p>",
+            "<p><i></p>",
             "<b><p></b>x</p>",
             "<a><b></a>",
         ] {
@@ -5777,6 +5778,12 @@ mod tests {
                 "<math><mi>",
                 "<math><foreignObject><svg>",
                 "<svg><object>",
+                // Text in an integration point reopens the copy inside it, above the `<svg>` or `<math>`, so the
+                // end tag pops only that copy (review of #3146).
+                "<math><mi>x",
+                "<svg><desc>x",
+                "<svg><foreignObject>x",
+                "<math><mtext>x",
             ] {
                 for end in [
                     "</b>", "</i>", "</a>", "</nobr>", "</span>", "</div>", "</svg>",
