@@ -364,6 +364,8 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              ALTER TABLE draft_upload_leftovers DROP COLUMN unread_passes;
              DROP TABLE templates;
              DROP TABLE imap_search_rows;
+             DROP TRIGGER gone_copies_remember;
+             DROP TABLE gone_copies;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              ALTER TABLE drafts DROP COLUMN security_chosen;

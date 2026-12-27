@@ -646,11 +646,16 @@ fn ranked_thread(origin: bool) -> String {
     // resolves `keep` once, not per row (#2905 review): the `IN`s over it
     // aren't correlated, so each is built once and looked up by index. No
     // NULL header on either side of the copies' `IN`, which would make
-    // SQLite scan the whole set to tell NULL from false.
+    // SQLite scan the whole set to tell NULL from false. A kept id whose
+    // row was deleted (the message moved, #2940) is found in `gone_copies`,
+    // so its copy in the new folder is still kept.
     format!(
         "WITH keep_set AS (\
            SELECT k.id, k.message_id_header, k.date, k.size \
-           FROM json_each(?3) j JOIN messages k ON k.id = j.value), \
+           FROM json_each(?3) j JOIN messages k ON k.id = j.value \
+           UNION ALL \
+           SELECT g.id, g.message_id_header, g.date, g.size \
+           FROM json_each(?3) j JOIN gone_copies g ON g.id = j.value), \
          r AS (\
            SELECT c.*, \
              ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n, \

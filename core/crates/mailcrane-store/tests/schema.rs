@@ -37,6 +37,8 @@ fn every_table_and_index_exists() -> R {
             // Held-back flag changes owed a re-read (#708).
             "flags_owed",
             "folders",
+            // What deleted messages were, for a day (#2940).
+            "gone_copies",
             "held_syncs",
             // Rows an IMAP server search stored (#3116).
             "imap_search_rows",
@@ -127,6 +129,9 @@ fn every_table_and_index_exists() -> R {
         "idx_smime_cert_addresses_address",
         // Rebuilt with the rule conditions table (#3017).
         "idx_rule_conditions_rule",
+        // What deleted messages were (#2940).
+        "idx_gone_copies_folder",
+        "idx_gone_copies_gone_at",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -158,7 +163,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 84);
+    assert_eq!(store.schema_version()?, 85);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -169,7 +174,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 84);
+    assert_eq!(store.schema_version()?, 85);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }
