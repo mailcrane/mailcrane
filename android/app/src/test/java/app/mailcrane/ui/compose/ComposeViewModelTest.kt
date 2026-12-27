@@ -2461,6 +2461,15 @@ class ComposeViewModelTest {
         assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("y@example.net"))), left.results())
     }
 
+    /** [nextLeftOutcome] at time 0, with Compose closed, unless named. */
+    private fun next(
+        queue: List<LeftOutcome>,
+        noticeShowing: Boolean = false,
+        undoOffered: Boolean = false,
+        composing: Boolean = false,
+        now: Long = 0,
+    ) = nextLeftOutcome(queue, noticeShowing, undoOffered, composing, now)
+
     @Test
     fun theHostSaysAnOutcomeOnlyOnceTheOneBeforeItIsGone() {
         val queue =
@@ -2468,11 +2477,165 @@ class ComposeViewModelTest {
                 LeftOutcome(ComposeResult.Undoable(1, 10, 0), 1),
                 LeftOutcome(ComposeResult.Queued, 2),
             )
-        assertEquals(queue[0], nextLeftOutcome(queue, noticeShowing = true, undoOffered = false))
-        assertNull(nextLeftOutcome(queue, noticeShowing = false, undoOffered = true))
-        assertEquals(queue[1], nextLeftOutcome(queue.drop(1), noticeShowing = false, undoOffered = true))
-        assertNull(nextLeftOutcome(queue.drop(1), noticeShowing = true, undoOffered = false))
-        assertNull(nextLeftOutcome(emptyList(), noticeShowing = false, undoOffered = false))
+        assertEquals(LeftSaying(queue[0], queue[0].result), next(queue, noticeShowing = true))
+        assertNull(next(queue, undoOffered = true))
+        assertEquals(LeftSaying(queue[1], ComposeResult.Queued), next(queue.drop(1), undoOffered = true))
+        assertNull(next(queue.drop(1), noticeShowing = true))
+        assertNull(next(emptyList()))
+    }
+
+    @Test
+    fun aLeftNoticeWaitsWhileComposeIsOpenButAnUndoDoesNot() {
+        // #2853 review: a notice set while Compose is open was replaced by that Compose's own result, unseen.
+        val notice = listOf(LeftOutcome(ComposeResult.Sent(listOf("x@example.net")), 1))
+        assertNull(next(notice, composing = true))
+        assertEquals(LeftSaying(notice[0], notice[0].result), next(notice))
+        // Undo's snackbar shows over Compose.
+        val undo = listOf(LeftOutcome(ComposeResult.Undoable(1, 10, 0), 2))
+        assertEquals(LeftSaying(undo[0], undo[0].result), next(undo, composing = true, now = 1_000))
+        assertNull("one Undo at a time", next(undo, composing = true, undoOffered = true, now = 1_000))
+    }
+
+    @Test
+    fun anUndoGoesAheadOfANoticeHeldWhileComposeIsOpen() {
+        // #2853 self-review: [Sent, Undoable] while writing the next message: the Undo ran out behind the notice.
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Sent(emptyList()), 1),
+                LeftOutcome(ComposeResult.Undoable(1, 10, sentAt = 0), 2),
+            )
+        assertEquals(LeftSaying(queue[1], queue[1].result), next(queue, composing = true, now = 1_000))
+        // Run out: a notice, held like the one before it.
+        assertNull(next(queue, composing = true, now = 20_000))
+    }
+
+    @Test
+    fun anExpiredUndoIsSaidAsSentAndWaitsLikeANotice() {
+        // #2853 review: [Sent(rejected), expired Undoable] shows both. The Undo's window closed while it waited, so
+        // it is a notice, and it waits for the "sent partly" one rather than replacing it.
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Sent(listOf("x@example.net")), 1),
+                LeftOutcome(ComposeResult.Undoable(1, 10, sentAt = 0), 2),
+            )
+        assertEquals(LeftSaying(queue[0], queue[0].result), next(queue, now = 20_000))
+        val rest = queue.drop(1)
+        assertNull("the first notice is still up", next(rest, noticeShowing = true, now = 20_000))
+        assertEquals(LeftSaying(rest[0], ComposeResult.Sent(emptyList())), next(rest, now = 20_000))
+        // Still in its window: offered for Undo, whatever notice is up.
+        assertEquals(LeftSaying(rest[0], rest[0].result), next(rest, noticeShowing = true, now = 5_000))
+    }
+
+    @Test
+    fun everySendOutcomeIsSaidAndNothingElse() {
+        // #2853 review: QueuedLocked (#2928) was left out, so "queued until unlocked" was never said.
+        assertTrue(ComposeResult.Sent(emptyList()).isSendOutcome())
+        assertTrue(ComposeResult.Queued.isSendOutcome())
+        assertTrue(ComposeResult.QueuedLocked.isSendOutcome())
+        assertTrue(ComposeResult.Undoable(1, 10, 0).isSendOutcome())
+        assertTrue(ComposeResult.Scheduled(1).isSendOutcome())
+        assertFalse(ComposeResult.Closed.isSendOutcome())
+        assertFalse(ComposeResult.SavedDraft.isSendOutcome())
+    }
+
+    @Test
+    fun aQueuedLockedResultLeftOnTheScreenIsHandedToTheHost() {
+        // #2853 review: finishLeft() filtered it out.
+        val core = twoAccounts()
+        core.outcome = { SendResult(emptyList(), queued = true, queuedReason = QueuedReason.SECRETS_UNAVAILABLE) }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeResult.QueuedLocked, vm.state.value.result)
+        vm.start(2, session = 2)
+        assertEquals(listOf<ComposeResult>(ComposeResult.QueuedLocked), left.results())
+    }
+
+    @Test
+    fun aSendEndingAfterItsScreenWentIsSaidWithoutAnotherCompose() {
+        // #2853 review: with no start() after the switch, the outcome waited for the next Compose, past its Undo.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(listOf("x@example.net"))
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("x@example.net"))), left.results())
+        assertNull(vm.state.value.result)
+        // The next Compose starts clean and hands nothing over again.
+        vm.start(2, session = 2)
+        assertEquals(1, left.results().size)
+    }
+
+    @Test
+    fun theScreenOfASendThatWentClosesIfItComesBack() {
+        // #2853 self-review: a home kept behind Add account gives the same session back; it was blank, no sender.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        vm.start(1, session = 1)
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        vm.reset()
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(emptyList())), left.results())
+        // Once closed, that session is not opened again.
+        vm.start(1, session = 1)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aMessageStillBeingWrittenStaysWhenItsScreenGoes() {
+        // #2853 review: only a send is ended there; a home kept behind Add account gives the same session back.
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(twoAccounts(), left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.screenGone(1)
+        vm.start(1, session = 1)
+        // Not reset: a closed session is not started again, and would have no sender.
+        assertEquals(1L, vm.state.value.fromAccountId)
+        assertEquals(1, vm.state.value.to.chips.size)
+        assertTrue(left.results().isEmpty())
+    }
+
+    @Test
+    fun anOldScreenGoingAfterTheNextOneOpenedChangesNothing() {
+        // A screen fading out after its message closed is disposed once the next Compose has started.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.reset()
+        vm.start(1, session = 2)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        gate.complete(Unit)
+        assertTrue(left.results().isEmpty())
+        assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)
     }
 
     @Test

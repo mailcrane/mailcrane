@@ -705,6 +705,13 @@ class ComposeViewModel
         ) {
             // A screen still fading out after its message closed may start it again as its arguments clear (#1981):
             // that would pick a sender, and a signature, for the next message before it is opened.
+            // The screen of a message [screenGone] ended came back (a home kept behind Add account, #2853
+            // self-review): it closes, as its message is over, rather than showing a blank Compose with no sender.
+            if (session != null && session == goneSession) {
+                goneSession = null
+                _state.update { it.copy(result = ComposeResult.Closed) }
+                return
+            }
             if (session != null && session == closedSession) return
             // The screen of the message on screen left without closing it (#1989): an account switch, the app lock or
             // a store re-open dropped it, so reset() never ran. That message is kept as a draft of its own account,
@@ -1204,6 +1211,24 @@ class ComposeViewModel
                 if (draftId == null) throw e
                 core.saveDraft(null, draft)
             }
+
+        /**
+         * The screen of [session] left for good, not for a rotation, without closing its message (#2853 review): an
+         * account switch or the app lock removed it. A message being sent, or sent with its result not yet handled,
+         * ends now, so its outcome reaches [leftResults] when the send ends, not at the next Compose's [start], after
+         * its Undo window. A message still being written is left to [start] (#1989): a home kept while Add account
+         * is in front gives the same session back, and its message stays open.
+         */
+        fun screenGone(session: Long) {
+            if (session != startedSession || session == closedSession) return
+            val s = _state.value
+            if (!s.sending && s.result == null) return
+            finishLeft()
+            goneSession = session
+        }
+
+        /** The session [screenGone] ended: its screen coming back closes (#2853 self-review). */
+        private var goneSession: Long? = null
 
         /**
          * Ends the message on screen when its screen left without closing it (#1989): what was typed is saved as a
