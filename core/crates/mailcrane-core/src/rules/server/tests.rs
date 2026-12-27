@@ -1084,10 +1084,12 @@ async fn no_rules_means_no_script() {
     assert!(server.scripts().is_empty() && server.active().is_none());
 }
 
-/// #1366: a List-Id rule compiles to a new test, so an app update changes
-/// the script's hash and the next due sync uploads it again, without any
-/// edit to the rule. Until then the server runs the old test, so the
-/// device runs the rule.
+/// #1366, #1734: a List-Id rule compiles to a new test, so an app update
+/// changes the script's hash and the next due sync uploads it again, without
+/// any edit to the rule. Until then the server runs the old test, so the
+/// device runs the rule, and the rule after it, which the old script guards
+/// with the old test (#1734 review): the server would flag a message the
+/// List-Id rule moves on the device.
 #[tokio::test]
 async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
     let f = fixture();
@@ -1098,38 +1100,56 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
             vec![RuleAction::Move(f.bills)],
         ))
         .expect("rule");
+    let after = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::From("shop".into())],
+            vec![RuleAction::Flag],
+        ))
+        .expect("rule");
     let server = FakeSieve::builder().start().await.expect("server");
     let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
         .await
         .expect("sync");
     assert_eq!(out, SyncOutcome::Uploaded);
     let on = || on_server(&f.store, f.account).expect("ids");
-    assert_eq!(on(), HashSet::from([id]));
+    assert_eq!(on(), HashSet::from([id, after]));
     let script = server.scripts()[SCRIPT_NAME].clone();
-    assert!(
-        script.contains("header :matches \"list-id\" \"*<*shop.example*>*\""),
-        "{script}"
+    let test = concat!(
+        "anyof(header :matches \"list-id\" \"*<*shop.example*>*\", ",
+        "allof(not header :contains \"list-id\" [",
+        r##""!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
+        r##""[", "\\", "]", "^", "`", "{", "|", "}", "~"], "##,
+        "not header :matches \"list-id\" [\"*? ?*\", \"*?\t?*\"], ",
+        "header :contains \"list-id\" \"shop.example\"))",
     );
-    // The script an older version uploaded for the same rule.
-    let old = script.replace(
-        "header :matches \"list-id\" \"*<*shop.example*>*\"",
-        "header :contains \"list-id\" \"<shop.example>\"",
-    );
+    assert!(script.contains(test), "{script}");
+    // The script an older version (before #1734) uploaded for the same rules.
+    let old_test = "header :matches \"list-id\" \"*<*shop.example*>*\"";
+    let old = script.replace(test, old_test);
     let mut state = f
         .store
         .server_rules(f.account)
         .expect("state")
         .expect("row");
     state.script_hash = Some(fnv(&old));
-    // And its fingerprint, which didn't hold the compiled test.
+    // And the fingerprints it stored: the List-Id rule's with its old test,
+    // the later rule's with its own condition only.
     let ext = Extensions::from_list(&state.extensions);
     let compiled = plan(&f.store, f.account, &ext).expect("plan").server;
     state.deployed = compiled
         .iter()
-        .map(|(id, r, _)| (*id, fnv(&format!("{r:?}"))))
+        .map(|(rule_id, r, _)| {
+            let condition = if *rule_id == id {
+                old_test.to_string()
+            } else {
+                r.sieve_condition(&ext)
+            };
+            (*rule_id, fnv(&format!("{r:?} {condition}")))
+        })
         .collect();
     f.store.save_server_rules(&state).expect("save");
-    assert!(on().is_empty(), "the device runs it meanwhile");
+    assert!(on().is_empty(), "the device runs both meanwhile");
     let out = sync(
         &f.store,
         f.account,
@@ -1141,7 +1161,7 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
     .expect("sync");
     assert_eq!(out, SyncOutcome::Uploaded);
     assert_eq!(server.scripts()[SCRIPT_NAME], script);
-    assert_eq!(on(), HashSet::from([id]));
+    assert_eq!(on(), HashSet::from([id, after]));
 }
 
 /// #1366 review: only a List-Id rule's fingerprint holds its compiled
