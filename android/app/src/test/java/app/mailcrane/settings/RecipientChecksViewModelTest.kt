@@ -47,6 +47,9 @@ class RecipientChecksViewModelTest {
         /** When set, each list save waits for it, as a slow disk would. */
         var gate: CompletableDeferred<Unit>? = null
 
+        /** When set, the first switch write waits for it; later ones don't, so unserialised writes land out of order. */
+        var noteGate: CompletableDeferred<Unit>? = null
+
         override suspend fun getRecipientChecks(accountId: Long): RecipientCheckSettings {
             if (readFails) throw SettingsFailure.Storage()
             return saved
@@ -63,21 +66,23 @@ class RecipientChecksViewModelTest {
             accountId: Long,
             domains: List<String>?,
         ): RecipientCheckSettings {
+            // The row is read back when the list write starts: a switch saved meanwhile isn't in it, as with the core.
+            val readBack = saved
             gate?.await()
             saveFails?.let { throw it }
-            saved =
-                if (domains == null) {
-                    saved.copy(ownDomains = listOf("corp.example"), ownDomainsDefault = true)
-                } else {
-                    saved.copy(ownDomains = domains, ownDomainsDefault = false)
-                }
-            return saved
+            val (list, isDefault) = if (domains == null) listOf("corp.example") to true else domains to false
+            saved = saved.copy(ownDomains = list, ownDomainsDefault = isDefault)
+            return readBack.copy(ownDomains = list, ownDomainsDefault = isDefault)
         }
 
         override suspend fun setOutsideNote(
             accountId: Long,
             on: Boolean,
         ) {
+            noteGate?.let {
+                noteGate = null
+                it.await()
+            }
             if (noteFails) throw SettingsFailure.Storage()
             saved = saved.copy(outsideNote = on)
         }
@@ -104,6 +109,52 @@ class RecipientChecksViewModelTest {
         core.gate!!.complete(Unit)
         assertEquals(listOf("a.example", "b.example"), core.saved.ownDomains)
         assertEquals(core.saved, vm.state.value.settings)
+    }
+
+    /** #3130 review: a list save that ends after a switch tap doesn't put the switch back. */
+    @Test
+    fun aSwitchTappedWhileTheListSavesStaysAsTapped() {
+        val core = Fake().apply { gate = CompletableDeferred() }
+        val vm = vm(core)
+        vm.onInput("a.example")
+        vm.add()
+        vm.onOutsideNote(false)
+        core.gate!!.complete(Unit)
+        assertEquals(false, core.saved.outsideNote)
+        assertEquals(core.saved, vm.state.value.settings)
+    }
+
+    /** #3130 review: quick taps are saved in turn, so the database keeps the last one, as shown. */
+    @Test
+    fun quickSwitchTapsAreSavedInTurn() {
+        val core = Fake().apply { noteGate = CompletableDeferred() }
+        val gate = core.noteGate!!
+        val vm = vm(core)
+        vm.onOutsideNote(false)
+        vm.onOutsideNote(true)
+        gate.complete(Unit)
+        assertEquals(true, core.saved.outsideNote)
+        assertEquals(
+            true,
+            vm.state.value.settings
+                ?.outsideNote,
+        )
+    }
+
+    /** A failed tap goes back to what was saved, not to the tap before it. */
+    @Test
+    fun aFailedTapGoesBackToTheSavedValue() {
+        val core = Fake()
+        val vm = vm(core)
+        vm.onOutsideNote(false)
+        core.noteFails = true
+        vm.onOutsideNote(true)
+        assertEquals(
+            false,
+            vm.state.value.settings
+                ?.outsideNote,
+        )
+        assertEquals(false, core.saved.outsideNote)
     }
 
     @Test

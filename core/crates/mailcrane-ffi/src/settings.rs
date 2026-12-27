@@ -430,12 +430,26 @@ impl From<RecipientChecks> for RecipientCheckSettings {
             own_domains: c
                 .own_domains
                 .iter()
-                .map(|d| url::quirks::domain_to_unicode(d))
+                .map(|d| display_own_domain(d))
                 .collect(),
             own_domains_default: c.own_domains_default,
             outside_note: c.outside_note,
             reply_all_threshold: c.reply_all_threshold,
         }
+    }
+}
+
+/// An own domain as the user reads it: its U-labels, but only when they
+/// clean back to the same stored A-labels. The app sends the list back on
+/// every add or remove, so a form that doesn't round-trip (a ZWJ after a
+/// virama is valid IDNA but refused as invisible when typed) would make every
+/// later edit fail; such a domain is shown as its A-labels instead.
+fn display_own_domain(stored: &str) -> String {
+    let unicode = url::quirks::domain_to_unicode(stored);
+    if recipient_check::normalize_own_domain(&unicode).as_deref() == Some(stored) {
+        unicode
+    } else {
+        stored.to_owned()
     }
 }
 
@@ -456,7 +470,7 @@ pub fn get_recipient_checks(
 /// `None` when it isn't a domain name. For the add field, before saving.
 #[uniffi::export]
 pub fn clean_own_domain(input: String) -> Option<String> {
-    recipient_check::normalize_own_domain(&input).map(|d| url::quirks::domain_to_unicode(&d))
+    recipient_check::normalize_own_domain(&input).map(|d| display_own_domain(&d))
 }
 
 /// Saves the account's own-domain list, each entry cleaned and duplicates
@@ -588,6 +602,26 @@ mod recipient_check_tests {
             Some("bücher.example")
         );
         assert_eq!(clean_own_domain("ann@corp.example".into()), None);
+    }
+
+    /// A ZWJ after a virama is a valid IDN label, but typed as U-labels it is
+    /// refused as invisible. Shown that way, the list the app sends back on the
+    /// next edit would fail every save (#3130 review), so it stays an A-label.
+    #[test]
+    fn a_domain_whose_u_labels_do_not_clean_back_is_shown_as_its_a_label() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let id = account(&path, "ann@corp.example");
+        // क्\u{200d}ष.example
+        let joiner = "xn--11b2ezcw70k.example";
+        assert_eq!(clean_own_domain(joiner.into()).as_deref(), Some(joiner));
+        let saved = set_own_domains(path.clone(), id, Some(vec![joiner.into()])).expect("saves");
+        assert_eq!(saved.own_domains, [joiner]);
+        // The next edit sends the shown list back, plus one more.
+        let mut next = saved.own_domains.clone();
+        next.push("corp.example".into());
+        let again = set_own_domains(path, id, Some(next)).expect("still saves");
+        assert_eq!(again.own_domains, [joiner, "corp.example"]);
     }
 
     /// Compose passes the list as Settings shows it (U-labels); the check

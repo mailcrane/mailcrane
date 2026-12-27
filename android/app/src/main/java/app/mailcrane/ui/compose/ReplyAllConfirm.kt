@@ -15,6 +15,7 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ReplyKind
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,13 +50,19 @@ class ReplyAllConfirmViewModel
         /** The reply to open Compose with now; the screen calls [opened] once it has. */
         val open: StateFlow<ReplyRequest?> = _open.asStateFlow()
 
+        /** The Reply all being counted: a newer tap cancels it, so a late count never asks over another reply. */
+        private var counting: Job? = null
+
         /** The user chose [request]: a Reply all is counted first, anything else opens at once. */
         fun request(request: ReplyRequest) {
+            counting?.cancel()
+            counting = null
             if (request.kind != ReplyKind.REPLY_ALL) {
                 _open.value = request
                 return
             }
-            viewModelScope.launch {
+            counting =
+                viewModelScope.launch {
                 val count =
                     try {
                         core.replyAllToConfirm(request.messageId)
@@ -65,6 +72,7 @@ class ReplyAllConfirmViewModel
                         null
                     }
                 if (count == null) _open.value = request else _asking.value = ReplyAllAsk(request, count)
+                counting = null
             }
         }
 

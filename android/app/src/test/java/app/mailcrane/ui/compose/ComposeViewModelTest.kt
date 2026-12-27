@@ -414,7 +414,13 @@ class ComposeViewModelTest {
         /** What [replyAllToConfirm] answers (#3020). */
         var replyAllCount: Int? = null
 
-        override suspend fun replyAllToConfirm(messageId: Long): Int? = replyAllCount
+        /** When set, each count waits for it, as a body download would. */
+        var replyAllGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun replyAllToConfirm(messageId: Long): Int? {
+            replyAllGate?.await()
+            return replyAllCount
+        }
     }
 
     @Before

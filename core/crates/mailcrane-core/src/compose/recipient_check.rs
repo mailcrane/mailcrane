@@ -205,7 +205,8 @@ pub fn needs_reply_all_confirm(count: usize, threshold: u32) -> bool {
 /// draft [`super::prepare_reply`] would make, so the count is the one
 /// Compose shows (the account's address left out). Before the body is
 /// downloaded, an estimate from the header row: the sender and every To and
-/// Cc address once, ignoring case, less the account's address. The row has
+/// Cc address once, ignoring case, less the account's address and its JMAP
+/// identities' (as the draft leaves them out). The row has
 /// no Reply-To, so a message with one can count one more or one fewer than
 /// the draft will; the question is a reminder, and Compose shows the real
 /// list either way.
@@ -267,6 +268,14 @@ fn reach_from_header(store: &Store, message: MessageId) -> Result<usize, ReplyEr
             _ => Vec::new(),
         }
     };
+    // A JMAP account's identities are the user's own addresses too; an
+    // unreadable list only makes the estimate one or two high.
+    let identities = store.jmap_identities(account.id).unwrap_or_default();
+    let own = |email: &str| {
+        identities
+            .iter()
+            .any(|i| super::identity::identity_covers(&i.email, email))
+    };
     let mut seen = HashSet::from([account.details.email.to_lowercase()]);
     let reached = header
         .details
@@ -275,7 +284,7 @@ fn reach_from_header(store: &Store, message: MessageId) -> Result<usize, ReplyEr
         .cloned()
         .chain(list(&header.details.to_json))
         .chain(list(&header.details.cc_json))
-        .filter(|email| email.contains('@') && seen.insert(email.to_lowercase()))
+        .filter(|email| email.contains('@') && !own(email) && seen.insert(email.to_lowercase()))
         .count();
     Ok(reached)
 }

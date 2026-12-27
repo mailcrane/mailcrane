@@ -83,13 +83,24 @@ class RecipientChecksViewModel
         private val _state = MutableStateFlow(RecipientChecksState())
         val state: StateFlow<RecipientChecksState> = _state.asStateFlow()
 
-        /** One list save at a time, so each edit builds on the one before it (#3020 review). */
+        /**
+         * One write at a time, in the order asked, so each edit builds on the one before it and the last tap is the
+         * one the database keeps (#3020 reviews).
+         */
         private val saving = Mutex()
+
+        /** What the database holds, as last read or saved: a failed write goes back to this, not to the tap before. */
+        private var stored: RecipientCheckSettings? = null
+
+        /** The newest switch and threshold taps: only the newest one's write sets the page back on failure. */
+        private var noteTap = 0
+        private var thresholdTap = 0
 
         init {
             viewModelScope.launch {
                 try {
                     val read = core.getRecipientChecks(accountId)
+                    stored = read
                     _state.update { it.copy(settings = read) }
                 } catch (e: CancellationException) {
                     throw e
@@ -144,11 +155,22 @@ class RecipientChecksViewModel
         ) {
             viewModelScope.launch {
                 saving.withLock {
-                    val current = _state.value.settings ?: return@withLock
+                    val current = stored ?: return@withLock
                     try {
                         val saved = core.setOwnDomains(accountId, edit(current.ownDomains))
+                        // Only the list: the switch and the threshold shown may be taps still waiting their turn.
+                        stored =
+                            current.copy(ownDomains = saved.ownDomains, ownDomainsDefault = saved.ownDomainsDefault)
                         _state.update {
-                            it.copy(settings = saved, input = if (clearInput) "" else it.input, error = null)
+                            it.copy(
+                                settings =
+                                    it.settings?.copy(
+                                        ownDomains = saved.ownDomains,
+                                        ownDomainsDefault = saved.ownDomainsDefault,
+                                    ),
+                                input = if (clearInput) "" else it.input,
+                                error = null,
+                            )
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -166,33 +188,60 @@ class RecipientChecksViewModel
         }
 
         fun onOutsideNote(on: Boolean) {
-            val before = _state.value.settings ?: return
-            if (before.outsideNote == on) return
-            _state.update { it.copy(settings = before.copy(outsideNote = on)) }
-            viewModelScope.launch {
-                try {
-                    core.setOutsideNote(accountId, on)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    _state.update { s -> s.copy(settings = s.settings?.copy(outsideNote = before.outsideNote)) }
-                }
-            }
+            val shown = _state.value.settings ?: return
+            if (shown.outsideNote == on) return
+            _state.update { it.copy(settings = it.settings?.copy(outsideNote = on)) }
+            val tap = ++noteTap
+            write(
+                save = { core.setOutsideNote(accountId, on) },
+                saved = { it.copy(outsideNote = on) },
+                settle = {
+                    if (tap == noteTap) {
+                        _state.update { s -> s.copy(settings = s.settings?.copy(outsideNote = it.outsideNote)) }
+                    }
+                },
+            )
         }
 
         fun onThreshold(threshold: Int) {
-            val before = _state.value.settings ?: return
-            if (before.replyAllThreshold.toInt() == threshold) return
-            _state.update { it.copy(settings = before.copy(replyAllThreshold = threshold.toUInt())) }
-            viewModelScope.launch {
-                try {
-                    core.setReplyAllThreshold(accountId, threshold)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    _state.update { s ->
-                        s.copy(settings = s.settings?.copy(replyAllThreshold = before.replyAllThreshold))
+            val shown = _state.value.settings ?: return
+            if (shown.replyAllThreshold.toInt() == threshold) return
+            _state.update { it.copy(settings = it.settings?.copy(replyAllThreshold = threshold.toUInt())) }
+            val tap = ++thresholdTap
+            write(
+                save = { core.setReplyAllThreshold(accountId, threshold) },
+                saved = { it.copy(replyAllThreshold = threshold.toUInt()) },
+                settle = {
+                    if (tap == thresholdTap) {
+                        _state.update { s ->
+                            s.copy(settings = s.settings?.copy(replyAllThreshold = it.replyAllThreshold))
+                        }
                     }
+                },
+            )
+        }
+
+        /**
+         * Runs [save] in its turn; on success [saved] gives what the database now holds. [settle] then gets that
+         * value: the newest tap's write shows it, so a failure sets the page back to what was last saved.
+         */
+        private fun write(
+            save: suspend () -> Unit,
+            saved: (RecipientCheckSettings) -> RecipientCheckSettings,
+            settle: (RecipientCheckSettings) -> Unit,
+        ) {
+            viewModelScope.launch {
+                saving.withLock {
+                    val current = stored ?: return@withLock
+                    try {
+                        save()
+                        stored = saved(current)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Not saved: the database still holds `current`.
+                    }
+                    settle(stored ?: current)
                 }
             }
         }
@@ -307,7 +356,7 @@ internal fun RecipientChecksContent(
                     IconButton(onClick = { onRemove(domain) }, modifier = Modifier.testTag("own-domain-remove")) {
                         Icon(
                             painterResource(R.drawable.ic_mc_close),
-                            contentDescription = stringResource(R.string.settings_own_domains_remove, domain),
+                            contentDescription = stringResource(R.string.settings_own_domains_remove, ltrIsolate(domain)),
                         )
                     }
                 },

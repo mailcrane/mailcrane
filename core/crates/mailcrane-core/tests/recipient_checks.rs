@@ -5,7 +5,8 @@
 
 use mailcrane_core::compose::recipient_check::*;
 use mailcrane_store::{
-    AccountId, Flags, MessageId, NewAccount, NewFolder, NewMessageHeader, Security, Store,
+    AccountId, Flags, IdentityChange, MessageId, NewAccount, NewFolder, NewMessageHeader, Security,
+    Store, StoredIdentity,
 };
 
 fn store_with(email: &str) -> (Store, AccountId) {
@@ -188,6 +189,37 @@ fn reply_all_reach_counts_everyone_but_the_account() {
         assert!(store.set_reply_all_threshold(account, 0).expect("never"));
         assert_eq!(reply_all_to_confirm(&store, id).expect("confirm"), None);
     }
+}
+
+/// #3130 review: before the body is downloaded, the estimate leaves out the
+/// account's JMAP identities too, a wildcard one included, as the draft does.
+#[test]
+fn the_header_estimate_leaves_out_the_identities() {
+    let (store, account) = store_with("ann@corp.example");
+    let identity = |id: &str, email: &str| StoredIdentity {
+        identity_id: id.into(),
+        name: "Ann".into(),
+        email: email.into(),
+        ..StoredIdentity::default()
+    };
+    assert!(store
+        .apply_jmap_identities(
+            account,
+            &IdentityChange::Full(vec![
+                identity("i1", "ann.alias@corp.example"),
+                identity("i2", "*@ann.example"),
+            ]),
+            "s1",
+        )
+        .expect("identities"));
+    let to = vec![
+        "Ann.Alias@corp.example".to_owned(),
+        "dan@example.net".to_owned(),
+    ];
+    let cc = vec!["sales@ann.example".to_owned(), "eve@example.net".to_owned()];
+    let id = message(&store, account, &to, &cc);
+    // The sender, Dan and Eve.
+    assert_eq!(reply_all_reach(&store, id).expect("header count"), 3);
 }
 
 #[test]
