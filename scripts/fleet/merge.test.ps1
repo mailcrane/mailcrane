@@ -40,6 +40,7 @@ if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^rep
     $env:FAKE_CHECKRUNS; exit 0
 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/.+/statuses') { $env:FAKE_STATUSES; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/contents/scripts/fleet/self-review\.pattern\?ref=main$') { if ($null -eq $env:FAKE_MAIN_PATTERN) { exit 1 }; $env:FAKE_MAIN_PATTERN; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
     if ($Matches[1] -eq '99') { '{"state":"open"}' } elseif ($Matches[1] -eq '97') { '{"state":"closed","pull_request":{"merged_at":null}}' } else { '{"state":"closed"}' }
     exit 0
@@ -231,8 +232,9 @@ try {
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
     # #1620: the refusal gives the form with a level, the documented order (fix, then fill in, before the first push) and says the pattern copy may be stale.
-    Test-Merge 'self-review refusal text: the form with a level, the order, no stale hint without a line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "^(?!(?s).*older than main)(?s).*Self-review: done \(medium, <n> findings, <m> fixed\)' line of its own.*may be left out.*fix what it finds"
-    Test-Merge 'self-review refusal text: a refused line says the pattern copy may be stale' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "self-review\.pattern may be older than main's"
+    $env:FAKE_MAIN_PATTERN = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'self-review.pattern')).Trim()
+    Test-Merge 'self-review refusal text: the form with a level, the order, no stale hint without a line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "^(?!(?s).*checkout's pattern copy)(?s).*Self-review: done \(<level>, <n> findings, <m> fixed\)' line of its own.*without a level is accepted.*BEFORE you push"
+    Remove-Item Env:\FAKE_MAIN_PATTERN
     Test-Merge 'the template placeholder' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "its body has no 'Self-review: done"
     Test-Merge 'self-review recorded' (New-Pr -Body "Closes #50`n  Self-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     # #2365: a body that starts with a byte order mark gets the verdict of the same body without it.
@@ -304,6 +306,26 @@ try {
         Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value " `t" -Encoding ascii
         Test-Merge 'self-review.pattern only whitespace' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
         Test-Merge 'whitespace-only pattern file, docs-only still passes' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        # #1620: main's copy of the pattern is the one that counts, not this checkout's (a PR branch may hold its own).
+        $levelless = '^[ \t]*Self-review:[ \t]*done[ \t]*\([0-9]+ findings?, [0-9]+ fixed\)'
+        $withLevel = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'self-review.pattern')).Trim()
+        $high = "Closes #50`nSelf-review: done (high, 5 findings, 5 fixed)"
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $levelless -Encoding ascii
+        $env:FAKE_MAIN_PATTERN = "$withLevel`r`n"
+        Test-Merge 'stale local pattern copy without a level, main allows it: a level line passes (the main copy counts)' (New-Pr -Body $high) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $withLevel -Encoding ascii
+        $env:FAKE_MAIN_PATTERN = $levelless
+        Test-Merge 'a PR branch that loosens the pattern gets nothing: main strict, local loose, a level line is refused' (New-Pr -Body $high) 2 "its body has no 'Self-review: done"
+        Test-Merge 'main readable: no stale-copy note in the refusal' (New-Pr -Body $high) 2 "^(?!(?s).*checkout's pattern copy)"
+        Remove-Item Env:\FAKE_MAIN_PATTERN
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $levelless -Encoding ascii
+        Test-Merge 'main unreadable: the local file is used and the refusal says it may be stale' (New-Pr -Body $high) 2 "checkout's pattern copy, main's couldn't be read"
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $withLevel -Encoding ascii
+        Test-Merge 'main unreadable: the local file still accepts a good line' (New-Pr -Body $high) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        $env:FAKE_MAIN_PATTERN = " `t"
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value " `t" -Encoding ascii
+        Test-Merge 'main and local both whitespace-only: refused as missing' (New-Pr -Body $high) 2 'self-review.pattern is missing or empty'
+        Remove-Item Env:\FAKE_MAIN_PATTERN
     } finally { $merge = $realMerge }
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
     # #1075: the body names its issue, outside HTML comments.

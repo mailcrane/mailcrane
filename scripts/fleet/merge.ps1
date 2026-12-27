@@ -14,7 +14,7 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
 2. review hasn't cleared the head: no `mailbot-review/cleared` commit
    status set to success on it by the fleet's account (#690); or a
    "Depends on #N" in its body isn't merged or closed yet (#647); or its
-   body has no "Self-review: done (medium, <n> findings, <m> fixed)" line (#981,
+   body has no "Self-review: done (<level>, <n> findings, <m> fixed)" line (#981,
    rule 117; docs-only PRs, every file under docs/, website/ or
    .claude/agents/ or a top-level *.md, and Renovate's are exempt); or
    the merge would close an issue (GitHub's closingIssuesReferences, or
@@ -205,7 +205,7 @@ if ($depsProblem) { Exit-Refused $depsProblem }
 # one in self-review.pattern, which pr_checks.py and auto-ready read too (#1200).
 # A missing or empty file refuses, as auto-ready does: an empty pattern would match any body (#1223).
 # The rule is Get-SelfReviewProblem (queued-rules.ps1), shared with the re-checks after queueing (#2192).
-$selfReviewProblem = Get-SelfReviewProblem (Remove-BodyBom "$($info.body)") $renovate $files ($files.Count -lt 100 -or $filesFull)
+$selfReviewProblem = Get-SelfReviewProblem (Remove-BodyBom "$($info.body)") $renovate $files ($files.Count -lt 100 -or $filesFull) $Repo
 if ($selfReviewProblem) { Exit-Refused $selfReviewProblem }
 # It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"
 # (issue-refs.ps1). Read here, when it's queued, so an edited body counts at once. Renovate's are exempt.
