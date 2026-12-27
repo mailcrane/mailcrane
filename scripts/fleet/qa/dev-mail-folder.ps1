@@ -48,6 +48,9 @@ param(
     [string] $MailHost = '127.0.0.1'
 )
 $ErrorActionPreference = 'Stop'
+# qa/dev-mail-move.ps1 dot-sources this script for the checks, the test hooks and the IMAP login below (#3104): read
+# before the folder tool below is dot-sourced too, since that sets the invocation of its own.
+$devMailFolderDotSourced = $MyInvocation.InvocationName -eq '.'
 # The tool below has parameters of its own that dot-sourcing resets; keep ours.
 $wantName = $Name; $wantParent = $Parent; $wantAccount = $Account
 $hasName = $PSBoundParameters.ContainsKey('Name'); $hasParent = $PSBoundParameters.ContainsKey('Parent')
@@ -58,43 +61,38 @@ $QaName = 'qa/dev-mail-folder'
 function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("${QaName}: refused: $Why"); exit 2 }
 function Say([string] $Text) { [Console]::Out.WriteLine("${QaName}: $Text") }
 
-# ---- the arguments, before dev-mail is touched
-if ($MailHost -cne '127.0.0.1') { Exit-Refused "-MailHost must be 127.0.0.1 (got '$MailHost'): this script talks only to the local dev-mail server." }
-if (-not $Account -or $Account -cnotmatch '\A[a-z0-9._-]{1,40}@example\.org\z') { Exit-Refused "-Account must be a dev-mail user such as test@example.org (got '$Account')." }
-function Test-Part([string] $Text, [string] $What) {
+# ---- shared with qa/dev-mail-move.ps1: the argument checks, the test hooks, dev-mail's status and the IMAP login
+function Test-DevMailTarget([string] $MailHost, [string] $Account) {
+    if ($MailHost -cne '127.0.0.1') { Exit-Refused "-MailHost must be 127.0.0.1 (got '$MailHost'): this script talks only to the local dev-mail server." }
+    if (-not $Account -or $Account -cnotmatch '\A[a-z0-9._-]{1,40}@example\.org\z') { Exit-Refused "-Account must be a dev-mail user such as test@example.org (got '$Account')." }
+}
+# -Utf7: the text is a folder name on the wire, so a bare & (one that opens no modified UTF-7 section) is refused too.
+function Test-Part([string] $Text, [string] $What, [switch] $Utf7) {
     if ($Text.Length -lt 1) { Exit-Refused "$What must not be empty (a name of only spaces is fine)." }
     if ($Text.Length -gt 200) { Exit-Refused "$What must be at most 200 characters." }
     if ($Text -cnotmatch '\A[\x20-\x7e]+\z') { Exit-Refused "$What must be printable ASCII (modified UTF-7 for anything else, e.g. Caf&AOk-)." }
     if ($Text -match '["\\]') { Exit-Refused "$What must not hold a quote or a backslash." }
     # Modified UTF-7 (RFC 3501 5.1.3): every & opens a section that ends with -, so a bare & (as in R&D) is not a name.
-    if ($Text -cmatch '&(?![A-Za-z0-9+,]*-)') { Exit-Refused "$What holds an & that opens no modified UTF-7 section (write a literal & as &-, as in R&-D, or give -Encode to have the text encoded)." }
+    if ($Utf7 -and $Text -cmatch '&(?![A-Za-z0-9+,]*-)') { Exit-Refused "$What holds an & that opens no modified UTF-7 section (write a literal & as &-, as in R&-D, or give -Encode to have the text encoded)." }
 }
-# -Encode: -Name and -Parent are text, not wire names: & becomes &-, anything outside printable ASCII becomes modified UTF-7.
-# (A shell can mangle non-ASCII text on the way in; for an exact mark give the wire form, e.g. Caf&AOk-, without -Encode.)
-if ($Encode) {
-    foreach ($t in @($(if ($hasName) { $Name }), $(if ($hasParent) { $Parent }))) { if ($t -cmatch '[\x00-\x1f\x7f]') { Exit-Refused 'with -Encode the text must hold no control character.' } }
-    if ($hasName) { $Name = ConvertTo-ModifiedUtf7 $Name }
-    if ($hasParent) { $Parent = ConvertTo-ModifiedUtf7 $Parent }
+# The port: 1993, or the test hooks' port, which needs the test hooks' CA (and the CA needs the port).
+function Get-DevMailPort {
+    if ($env:QA_DEVMAIL_PORT) {
+        if (-not $env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_PORT is a test hook that needs QA_DEVMAIL_CA too.' }
+        return [int]$env:QA_DEVMAIL_PORT
+    }
+    if ($env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_CA is a test hook that needs QA_DEVMAIL_PORT too: the real port is pinned to the real CA.' }
+    return 1993
 }
-if (-not $hasName) { Exit-Refused '-Name is required.' }
-Test-Part $Name '-Name'
-if ($Name -ieq 'INBOX') { Exit-Refused '-Name must not be INBOX (any case): the inbox is not a folder to make or delete. A child of it is -Name <child> -Parent INBOX.' }
-if ($hasParent) { Test-Part $Parent '-Parent' }
-
-$port = 1993
-if ($env:QA_DEVMAIL_PORT) {
-    if (-not $env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_PORT is a test hook that needs QA_DEVMAIL_CA too.' }
-    $port = [int]$env:QA_DEVMAIL_PORT
+# dev-mail must be running (emu.ps1's own check: keeper alive, server listed, port listening).
+function Assert-DevMailRunning {
+    $emu = if ($env:QA_EMU) { $env:QA_EMU } else { Join-Path $PSScriptRoot '..\emu.ps1' }
+    $ErrorActionPreference = 'Continue'   # stderr text from emu.ps1 must not end the script (5.1 turns it into an error)
+    $statusOut = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $emu dev-mail status 2>&1 | Out-String
+    $statusCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($statusCode -ne 0) { Exit-Refused "dev-mail isn't running (emu.ps1 dev-mail status exited $statusCode). Start it with emu.ps1 dev-mail start. $($statusOut.Trim())" }
 }
-elseif ($env:QA_DEVMAIL_CA) { Exit-Refused 'QA_DEVMAIL_CA is a test hook that needs QA_DEVMAIL_PORT too: the real port is pinned to the real CA.' }
-
-# ---- dev-mail must be running (emu.ps1's own check: keeper alive, server listed, port listening)
-$emu = if ($env:QA_EMU) { $env:QA_EMU } else { Join-Path $PSScriptRoot '..\emu.ps1' }
-$ErrorActionPreference = 'Continue'   # stderr text from emu.ps1 must not end the script (5.1 turns it into an error)
-$statusOut = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $emu dev-mail status 2>&1 | Out-String
-$statusCode = $LASTEXITCODE
-$ErrorActionPreference = 'Stop'
-if ($statusCode -ne 0) { Exit-Refused "dev-mail isn't running (emu.ps1 dev-mail status exited $statusCode). Start it with emu.ps1 dev-mail start. $($statusOut.Trim())" }
 
 # ---- IMAP over one connection
 $script:stream = $null
@@ -127,10 +125,11 @@ function Invoke-Imap([string] $Command) {
         $lines.Add($l)
     }
 }
-
-try {
+# TLS with the certificate check, the greeting, LOGIN as atoms (the testkit server keeps a quoted token's quotes).
+# Says why and exits 1 when any of it fails.
+function Connect-DevMail([int] $Port, [string] $Account) {
     try {
-        $conn = Open-DevMailTls $port $env:QA_DEVMAIL_CA
+        $conn = Open-DevMailTls $Port $env:QA_DEVMAIL_CA
         $script:tcp = $conn.Client
         $script:stream = $conn.Stream
         $greeting = Read-ImapLine
@@ -138,8 +137,32 @@ try {
         $null = Invoke-Imap "LOGIN $Account password"
     } catch {
         Say "could not log in to dev-mail as ${Account}: $($_.Exception.Message). Is the account one dev-mail serves (test@example.org, test2@example.org)?"
+        Close-DevMail
         exit 1
     }
+}
+function Close-DevMail { if ($script:tcp) { $script:tcp.Close(); $script:tcp = $null } }
+if ($devMailFolderDotSourced) { return }
+
+# ---- the arguments, before dev-mail is touched
+Test-DevMailTarget $MailHost $Account
+# -Encode: -Name and -Parent are text, not wire names: & becomes &-, anything outside printable ASCII becomes modified UTF-7.
+# (A shell can mangle non-ASCII text on the way in; for an exact mark give the wire form, e.g. Caf&AOk-, without -Encode.)
+if ($Encode) {
+    foreach ($t in @($(if ($hasName) { $Name }), $(if ($hasParent) { $Parent }))) { if ($t -cmatch '[\x00-\x1f\x7f]') { Exit-Refused 'with -Encode the text must hold no control character.' } }
+    if ($hasName) { $Name = ConvertTo-ModifiedUtf7 $Name }
+    if ($hasParent) { $Parent = ConvertTo-ModifiedUtf7 $Parent }
+}
+if (-not $hasName) { Exit-Refused '-Name is required.' }
+Test-Part $Name '-Name' -Utf7
+if ($Name -ieq 'INBOX') { Exit-Refused '-Name must not be INBOX (any case): the inbox is not a folder to make or delete. A child of it is -Name <child> -Parent INBOX.' }
+if ($hasParent) { Test-Part $Parent '-Parent' -Utf7 }
+
+$port = Get-DevMailPort
+Assert-DevMailRunning
+
+try {
+    Connect-DevMail $port $Account
     $wire = $Name
     if ($hasParent) {
         try { $list = Invoke-Imap 'LIST "" ""' } catch { Say "the server refused LIST for the folder delimiter: $($_.Exception.Message)"; exit 1 }
@@ -162,7 +185,7 @@ try {
     try { $null = Invoke-Imap 'LOGOUT' } catch { }
 }
 finally {
-    if ($script:tcp) { $script:tcp.Close() }
+    Close-DevMail
 }
 Say $result
 exit 0
