@@ -59,7 +59,9 @@ data class LeftSaying(
  * closed by [now] is said only as sent, and is a notice like any other (#2853 review): it is turned into one before
  * the wait is chosen. An Undo is held back while another Undo is offered; a notice while one is up, and while
  * Compose is open ([composing]), as the mailbox, its only reader, is hidden and that Compose's own result would
- * replace it unseen (#2853 review). Undo's snackbar shows over Compose, so an Undo is not held for it.
+ * replace it unseen (#2853 review). Undo's snackbar shows over Compose, so an Undo is not held for it: while
+ * Compose is open, the first Undo still in its window goes ahead of the notices held, rather than running out
+ * behind them (#2853 self-review).
  */
 fun nextLeftOutcome(
     pending: List<LeftOutcome>,
@@ -68,9 +70,18 @@ fun nextLeftOutcome(
     composing: Boolean,
     now: Long,
 ): LeftSaying? {
+    if (composing) {
+        if (undoOffered) return null
+        return pending.firstNotNullOfOrNull { outcome ->
+            outcome.result
+                .saidAt(now)
+                .takeIf { it is ComposeResult.Undoable }
+                ?.let { LeftSaying(outcome, it) }
+        }
+    }
     val next = pending.firstOrNull() ?: return null
     val said = next.result.saidAt(now)
-    val busy = if (said is ComposeResult.Undoable) undoOffered else noticeShowing || composing
+    val busy = if (said is ComposeResult.Undoable) undoOffered else noticeShowing
     return LeftSaying(next, said).takeUnless { busy }
 }
 

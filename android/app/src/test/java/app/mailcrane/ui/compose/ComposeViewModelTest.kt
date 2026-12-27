@@ -2493,6 +2493,20 @@ class ComposeViewModelTest {
         // Undo's snackbar shows over Compose.
         val undo = listOf(LeftOutcome(ComposeResult.Undoable(1, 10, 0), 2))
         assertEquals(LeftSaying(undo[0], undo[0].result), next(undo, composing = true, now = 1_000))
+        assertNull("one Undo at a time", next(undo, composing = true, undoOffered = true, now = 1_000))
+    }
+
+    @Test
+    fun anUndoGoesAheadOfANoticeHeldWhileComposeIsOpen() {
+        // #2853 self-review: [Sent, Undoable] while writing the next message: the Undo ran out behind the notice.
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Sent(emptyList()), 1),
+                LeftOutcome(ComposeResult.Undoable(1, 10, sentAt = 0), 2),
+            )
+        assertEquals(LeftSaying(queue[1], queue[1].result), next(queue, composing = true, now = 1_000))
+        // Run out: a notice, held like the one before it.
+        assertNull(next(queue, composing = true, now = 20_000))
     }
 
     @Test
@@ -2560,6 +2574,31 @@ class ComposeViewModelTest {
         // The next Compose starts clean and hands nothing over again.
         vm.start(2, session = 2)
         assertEquals(1, left.results().size)
+    }
+
+    @Test
+    fun theScreenOfASendThatWentClosesIfItComesBack() {
+        // #2853 self-review: a home kept behind Add account gives the same session back; it was blank, no sender.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        vm.start(1, session = 1)
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        vm.reset()
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(emptyList())), left.results())
+        // Once closed, that session is not opened again.
+        vm.start(1, session = 1)
+        assertNull(vm.state.value.result)
     }
 
     @Test
