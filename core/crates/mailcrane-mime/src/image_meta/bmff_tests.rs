@@ -461,6 +461,240 @@ fn image_meta_bmff_tracks_it_cant_follow_are_unreadable() {
     unreadable(&bytes, "samples in another file");
 }
 
+/// The `n`th track's `trak`, `mdia`, `minf` and `stbl` in `sequence.heic`.
+fn track_boxes(bytes: &[u8], n: usize) -> (B, B, B, B) {
+    let inside = |b: B, kind: &[u8; 4]| one(&walk(bytes, b.payload, b.end), kind);
+    let moov = one(&top(bytes), b"moov");
+    let trak = walk(bytes, moov.payload, moov.end)
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+        .nth(n)
+        .unwrap();
+    let mdia = inside(trak, b"mdia");
+    let minf = inside(mdia, b"minf");
+    (trak, mdia, minf, inside(minf, b"stbl"))
+}
+
+/// `sequence.heic` with `extra` put in at `at`, inside `parents` (whose
+/// sizes grow with it). The movie's own `udta`, which is dropped, gives up
+/// as many bytes, so the `mdat` and every offset into it stay where they
+/// were.
+fn with_box(original: &[u8], parents: &[B], at: usize, extra: &[u8]) -> Vec<u8> {
+    let moov = one(&top(original), b"moov");
+    let udta = walk(original, moov.payload, moov.end)
+        .into_iter()
+        .rfind(|b| &b.kind == b"udta")
+        .unwrap();
+    assert!(at <= udta.start && extra.len() <= udta.end - udta.payload);
+    let mut bytes = original[..udta.end - extra.len()].to_vec();
+    bytes.extend_from_slice(&original[udta.end..]);
+    let size = (udta.end - udta.start - extra.len()) as u32;
+    bytes[udta.start..udta.start + 4].copy_from_slice(&size.to_be_bytes());
+    for parent in parents {
+        assert!(parent.start < at && at <= parent.end);
+        let size = be(&bytes[parent.start..parent.start + 4]) as usize + extra.len();
+        bytes[parent.start..parent.start + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    }
+    bytes.splice(at..at, extra.iter().copied());
+    assert_eq!(bytes.len(), original.len());
+    bytes
+}
+
+/// A chunk offset box (ISO/IEC 14496-12 §8.7.5): `stco` with 32-bit
+/// offsets, `co64` with 64-bit ones.
+fn offsets_box(kind: &[u8; 4], offsets: &[u64]) -> Vec<u8> {
+    let mut payload = (offsets.len() as u32).to_be_bytes().to_vec();
+    for &offset in offsets {
+        if kind == b"co64" {
+            payload.extend_from_slice(&offset.to_be_bytes());
+        } else {
+            payload.extend_from_slice(&(offset as u32).to_be_bytes());
+        }
+    }
+    full(kind, 0, &payload)
+}
+
+#[test]
+fn image_meta_bmff_a_sample_table_with_two_of_a_box_is_unreadable() {
+    let original = fixture("sequence.heic");
+    let (trak, mdia, minf, stbl) = track_boxes(&original, 0);
+    let parents = [trak, mdia, minf, stbl];
+    let children = walk(&original, stbl.payload, stbl.end);
+    let copy = |kind: &[u8; 4]| {
+        let b = one(&children, kind);
+        original[b.start..b.end].to_vec()
+    };
+    let (first, last) = (stbl.payload, stbl.end);
+    let between = one(&children, b"stsz").start;
+
+    // The control: a box the table may hold, put in the same way, strips.
+    let bytes = with_box(&original, &parents, last, &full(b"stss", 0, &[0; 4]));
+    let samples = |out: &[u8]| -> Vec<Vec<u8>> {
+        chunk_offsets(out)
+            .into_iter()
+            .map(|at| out[at..at + 16].to_vec())
+            .collect()
+    };
+    let out = removed(&bytes);
+    assert_no_details(&out);
+    assert_eq!(samples(&out), samples(&removed(&original)));
+
+    // The issue's case: an empty stco first, and a co64 whose chunk starts
+    // in the image and runs across the Exif. Only the first was checked,
+    // and the second was written again all the same.
+    let exif = at(&original, b"\0\0\0\x06Exif");
+    let mut empty_then_wide = offsets_box(b"stco", &[]);
+    empty_then_wide.extend(offsets_box(b"co64", &[exif as u64 - 4]));
+    unreadable(
+        &with_box(&original, &parents, first, &empty_then_wide),
+        "an empty stco and a co64 across the Exif",
+    );
+
+    for (what, extra) in [
+        (
+            "a co64 across the Exif",
+            offsets_box(b"co64", &[exif as u64 - 4]),
+        ),
+        ("a second stco", copy(b"stco")),
+        ("an empty second stco", offsets_box(b"stco", &[])),
+        ("a second stsz", copy(b"stsz")),
+        ("a stz2", full(b"stz2", 0, &[0, 0, 0, 8, 0, 0, 0, 0])),
+        ("a second stsc", copy(b"stsc")),
+    ] {
+        for (place, at) in [("first", first), ("between", between), ("last", last)] {
+            unreadable(
+                &with_box(&original, &parents, at, &extra),
+                &format!("{what}, {place}"),
+            );
+        }
+    }
+
+    // Two co64, in the track that has one.
+    let (trak, mdia, minf, stbl) = track_boxes(&original, 1);
+    let co64 = one(&walk(&original, stbl.payload, stbl.end), b"co64");
+    for (place, at) in [("first", stbl.payload), ("last", stbl.end)] {
+        unreadable(
+            &with_box(
+                &original,
+                &[trak, mdia, minf, stbl],
+                at,
+                &original[co64.start..co64.end],
+            ),
+            &format!("a second co64, {place}"),
+        );
+    }
+}
+
+/// A movie (ISO/IEC 14496-12 §8.3 to §8.5) of one track whose handler is
+/// `handler`, with `table` as its sample table's children.
+fn movie_of(handler: &[u8; 4], table: &[u8]) -> Vec<u8> {
+    let mut hdlr = vec![0; 4];
+    hdlr.extend_from_slice(handler);
+    hdlr.extend_from_slice(&[0; 13]);
+    let mut mdia = full(b"hdlr", 0, &hdlr);
+    mdia.extend(bx(b"minf", &bx(b"stbl", table)));
+    let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
+    bytes.extend(bx(b"moov", &bx(b"trak", &bx(b"mdia", &mdia))));
+    bytes
+}
+
+#[test]
+fn image_meta_bmff_a_table_with_no_chunk_offsets_reads_its_other_boxes() {
+    // One stsz and no chunk offset box: nothing in mdat to follow.
+    let stsz = full(b"stsz", 0, &[0; 8]);
+    assert_eq!(
+        strip_photo_details(&movie_of(b"pict", &stsz)),
+        Stripped::Clean
+    );
+    let mut two = stsz.clone();
+    two.extend_from_slice(&stsz);
+    unreadable(&movie_of(b"pict", &two), "two stsz and no stco");
+    // A timed metadata track is refused even with nothing in mdat.
+    unreadable(&movie_of(b"meta", &stsz), "a metadata track");
+}
+
+#[test]
+fn image_meta_bmff_sample_tables_only_where_the_standard_puts_them() {
+    // ISO/IEC 14496-12 §8.3.1 to §8.5.1: moov, trak, mdia, minf, stbl and
+    // nothing else. A table reached any other way would skip the handler
+    // check in mdia, and its chunk offsets would be written again without
+    // being counted.
+    let stsz = full(b"stsz", 0, &[0; 8]);
+    let stbl = bx(b"stbl", &stsz);
+    let mut hdlr = vec![0; 4];
+    hdlr.extend_from_slice(b"meta");
+    hdlr.extend_from_slice(&[0; 13]);
+    let hdlr = full(b"hdlr", 0, &hdlr);
+    let mdia_with = |inner: &[u8]| {
+        let mut mdia = hdlr.clone();
+        mdia.extend_from_slice(inner);
+        bx(b"mdia", &mdia)
+    };
+    let file = |moov: &[u8]| {
+        let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
+        bytes.extend(bx(b"moov", moov));
+        bytes
+    };
+    for (what, moov) in [
+        ("moov/stbl", stbl.clone()),
+        ("moov/trak/stbl", bx(b"trak", &stbl)),
+        ("moov/trak/minf/stbl", bx(b"trak", &bx(b"minf", &stbl))),
+        ("moov/minf/stbl", bx(b"minf", &stbl)),
+        ("moov/mdia/minf/stbl", mdia_with(&bx(b"minf", &stbl))),
+        ("moov/trak/mdia/stbl", bx(b"trak", &mdia_with(&stbl))),
+        ("moov/trak/trak", bx(b"trak", &bx(b"trak", &[]))),
+        (
+            "moov/trak/mdia/minf/stbl/stbl",
+            bx(b"trak", &mdia_with(&bx(b"minf", &bx(b"stbl", &stbl)))),
+        ),
+        (
+            "moov/trak/mdia/minf/stbl/trak",
+            bx(
+                b"trak",
+                &mdia_with(&bx(b"minf", &bx(b"stbl", &bx(b"trak", &[])))),
+            ),
+        ),
+    ] {
+        unreadable(&file(&moov), what);
+    }
+}
+
+#[test]
+fn image_meta_bmff_chunk_offsets_outside_a_sample_table_are_unreadable() {
+    // A stco anywhere but in a stbl was written again without being read
+    // or counted: with millions of entries, the stripper hung (#3182).
+    let original = fixture("sequence.heic");
+    let (trak, mdia, minf, stbl) = track_boxes(&original, 0);
+    let stco = one(&walk(&original, stbl.payload, stbl.end), b"stco");
+    let stray = original[stco.start..stco.end].to_vec();
+    let moov = one(&top(&original), b"moov");
+    // with_box keeps moov's size: its udta gives up the bytes.
+    for (what, parents, at) in [
+        ("a stco in moov", vec![], moov.payload),
+        ("a stco in trak", vec![trak], trak.end),
+        ("a stco in mdia", vec![trak, mdia], mdia.end),
+        ("a stco in minf", vec![trak, mdia, minf], minf.end),
+    ] {
+        unreadable(&with_box(&original, &parents, at, &stray), what);
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_track_with_two_handlers_is_unreadable() {
+    // A second hdlr was copied without being read: a timed metadata track
+    // behind a picture one.
+    let original = fixture("sequence.heic");
+    let (trak, mdia, _, _) = track_boxes(&original, 0);
+    let hdlr = one(&walk(&original, mdia.payload, mdia.end), b"hdlr");
+    let mut second = original[hdlr.start..hdlr.end].to_vec();
+    let handler = at(&second, b"pict");
+    second[handler..handler + 4].copy_from_slice(b"meta");
+    unreadable(
+        &with_box(&original, &[trak, mdia], hdlr.end, &second),
+        "a second handler",
+    );
+}
+
 #[test]
 fn image_meta_bmff_matches_xmp_by_its_media_type() {
     assert!(super::is_xmp(b"application/rdf+xml"));
@@ -639,15 +873,17 @@ fn full(kind: &[u8; 4], version: u8, payload: &[u8]) -> Vec<u8> {
 const FTYP_HEIC: &[u8] = b"\0\0\0\x14ftypheic\0\0\0\0mif1";
 
 #[test]
-fn image_meta_bmff_nesting_is_read_8_boxes_deep() {
-    for (traks, expected) in [(7, Stripped::Clean), (8, Stripped::Unreadable)] {
+fn image_meta_bmff_tracks_inside_tracks_are_unreadable() {
+    // The movie is read along moov/trak/mdia/minf/stbl only, so a track
+    // inside a track is refused however deep it goes.
+    for traks in [2, 7, 8] {
         let mut inner = full(b"stco", 0, &[0; 4]);
         for _ in 0..traks {
             inner = bx(b"trak", &inner);
         }
         let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
         bytes.extend(bx(b"moov", &inner));
-        assert_eq!(strip_photo_details(&bytes), expected, "{traks} tracks deep");
+        unreadable(&bytes, &format!("{traks} tracks deep"));
     }
 }
 
@@ -664,6 +900,164 @@ fn image_meta_bmff_reads_at_most_4096_items() {
         bytes.extend(full(b"meta", 0, &full(b"iinf", 1, &entries)));
         assert_eq!(strip_photo_details(&bytes), expected, "{count} items");
     }
+}
+
+/// A photo (an Exif item and nothing else in `meta`) with a track for each
+/// of `chunks`, of that many one-byte chunks, laid out by ISO/IEC 14496-12
+/// §8.7.3 to §8.7.5: one sample per chunk, every sample one byte, each
+/// offset from a `stco` (or `co64` when `wide`) to the next byte of `mdat`
+/// after the Exif's.
+fn burst(chunks: &[u32], wide: bool, handler: &[u8; 4]) -> Vec<u8> {
+    let tables: Vec<_> = chunks.iter().map(|&n| (n, 1)).collect();
+    burst_of(&tables, false, wide, handler)
+}
+
+/// As [`burst`], with a sample table for each `(chunks, samples per
+/// chunk)`: a chunk of no samples is empty and its offset is the first
+/// sample's. With `nested`, every table after the first is inside the
+/// first one's `stbl` instead of a track of its own.
+fn burst_of(tables: &[(u32, u32)], nested: bool, wide: bool, handler: &[u8; 4]) -> Vec<u8> {
+    const EXIF: &[u8] = b"\0\0\0\0Exif\0\0ExampleCam";
+    let samples: u32 = tables.iter().map(|&(n, per)| n * per).sum();
+    let layout = |mdat_payload: usize| {
+        let mut infe = 1u16.to_be_bytes().to_vec();
+        infe.extend_from_slice(b"\0\0Exif\0");
+        let mut iinf = 1u16.to_be_bytes().to_vec();
+        iinf.extend(full(b"infe", 2, &infe));
+        // iloc version 0: 4-byte offsets and lengths, no base offset.
+        let mut iloc = vec![0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        iloc.extend_from_slice(&(mdat_payload as u32).to_be_bytes());
+        iloc.extend_from_slice(&(EXIF.len() as u32).to_be_bytes());
+        let mut meta = full(b"iinf", 0, &iinf);
+        meta.extend(full(b"iloc", 0, &iloc));
+
+        let first = (mdat_payload + EXIF.len()) as u64;
+        let mut next = first;
+        let mut stbls: Vec<Vec<u8>> = Vec::new();
+        for &(n, per_chunk) in tables {
+            let offsets: Vec<u64> = (0..u64::from(n))
+                .map(|i| {
+                    if per_chunk == 0 {
+                        first
+                    } else {
+                        next + i * u64::from(per_chunk)
+                    }
+                })
+                .collect();
+            next += u64::from(n * per_chunk);
+            let mut stsc = vec![0, 0, 0, 1, 0, 0, 0, 1];
+            stsc.extend_from_slice(&per_chunk.to_be_bytes());
+            stsc.extend_from_slice(&[0, 0, 0, 1]);
+            let mut stsz = 1u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&(n * per_chunk).to_be_bytes());
+            let mut stbl = full(b"stsc", 0, &stsc);
+            stbl.extend(full(b"stsz", 0, &stsz));
+            stbl.extend(offsets_box(if wide { b"co64" } else { b"stco" }, &offsets));
+            stbls.push(stbl);
+        }
+        if nested {
+            let inner: Vec<u8> = stbls.drain(1..).flat_map(|t| bx(b"stbl", &t)).collect();
+            stbls[0].extend(inner);
+        }
+        let mut traks = Vec::new();
+        for stbl in stbls {
+            let mut hdlr = vec![0; 4];
+            hdlr.extend_from_slice(handler);
+            hdlr.extend_from_slice(&[0; 13]);
+            let mut mdia = full(b"hdlr", 0, &hdlr);
+            mdia.extend(bx(b"minf", &bx(b"stbl", &stbl)));
+            traks.extend(bx(b"trak", &bx(b"mdia", &mdia)));
+        }
+        let mut bytes = FTYP_HEIC.to_vec();
+        bytes.extend(full(b"meta", 0, &meta));
+        bytes.extend(bx(b"moov", &traks));
+        bytes
+    };
+    let head = layout(0).len() + 8;
+    let mut bytes = layout(head);
+    let mut mdat = EXIF.to_vec();
+    mdat.resize(EXIF.len() + samples as usize, b'S');
+    bytes.extend(bx(b"mdat", &mdat));
+    bytes
+}
+
+#[test]
+fn image_meta_bmff_reads_at_most_4096_chunks() {
+    for wide in [false, true] {
+        for chunks in [&[0][..], &[1], &[4096], &[2048, 2048]] {
+            let bytes = burst(chunks, wide, b"pict");
+            let out = removed(&bytes);
+            assert_no_details(&out);
+            let total: u32 = chunks.iter().sum();
+            let offsets = chunk_offsets(&out);
+            assert_eq!(offsets.len(), total as usize, "{chunks:?}");
+            // Every chunk moved back by the Exif's bytes, onto its sample.
+            assert!(offsets.iter().all(|&at| out[at] == b'S'), "{chunks:?}");
+            assert_eq!(items(&bytes).len(), 1);
+            assert!(items(&out).is_empty(), "{chunks:?}: the Exif item is gone");
+        }
+        for chunks in [&[4097][..], &[2049, 2049], &[1, 4096]] {
+            unreadable(
+                &burst(chunks, wide, b"pict"),
+                &format!("{chunks:?} chunks, wide {wide}"),
+            );
+        }
+    }
+    // Over the cap in a track that would be refused for its handler too.
+    unreadable(&burst(&[4097], false, b"meta"), "4097 chunks of metadata");
+}
+
+#[test]
+fn image_meta_bmff_empty_chunks_count_towards_4096() {
+    // Every offset is moved, so a chunk of no samples counts as well.
+    for tables in [&[(1, 1), (4095, 0)][..], &[(2048, 1), (2048, 1)]] {
+        let out = removed(&burst_of(tables, false, false, b"pict"));
+        assert_no_details(&out);
+        let offsets = chunk_offsets(&out);
+        assert_eq!(offsets.len(), 4096, "{tables:?}");
+        assert!(offsets.iter().all(|&at| out[at] == b'S'), "{tables:?}");
+    }
+    for tables in [&[(1, 1), (4096, 0)][..], &[(2048, 1), (2049, 1)]] {
+        unreadable(
+            &burst_of(tables, false, false, b"pict"),
+            &format!("{tables:?}"),
+        );
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_table_inside_a_table_is_unreadable() {
+    // ISO/IEC 14496-12 §8.5.1 puts stbl only in minf: a table inside
+    // another is refused, under the chunk cap or over it.
+    for tables in [
+        &[(1, 1), (1, 1)][..],
+        &[(1, 1), (4095, 0)],
+        &[(2048, 1), (2048, 1)],
+        &[(2048, 1), (2049, 1)],
+    ] {
+        unreadable(
+            &burst_of(tables, true, false, b"pict"),
+            &format!("{tables:?}, nested"),
+        );
+    }
+}
+
+#[test]
+fn image_meta_bmff_counts_past_their_box_are_unreadable() {
+    // A chunk count of u32::MAX in a box with room for one offset.
+    let mut bytes = burst(&[1], false, b"pict");
+    let stco = at(&bytes, b"stco") + 8;
+    bytes[stco..stco + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    unreadable(&bytes, "u32::MAX chunks");
+
+    // u32::MAX samples in one chunk, each with its own size, in a stsz
+    // with room for none.
+    let mut bytes = burst(&[1], false, b"pict");
+    let per_chunk = at(&bytes, b"stsc") + 16;
+    bytes[per_chunk..per_chunk + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let uniform = at(&bytes, b"stsz") + 8;
+    bytes[uniform..uniform + 4].copy_from_slice(&[0; 4]);
+    unreadable(&bytes, "u32::MAX samples in a chunk");
 }
 
 #[test]
