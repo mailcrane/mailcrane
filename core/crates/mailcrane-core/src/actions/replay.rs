@@ -1284,7 +1284,10 @@ struct Claimant<'a> {
 /// added to it. A message whose copy was recorded is checked by that UID,
 /// in one `UID FETCH` for all of them, instead of searched for: its copy is
 /// still there when that UID is, not flagged `\Deleted`, with the message's
-/// size; otherwise it has none and the record is cleared. The copies found
+/// size; otherwise it has none and the record is cleared. One the server
+/// gave no answer for (the FETCH refused, or its answer unreadable) is
+/// unknown, never no copy: that message is searched for, and its recorded
+/// UID still counts as its own. The copies found
 /// by search are recorded with their messages, in one transaction, before
 /// this returns; if the app stops first, the next pass finds them again by
 /// search. With nothing recorded, the only commands are the searches, one
@@ -1300,31 +1303,46 @@ async fn copied_since(
     // What to write down: (op, message, its copy, or `None` to clear one).
     let mut records: Vec<(OpId, MessageId, Option<u32>)> = Vec::new();
     let recorded: Vec<u32> = claimants.iter().filter_map(|c| c.row.copied_uid).collect();
+    // Whether each recorded copy was found still there or gone: one the
+    // server gave no answer for is looked for by search below, as if
+    // unrecorded (#2995 self-review).
+    let mut checked = vec![false; claimants.len()];
     if !recorded.is_empty() {
         let live = live_sizes(session, &recorded).await?;
-        for (c, copied) in claimants.iter().zip(copied.iter_mut()) {
+        for ((c, copied), checked) in claimants
+            .iter()
+            .zip(copied.iter_mut())
+            .zip(checked.iter_mut())
+        {
             let Some(uid) = c.row.copied_uid else {
                 continue;
             };
+            let Some(live) = live.as_ref().filter(|live| live.answered(uid)) else {
+                continue;
+            };
+            *checked = true;
             let still = uid >= c.floor
-                && live.as_ref().is_some_and(|live| {
-                    live.iter()
-                        .any(|(u, size)| *u == uid && same_known_size(*size, c.row.size))
-                });
+                && live
+                    .live
+                    .iter()
+                    .any(|(u, size)| *u == uid && same_known_size(*size, c.row.size));
             if still {
                 *copied = true;
                 claimed.insert(uid);
-            } else if live.is_some() {
-                // Gone, or flagged `\Deleted`: no copy now. Left as it is
-                // when the FETCH was refused, as nothing is known.
+            } else {
+                // Gone, or flagged `\Deleted`: no copy now.
                 records.push((c.op, c.row.message_id, None));
             }
         }
     }
     // Per Message-ID, its live hits in the folder.
     let mut hits_of: Vec<(&str, Vec<u32>)> = Vec::new();
-    for (c, copied) in claimants.iter().zip(copied.iter_mut()) {
-        if c.row.copied_uid.is_some() {
+    for ((c, copied), checked) in claimants
+        .iter()
+        .zip(copied.iter_mut())
+        .zip(checked.iter().copied())
+    {
+        if checked {
             continue;
         }
         let Some(header) = c.row.message_id_header.as_deref() else {
@@ -1343,7 +1361,8 @@ async fn copied_since(
             .map(|(_, hits)| hits.clone())
             .unwrap_or_default();
         for uid in hits {
-            if uid < c.floor || claimed.contains(&uid) {
+            // Its own recorded copy, unchecked, is still its own.
+            if uid < c.floor || (claimed.contains(&uid) && Some(uid) != c.row.copied_uid) {
                 continue;
             }
             // Another message with the same Message-ID (a list's copy
@@ -1362,13 +1381,31 @@ async fn copied_since(
     Ok(copied)
 }
 
-/// The UID and `RFC822.SIZE` of each of `uids` still in the selected folder
-/// and not flagged `\Deleted` (#2995), in one `UID FETCH`; `None` when the
-/// server refused it. A transient failure is returned.
+/// What one `UID FETCH` of recorded copies told (#2995).
+struct LiveCopies {
+    /// The UID and `RFC822.SIZE` of each one still in the selected folder
+    /// and not flagged `\Deleted`.
+    live: Vec<(u32, Option<u64>)>,
+    /// The answers that could not be read (see
+    /// [`mailcrane_imap::FetchedHeaders::skipped`]), by UID where known.
+    unread: Vec<Option<u32>>,
+}
+
+impl LiveCopies {
+    /// Whether the answer tells about `uid`: every answer was read, or none
+    /// of those not read was `uid`'s.
+    fn answered(&self, uid: u32) -> bool {
+        self.unread.iter().all(|u| u.is_some_and(|u| u != uid))
+    }
+}
+
+/// The recorded copies `uids` still in the selected folder (#2995), in one
+/// `UID FETCH`; `None` when the server refused it. A transient failure is
+/// returned.
 async fn live_sizes(
     session: &mut Session,
     uids: &[u32],
-) -> Result<Option<Vec<(u32, Option<u64>)>>, ChangeError> {
+) -> Result<Option<LiveCopies>, ChangeError> {
     let fetched = match session.uid_fetch_headers(uids).await {
         Ok(fetched) => fetched,
         Err(e) => {
@@ -1376,18 +1413,20 @@ async fn live_sizes(
             return if e.is_transient() { Err(e) } else { Ok(None) };
         }
     };
-    Ok(Some(
-        fetched
-            .messages
-            .iter()
-            .filter(|m| {
-                !m.flags
-                    .as_ref()
-                    .is_some_and(|flags| flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
-            })
-            .filter_map(|m| m.uid.map(|uid| (uid, m.size)))
-            .collect(),
-    ))
+    let live = fetched
+        .messages
+        .iter()
+        .filter(|m| {
+            !m.flags
+                .as_ref()
+                .is_some_and(|flags| flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
+        })
+        .filter_map(|m| m.uid.map(|uid| (uid, m.size)))
+        .collect();
+    Ok(Some(LiveCopies {
+        live,
+        unread: fetched.skipped,
+    }))
 }
 
 /// Whether a size the server sent is `size`; unknown on either side is not.

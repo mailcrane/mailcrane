@@ -2343,6 +2343,45 @@ async fn a_recorded_copy_is_checked_by_uid_and_one_deleted_since_is_made_again()
     assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
 }
 
+/// #2995 self-review: as above, but the check of the recorded copy by UID
+/// gets an answer that can't be read. That is no answer, not "no copy": the
+/// message is searched for and keeps its recorded copy, and no third copy
+/// is made.
+#[tokio::test]
+async fn a_recorded_copy_the_server_gives_no_answer_for_is_searched_not_copied_again() {
+    let (imap, s, events) = twins_in_inbox(&[Fault::DropAfterCommandOnce("UID COPY".into())]).await;
+    act_on(&s, &[1, 2], Action::Archive, &events);
+    replay_now(&imap, &s, &events, NOW).await;
+    imap.mailbox()
+        .replace_folder("Archive", vec![with_id(1)])
+        .await;
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::DropAfterCommandOnce("UID COPY".into()),
+    )
+    .await;
+    assert_eq!(second.remaining, 1);
+    assert_eq!(server_uids(&imap, "Archive").await, [1, 2]);
+
+    let third = replay_at_with(
+        &imap,
+        &s,
+        &events,
+        Fault::MalformedReplyOnce("UID FETCH 1 ".into()),
+        NOW + 10_000,
+    )
+    .await;
+    if third.done == 0 {
+        // The unreadable answer ended the session: the next pass goes on.
+        replay_now(&imap, &s, &events, NOW + 20_000).await;
+    }
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert_eq!(server_uids(&imap, "Archive").await, [1, 2], "no third copy");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
+}
+
 /// #2204 review: another op of the folder hits the renumber and the
 /// destination refuses the step-0 move's search for now every time. The
 /// tries are counted on the move, so after COPY_SEARCH_TRIES the folder is
