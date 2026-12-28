@@ -199,6 +199,7 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
   android-test:
     if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
@@ -219,6 +220,7 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-test
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
   # After the builds above saved their caches (rust-cache saves in its post step, at each job's end).
   prune:
