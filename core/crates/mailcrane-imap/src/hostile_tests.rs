@@ -2932,6 +2932,105 @@ async fn an_over_cap_starttls_answer_leaves_no_connection() {
     server.await.expect("server");
 }
 
+// ---- #3200: one capability token that isn't an atom ---------------------
+
+/// The login answer carries capabilities in each of the three ways a
+/// server sends them (a tagged code, an untagged response, an answer to
+/// our own `CAPABILITY`), each with a token that isn't an atom. The token
+/// is skipped, the rest kept, and the next command runs on the same
+/// connection.
+#[tokio::test]
+async fn an_unreadable_capability_token_keeps_the_session() {
+    for answer in [
+        "A0001 OK [CAPABILITY IMAP4rev1 X\"FOO IDLE] done\r\n",
+        "* CAPABILITY IMAP4rev1 X\"FOO IDLE\r\nA0001 OK done\r\n",
+        "A0001 OK done\r\n* CAPABILITY IMAP4rev1 X-FOO[1] IDLE\r\nA0002 OK done\r\n",
+        // A code with nothing readable is no code: the session asks.
+        "A0001 OK [CAPABILITY (x) X\"Y] done\r\n* CAPABILITY IMAP4rev1 X\"FOO IDLE\r\nA0002 OK done\r\n",
+        // #3200 review: so is an untagged list with nothing readable.
+        "* CAPABILITY (x) X\"Y\r\nA0001 OK done\r\n* CAPABILITY IMAP4rev1 X\"FOO IDLE\r\nA0002 OK done\r\n",
+    ] {
+        let next = if answer.contains("A0002") {
+            "A0003"
+        } else {
+            "A0002"
+        };
+        let (mut session, _) = Script::new()
+            .text(answer)
+            .text(&format!("* SEARCH 1\r\n{next} OK done\r\n"))
+            .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+        let auth = crate::ImapAuth::Password(crate::Secret::new("password"));
+        let login = session.login("user@example.org", &auth).await;
+        assert!(login.is_ok(), "{answer}: {login:?}");
+        assert_eq!(session.capabilities(), ["IMAP4rev1", "IDLE"], "{answer}");
+        assert!(!session.is_poisoned(), "{answer}");
+        let result = search(&mut session).await;
+        assert!(result.is_ok(), "{answer}: {result:?}");
+        assert!(!session.is_poisoned(), "{answer}");
+    }
+}
+
+/// An `ENABLED` whose only token is unreadable lists nothing, so QRESYNC is
+/// read as not enabled (RFC 5161 §3.2), never as an error; a readable
+/// QRESYNC next to a bad token is still on.
+#[tokio::test]
+async fn an_unreadable_enabled_token_is_not_an_error() {
+    for (enabled, on) in [
+        ("* ENABLED (x)\r\n", false),
+        ("* ENABLED QRESYNC (x)\r\n", true),
+    ] {
+        let (mut session, _) = Script::new()
+            .text(enabled)
+            .text("A0001 OK done\r\n")
+            .text("* SEARCH 1\r\nA0002 OK done\r\n")
+            .session_as(&["IMAP4rev1", "QRESYNC"], LONG_TIMEOUT);
+        let result = session.enable_qresync().await;
+        assert!(
+            matches!(result, Ok(got) if got == on),
+            "{enabled}: {result:?}"
+        );
+        assert!(!session.is_poisoned(), "{enabled}");
+        let next = search(&mut session).await;
+        assert!(next.is_ok(), "{enabled}: {next:?}");
+    }
+}
+
+/// Before TLS (a STARTTLS session, so anyone on the path can write these
+/// lines), a mangled `STARTTLS` token is not `STARTTLS`: the session fails
+/// closed, and nothing but `CAPABILITY` was sent in clear text, so no
+/// credential. Skipping can only remove a capability, never add one.
+#[tokio::test]
+async fn a_mangled_starttls_token_fails_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let script = "* OK hi\r\n* CAPABILITY IMAP4rev1 STARTTLS\" X\"STARTTLS\r\nA0001 OK done\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        stream.write_all(script.as_bytes()).await.expect("write");
+        let mut got = Vec::new();
+        let mut sink = [0u8; 1024];
+        while let Ok(n @ 1..) = stream.read(&mut sink).await {
+            got.extend_from_slice(sink.get(..n).unwrap_or_default());
+        }
+        got
+    });
+    let mut config = crate::ImapConfig::new("localhost", port, crate::ImapSecurity::StartTls);
+    config.command_timeout = Duration::from_secs(60);
+    config.connect_timeout = Duration::from_secs(60);
+    let result =
+        Session::connect(&config, "test@example.org", &crate::Secret::new("password")).await;
+    assert!(
+        matches!(result, Err(ImapError::StartTlsNotOffered)),
+        "{:?}",
+        result.err()
+    );
+    let got = server.await.expect("server");
+    assert_eq!(String::from_utf8_lossy(&got), "A0001 CAPABILITY\r\n");
+}
+
 /// A scripted IMAP4rev2 server for `uid_search_newest_scan`: each answer is
 /// the untagged lines for one window, in order (#1753).
 fn rev2_scan_script(answers: &[&str]) -> Session {

@@ -1800,6 +1800,292 @@ fn a_capability_code_over_the_cap_is_dropped_not_fatal() {
     }
 }
 
+// ---- #3200: one capability token that isn't an atom ---------------------
+//
+// The expected lists are written by hand from the grammar: RFC 9051 §9
+// `capability-data = "CAPABILITY" *(SP capability) ...`, `capability =
+// ("AUTH=" auth-type) / atom`; RFC 5161 §3.2 `enabled-data = "ENABLED"
+// *(SP capability)`. A client ignores what it doesn't understand (RFC 9051
+// §7.1), so a token that isn't an atom is skipped, up to the next space,
+// and the rest of the line is kept.
+
+/// The atoms of `* <keyword><rest>\r\n`, for `CAPABILITY` and `ENABLED`.
+/// A `CAPABILITY` whose every token was skipped is no list (`Other`, #3200
+/// review; see `an_all_unreadable_capability_line_is_no_list`): read here as
+/// empty, like the `ENABLED` one.
+fn capability_lists(rest: &[u8]) -> [Vec<String>; 2] {
+    ["CAPABILITY", "ENABLED"].map(|keyword| {
+        let mut line = format!("* {keyword}").into_bytes();
+        line.extend_from_slice(rest);
+        line.extend_from_slice(b"\r\n");
+        match parse(&line) {
+            Response::Untagged(Untagged::Capability(l)) if keyword == "CAPABILITY" => l,
+            Response::Untagged(Untagged::Other { name })
+                if keyword == "CAPABILITY" && name == "CAPABILITY" =>
+            {
+                Vec::new()
+            }
+            Response::Untagged(Untagged::Enabled(l)) if keyword == "ENABLED" => l,
+            other => panic!("{keyword}{}: {other:?}", String::from_utf8_lossy(rest)),
+        }
+    })
+}
+
+#[test]
+fn an_unreadable_capability_token_is_skipped_not_fatal() {
+    let cases: &[(&[u8], &[&str])] = &[
+        (b" IMAP4rev1 X\"FOO IDLE", &["IMAP4rev1", "IDLE"]),
+        (b" QRESYNC (x) CONDSTORE", &["QRESYNC", "CONDSTORE"]),
+        // The issue's example: `]` isn't an atom char, so the whole token
+        // `X-FOO[1]` is dropped (not cut to `X-FOO[1`), for both responses.
+        (b" IMAP4rev1 X-FOO[1] IDLE", &["IMAP4rev1", "IDLE"]),
+        // Every token unreadable: no list for CAPABILITY, an empty ENABLED, never an error.
+        (b" (a) (b)", &[]),
+        // Last on the line, and before a trailing space.
+        (b" IMAP4rev1 X\"FOO", &["IMAP4rev1"]),
+        (b" IMAP4rev1 X\"FOO ", &["IMAP4rev1"]),
+        // A group with a space inside: `(a` and `b)` are two bad tokens.
+        (b" QRESYNC (a b) IDLE", &["QRESYNC", "IDLE"]),
+        // Not a literal: the frame is complete, `{5}` is just a bad token.
+        (b" A {5} IDLE", &["A", "IDLE"]),
+        // 8-bit bytes: skipping is byte based.
+        (b" A X\xc3\xa9\xff IDLE", &["A", "IDLE"]),
+        // A bare CR inside a token, and empty tokens from double spaces.
+        (b" A B\rC IDLE", &["A", "IDLE"]),
+        (b" A  IDLE", &["A", "IDLE"]),
+        (b"  A", &["A"]),
+        // The ones that matter survive a bad neighbour.
+        (
+            b" AUTH=PLAIN X\"Y STARTTLS (z) LOGINDISABLED IMAP4rev2 *",
+            &["AUTH=PLAIN", "STARTTLS", "LOGINDISABLED", "IMAP4rev2"],
+        ),
+        // A mangled token is never read as the capability it resembles.
+        (b" IMAP4rev1 STARTTLS\" (LOGINDISABLED", &["IMAP4rev1"]),
+    ];
+    for (rest, want) in cases {
+        for got in capability_lists(rest) {
+            assert_eq!(got, *want, "{}", String::from_utf8_lossy(rest));
+        }
+    }
+}
+
+/// #3200 review: an untagged `CAPABILITY` that kept nothing because every
+/// token was skipped is not a `Capability` (an empty list would be taken as
+/// the server's whole set, so the session would never ask), while one empty
+/// as sent still is.
+#[test]
+fn an_all_unreadable_capability_line_is_no_list() {
+    for line in [&b"* CAPABILITY (a) (b)\r\n"[..], b"* CAPABILITY X\"Y \r\n"] {
+        assert!(
+            matches!(parse(line), Response::Untagged(Untagged::Other { ref name }) if name == "CAPABILITY"),
+            "{}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    for line in [&b"* CAPABILITY\r\n"[..], b"* CAPABILITY \r\n"] {
+        assert!(
+            matches!(parse(line), Response::Untagged(Untagged::Capability(ref l)) if l.is_empty()),
+            "{}",
+            String::from_utf8_lossy(line)
+        );
+    }
+}
+
+#[test]
+fn readable_capability_lines_parse_as_before() {
+    for (rest, want) in [
+        (&b""[..], &[][..]),
+        (b" ", &[]),
+        (b" IMAP4rev1 IDLE", &["IMAP4rev1", "IDLE"]),
+        (b" IMAP4rev1 IDLE ", &["IMAP4rev1", "IDLE"]),
+        (b" X-FOO[1 AUTH=PLAIN", &["X-FOO[1", "AUTH=PLAIN"]),
+    ] {
+        for got in capability_lists(rest) {
+            assert_eq!(got, want, "{}", String::from_utf8_lossy(rest));
+        }
+    }
+}
+
+/// The capability code and text of `<prefix> <rest>\r\n`, for the
+/// greeting (`* OK`, `* PREAUTH`) and a tagged reply.
+fn capability_codes(rest: &str) -> Vec<(Option<Code>, String)> {
+    ["* OK", "* PREAUTH", "A1 OK"]
+        .iter()
+        .map(|prefix| {
+            let line = format!("{prefix} {rest}\r\n");
+            match parse(line.as_bytes()) {
+                Response::Untagged(Untagged::Condition { text, .. })
+                | Response::Tagged { text, .. } => (text.code, text.text),
+                other => panic!("{line}: {other:?}"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn an_unreadable_token_in_a_capability_code_is_skipped_not_fatal() {
+    let caps = |l: &[&str]| Some(Code::Capability(l.iter().map(|&s| s.to_owned()).collect()));
+    let cases: &[(&str, Option<Code>, &str)] = &[
+        (
+            "[CAPABILITY IMAP4rev1 X\"FOO IDLE] ready",
+            caps(&["IMAP4rev1", "IDLE"]),
+            "ready",
+        ),
+        (
+            "[CAPABILITY (a) IMAP4rev1 (b c) IDLE] ready",
+            caps(&["IMAP4rev1", "IDLE"]),
+            "ready",
+        ),
+        // A bad token right before `]` never swallows it or the text.
+        (
+            "[CAPABILITY IMAP4rev1 X\"FOO] ready",
+            caps(&["IMAP4rev1"]),
+            "ready",
+        ),
+        (
+            "[CAPABILITY IMAP4rev1 (x] ready",
+            caps(&["IMAP4rev1"]),
+            "ready",
+        ),
+        (
+            "[CAPABILITY IMAP4rev1 X\"FOO ] ready",
+            caps(&["IMAP4rev1"]),
+            "ready",
+        ),
+        // Every token skipped: no code (as past the cap), so the session
+        // asks with `CAPABILITY` instead of taking an empty set. A code
+        // that is empty as sent stays an empty list.
+        ("[CAPABILITY (a) (b)] ready", None, "ready"),
+        ("[CAPABILITY (a) ] ready", None, "ready"),
+        ("[CAPABILITY] ready", caps(&[]), "ready"),
+        ("[CAPABILITY ] ready", caps(&[]), "ready"),
+        (
+            "[CAPABILITY IMAP4rev1  IDLE] ready",
+            caps(&["IMAP4rev1", "IDLE"]),
+            "ready",
+        ),
+        // `]` always ends the code (RFC 9051 §9: `"[" resp-text-code "]"`),
+        // even inside a token: `X-FOO[1` is an atom and kept, and the rest
+        // of the line is text. Never read past the `]`.
+        (
+            "[CAPABILITY IMAP4rev1 X-FOO[1] IDLE] ready",
+            caps(&["IMAP4rev1", "X-FOO[1"]),
+            "IDLE] ready",
+        ),
+        (
+            "[CAPABILITY IMAP4rev1 a\"b]c d] ready",
+            caps(&["IMAP4rev1"]),
+            "c d] ready",
+        ),
+    ];
+    for (rest, code, text) in cases {
+        for (got_code, got_text) in capability_codes(rest) {
+            assert_eq!(&got_code, code, "{rest}");
+            assert_eq!(got_text, *text, "{rest}");
+        }
+    }
+}
+
+#[test]
+fn skipped_capability_tokens_do_not_count_toward_the_cap() {
+    // Only readable atoms count: the cap is on what is kept.
+    let bad = items("(x)", 7);
+    let line = |n: usize| format!("{bad}{}{bad}", items("a", n));
+    for got in capability_lists(line(MAX_CAPABILITIES).as_bytes()) {
+        assert_eq!(got.len(), MAX_CAPABILITIES);
+    }
+    for keyword in ["CAPABILITY", "ENABLED"] {
+        let over = format!("* {keyword}{}\r\n", line(MAX_CAPABILITIES + 1));
+        assert_eq!(
+            parse_response(over.as_bytes()),
+            Err(ParseError::TooLarge),
+            "{keyword}"
+        );
+    }
+    let code = |n: usize| format!("[CAPABILITY{}] hi", line(n));
+    for (got, text) in capability_codes(&code(MAX_CAPABILITIES)) {
+        assert!(
+            matches!(got, Some(Code::Capability(ref l)) if l.len() == MAX_CAPABILITIES),
+            "{got:?}"
+        );
+        assert_eq!(text, "hi");
+    }
+    for (got, text) in capability_codes(&code(MAX_CAPABILITIES + 1)) {
+        assert_eq!(got, None);
+        assert_eq!(text, "hi");
+    }
+}
+
+#[test]
+fn a_long_line_of_unreadable_capability_tokens_is_read_in_one_pass() {
+    // 100,000 bad tokens, past the default line limit, so with a larger one.
+    let limits = Limits {
+        max_line: 1024 * 1024,
+        ..Limits::default()
+    };
+    let rest = items("(", 100_000);
+    for line in [
+        format!("* CAPABILITY{rest} IDLE\r\n"),
+        format!("* ENABLED{rest} IDLE\r\n"),
+        format!("* OK [CAPABILITY{rest} IDLE] hi\r\n"),
+    ] {
+        let started = std::time::Instant::now();
+        let (response, used) = parse_response_with(line.as_bytes(), &limits).expect(&line[..12]);
+        assert_eq!(used, line.len());
+        let kept = match response {
+            Response::Untagged(Untagged::Capability(l) | Untagged::Enabled(l)) => l,
+            Response::Untagged(Untagged::Condition {
+                text:
+                    RespText {
+                        code: Some(Code::Capability(l)),
+                        ..
+                    },
+                ..
+            }) => l,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(kept, ["IDLE"]);
+        // Linear: a quadratic scan of 200 KB takes far longer than this.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+/// A token that isn't an atom: at least one atom-special, no SP, CR, LF
+/// or `]` (which ends a response code).
+fn bad_capability_token() -> impl Strategy<Value = String> {
+    "[A-Za-z0-9]{0,3}[(){%*\"\\\\][A-Za-z0-9(){%*\"\\\\]{0,3}"
+}
+
+proptest! {
+    /// Readable atoms are kept in order, whatever bad tokens sit between.
+    #[test]
+    fn bad_capability_tokens_drop_only_themselves(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                atom().prop_map(|a| (true, a)),
+                bad_capability_token().prop_map(|b| (false, b)),
+            ],
+            0..12,
+        ),
+    ) {
+        let rest: String = tokens.iter().map(|(_, t)| format!(" {t}")).collect();
+        let want: Vec<String> = tokens
+            .iter()
+            .filter(|(good, _)| *good)
+            .map(|(_, t)| t.clone())
+            .collect();
+        for got in capability_lists(rest.as_bytes()) {
+            prop_assert_eq!(&got, &want);
+        }
+        let any_bad = tokens.iter().any(|(good, _)| !*good);
+        let code_want = (!(any_bad && want.is_empty())).then(|| Code::Capability(want.clone()));
+        for (code, text) in capability_codes(&format!("[CAPABILITY{rest}] hi")) {
+            prop_assert_eq!(code, code_want.clone());
+            prop_assert_eq!(text, "hi");
+        }
+    }
+}
+
 #[test]
 fn list_keeps_at_most_the_attribute_cap() {
     let line = |n: usize| {
