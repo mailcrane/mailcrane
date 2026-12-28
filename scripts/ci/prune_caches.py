@@ -19,6 +19,11 @@ What goes (the newest is always kept, by when the entry was created):
   - it is the newest of its kind by creation;
   - it was created or read within the last hour (`GRACE`): a running job may be reading it now.
   The keys of main's newest successful run are not looked up (that needs the run's logs); last-read time stands in.
+- Budget (#3198): GitHub evicts the least recently used entries once the repo passes 10 GB, and each build-cache
+  entry is about 3 GB, so three of them pushed the small, useful ones (dependencies, home pointers) out. After the
+  rules above, while the entries that stay add up to more than `BUDGET` (8 GiB; GitHub also counts other branches'
+  caches), more `gradle-build-cache-v2-` entries go, oldest first, except the newest one and any created or read within
+  `GRACE`. Nothing else is chosen by the budget: if that is not enough the rest stays, with a warning on stderr.
 The other setup-gradle entries (transforms, kotlin-dsl) are left to GitHub's least-recently-used eviction.
 """
 import json
@@ -33,6 +38,8 @@ GRACE = timedelta(hours=1)
 # setup-gradle saves a job's home last, in its post step: the entries the run saved come seconds before it and the ones
 # it restored were read when it started, up to the jobs' 30 minute timeout earlier. The cutoff sits this far before the home.
 HOME_MARGIN = timedelta(hours=1)
+# What main's entries may add up to; GitHub's limit is 10 GB and counts the other branches' caches too (#3198).
+BUDGET = 8 * 1024 ** 3
 
 
 def when(stamp):
@@ -71,6 +78,29 @@ def unused(entries, anchor, now):
     return out
 
 
+def size_of(e):
+    return e.get('size_in_bytes') or 0
+
+
+def over_budget(allc, out, now):
+    """More build-cache entries to delete while what stays is over BUDGET (#3198): oldest first, never the newest."""
+    gone = {e['id'] for e in out}
+    total = sum(size_of(e) for e in allc if e['id'] not in gone)
+    caches = sorted((c for c in allc if c['key'].startswith('gradle-build-cache-v2-')),
+                    key=lambda e: (when(e['created_at']), e['id']))
+    extra = []
+    for e in caches[:-1]:
+        if total <= BUDGET:
+            break
+        if e['id'] in gone or now - max(when(e['created_at']), read_at(e)) < GRACE:
+            continue
+        extra.append(e)
+        total -= size_of(e)
+    if total > BUDGET:
+        print('warning: main\'s caches still add up to %d MB after the budget step' % (total // 1048576), file=sys.stderr)
+    return extra
+
+
 def select(pages, now=None):
     now = now or datetime.now(timezone.utc)
     allc = [c for page in pages for c in page.get('actions_caches', [])]
@@ -85,6 +115,7 @@ def select(pages, now=None):
     out += superseded([c for c in allc if c['key'].startswith('v0-rust-')], lambda k: RUST_HASH.sub('', k))
     for prefix in ('gradle-build-cache-v2-', 'gradle-dependencies-v2-'):
         out += unused([c for c in allc if c['key'].startswith(prefix)], anchor, now)
+    out += over_budget(allc, out, now)
     return sorted(out, key=lambda e: (when(e['created_at']), e['id']))
 
 
@@ -95,7 +126,7 @@ def main(argv):
     if isinstance(data, dict):
         data = [data]
     for e in select(data, now):
-        print('%s\t%d\t%s' % (e['id'], e['size_in_bytes'] // 1048576, e['key'].replace('\t', ' ').replace('\n', ' ')))
+        print('%s\t%d\t%s' % (e['id'], size_of(e) // 1048576, e['key'].replace('\t', ' ').replace('\n', ' ')))
 
 
 if __name__ == '__main__':
