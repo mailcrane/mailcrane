@@ -95,7 +95,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0087_recipient_checks.sql"),
     include_str!("../migrations/0088_database_id.sql"),
     include_str!("../migrations/0089_copied_uid.sql"),
-    include_str!("../migrations/0090_copy_claims.sql"),
+    include_str!("../migrations/0091_copy_claims.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -1722,14 +1722,14 @@ mod tests {
     }
 
     #[test]
-    fn copies_recorded_before_v90_are_claimed_and_released_with_the_last_move() -> R {
-        // #3167: a copy recorded on a queued move's message before v90 is
+    fn copies_recorded_before_v91_are_claimed_and_released_with_the_last_move() -> R {
+        // #3167: a copy recorded on a queued move's message before v91 is
         // claimed for its destination at the move's UIDVALIDITY; one without
         // a recorded destination is not. The claims of a folder go once no
         // queued move into it is left, and not before.
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        run(&mut conn, before("-- Schema v90")?)?;
+        run(&mut conn, before("-- Schema v91")?)?;
         conn.execute_batch(
             "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
              smtp_host, smtp_port, smtp_security, username) VALUES \

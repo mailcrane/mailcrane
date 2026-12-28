@@ -1,4 +1,4 @@
--- Schema v90: destination copies kept from other moves after their own move ends (#3167).
+-- Schema v91: destination copies kept from other moves after their own move ends (#3167).
 --
 -- A row says: in folder dest_folder_id at uidvalidity, the message with this UID is the copy
 -- a queued move made (COPYUID, RFC 4315 §3) or found (0089's copied_uid), so no other move
