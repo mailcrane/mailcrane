@@ -38,10 +38,14 @@
     <string name="unsubscribe_send_failed_web">Couldn\'t send the unsubscribe email. Tap Unsubscribe again to use the sender\'s page instead.</string>
     <!-- How a one-click unsubscribe request ended (#3161). The sender's server answered with a redirect, which
          Mailcrane doesn't follow: the request was sent, but not confirmed. -->
-    <string name="unsubscribe_redirected">Unsubscribe request sent. The sender didn\'t confirm it; if their mail keeps coming, tap Unsubscribe again.</string>
+    <string name="unsubscribe_redirected">Unsubscribe request sent. The sender didn\'t confirm it.</string>
     <!-- No connection: the next tap tries the same way again. -->
     <string name="unsubscribe_network">Couldn\'t reach the sender\'s server. Check your connection and try again.</string>
     <string name="unsubscribe_timeout">The sender\'s server didn\'t answer in time. Try again later.</string>
+    <!-- No connection or no answer again, so the next tap uses the message's other way instead: followed by
+         unsubscribe_try_another_way (#3181 review). -->
+    <string name="unsubscribe_network_no_retry">Couldn\'t reach the sender\'s server.</string>
+    <string name="unsubscribe_timeout_no_retry">The sender\'s server didn\'t answer in time.</string>
     <!-- The server's certificate wasn't trusted: nothing was sent. -->
     <string name="unsubscribe_certificate">The sender\'s server isn\'t secure, so Mailcrane didn\'t send the request.</string>
     <!-- The server answered 404 or 410. -->

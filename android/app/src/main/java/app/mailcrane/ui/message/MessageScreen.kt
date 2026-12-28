@@ -2241,18 +2241,23 @@ internal fun attachmentNoticeText(effect: MessageEffect): Int =
     }
 
 /**
- * What a one-click unsubscribe's [outcome] says (#3161), in the reader and a conversation's cards. [hasOtherWay]: the
- * message still offers an email or a web page, which the next tap uses; said after a redirect or a refusal.
+ * What a one-click unsubscribe's [outcome] says (#3161), in the reader and a conversation's cards. [hasOtherWay]:
+ * one-click was dropped and the message still offers an email or a web page, which the next tap uses, so the text
+ * says so; else it asks for no tap, except "try again" while one-click is kept after no connection or no answer
+ * (#3181 review).
  */
 internal fun Resources.unsubscribeNoticeText(
     outcome: OneClickOutcome,
     hasOtherWay: Boolean,
 ): String {
+    // One-click kept for the next tap after no connection or no answer: try again, nothing else.
+    if (!hasOtherWay && outcome == OneClickOutcome.Network) return getString(R.string.unsubscribe_network)
+    if (!hasOtherWay && outcome == OneClickOutcome.Timeout) return getString(R.string.unsubscribe_timeout)
     val text =
         when (outcome) {
             OneClickOutcome.Confirmed -> return getString(R.string.unsubscribe_done)
-            OneClickOutcome.Network -> return getString(R.string.unsubscribe_network)
-            OneClickOutcome.Timeout -> return getString(R.string.unsubscribe_timeout)
+            OneClickOutcome.Network -> getString(R.string.unsubscribe_network_no_retry)
+            OneClickOutcome.Timeout -> getString(R.string.unsubscribe_timeout_no_retry)
             OneClickOutcome.Redirected -> getString(R.string.unsubscribe_redirected)
             OneClickOutcome.Certificate -> getString(R.string.unsubscribe_certificate)
             OneClickOutcome.Failed -> getString(R.string.unsubscribe_one_click_failed)

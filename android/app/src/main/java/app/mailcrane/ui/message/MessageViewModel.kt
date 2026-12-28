@@ -125,8 +125,9 @@ sealed interface MessageEffect {
     ) : MessageEffect
 
     /**
-     * The one-click unsubscribe request finished with [outcome] (#3161). [hasOtherWay]: the message still offers an
-     * email or a web page, which the next tap on Unsubscribe uses.
+     * The one-click unsubscribe request finished with [outcome] (#3161). [hasOtherWay]: one-click was dropped and the
+     * message still offers an email or a web page, which the next tap on Unsubscribe uses; false while the next tap
+     * tries one-click again, or when no button is left.
      */
     data class Unsubscribed(
         val outcome: OneClickOutcome,
@@ -348,9 +349,18 @@ sealed interface OneClickOutcome {
     /** Nothing was sent: one-click isn't offered any more, or the message couldn't be read. */
     data object Failed : OneClickOutcome
 
-    /** One-click is offered again on the next tap: the failure may pass. */
+    /**
+     * One-click may be offered again on the next tap: the failure may pass. Only up to [ONE_CLICK_TRIES] in a row
+     * when the message has another way (#3181 review): a host that's gone looks just like being offline.
+     */
     val retries: Boolean get() = this == Network || this == Timeout
 }
+
+/**
+ * How many one-click requests in a row may end with no connection or no answer before the message's email or web
+ * page is used instead (#3181 review). Each tap is one request; a message with no other way keeps one-click.
+ */
+internal const val ONE_CLICK_TRIES = 2
 
 /** What [failure] means for the screen. */
 internal fun oneClickOutcomeOf(failure: UnsubscribeFailure): OneClickOutcome =
@@ -786,6 +796,15 @@ class MessageViewModel
 
         /** This message's unsubscribe email couldn't be sent (#3162): its web page is offered instead, if it has one. */
         private var unsubscribeEmailFailed = false
+
+        /** One-click requests in a row that ended with no connection or no answer (#3181 review). */
+        private var oneClickUnreached = 0
+
+        /**
+         * One-click was dropped for the message's other ways (#3161): kept across a reload, so the next tap still
+         * uses them and the notice that pointed there stays true.
+         */
+        private var oneClickDropped = false
 
         private val _confirmForGood = MutableStateFlow<Long?>(null)
 
@@ -1440,19 +1459,25 @@ class MessageViewModel
                             } catch (failure: UnsubscribeFailure) {
                                 oneClickOutcomeOf(failure)
                             }
+                        oneClickUnreached = if (outcome.retries) oneClickUnreached + 1 else 0
                         var left: UnsubscribeInfo? = null
                         (_state.value as? MessageState.Ready)?.let {
                             // Confirmed: no button any more. No connection or no answer: one-click is tried again on
-                            // the next tap. Anything else, a redirect included: the other methods (#3161).
+                            // the next tap, up to ONE_CLICK_TRIES in a row when there is another way (#3181 review).
+                            // Anything else, a redirect included: the other methods (#3161).
+                            val keep = outcome.retries && (oneClickUnreached < ONE_CLICK_TRIES || !hasOtherWay(info))
                             left =
                                 when {
                                     outcome == OneClickOutcome.Confirmed -> null
-                                    outcome.retries -> it.unsubscribe
-                                    else -> it.unsubscribe?.copy(oneClick = false)
+                                    keep -> it.unsubscribe
+                                    else -> {
+                                        oneClickDropped = true
+                                        it.unsubscribe?.copy(oneClick = false)
+                                    }
                                 }
                             _state.value = it.copy(unsubscribing = false, unsubscribe = left)
                         }
-                        val otherWay = left?.let { l -> l.mailto != null || l.webUrl != null } == true
+                        val otherWay = left?.let { l -> !l.oneClick && hasOtherWay(l) } == true
                         effects.post(MessageEffect.Unsubscribed(outcome, otherWay))
                     }
                 }
@@ -1504,12 +1529,20 @@ class MessageViewModel
         private fun withoutFailedEmail(info: UnsubscribeInfo): UnsubscribeInfo =
             if (unsubscribeEmailFailed && info.webUrl != null) info.copy(mailto = null) else info
 
+        /** [info] as this screen left it: without one-click once that was dropped (#3161), and [withoutFailedEmail]. */
+        private fun asLeft(info: UnsubscribeInfo): UnsubscribeInfo =
+            withoutFailedEmail(if (oneClickDropped) info.copy(oneClick = false) else info)
+
+        /** [info] offers an email or a web page besides one-click. */
+        private fun hasOtherWay(info: UnsubscribeInfo): Boolean = info.mailto != null || info.webUrl != null
+
         /**
          * The unsubscribe options to show: none once its email was sent, even after a refresh (#1089 review); its web
-         * page in place of an email that failed, also after a refresh (#3162).
+         * page in place of an email that failed, and no one-click once that was dropped, also after a refresh
+         * (#3162, #3161).
          */
         private suspend fun unsubscribeOffer() =
-            if (unsubscribeEmailSent) null else core.unsubscribeOptions(messageId)?.let(::withoutFailedEmail)
+            if (unsubscribeEmailSent) null else core.unsubscribeOptions(messageId)?.let(::asLeft)
 
         /** Snoozes the message until [wakeAt] (Unix seconds) and closes it: it leaves this folder. */
         fun snooze(wakeAt: Long) =

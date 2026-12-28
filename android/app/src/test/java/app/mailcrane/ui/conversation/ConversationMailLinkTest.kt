@@ -214,16 +214,15 @@ class ConversationMailLinkTest {
             )
             // #3161: a redirect says the request went but wasn't confirmed, and points to the other way left.
             assertEquals(
-                "Unsubscribe request sent. The sender didn't confirm it; if their mail keeps coming, tap Unsubscribe " +
-                    "again. Tap Unsubscribe to try another way.",
+                "Unsubscribe request sent. The sender didn't confirm it. Tap Unsubscribe to try another way.",
                 cardDoes(MessageEffect.Unsubscribed(OneClickOutcome.Redirected, hasOtherWay = true)).snackbar,
             )
         }
 
     /**
      * #3161: what each one-click outcome says, shared by the reader and the cards. No connection and no answer
-     * point to trying again, never to another way; a refusal or a bad certificate adds the other way only when
-     * there is one.
+     * point to trying again while one-click is kept, and to the other way once it is dropped (#3181 review); every
+     * other outcome adds the other way only when there is one, and asks for no tap when there isn't.
      */
     @Test
     fun eachOneClickOutcomeIsSaidPlainly() {
@@ -234,10 +233,12 @@ class ConversationMailLinkTest {
                 Triple(OneClickOutcome.Confirmed, true, "Unsubscribed"),
                 Triple(
                     OneClickOutcome.Network,
-                    true,
+                    false,
                     "Couldn't reach the sender's server. Check your connection and try again.",
                 ),
-                Triple(OneClickOutcome.Timeout, true, "The sender's server didn't answer in time. Try again later."),
+                Triple(OneClickOutcome.Network, true, "Couldn't reach the sender's server.$another"),
+                Triple(OneClickOutcome.Timeout, false, "The sender's server didn't answer in time. Try again later."),
+                Triple(OneClickOutcome.Timeout, true, "The sender's server didn't answer in time.$another"),
                 Triple(
                     OneClickOutcome.Certificate,
                     true,
@@ -250,11 +251,12 @@ class ConversationMailLinkTest {
                     "The sender says this unsubscribe link no longer works.$another",
                 ),
                 Triple(OneClickOutcome.Refused(500), false, "The sender's server refused the request (error 500)."),
+                // #3181 review: no button is left, so no tap is asked for; with one, the suffix names it.
+                Triple(OneClickOutcome.Redirected, false, "Unsubscribe request sent. The sender didn't confirm it."),
                 Triple(
                     OneClickOutcome.Redirected,
-                    false,
-                    "Unsubscribe request sent. The sender didn't confirm it; if their mail keeps coming, tap " +
-                        "Unsubscribe again.",
+                    true,
+                    "Unsubscribe request sent. The sender didn't confirm it.$another",
                 ),
             )
         for ((outcome, otherWay, text) in cases) {

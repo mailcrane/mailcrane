@@ -2627,7 +2627,9 @@ class MessageViewModelTest {
                     }
                 val vm = messageViewModel(core)
                 vm.unsubscribe()
-                assertEquals("$outcome", MessageEffect.Unsubscribed(outcome, true), vm.effects.first())
+                // One-click kept: the next tap tries it again, so no other way is pointed to.
+                val otherWay = next != UnsubscribeMethod.ONE_CLICK
+                assertEquals("$outcome", MessageEffect.Unsubscribed(outcome, otherWay), vm.effects.first())
                 assertEquals("$outcome", next, unsubscribeMethod(ready(vm).unsubscribe!!))
                 assertFalse("$outcome", ready(vm).unsubscribing)
                 vm.unsubscribe()
@@ -2639,6 +2641,56 @@ class MessageViewModelTest {
                     assertEquals("$outcome", compose, vm.effects.first())
                     assertEquals("$outcome: not again", 1, core.calls.count { it == "oneClick" })
                 }
+            }
+        }
+
+    /**
+     * #3181 review: no connection or no answer twice in a row drops one-click when the message has another way, so
+     * a host that's gone for good doesn't keep the working email out of reach; a reload keeps it dropped.
+     */
+    @Test
+    fun twoNetworkFailuresInARowFallBackToTheEmail() =
+        runTest {
+            val info = UnsubscribeInfo("news@example.net", true, mailto, "https://example.net/u")
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = info
+                    unsubscribeFailure = UnsubscribeFailure.Network()
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            vm.unsubscribe()
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Network, false), vm.effects.first())
+            assertEquals(UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(ready(vm).unsubscribe!!))
+            core.unsubscribeFailure = UnsubscribeFailure.Timeout()
+            vm.unsubscribe()
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Timeout, true), vm.effects.first())
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.load()
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.unsubscribe()
+            assertEquals(
+                MessageEffect.ComposeUnsubscribe(ComposePrefill("unsub@example.net", "stop", "")),
+                vm.effects.first(),
+            )
+            assertEquals(2, core.calls.count { it == "oneClick" })
+        }
+
+    /** #3181 review: with no other way, one-click is kept after any number of connection failures: nothing else. */
+    @Test
+    fun networkFailuresWithNoOtherWayKeepOneClick() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = UnsubscribeInfo("news@example.net", true, null, null)
+                    unsubscribeFailure = UnsubscribeFailure.Network()
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            repeat(3) {
+                vm.unsubscribe()
+                assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Network, false), vm.effects.first())
+                assertEquals(UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(ready(vm).unsubscribe!!))
             }
         }
 
