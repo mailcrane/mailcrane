@@ -109,6 +109,7 @@ fn draft(w: &World, to: &[&str], security: ComposeSecurity) -> core::ComposeDraf
         rich: None,
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         security: Some(security),
         identity: None,
     }
@@ -173,6 +174,19 @@ fn an_smime_draft_keeps_its_scheme_when_saved_and_read_back() {
     let id = crate::drafts::save_draft(w.db.clone(), None, d).unwrap();
     let back = crate::drafts::get_draft(w.db.clone(), id).unwrap();
     assert_eq!(back.security, Some(security(true, true)));
+}
+
+#[test]
+fn a_draft_keeps_no_choice_and_a_chosen_off_apart_when_saved_and_read_back() {
+    // #2492: both are a draft with neither Sign nor Encrypt on.
+    let w = world();
+    for chosen in [None, Some(security(false, false))] {
+        let mut d: ComposeDraft = draft(&w, &[OSCAR], security(false, false)).into();
+        d.security = chosen;
+        let id = crate::drafts::save_draft(w.db.clone(), None, d).unwrap();
+        let back = crate::drafts::get_draft(w.db.clone(), id).unwrap();
+        assert_eq!(back.security, chosen);
+    }
 }
 
 #[test]
@@ -288,7 +302,7 @@ fn a_recipient_without_a_certificate_is_missing_keys_never_openpgp() {
         })
     );
     let mut allowed = d.clone();
-    allowed.security.allow_unencrypted = true;
+    allowed.security.as_mut().unwrap().allow_unencrypted = true;
     let raw = raw(&w, enqueue(&w, &w.keys, &allowed).unwrap());
     assert!(contains(&raw, "application/pkcs7-signature"));
     assert!(!contains(&raw, "application/pgp-signature"));

@@ -40,6 +40,7 @@ if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^rep
     $env:FAKE_CHECKRUNS; exit 0
 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/.+/statuses') { $env:FAKE_STATUSES; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/contents/scripts/fleet/self-review\.pattern\?ref=main$') { if ($null -eq $env:FAKE_MAIN_PATTERN) { exit 1 }; $env:FAKE_MAIN_PATTERN; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
     if ($Matches[1] -eq '99') { '{"state":"open"}' } elseif ($Matches[1] -eq '97') { '{"state":"closed","pull_request":{"merged_at":null}}' } else { '{"state":"closed"}' }
     exit 0
@@ -94,10 +95,41 @@ function New-Pr {
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
-# Runs merge.ps1 in its own process (it calls exit) and checks the exit code and a line of its output.
+# Runs merge.ps1 in this process (#2967): a powershell child per case cost about 1 s each (process start,
+# loading the script and its six dot-sourced files), 155 s over 157 cases. `exit` in a script run with `&`
+# ends only that script and sets $LASTEXITCODE, as `-File` would; a terminating error is exit 1, as `-File`
+# gives. The arguments are the ones a command line would hold, so each -Name is bound to the value after it
+# (a switch takes none): an array splat would pass '-DryRun' as a plain string.
+function Invoke-MergeScript([string[]] $Arguments, [switch] $Child) {
+    if ($Child) {
+        $o = (& powershell -NoProfile -File $merge @Arguments) -join "`n"
+        return $o
+    }
+    $switches = (Get-Command -Name $merge).Parameters.Values | Where-Object { $_.SwitchParameter } | ForEach-Object { $_.Name }
+    $bound = @{}
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $name = $Arguments[$i].TrimStart('-')
+        if ($switches -contains $name) { $bound[$name] = $true; continue }
+        if (-not (Get-Command -Name $merge).Parameters.ContainsKey($name) -or $i + 1 -ge $Arguments.Count) {
+            throw "Invoke-MergeScript: '$($Arguments[$i])' is not a parameter of merge.ps1 with a value after it"
+        }
+        $bound[$name] = $Arguments[++$i]
+    }
+    $global:LASTEXITCODE = 0
+    # Stdout only, as the child's was (the information stream is what Write-Host prints to stdout).
+    $out = @()
+    try {
+        & $merge @bound 6>&1 2>$null 3>$null 4>$null 5>$null | ForEach-Object { $out += "$_" }
+    } catch {
+        $out += $_.Exception.Message
+        $global:LASTEXITCODE = 1
+    }
+    return $out -join "`n"
+}
+
 function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect, [string[]] $Extra = @(),
     [string] $Threads = '0', [string] $State = '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":2},"autoMergeRequest":null}',
-    [string] $Statuses = $cleared) {
+    [string] $Statuses = $cleared, [switch] $Child) {
     $env:MERGE_PS1_GH = $fake
     $env:FAKE_STATUSES = $Statuses
     $env:FAKE_DIR = $dir
@@ -106,7 +138,7 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
     $env:FAKE_STATE = $State
     Remove-Item -LiteralPath (Join-Path $dir 'merged.txt'), (Join-Path $dir 'comment.txt'), (Join-Path $dir 'checkruns.txt') -ErrorAction SilentlyContinue
     if ($Extra -notcontains '-ReviewedHead') { $Extra = @('-ReviewedHead', 'abcdef1') + $Extra }
-    $out = (& powershell -NoProfile -File $merge -Pr 7 @Extra) -join "`n"
+    $out = Invoke-MergeScript (@('-Pr', '7') + $Extra) -Child:$Child
     $script:lastOut = $out
     $exit = $LASTEXITCODE
     $queued = Test-Path -LiteralPath (Join-Path $dir 'merged.txt')
@@ -118,6 +150,10 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
 
 try {
     # #690: review clears a head with a commit status; only the newest for the context counts.
+    # A few cases run in a real `powershell -NoProfile -File` child, the way the fleet runs it (the other cases run in
+    # this process, #2967): a refusal, a dry run that passes, and an error.
+    Test-Merge 'own process: no clearance status' (New-Pr) 2 "review hasn't cleared this head: no mailbot-review/cleared status" -Statuses '[]' -Child
+    Test-Merge 'own process: dry run passes' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun') -Child
     Test-Merge 'no clearance status' (New-Pr) 2 "review hasn't cleared this head: no mailbot-review/cleared status" -Statuses '[]'
     Test-Merge 'clearance set by someone else' (New-Pr) 2 "review hasn't cleared this head" -Statuses '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"an-outsider"}}]'
     Test-Merge 'clearance taken back' (New-Pr) 2 "review hasn't cleared this head" -Statuses ('[{"context":"mailbot-review/cleared","state":"failure","created_at":"2026-11-28T20:10:00Z","creator":{"login":"fleet-account"}},' +
@@ -195,6 +231,10 @@ try {
     # #647: every "Depends on" number must be a merged PR or a closed issue.
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
+    # #1620: the refusal gives the form with a level, the documented order (fix, then fill in, before the first push) and says the pattern copy may be stale.
+    $env:FAKE_MAIN_PATTERN = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'self-review.pattern')).Trim()
+    Test-Merge 'self-review refusal text: the form with a level, the order, no stale hint without a line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "^(?!(?s).*checkout's pattern copy)(?s).*Self-review: done \(<level>, <n> findings, <m> fixed\)' line of its own.*without a level is accepted.*BEFORE you push"
+    Remove-Item Env:\FAKE_MAIN_PATTERN
     Test-Merge 'the template placeholder' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "its body has no 'Self-review: done"
     Test-Merge 'self-review recorded' (New-Pr -Body "Closes #50`n  Self-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     # #2365: a body that starts with a byte order mark gets the verdict of the same body without it.
@@ -241,7 +281,7 @@ try {
             $env:MERGE_PS1_GH = $fake; $env:FAKE_STATUSES = $cleared; $env:FAKE_DIR = $dir; $env:FAKE_THREADS = '0'
             $env:FAKE_PR = New-Pr -RawBody -Body $s.Body
             $env:FAKE_STATE = '{"state":"OPEN","mergeQueueEntry":null,"autoMergeRequest":null}'
-            $mergeOut = (& powershell -NoProfile -File $merge -Pr 7 -ReviewedHead abcdef1 -DryRun) -join "`n"
+            $mergeOut = Invoke-MergeScript @('-Pr', '7', '-ReviewedHead', 'abcdef1', '-DryRun')
             $mergeOk = $mergeOut -notmatch "its body has no 'Self-review: done"
             $bodyFile = Join-Path $dir 'sr-body.md'
             [IO.File]::WriteAllText($bodyFile, $s.Body)
@@ -266,6 +306,26 @@ try {
         Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value " `t" -Encoding ascii
         Test-Merge 'self-review.pattern only whitespace' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
         Test-Merge 'whitespace-only pattern file, docs-only still passes' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        # #1620: main's copy of the pattern is the one that counts, not this checkout's (a PR branch may hold its own).
+        $levelless = '^[ \t]*Self-review:[ \t]*done[ \t]*\([0-9]+ findings?, [0-9]+ fixed\)'
+        $withLevel = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'self-review.pattern')).Trim()
+        $high = "Closes #50`nSelf-review: done (high, 5 findings, 5 fixed)"
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $levelless -Encoding ascii
+        $env:FAKE_MAIN_PATTERN = "$withLevel`r`n"
+        Test-Merge 'stale local pattern copy without a level, main allows it: a level line passes (the main copy counts)' (New-Pr -Body $high) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $withLevel -Encoding ascii
+        $env:FAKE_MAIN_PATTERN = $levelless
+        Test-Merge 'a PR branch that loosens the pattern gets nothing: main strict, local loose, a level line is refused' (New-Pr -Body $high) 2 "its body has no 'Self-review: done"
+        Test-Merge 'main readable: no stale-copy note in the refusal' (New-Pr -Body $high) 2 "^(?!(?s).*checkout's pattern copy)"
+        Remove-Item Env:\FAKE_MAIN_PATTERN
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $levelless -Encoding ascii
+        Test-Merge 'main unreadable: the local file is used and the refusal says it may be stale' (New-Pr -Body $high) 2 "checkout's pattern copy, main's couldn't be read"
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value $withLevel -Encoding ascii
+        Test-Merge 'main unreadable: the local file still accepts a good line' (New-Pr -Body $high) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        $env:FAKE_MAIN_PATTERN = " `t"
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value " `t" -Encoding ascii
+        Test-Merge 'main and local both whitespace-only: refused as missing' (New-Pr -Body $high) 2 'self-review.pattern is missing or empty'
+        Remove-Item Env:\FAKE_MAIN_PATTERN
     } finally { $merge = $realMerge }
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
     # #1075: the body names its issue, outside HTML comments.
@@ -389,6 +449,7 @@ try {
     Test-Merge 'no ci-ok in either source' (New-Pr -CiRuns $noCi) 2 'ci-ok on the head is missing, not success'
     $env:FAKE_CHECKRUNS = 'not json at all'
     Test-Merge 'check runs that are not JSON' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"
+    Test-Merge 'own process: check runs that are not JSON' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read" -Child
     $env:FAKE_CHECKRUNS = ''
     $env:FAKE_CHECKRUNS_FAIL = '1'
     Test-Merge 'the check-runs read fails' (New-Pr -CiRuns $noCi) 1 "ci-ok's check runs on the head couldn't be read"

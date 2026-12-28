@@ -173,6 +173,14 @@ sealed interface ComposeResult {
     /** Closed with the message kept as a draft. */
     data object SavedDraft : ComposeResult
 
+    /**
+     * Closed by a second Back while shared or picked files were still read (#2041): they were not added. [draftSaved]
+     * says whether the rest of the message was kept as a draft.
+     */
+    data class LeftWithoutFiles(
+        val draftSaved: Boolean,
+    ) : ComposeResult
+
     /** Not sent yet: in the outbox, sent when the network or server is back. */
     data object Queued : ComposeResult
 
@@ -206,6 +214,14 @@ data class MissingKeysPrompt(
 )
 
 /**
+ * The text mentions a file and none is attached (#3019): the screen asks "Forgot the attachment?". [sendAt] is the
+ * time a scheduled send was for (Unix seconds), null for a send now. Screen state only.
+ */
+data class ForgotAttachmentPrompt(
+    val sendAt: Long? = null,
+)
+
+/**
  * What the Autocrypt recommendation is read for (#529): a new one is read whenever this changes. [round] goes up when
  * a new message starts, so its advice is read again even for the same recipients.
  */
@@ -216,6 +232,20 @@ data class KeyQuery(
     val scheme: SecurityScheme?,
     val round: Int,
 )
+
+/** What the outside note was checked for (#3020): the From account and the To and Cc chips. */
+internal data class OutsideQuery(
+    val accountId: Long?,
+    val to: List<String>,
+    val cc: List<String>,
+)
+
+internal fun ComposeUiState.outsideQuery() =
+    OutsideQuery(
+        accountId = fromAccountId,
+        to = to.chips.filter { it.isValid }.map { it.text },
+        cc = cc.chips.filter { it.isValid }.map { it.text },
+    )
 
 internal fun ComposeUiState.keyQuery() =
     KeyQuery(fromAccountId, keyAddresses, originalEncrypted, securityScheme, adviceRound)
@@ -359,6 +389,11 @@ data class ComposeUiState(
      */
     val attachNotice: List<RefusedFile>? = null,
     /**
+     * How many of a share's links were left out before Compose (#1956), told in the attach notice with
+     * [attachNotice]; cleared with it. Screen state only: never saved with a draft, Undo send or the outbox.
+     */
+    val attachDropped: Int = 0,
+    /**
      * Files another app shared (#1341), as links, still to be read in by the screen; null once read. Set once per
      * prefill, so a rotation never reads them again. Screen state only.
      */
@@ -375,6 +410,11 @@ data class ComposeUiState(
      * read, so the draft is saved with them once they are, rather than without them.
      */
     val closeWhenRead: Boolean = false,
+    /**
+     * A second Back left [sharedFiles] and [pickedFiles] out (#2041): they were dropped while its close runs, and the
+     * close says the files were not added. A save that fails puts them back to be read (#2873 self-review).
+     */
+    val filesLeftOut: Boolean = false,
     /** Bold, italic and links of [body], one per character (M2-09). */
     val bodyStyles: List<CharStyle> = emptyList(),
     /** Send plain text only, even with formatting. Replies start this way. */
@@ -425,6 +465,8 @@ data class ComposeUiState(
     val adviceRound: Int = 0,
     /** Send or Schedule waits for the recipients' encryption advice (#529): neither can be tapped meanwhile. */
     val checkingKeys: Boolean = false,
+    /** Send or Schedule waits for the core's "Forgot the attachment?" check (#3019): neither can be tapped meanwhile. */
+    val checkingAttachment: Boolean = false,
     /** A reply to an encrypted message (#529): starts encrypted, and turning that off asks first. */
     val replyToEncrypted: Boolean = false,
     /**
@@ -439,9 +481,21 @@ data class ComposeUiState(
     val encryptChosen: Boolean = false,
     /** A send stopped for recipients with no key (#529): the screen asks whether to send it unencrypted. */
     val missingKeys: MissingKeysPrompt? = null,
+    /** A send stopped because the text mentions a file and none is attached (#3019): the screen asks about it. */
+    val forgotAttachment: ForgotAttachmentPrompt? = null,
     /** Asking whether to turn encryption off on a reply to encrypted mail (#529, amendment 6). */
     val confirmingPlainReply: Boolean = false,
+    /**
+     * The To and Cc recipients outside the From account's own domains (#3020), in the order written, for the note
+     * under the fields and the chips' tint. Empty when the note is off for the account or it has no own domains.
+     */
+    val outsideRecipients: List<String> = emptyList(),
+    /** The own domains [outsideRecipients] was checked against, as the note names them (#3020). */
+    val outsideOf: List<String> = emptyList(),
 ) {
+    /** [outsideRecipients] in lower case, to mark each chip (#3020). */
+    val outsideSet: Set<String> get() = outsideRecipients.mapTo(HashSet()) { it.lowercase() }
+
     fun field(which: RecipientField) =
         when (which) {
             RecipientField.TO -> to
@@ -461,6 +515,7 @@ data class ComposeUiState(
         get() =
             !sending &&
                 !checkingKeys &&
+                !checkingAttachment &&
                 !loadingContent &&
                 !readsPending &&
                 fromAccountId != null &&
@@ -542,7 +597,10 @@ data class ComposeUiState(
      * fields) isn't typed. Any change counts, a removed chip (the identity's own Bcc too, #2002 review) or a typed space.
      * Shared files always count: the user brought them, and the sending app may not keep them (#1554).
      */
-    val edited: Boolean get() = !sharedFiles.isNullOrEmpty() || identityBccRemoved || content != filled
+    val edited: Boolean
+        // Files a second Back left out count as the share's still (#2873 self-review): the text that came with them
+        // is kept, as [ComposeViewModel.finishLeft] keeps it.
+        get() = !sharedFiles.isNullOrEmpty() || filesLeftOut || identityBccRemoved || content != filled
 
     /**
      * A save would keep something (#1986): an edit, a message whose send failed, or a reopened draft whose sender
@@ -601,6 +659,7 @@ class ComposeViewModel
         private val deviceContacts: DeviceContacts = NoDeviceContacts,
         private val clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
         private val debugTools: DebugTools = NoDebugTools,
+        private val leftResults: ComposeLeftResults = ComposeLeftResults(),
     ) : ViewModel() {
         private var suggesting: Job? = null
 
@@ -686,6 +745,13 @@ class ComposeViewModel
         ) {
             // A screen still fading out after its message closed may start it again as its arguments clear (#1981):
             // that would pick a sender, and a signature, for the next message before it is opened.
+            // The screen of a message [screenGone] ended came back (a home kept behind Add account, #2853
+            // self-review): it closes, as its message is over, rather than showing a blank Compose with no sender.
+            if (session != null && session == goneSession) {
+                goneSession = null
+                _state.update { it.copy(result = ComposeResult.Closed) }
+                return
+            }
             if (session != null && session == closedSession) return
             // The screen of the message on screen left without closing it (#1989): an account switch, the app lock or
             // a store re-open dropped it, so reset() never ran. That message is kept as a draft of its own account,
@@ -693,12 +759,34 @@ class ComposeViewModel
             val left = startedSession
             if (session != null && left != null && left != closedSession && session != left) finishLeft()
             startedSession = session
+            // A reply, a share or a draft started over a message still in the state, with no session to tell them
+            // apart (#2000): that message is kept as a draft and the new one starts from a fresh state, so it
+            // inherits none of its files, priority or styles. The same arguments again (a rotation) keep it.
+            if (session == null) {
+                val now = _state.value
+                val restarts =
+                    when {
+                        prefill != null -> now.prefilledWith != prefill
+                        draft != null -> now.openedDraft != draft
+                        reply != null -> now.prefilledFor != reply
+                        else -> false
+                    }
+                // Only a message that is there: a first start has nothing to end.
+                val holds =
+                    now.hasContent ||
+                        now.draftId != null ||
+                        now.openedDraft != null ||
+                        now.prefilledFor != null ||
+                        now.prefilledWith != null
+                if (restarts && holds) finishLeft()
+            }
             // A prefill may name its own account (#1785): an unsubscribe email starts From the message's account.
             val startFrom = prefill?.accountId?.takeIf { draft == null } ?: accountId
             _state.update { if (it.fromAccountId == null) it.copy(fromAccountId = startFrom) else it }
             if (prefill != null && _state.value.prefilledWith != prefill) {
                 // A save of an earlier message still running must not give it its draftId back (#1989).
                 endSaves().forEach(core::uploadDraftsSoon)
+                dropAttachmentCheck()
                 _state.update {
                     it
                         .withOutsideBody(prefill.body)
@@ -731,6 +819,7 @@ class ComposeViewModel
                             // Its advice follows its recipients, read again as they change; the questions of the
                             // last message go (#529 review): a "Send unencrypted" left open would send this one.
                             missingKeys = null,
+                            forgotAttachment = null,
                             confirmingPlainReply = false,
                             // Nor the last message's advice (#529 review): this one's is read again, same recipients
                             // or not.
@@ -740,10 +829,12 @@ class ComposeViewModel
                             adviceFailedFor = null,
                             adviceRound = it.adviceRound + 1,
                             checkingKeys = false,
+                            checkingAttachment = false,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
                             sharedFilesGranted = prefill.filesGranted,
+                            attachDropped = prefill.droppedFiles,
                         ).filledFromOutside()
                 }
             }
@@ -932,6 +1023,7 @@ class ComposeViewModel
 
         /** Fills the screen from a saved draft (opening a Drafts folder message first if needed). */
         private fun openDraft(request: DraftRequest) {
+            dropAttachmentCheck()
             _state.update { it.copy(openedDraft = request, signatureAdded = true) }
             startLoad(ComposeError.DRAFT_UNAVAILABLE) { loadDraft(request) }
         }
@@ -1161,6 +1253,24 @@ class ComposeViewModel
             }
 
         /**
+         * The screen of [session] left for good, not for a rotation, without closing its message (#2853 review): an
+         * account switch or the app lock removed it. A message being sent, or sent with its result not yet handled,
+         * ends now, so its outcome reaches [leftResults] when the send ends, not at the next Compose's [start], after
+         * its Undo window. A message still being written is left to [start] (#1989): a home kept while Add account
+         * is in front gives the same session back, and its message stays open.
+         */
+        fun screenGone(session: Long) {
+            if (session != startedSession || session == closedSession) return
+            val s = _state.value
+            if (!s.sending && s.result == null) return
+            finishLeft()
+            goneSession = session
+        }
+
+        /** The session [screenGone] ended: its screen coming back closes (#2853 self-review). */
+        private var goneSession: Long? = null
+
+        /**
          * Ends the message on screen when its screen left without closing it (#1989): what was typed is saved as a
          * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
          * waiting for the save. A message emptied has its draft deleted, as on Close. Nothing is kept of a reply or
@@ -1185,6 +1295,8 @@ class ComposeViewModel
             // Pushed once the draft's move or delete is queued (#1554 review), not at reset().
             val moved = movedOff.toList().also { movedOff.clear() }
             if (draft != null || emptied) leftDraftIds[generation] = s.draftId
+            // A send that ended just as the screen left, before it handled the result (#1997): said by the host.
+            s.result?.takeIf { it.isSendOutcome() }?.let(leftResults::post)
             reset()
             // Read under the lock: a save of that message still running stored its draft here.
             when {
@@ -1241,7 +1353,8 @@ class ComposeViewModel
 
         /**
          * True when the screen left while [draft] was being sent (#1989): its outcome is not the next message's, so it
-         * is not shown, and a failed send is kept as that message's draft rather than lost.
+         * is not shown on it but handed to [leftResults] (#1997), and a failed send is kept as that message's draft
+         * rather than lost.
          */
         private fun leftDuringSend(
             opening: Long,
@@ -1249,10 +1362,13 @@ class ComposeViewModel
             draft: ComposeDraft,
             draftId: Long?,
             moved: List<Long>,
+            outcome: ComposeResult? = null,
         ): Boolean {
             if (opening == messageGeneration) return false
             // Not into a draft the next message has open (#1998 self-review): that one is kept as a new draft.
             if (failed) keepLeft(draft, moved) { draftId?.takeIf { it != _state.value.draftId } }
+            // Said by the host, which outlives the screen that left (#1997).
+            if (!failed) outcome?.let(leftResults::post)
             return true
         }
 
@@ -1308,6 +1424,7 @@ class ComposeViewModel
                 originalEncrypted = security?.encrypt == true && !opened,
                 encryptChosen = chosen || replyToEncrypted,
                 missingKeys = null,
+                forgotAttachment = null,
                 confirmingPlainReply = false,
                 // Its advice is read again, for this message's recipients and scheme (#529 review).
                 encryptionAdvice = null,
@@ -1316,6 +1433,7 @@ class ComposeViewModel
                 adviceFailedFor = null,
                 adviceRound = adviceRound + 1,
                 checkingKeys = false,
+                checkingAttachment = false,
             )
         }
 
@@ -1447,6 +1565,7 @@ class ComposeViewModel
             // A reply is a message of its own (#1989): it never saves into another message's draft, nor does a save of
             // one still running give it its draftId back. Its In-Reply-To and References come with the load.
             endSaves().forEach(core::uploadDraftsSoon)
+            dropAttachmentCheck()
             _state.update {
                 it.copy(
                     prefilledFor = reply,
@@ -1560,6 +1679,7 @@ class ComposeViewModel
             identity: ComposeIdentity?,
             pickDefault: Boolean,
         ) {
+            cancelCloseWait()
             val before = _state.value.fromAccountId
             _state.update { it.withIdentity(accountId, identity).copy(fromAccountId = accountId, error = null) }
             // Saved like any edit (#1254): the draft moves to the new account, and keeps the new identity (#1661).
@@ -1688,6 +1808,9 @@ class ComposeViewModel
          */
         private var readsOverlapped = false
 
+        /** A close's save runs (#2873 self-review): a pick now would be neither read nor saved, so none is taken. */
+        private var closing = false
+
         /**
          * The files another app shared were read (#1341): [picked] is added as a pick is, once. A result for files
          * that are no longer waiting (a second read finishing after the first) changes nothing.
@@ -1698,7 +1821,7 @@ class ComposeViewModel
         ) {
             if (_state.value.sharedFiles != files) return
             _state.update { it.copy(sharedFiles = null) }
-            filesRead(picked)
+            filesRead(picked, keepDropped = true)
         }
 
         /**
@@ -1706,7 +1829,8 @@ class ComposeViewModel
          * has read them, after any picked before. A cancelled picker (none) changes nothing.
          */
         fun filesPicked(uris: List<String>) {
-            if (uris.isEmpty()) return
+            // Not while a close runs (#2873 self-review): it would be neither read nor saved.
+            if (uris.isEmpty() || closing) return
             _state.update { it.copy(pickedFiles = it.pickedFiles.orEmpty() + uris) }
         }
 
@@ -1721,7 +1845,7 @@ class ComposeViewModel
         ) {
             if (_state.value.pickedFiles != files) return
             _state.update { it.copy(pickedFiles = null) }
-            filesRead(picked)
+            filesRead(picked, keepDropped = readsOverlapped || _state.value.sharedFiles != null)
         }
 
         /**
@@ -1730,8 +1854,26 @@ class ComposeViewModel
          */
         private fun dropCloseNotices() = notices.drop { it == ComposeNotice.CLOSE_AFTER_FILES }
 
-        private fun filesRead(picked: PickedFiles) {
+        /**
+         * The person changed their mind about closing (#2041): an edit, or Discard then Keep editing. A close that was
+         * waiting for the files no longer is, so the end of the read leaves Compose open, mid-sentence or not. The
+         * files are still added. Does nothing when no close waits.
+         */
+        private fun cancelCloseWait() {
+            if (!_state.value.closeWhenRead) return
+            _state.update { it.copy(closeWhenRead = false) }
+            dropCloseNotices()
+        }
+
+        private fun filesRead(
+            picked: PickedFiles,
+            keepDropped: Boolean,
+        ) {
             val leftOut = addAttachments(picked, keepNotice = readsOverlapped)
+            // A pick replaces the last notice, the share's left-out count with it (#1956), unless it overlapped one.
+            if (!keepDropped && (picked.files.isNotEmpty() || picked.refused.isNotEmpty())) {
+                _state.update { it.copy(attachDropped = 0) }
+            }
             readsOverlapped = _state.value.readsPending
             // Closed while they were read (#1341 review): it closes now, the draft saved with them, once no other read
             // is left (#1960). With a file left out (by the reader, or here as already attached or too large) it stays
@@ -1739,7 +1881,7 @@ class ComposeViewModel
             // would make.
             val s = _state.value
             if (!s.closeWhenRead) return
-            if (leftOut.isNotEmpty()) {
+            if (leftOut.isNotEmpty() || s.attachDropped > 0) {
                 _state.update { it.copy(closeWhenRead = false) }
                 dropCloseNotices()
             } else if (!s.readsPending) {
@@ -1750,10 +1892,11 @@ class ComposeViewModel
 
         /** The person closed the notice about files that weren't attached. */
         fun dismissAttachNotice() {
-            _state.update { it.copy(attachNotice = null) }
+            _state.update { it.copy(attachNotice = null, attachDropped = 0) }
         }
 
         fun removeAttachment(index: Int) {
+            cancelCloseWait()
             _state.update { s -> s.copy(attachments = s.attachments.filterIndexed { i, _ -> i != index }) }
             scheduleSave()
             refreshForwarded()
@@ -1761,6 +1904,7 @@ class ComposeViewModel
 
         /** Leaves the forward original's file at [position] out of the message (#1349). */
         fun removeForwarded(position: UInt) {
+            cancelCloseWait()
             _state.update { s ->
                 // Kept in order, so the same removals always save as the same draft.
                 if (position in s.forwardExcluded) {
@@ -1780,7 +1924,9 @@ class ComposeViewModel
 
         /** Turns what is left in the field into chips, e.g. when it loses focus or Enter is pressed. */
         fun commitRecipient(which: RecipientField) {
-            editField(which) { it.committed() }
+            // Focus leaving the field makes a chip of what was already typed (#2873 self-review): not a change of
+            // mind, so a close that waits for files still closes.
+            editField(which, takesBackClose = false) { it.committed() }
             clearSuggestions()
         }
 
@@ -1820,6 +1966,10 @@ class ComposeViewModel
             value: String,
             baseRevision: Long = _state.value.subjectRevision,
         ) {
+            // Only an edit that is applied takes back a waiting close (#2041 review): not one the field echoes or a
+            // load refuses.
+            val s = _state.value
+            if (!s.loadingContent && baseRevision == s.subjectRevision && value != s.subject) cancelCloseWait()
             _state.update {
                 if (!it.loadingContent && baseRevision == it.subjectRevision) {
                     it.copy(subject = value)
@@ -1847,6 +1997,7 @@ class ComposeViewModel
                 _state.update { it.copy(bodyRevision = it.bodyRevision + 1) }
                 return
             }
+            val bodyBefore = _state.value.body
             _state.update {
                 if (baseRevision == it.bodyRevision) {
                     return@update it.copy(body = value, bodyStyles = restyle(it.body, value, it.bodyStyles))
@@ -1865,6 +2016,9 @@ class ComposeViewModel
                     )
                 }
             }
+            // Only an edit that changed the body takes back a waiting close (#2873 review): not a stale echo of it,
+            // nor a late edit that couldn't be placed.
+            if (_state.value.body != bodyBefore) cancelCloseWait()
             scheduleSave()
         }
 
@@ -1873,14 +2027,24 @@ class ComposeViewModel
             start: Int,
             end: Int,
             format: InlineFormat,
-        ) = _state.update { it.copy(bodyStyles = toggleFormat(it.body, it.bodyStyles, start, end, format)) }
+        ) = editTakingBackClose { it.copy(bodyStyles = toggleFormat(it.body, it.bodyStyles, start, end, format)) }
 
         /** A link on the selection; null or blank removes it. */
         fun link(
             start: Int,
             end: Int,
             url: String?,
-        ) = _state.update { it.copy(bodyStyles = setLink(it.body, it.bodyStyles, start, end, url)) }
+        ) = editTakingBackClose { it.copy(bodyStyles = setLink(it.body, it.bodyStyles, start, end, url)) }
+
+        /**
+         * Applies [change], and takes back a close that waits for files (#2041) when it changed anything (#2873
+         * self-review): every edit after Back means the person is still writing.
+         */
+        private fun editTakingBackClose(change: (ComposeUiState) -> ComposeUiState) {
+            val before = _state.value
+            _state.update(change)
+            if (_state.value != before) cancelCloseWait()
+        }
 
         /** Makes the selected lines a list (or plain again); returns the new selection. */
         fun list(
@@ -1890,19 +2054,21 @@ class ComposeViewModel
         ): Pair<Int, Int> {
             val s = _state.value
             val edit = toggleList(s.body, s.bodyStyles, start, end, kind)
+            cancelCloseWait()
             // A new revision even when the text is unchanged, so the field applies the selection (#419).
             _state.update { it.withOutsideBody(edit.text).copy(bodyStyles = edit.styles) }
             scheduleSave()
             return edit.selectionStart to edit.selectionEnd
         }
 
-        fun setPlainTextOnly(plain: Boolean) = _state.update { it.copy(plainTextOnly = plain) }
+        fun setPlainTextOnly(plain: Boolean) = editTakingBackClose { it.copy(plainTextOnly = plain) }
 
         /** Sends the message with [priority] (#264); kept with its draft (#949), so a change is saved like an edit. */
         fun setPriority(priority: Priority) {
             val s = _state.value
             // Nothing is edited while sending, or while a draft or reply loads: the load overwrites the form (#435).
             if (s.priority == priority || s.loadingContent || s.sending) return
+            cancelCloseWait()
             _state.update { it.copy(priority = priority) }
             scheduleSave()
         }
@@ -1912,6 +2078,7 @@ class ComposeViewModel
             val s = _state.value
             // As the priority: nothing is edited while sending, or while a draft or reply loads (#435).
             if (s.requestReadReceipt == request || s.loadingContent || s.sending) return
+            cancelCloseWait()
             _state.update { it.copy(requestReadReceipt = request) }
             scheduleSave()
         }
@@ -1927,6 +2094,7 @@ class ComposeViewModel
                 _state.update { it.copy(confirmingPlainReply = true) }
                 return
             }
+            cancelCloseWait()
             _state.update { it.copy(encrypt = on, encryptChosen = true) }
             scheduleSave()
         }
@@ -1939,6 +2107,7 @@ class ComposeViewModel
                 _state.update { it.copy(confirmingPlainReply = false) }
                 return
             }
+            cancelCloseWait()
             _state.update { it.copy(confirmingPlainReply = false, encrypt = false, encryptChosen = true) }
             scheduleSave()
         }
@@ -1950,6 +2119,7 @@ class ComposeViewModel
         fun setSign(on: Boolean) {
             val s = _state.value
             if (!CryptoUi.enabled || s.sign == on || s.loadingContent || s.sending) return
+            cancelCloseWait()
             _state.update { it.copy(sign = on) }
             scheduleSave()
         }
@@ -1966,6 +2136,84 @@ class ComposeViewModel
 
         /** Sends nothing after missing keys (#529): the message stays on screen as it is. */
         fun cancelMissingKeys() = _state.update { it.copy(missingKeys = null) }
+
+        /**
+         * "Send anyway" after "Forgot the attachment?" (#3019): sends it, or schedules it, as it was going to, and
+         * doesn't ask again for this text.
+         */
+        fun sendWithoutAttachment() {
+            val prompt = _state.value.forgotAttachment ?: return
+            if (!_state.value.canSend) return
+            _state.update { it.copy(forgotAttachment = null) }
+            attachmentWaivedFor = _state.value.subject to _state.value.body
+            val sendAt = prompt.sendAt
+            if (sendAt != null) schedule(sendAt) else send()
+        }
+
+        /** "Add attachment", or the question dismissed (#3019): sends nothing; the message stays as it is. */
+        fun cancelForgotAttachment() = _state.update { it.copy(forgotAttachment = null) }
+
+        /**
+         * Whether [s] may need "Forgot the attachment?" (#3019): it carries none of its own and its text isn't one the
+         * user already chose to send without. A forward's files are the core's to count.
+         */
+        private fun mayForgetAttachment(s: ComposeUiState) =
+            s.attachments.isEmpty() && attachmentWaivedFor != (s.subject to s.body)
+
+        /**
+         * Ends the "Forgot the attachment?" check of the message being replaced (#3019 review): a share or mail link, a
+         * draft or a reply opened in its place. Done as the new one starts, not when its load ends, so a load that
+         * fails can't leave the old check to send the old message with no Send tap.
+         */
+        private fun dropAttachmentCheck() {
+            attachmentCheck?.cancel()
+            attachmentCheck = null
+            attachmentWaivedFor = null
+            _state.update { if (it.checkingAttachment) it.copy(checkingAttachment = false) else it }
+        }
+
+        /**
+         * Asks the core whether [committed] mentions a file and carries none (#3019), with the setting on. If so, the
+         * screen asks "Forgot the attachment?" (for the scheduled [sendAt], if any); if not, runs [then]. Nothing runs
+         * when the message was closed or sent meanwhile, or replaced by another (a share or mail link, a draft or
+         * reply loaded, which bump [ComposeUiState.adviceRound]: #3019 review). A check that fails counts as no: it
+         * never stops a send.
+         */
+        private fun checkAttachment(
+            committed: ComposeUiState,
+            accountId: Long,
+            sendAt: Long?,
+            then: () -> Unit,
+        ) {
+            // A second tap while this message's check runs isn't taken; one left from a replaced message is dropped.
+            if (attachmentCheck?.isActive == true && _state.value.checkingAttachment) return
+            attachmentCheck?.cancel()
+            _state.value = committed.copy(checkingAttachment = true)
+            val opening = messageGeneration
+            val round = committed.adviceRound
+            val draft = committed.toDraft(accountId, allowUnencrypted = false)
+            attachmentCheck =
+                viewModelScope.launch {
+                    val forgot =
+                        settings.attachmentReminder.first() &&
+                            try {
+                                core.forgotAttachment(draft)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                false
+                            }
+                    if (opening != messageGeneration || _state.value.adviceRound != round) return@launch
+                    _state.update { it.copy(checkingAttachment = false) }
+                    val now = _state.value
+                    if (now.sending || now.result != null || now.confirmingDiscard) return@launch
+                    if (forgot) {
+                        _state.update { it.copy(forgotAttachment = ForgotAttachmentPrompt(sendAt)) }
+                    } else {
+                        then()
+                    }
+                }
+        }
 
         /**
          * Asks the core for the recommendation for [query]'s recipients (#529), and while encryption isn't chosen, turns
@@ -2063,6 +2311,9 @@ class ComposeViewModel
          * save still runs. A new round also reads the advice again, as for a new message.
          */
         private fun stopAdviceWait() {
+            // The attachment check too (#3019 review): a Send waiting on it never goes out after Close or Discard.
+            attachmentCheck?.cancel()
+            _state.update { if (it.checkingAttachment) it.copy(checkingAttachment = false) else it }
             _state.update {
                 if (it.checkingKeys) it.copy(checkingKeys = false, adviceRound = it.adviceRound + 1) else it
             }
@@ -2098,13 +2349,29 @@ class ComposeViewModel
          */
         private var bannerHadMarks = false
 
+        /**
+         * The subject and body the user chose "Send anyway" for (#3019): not asked about again until either changes.
+         * Cleared by [reset], so the next message is asked about afresh.
+         */
+        private var attachmentWaivedFor: Pair<String, String>? = null
+
+        /**
+         * The "Forgot the attachment?" check running for a Send or Schedule tap (#3019): both are off meanwhile
+         * ([ComposeUiState.checkingAttachment]), and Close or Discard cancels it.
+         */
+        private var attachmentCheck: Job? = null
+
         fun send() = send(allowUnencrypted = false)
 
         /**
          * Sends it; with [allowUnencrypted], the user confirmed it may go unencrypted to recipients with no key (#529).
-         * It first waits for the recommendation of the recipients being sent to, those added meanwhile too.
+         * It first asks about a forgotten attachment, unless [attachmentChecked] (#3019), then waits for the
+         * recommendation of the recipients being sent to, those added meanwhile too.
          */
-        private fun send(allowUnencrypted: Boolean) {
+        private fun send(
+            allowUnencrypted: Boolean,
+            attachmentChecked: Boolean = false,
+        ) {
             val current = _state.value
             if (!current.canSend) return
             bannerHadMarks = false
@@ -2127,31 +2394,21 @@ class ComposeViewModel
                     )
                 return
             }
+            if (!attachmentChecked && mayForgetAttachment(committed)) {
+                checkAttachment(
+                    committed,
+                    accountId,
+                    sendAt = null,
+                ) { send(allowUnencrypted, attachmentChecked = true) }
+                return
+            }
             if (awaitsAdvice(committed)) {
-                waitForAdvice(committed) { send(allowUnencrypted) }
+                waitForAdvice(committed) { send(allowUnencrypted, attachmentChecked = true) }
                 return
             }
             val moved = endSaves()
             _state.value = committed.copy(sending = true)
-            val draft =
-                ComposeDraft(
-                    priority = committed.priority,
-                    requestReadReceipt = committed.requestReadReceipt,
-                    accountId = accountId,
-                    to = committed.to.chips.map { it.text },
-                    cc = committed.cc.chips.map { it.text },
-                    bcc = committed.bcc.chips.map { it.text },
-                    subject = committed.subject,
-                    bodyText = committed.body,
-                    inReplyTo = committed.inReplyTo,
-                    references = committed.references,
-                    attachments = committed.attachments,
-                    forwardAttachmentsOf = committed.forwardAttachmentsOf,
-                    forwardExcluded = committed.forwardExcluded,
-                    rich = committed.richDoc(),
-                    identity = committed.identity,
-                    security = committed.security(allowUnencrypted),
-                )
+            val draft = committed.toDraft(accountId, allowUnencrypted)
             val opening = messageGeneration
             viewModelScope.launch {
                 val delay = settings.undoSendSeconds.first()
@@ -2171,7 +2428,11 @@ class ComposeViewModel
                     committed.draftId?.let { deleteAfterSaves(it) }
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
                 }
-                if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved)) return@launch
+                val sentResult =
+                    outcome.getOrNull()?.toComposeResult()
+                if (leftDuringSend(opening, outcome.isFailure, draft, committed.draftId, moved, sentResult)) {
+                    return@launch
+                }
                 if (outcome.isFailure) {
                     // Still this message's: the next close pushes them.
                     movedOff += moved
@@ -2181,7 +2442,7 @@ class ComposeViewModel
                         onSuccess = {
                             s.copy(
                                 sending = false,
-                                result = it.toComposeResult(),
+                                result = sentResult,
                             )
                         },
                         onFailure = { e -> s.withFailure(e) },
@@ -2203,6 +2464,7 @@ class ComposeViewModel
         private fun schedule(
             sendAt: Long,
             allowUnencrypted: Boolean,
+            attachmentChecked: Boolean = false,
         ) {
             val current = _state.value
             if (!current.canSend) return
@@ -2213,39 +2475,30 @@ class ComposeViewModel
                 _state.value = committed.copy(error = ComposeError.INVALID_RECIPIENTS)
                 return
             }
+            if (!attachmentChecked && mayForgetAttachment(committed)) {
+                checkAttachment(
+                    committed,
+                    accountId,
+                    sendAt,
+                ) { schedule(sendAt, allowUnencrypted, attachmentChecked = true) }
+                return
+            }
             if (awaitsAdvice(committed)) {
-                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted) }
+                waitForAdvice(committed) { schedule(sendAt, allowUnencrypted, attachmentChecked = true) }
                 return
             }
             val moved = endSaves()
             _state.value = committed.copy(sending = true, error = null)
-            val draft =
-                ComposeDraft(
-                    priority = committed.priority,
-                    requestReadReceipt = committed.requestReadReceipt,
-                    accountId = accountId,
-                    to = committed.to.chips.map { it.text },
-                    cc = committed.cc.chips.map { it.text },
-                    bcc = committed.bcc.chips.map { it.text },
-                    subject = committed.subject,
-                    bodyText = committed.body,
-                    inReplyTo = committed.inReplyTo,
-                    references = committed.references,
-                    attachments = committed.attachments,
-                    forwardAttachmentsOf = committed.forwardAttachmentsOf,
-                    forwardExcluded = committed.forwardExcluded,
-                    rich = committed.richDoc(),
-                    identity = committed.identity,
-                    security = committed.security(allowUnencrypted),
-                )
+            val draft = committed.toDraft(accountId, allowUnencrypted)
             val opening = messageGeneration
             viewModelScope.launch {
                 try {
                     core.scheduleMessage(draft, sendAt)
                     committed.draftId?.let { deleteAfterSaves(it) }
                     pushAll(moved, accountId.takeIf { committed.draftId != null })
-                    if (leftDuringSend(opening, false, draft, committed.draftId, moved)) return@launch
-                    _state.update { it.copy(sending = false, result = ComposeResult.Scheduled(sendAt)) }
+                    val scheduled = ComposeResult.Scheduled(sendAt)
+                    if (leftDuringSend(opening, false, draft, committed.draftId, moved, scheduled)) return@launch
+                    _state.update { it.copy(sending = false, result = scheduled) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -2256,6 +2509,29 @@ class ComposeViewModel
                 }
             }
         }
+
+        /** The message as sent from [accountId], its typed recipients as chips; see [send] for [allowUnencrypted]. */
+        private fun ComposeUiState.toDraft(
+            accountId: Long,
+            allowUnencrypted: Boolean,
+        ) = ComposeDraft(
+            priority = priority,
+            requestReadReceipt = requestReadReceipt,
+            accountId = accountId,
+            to = to.chips.map { it.text },
+            cc = cc.chips.map { it.text },
+            bcc = bcc.chips.map { it.text },
+            subject = subject,
+            bodyText = body,
+            inReplyTo = inReplyTo,
+            references = references,
+            attachments = attachments,
+            forwardAttachmentsOf = forwardAttachmentsOf,
+            forwardExcluded = forwardExcluded,
+            rich = richDoc(),
+            identity = identity,
+            security = security(allowUnencrypted),
+        )
 
         /** Undo send: queues the message for [delay] seconds and closes; the screen offers Undo meanwhile. */
         private suspend fun sendLater(
@@ -2272,8 +2548,9 @@ class ComposeViewModel
                 val id = core.enqueueWithDelay(draft, delay, draftId)
                 draftId?.let { deleteAfterSaves(it) }
                 pushAll(moved, draft.accountId.takeIf { draftId != null })
-                if (leftDuringSend(opening, false, draft, draftId, moved)) return
-                _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
+                val undoable = ComposeResult.Undoable(id, delay, sentAt)
+                if (leftDuringSend(opening, false, draft, draftId, moved, undoable)) return
+                _state.update { it.copy(sending = false, result = undoable) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2296,7 +2573,20 @@ class ComposeViewModel
             if (s.sending || s.result != null) return
             // Shared or picked files still being read (#1341 review, #1960): saved now, the draft would have none of
             // them. Each read ends within its timeout, and the last one closes.
-            if (s.readsPending) {
+            // A second Back while the first still waits (#2041) leaves without them: Back must always work, and the
+            // host's notice says the files were not added. They are dropped at once (#2873 review), so what is saved,
+            // and whether anything is, is decided without them, a read ending meanwhile is ignored rather than added
+            // under a "not added", and a third Back finds nothing to wait for.
+            // A save that fails puts them back (#2873 self-review): the person keeps editing with the files coming.
+            val dropping = s.readsPending && s.closeWhenRead
+            val dropped = if (dropping) s.sharedFiles to s.pickedFiles else null
+            if (dropping) {
+                readsOverlapped = false
+                _state.update {
+                    it.copy(closeWhenRead = false, sharedFiles = null, pickedFiles = null, filesLeftOut = true)
+                }
+                dropCloseNotices()
+            } else if (s.readsPending) {
                 _state.update { it.copy(closeWhenRead = true) }
                 // Each press is answered (#1959): the row may be scrolled out of sight, and a second press changes
                 // no state for it to announce.
@@ -2306,6 +2596,9 @@ class ComposeViewModel
             saveJob?.cancel()
             // A save still running can hold this one up past the message's end (#1352).
             val generation = saveGeneration
+            // Chosen at the press, not after the lock (#2873 self-review).
+            val leftOut = _state.value.filesLeftOut
+            closing = true
             viewModelScope.launch {
                 // Decided under the lock, from the state a save still running leaves (#2002 review): its draftId and
                 // draftWritten (#1352), so a reopened draft whose edit was undone meanwhile is put back.
@@ -2327,25 +2620,40 @@ class ComposeViewModel
                     }
                 // Ended meanwhile: the state is the next message's.
                 if (generation != saveGeneration) return@launch
+                closing = false
+                val closedResult = if (leftOut) ComposeResult.LeftWithoutFiles(false) else ComposeResult.Closed
+                val savedResult = if (leftOut) ComposeResult.LeftWithoutFiles(true) else ComposeResult.SavedDraft
                 _state.update {
                     when {
                         // Sent or discarded while a save still running held this one up (#1352).
                         it.sending || it.result != null -> it
-                        saved == null -> it.copy(result = ComposeResult.Closed)
-                        saved -> it.copy(result = ComposeResult.SavedDraft)
+                        saved == null -> it.copy(result = closedResult)
+                        saved -> it.copy(result = savedResult)
+                        // The files this press left out are read again: the person may keep editing (#2873
+                        // self-review). Discard drops them with the rest.
+                        dropped != null ->
+                            it.copy(
+                                confirmingDiscard = true,
+                                sharedFiles = dropped.first,
+                                pickedFiles = dropped.second,
+                                filesLeftOut = false,
+                            )
                         else -> it.copy(confirmingDiscard = true)
                     }
                 }
                 // On the server soon, not at some later sync (#1471); autosaves wait for this, so each pause in
                 // typing doesn't upload a version. The accounts it moved off too, so their copies go as soon (#1254).
                 val closed = _state.value
-                if (closed.result == ComposeResult.SavedDraft) pushMovedOff(closed.fromAccountId)
+                if (closed.result == savedResult) pushMovedOff(closed.fromAccountId)
             }
         }
 
         /** The Discard button: asks first when there is anything to lose. */
         fun requestDiscard() {
             stopAdviceWait()
+            // Asking to discard replaces a close that waits (#2041): never both, or the end of a read would save and
+            // close under the question.
+            cancelCloseWait()
             _state.update { s ->
                 when {
                     s.sending -> s
@@ -2387,11 +2695,17 @@ class ComposeViewModel
             }
         }
 
-        fun keepEditing() = _state.update { it.copy(confirmingDiscard = false) }
+        fun keepEditing() {
+            // Keep editing is the person taking the close back (#2041): the end of a read must not close it for them.
+            cancelCloseWait()
+            _state.update { it.copy(confirmingDiscard = false) }
+        }
 
         /** Clears the message once the screen has handled [ComposeUiState.result], ready for the next one. */
         fun reset() {
             closedSession = startedSession
+            // The next message reads the own domains again: Settings may have changed them meanwhile (#3020 review).
+            ownDomains.clear()
             startGeneration++
             messageGeneration++
             // A load still running belongs to the old message (#435): stop it, and its end mustn't unlock anything.
@@ -2402,7 +2716,11 @@ class ComposeViewModel
             // Nor may a signature lookup for it land on the next one (#449).
             signatureGeneration++
             signatureToAdd = false
+            // Nor its "Send anyway" (#3019).
+            attachmentWaivedFor = null
+            attachmentCheck?.cancel()
             readsOverlapped = false
+            closing = false
             dropCloseNotices()
             _state.update {
                 // New revisions, so the body and subject fields drop whatever they still show (#419, #429).
@@ -2422,7 +2740,54 @@ class ComposeViewModel
 
         // Last in the class (rule 122): everything it reads is declared above. With the crypto flag off, nothing is
         // asked (#529).
+
+        /**
+         * Each From account's own domains for the outside note (#3020), read once per message: [reset] clears it, as
+         * this view model outlives one Compose. Only a read that worked is kept.
+         */
+        private val ownDomains = mutableMapOf<Long, List<String>>()
+
+        /**
+         * Checks the To and Cc chips against the From account's own domains (#3020) whenever either changes: a
+         * changed From checks again with its own list. Only finished chips count, not text still being typed.
+         */
+        private suspend fun refreshOutside(query: OutsideQuery) {
+            val account = query.accountId
+            val domains =
+                if (account == null) {
+                    emptyList()
+                } else {
+                    ownDomains[account] ?: try {
+                        core.outsideNoteDomains(account).also { ownDomains[account] = it }
+                    } catch (e: CancellationException) {
+                        // A newer query took over: its own read follows, and nothing is kept from this one.
+                        throw e
+                    } catch (_: Exception) {
+                        // Unreadable: no note this time, and the next change asks again.
+                        emptyList()
+                    }
+                }
+            val outside =
+                if (domains.isEmpty() || query.to.isEmpty() && query.cc.isEmpty()) {
+                    emptyList()
+                } else {
+                    try {
+                        core.outsideRecipients(domains, query.to, query.cc)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            _state.update {
+                if (it.outsideQuery() == query) it.copy(outsideRecipients = outside, outsideOf = domains) else it
+            }
+        }
+
         init {
+            viewModelScope.launch {
+                _state.map { it.outsideQuery() }.distinctUntilChanged().collectLatest { refreshOutside(it) }
+            }
             if (CryptoUi.enabled) {
                 viewModelScope.launch {
                     _state.map { it.keyQuery() }.distinctUntilChanged().collectLatest { refreshAdvice(it) }
@@ -2493,6 +2858,7 @@ class ComposeViewModel
 
         private fun editField(
             which: RecipientField,
+            takesBackClose: Boolean = true,
             change: (RecipientFieldState) -> RecipientFieldState,
         ) {
             val before = _state.value
@@ -2523,6 +2889,9 @@ class ComposeViewModel
                     edited
                 }
             }
+            // Only a change takes back a waiting close (#2873 review): a blank address committed as focus leaves the
+            // field changes nothing, and must not keep Compose open after the close the person asked for.
+            if (takesBackClose && _state.value.field(which) != before.field(which)) cancelCloseWait()
             if (_state.value.error != ComposeError.INVALID_RECIPIENTS) bannerHadMarks = false
             scheduleSave()
         }

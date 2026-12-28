@@ -37,6 +37,7 @@ import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.ViewModelsUnderTest
+import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.queuedNotice
 import app.mailcrane.ui.text.addressLabel
@@ -208,6 +209,9 @@ class ComposeViewModelTest {
             return draftSummaries
         }
 
+        /** When set, queueing or scheduling a message waits for it, as a slow outbox would (#1997). */
+        var queueGate: CompletableDeferred<Unit>? = null
+
         val delayed = mutableListOf<Pair<ComposeDraft, Int>>()
         val delayedFrom = mutableListOf<Long?>()
 
@@ -216,6 +220,7 @@ class ComposeViewModelTest {
             delaySeconds: Int,
             draftId: Long?,
         ): Long {
+            queueGate?.await()
             onEnqueue()
             delayed += draft to delaySeconds
             delayedFrom += draftId
@@ -226,6 +231,7 @@ class ComposeViewModelTest {
             draft: ComposeDraft,
             sendAt: Long,
         ): Long {
+            queueGate?.await()
             onSchedule(draft)
             scheduled += draft to sendAt
             return 88
@@ -369,6 +375,52 @@ class ComposeViewModelTest {
             forwardedReads += own.map { it.filename }
             return forwarded(own)
         }
+
+        /** What [forgotAttachment] answers (#3019), and the drafts it was asked about. */
+        var forgot: (ComposeDraft) -> Boolean = { false }
+        val forgotAsked = mutableListOf<ComposeDraft>()
+
+        /** When set, [forgotAttachment] waits for it: a slow check (#3019 review). */
+        var forgotGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun forgotAttachment(draft: ComposeDraft): Boolean {
+            forgotAsked += draft
+            forgotGate?.await()
+            return forgot(draft)
+        }
+
+        /** Each account's own domains for the outside note (#3020), and the accounts they were read for. */
+        var ownDomains: Map<Long, List<String>> = emptyMap()
+        val ownDomainsRead = mutableListOf<Long>()
+
+        override suspend fun outsideNoteDomains(accountId: Long): List<String> {
+            ownDomainsRead += accountId
+            return ownDomains[accountId].orEmpty()
+        }
+
+        /** As the core: the address's domain, or a subdomain of it, is inside; each address once. */
+        override fun outsideRecipients(
+            ownDomains: List<String>,
+            to: List<String>,
+            cc: List<String>,
+        ): List<String> =
+            (to + cc)
+                .map { if ('<' in it) it.substringAfter('<').substringBefore('>') else it.trim() }
+                .filter { address ->
+                    val domain = address.substringAfterLast('@').lowercase()
+                    ownDomains.none { domain == it || domain.endsWith(".$it") }
+                }.distinctBy { it.lowercase() }
+
+        /** What [replyAllToConfirm] answers (#3020). */
+        var replyAllCount: Int? = null
+
+        /** When set, each count waits for it, as a body download would. */
+        var replyAllGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun replyAllToConfirm(messageId: Long): Int? {
+            replyAllGate?.await()
+            return replyAllCount
+        }
     }
 
     @Before
@@ -380,6 +432,9 @@ class ComposeViewModelTest {
     @After
     fun tearDown() {
         try {
+            // A stepped test's scheduler no longer runs once the test ends, so the cancelled view model's collectors
+            // (the outside-recipient check runs for its whole life, #3020) could never finish: let them run at once.
+            Dispatchers.setMain(UnconfinedTestDispatcher())
             views.clear()
         } finally {
             Dispatchers.resetMain()
@@ -2176,6 +2231,26 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun anUnsubscribeEditOfAnotherAccountsMessageStartsFromThatAccount() {
+        // #1856 item 5 (guard): the unsubscribe dialog's Edit and the compose fallback hand compose a prefill with
+        // the message's account (#1785); it starts From that account, with its default identity, not the screen's.
+        val core =
+            FakeCore(
+                accounts =
+                    listOf(
+                        AccountSummary(1, "ann@example.org", "Ann"),
+                        AccountSummary(2, "bo@example.net", "Bo"),
+                    ),
+            ).apply {
+                defaultIdentities = mapOf(1L to annId, 2L to boId)
+            }
+        val vm = viewModel(core)
+        vm.start(1, prefill = ComposePrefill("unsub@lists.example.org", "stop", "remove me", accountId = 2))
+        assertEquals(2L, vm.state.value.fromAccountId)
+        assertEquals(boId, vm.state.value.identity)
+    }
+
+    @Test
     fun anEmptyComposeLeftOpenSavesNothing() {
         // #1989: nothing typed on account 1, so the switch keeps nothing, and the next Compose is From 2.
         val core = twoAccounts()
@@ -2288,6 +2363,317 @@ class ComposeViewModelTest {
         assertEquals("Next", s.body)
         assertEquals(1L, core.sent?.accountId)
         assertTrue("a sent message is not kept as a draft", core.saves.isEmpty())
+    }
+
+    /** A view model of [core] that hands the outcomes of left messages to [left] (#1997). */
+    private fun leftViewModel(
+        core: ComposeCore,
+        left: ComposeLeftResults,
+        clock: UndoClock = UndoClock { 0 },
+        undoSendSeconds: Int = 0,
+    ) = make {
+        ComposeViewModel(core, FakeAppSettings(undoSendSeconds = undoSendSeconds), clock = clock, leftResults = left)
+    }
+
+    private fun ComposeLeftResults.results() = pending.value.map { it.result }
+
+    @Test
+    fun aSendEndingAfterTheSwitchIsHandedToTheHost() {
+        // #1997: the Sent of a message whose screen left was dropped, so a rejected recipient was never named.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(listOf("x@example.net"))
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("x@example.net"))), left.results())
+        assertNull("the next message's result stays empty", vm.state.value.result)
+    }
+
+    @Test
+    fun aQueuedSendAfterTheSwitchIsHandedToTheHost() {
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList(), queued = true)
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Queued), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun anUndoableSendAfterTheSwitchOffersItsUndoWithTheTimeTakenBeforeTheCall() {
+        // #1997: sentAt is read before the call, as for a message still on screen.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.queueGate = gate
+        val clock = TestUndoClock(1_000)
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left, clock, undoSendSeconds = 10)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        clock.now = 3_000
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Undoable(77, 10, sentAt = 1_000)), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aScheduleEndingAfterTheSwitchIsHandedToTheHost() {
+        // #1997 rule 72: schedule() had the same drop.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.queueGate = gate
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.schedule(1_900_000_000)
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Scheduled(1_900_000_000)), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aResultLeftOnTheScreenAtTheSwitchIsHandedToTheHost() {
+        // #1997: finishLeft() reset a result the screen never handled.
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(twoAccounts(), left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)
+        vm.start(2, session = 2)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(emptyList())), left.results())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aFailedSendAfterTheSwitchHandsNothingToTheHost() {
+        // #1997: its draft is kept (#1989); no snackbar, and the next message is untouched.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            throw SendFailure.CannotConnect()
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        assertTrue(left.results().isEmpty())
+        assertEquals(1, core.saves.size)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun twoLeftMessagesInARowAreHandedOverInOrder() {
+        val left = ComposeLeftResults()
+        left.post(ComposeResult.Queued)
+        left.post(ComposeResult.Sent(listOf("y@example.net")))
+        assertEquals(listOf(ComposeResult.Queued, ComposeResult.Sent(listOf("y@example.net"))), left.results())
+        left.shown(left.pending.value.first())
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("y@example.net"))), left.results())
+    }
+
+    /** [nextLeftOutcome] at time 0, with Compose closed, unless named. */
+    private fun next(
+        queue: List<LeftOutcome>,
+        noticeShowing: Boolean = false,
+        undoOffered: Boolean = false,
+        composing: Boolean = false,
+        now: Long = 0,
+    ) = nextLeftOutcome(queue, noticeShowing, undoOffered, composing, now)
+
+    @Test
+    fun theHostSaysAnOutcomeOnlyOnceTheOneBeforeItIsGone() {
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Undoable(1, 10, 0), 1),
+                LeftOutcome(ComposeResult.Queued, 2),
+            )
+        assertEquals(LeftSaying(queue[0], queue[0].result), next(queue, noticeShowing = true))
+        assertNull(next(queue, undoOffered = true))
+        assertEquals(LeftSaying(queue[1], ComposeResult.Queued), next(queue.drop(1), undoOffered = true))
+        assertNull(next(queue.drop(1), noticeShowing = true))
+        assertNull(next(emptyList()))
+    }
+
+    @Test
+    fun aLeftNoticeWaitsWhileComposeIsOpenButAnUndoDoesNot() {
+        // #2853 review: a notice set while Compose is open was replaced by that Compose's own result, unseen.
+        val notice = listOf(LeftOutcome(ComposeResult.Sent(listOf("x@example.net")), 1))
+        assertNull(next(notice, composing = true))
+        assertEquals(LeftSaying(notice[0], notice[0].result), next(notice))
+        // Undo's snackbar shows over Compose.
+        val undo = listOf(LeftOutcome(ComposeResult.Undoable(1, 10, 0), 2))
+        assertEquals(LeftSaying(undo[0], undo[0].result), next(undo, composing = true, now = 1_000))
+        assertNull("one Undo at a time", next(undo, composing = true, undoOffered = true, now = 1_000))
+    }
+
+    @Test
+    fun anUndoGoesAheadOfANoticeHeldWhileComposeIsOpen() {
+        // #2853 self-review: [Sent, Undoable] while writing the next message: the Undo ran out behind the notice.
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Sent(emptyList()), 1),
+                LeftOutcome(ComposeResult.Undoable(1, 10, sentAt = 0), 2),
+            )
+        assertEquals(LeftSaying(queue[1], queue[1].result), next(queue, composing = true, now = 1_000))
+        // Run out: a notice, held like the one before it.
+        assertNull(next(queue, composing = true, now = 20_000))
+    }
+
+    @Test
+    fun anExpiredUndoIsSaidAsSentAndWaitsLikeANotice() {
+        // #2853 review: [Sent(rejected), expired Undoable] shows both. The Undo's window closed while it waited, so
+        // it is a notice, and it waits for the "sent partly" one rather than replacing it.
+        val queue =
+            listOf(
+                LeftOutcome(ComposeResult.Sent(listOf("x@example.net")), 1),
+                LeftOutcome(ComposeResult.Undoable(1, 10, sentAt = 0), 2),
+            )
+        assertEquals(LeftSaying(queue[0], queue[0].result), next(queue, now = 20_000))
+        val rest = queue.drop(1)
+        assertNull("the first notice is still up", next(rest, noticeShowing = true, now = 20_000))
+        assertEquals(LeftSaying(rest[0], ComposeResult.Sent(emptyList())), next(rest, now = 20_000))
+        // Still in its window: offered for Undo, whatever notice is up.
+        assertEquals(LeftSaying(rest[0], rest[0].result), next(rest, noticeShowing = true, now = 5_000))
+    }
+
+    @Test
+    fun everySendOutcomeIsSaidAndNothingElse() {
+        // #2853 review: QueuedLocked (#2928) was left out, so "queued until unlocked" was never said.
+        assertTrue(ComposeResult.Sent(emptyList()).isSendOutcome())
+        assertTrue(ComposeResult.Queued.isSendOutcome())
+        assertTrue(ComposeResult.QueuedLocked.isSendOutcome())
+        assertTrue(ComposeResult.Undoable(1, 10, 0).isSendOutcome())
+        assertTrue(ComposeResult.Scheduled(1).isSendOutcome())
+        assertFalse(ComposeResult.Closed.isSendOutcome())
+        assertFalse(ComposeResult.SavedDraft.isSendOutcome())
+        assertFalse(ComposeResult.LeftWithoutFiles(true).isSendOutcome())
+        assertFalse(ComposeResult.LeftWithoutFiles(false).isSendOutcome())
+    }
+
+    @Test
+    fun aQueuedLockedResultLeftOnTheScreenIsHandedToTheHost() {
+        // #2853 review: finishLeft() filtered it out.
+        val core = twoAccounts()
+        core.outcome = { SendResult(emptyList(), queued = true, queuedReason = QueuedReason.SECRETS_UNAVAILABLE) }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeResult.QueuedLocked, vm.state.value.result)
+        vm.start(2, session = 2)
+        assertEquals(listOf<ComposeResult>(ComposeResult.QueuedLocked), left.results())
+    }
+
+    @Test
+    fun aSendEndingAfterItsScreenWentIsSaidWithoutAnotherCompose() {
+        // #2853 review: with no start() after the switch, the outcome waited for the next Compose, past its Undo.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(listOf("x@example.net"))
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(listOf("x@example.net"))), left.results())
+        assertNull(vm.state.value.result)
+        // The next Compose starts clean and hands nothing over again.
+        vm.start(2, session = 2)
+        assertEquals(1, left.results().size)
+    }
+
+    @Test
+    fun theScreenOfASendThatWentClosesIfItComesBack() {
+        // #2853 self-review: a home kept behind Add account gives the same session back; it was blank, no sender.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        vm.start(1, session = 1)
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        vm.reset()
+        gate.complete(Unit)
+        assertEquals(listOf<ComposeResult>(ComposeResult.Sent(emptyList())), left.results())
+        // Once closed, that session is not opened again.
+        vm.start(1, session = 1)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aMessageStillBeingWrittenStaysWhenItsScreenGoes() {
+        // #2853 review: only a send is ended there; a home kept behind Add account gives the same session back.
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(twoAccounts(), left)
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.screenGone(1)
+        vm.start(1, session = 1)
+        // Not reset: a closed session is not started again, and would have no sender.
+        assertEquals(1L, vm.state.value.fromAccountId)
+        assertEquals("bob@example.net", vm.state.value.to.input)
+        assertTrue(left.results().isEmpty())
+    }
+
+    @Test
+    fun anOldScreenGoingAfterTheNextOneOpenedChangesNothing() {
+        // A screen fading out after its message closed is disposed once the next Compose has started.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val left = ComposeLeftResults()
+        val vm = leftViewModel(core, left)
+        vm.start(1, session = 1)
+        vm.reset()
+        vm.start(1, session = 2)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.screenGone(1)
+        gate.complete(Unit)
+        assertTrue(left.results().isEmpty())
+        assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)
     }
 
     @Test
@@ -2574,7 +2960,107 @@ class ComposeViewModelTest {
         gate.complete(Unit)
         scheduler.runCurrent()
         assertNull(vm.state.value.draftId)
-        assertTrue("the draft it made belongs to no message", 100L in fake.deleted)
+        // #2000: what was typed stays in the draft that save made, which is the earlier message's own.
+        assertTrue("the earlier message keeps its draft", 100L !in fake.deleted)
+    }
+
+    /** Message A: text, a file and High priority, on account 1, with no session (#2000). */
+    private fun typedMessage(core: FakeCore): ComposeViewModel {
+        val vm = viewModel(core)
+        vm.start(1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Noon?")
+        vm.addAttachments(picked(ComposeAttachment("a.pdf", "application/pdf", byteArrayOf(1, 2, 3))))
+        vm.setPriority(Priority.HIGH)
+        return vm
+    }
+
+    private fun assertFresh(
+        s: ComposeUiState,
+        plainText: Boolean = false,
+    ) {
+        assertTrue("no attachments: ${s.attachments}", s.attachments.isEmpty())
+        assertEquals(Priority.NORMAL, s.priority)
+        assertTrue(s.bodyStyles.isEmpty())
+        assertEquals(plainText, s.plainTextOnly)
+        assertNull(s.forwardAttachmentsOf)
+        assertTrue(s.forwardExcluded.isEmpty())
+        assertNull(s.draftId)
+    }
+
+    @Test
+    fun aReplyStartedOverAnOpenMessageInheritsNothingAndKeepsItAsADraft() {
+        // #2000: the reply carried A's file and priority, and A's text was dropped.
+        val core = twoAccounts()
+        val vm = typedMessage(core)
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        // A reply is plain text by its own load (loadReply), not by what A had.
+        assertFresh(vm.state.value, plainText = true)
+        val (draftId, saved) = core.saves.single()
+        assertNull(draftId)
+        assertEquals(1L, saved.accountId)
+        assertEquals("Noon?", saved.bodyText)
+        assertEquals(listOf("a.pdf"), saved.attachments.map { it.filename })
+        assertTrue(1L in core.uploadsSoon)
+    }
+
+    @Test
+    fun aShareStartedOverAnOpenMessageForwardsNoneOfItsFiles() {
+        val core = twoAccounts()
+        val vm = typedMessage(core)
+        vm.start(1, prefill = ComposePrefill(to = "ann@example.org", subject = "Link", signature = true))
+        val s = vm.state.value
+        assertFresh(s)
+        assertEquals("Link", s.subject)
+        val (_, saved) = core.saves.single()
+        assertEquals("Noon?", saved.bodyText)
+    }
+
+    @Test
+    fun aDraftOpenedOverAnOpenMessageKeepsNoneOfItsFiles() {
+        // #2000, same root cause: a draft's own files only.
+        val core = twoAccounts()
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("c@example.net"),
+                emptyList(),
+                emptyList(),
+                "Plans",
+                "Hi",
+                priority = Priority.NORMAL,
+            )
+        val vm = typedMessage(core)
+        vm.start(1, draft = DraftRequest(draftId = 50))
+        val s = vm.state.value
+        assertTrue(s.attachments.isEmpty())
+        assertEquals(Priority.NORMAL, s.priority)
+        assertEquals(50L, s.draftId)
+        val (_, saved) = core.saves.single()
+        assertEquals("Noon?", saved.bodyText)
+    }
+
+    @Test
+    fun theSameReplyPassedAgainKeepsWhatIsTyped() {
+        // #2000: a rotation passes the same reply again; nothing restarts.
+        val core = twoAccounts()
+        val vm = viewModel(core)
+        val reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:")
+        vm.start(2, reply = reply)
+        vm.onBodyChange("My answer")
+        vm.start(2, reply = reply)
+        assertEquals("My answer", vm.state.value.body)
+        assertEquals(1, core.replies)
+        assertTrue(core.saves.isEmpty())
+    }
+
+    @Test
+    fun anUntouchedMessageOverWhichAReplyStartsKeepsNoDraft() {
+        val core = twoAccounts()
+        val vm = viewModel(core)
+        vm.start(1)
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
     }
 
     @Test
@@ -3763,6 +4249,7 @@ class ComposeViewModelTest {
 
     private val annId = ComposeIdentity("i-ann", "ann@example.org")
     private val adminId = ComposeIdentity("i-admin", "admin@example.org")
+    private val boId = ComposeIdentity("i-bo", "bo@example.net")
 
     private fun identity(
         id: ComposeIdentity,
@@ -3925,6 +4412,39 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aSharesLeftOutLinksAreCountedInTheNoticeUntilDismissed() {
+        // #1956: 9 links never reached Compose; the notice says so, with or without a refused file of its own.
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(9, vm.state.value.attachDropped)
+        assertNull(vm.state.value.attachNotice)
+        // A rotation starts the same share again: the count is the same, not added again.
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        assertEquals(9, vm.state.value.attachDropped)
+        vm.dismissAttachNotice()
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aShareWithNothingLeftOutHasNoCount() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared)
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
+    fun aLaterPickReplacesTheLeftOutCountWithTheNotice() {
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared.copy(droppedFiles = 9))
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.filesPicked(listOf("content://picker/1"))
+        vm.pickedFilesRead(vm.state.value.pickedFiles!!, picked(pickedFile()))
+        assertEquals(0, vm.state.value.attachDropped)
+    }
+
+    @Test
     fun sendWaitsForTheSharedFilesAndTheyCountAsContent() {
         // #1341 review: sent while they were read, the message went without them; closed, it was dropped unasked.
         val vm = viewModel(identityCore())
@@ -3956,20 +4476,303 @@ class ComposeViewModelTest {
     }
 
     @Test
-    fun eachCloseWhileFilesAreReadIsAnsweredWithANotice() {
-        // #1959: Back during the read looked ignored, and a second press changed no state the screen could show.
+    fun theFirstCloseWhileFilesAreReadIsAnsweredWithANotice() {
+        // #1959: Back during the read looked ignored. (#2041: a second press now leaves, see below.)
         val core = identityCore()
         val vm = viewModel(core)
         vm.start(1, prefill = shared)
         vm.requestClose()
         val notices = vm.notices.items.value
         assertEquals(listOf(ComposeNotice.CLOSE_AFTER_FILES), notices.map { it.value })
-        vm.requestClose()
-        assertEquals(2, vm.notices.items.value.size)
-        assertNull("still waits for the read", vm.state.value.result)
+        assertNull("waits for the read", vm.state.value.result)
         vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
         assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
         assertEquals("saved once", 1, core.drafts.size)
+    }
+
+    @Test
+    fun aSecondBackWhileASharesFilesAreReadClosesWithoutThemAndSavesTheRest() {
+        // #2041: the person asked to leave twice; waiting out a 30 s read is not an answer.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
+        val links = vm.state.value.sharedFiles!!
+        vm.onBodyChange("hello")
+        vm.requestClose()
+        assertNull(vm.state.value.result)
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        assertFalse(vm.state.value.closeWhenRead)
+        assertNull(vm.state.value.sharedFiles)
+        val draft = core.drafts.values.single()
+        assertTrue("the draft has no files", draft.attachments.isEmpty())
+        // The read ends late: its result is ignored.
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        val attached = vm.state.value.attachments
+        assertTrue(attached.isEmpty())
+        assertEquals(1, core.drafts.size)
+    }
+
+    @Test
+    fun aSecondBackWhileAPickIsReadWithNothingElseToKeepClosesWithoutTheFiles() {
+        val core = FakeCore()
+        val vm = readyToSend(core)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        assertNull(vm.state.value.pickedFiles)
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        val attached = vm.state.value.attachments
+        assertTrue(attached.isEmpty())
+    }
+
+    @Test
+    fun aSecondBackOnAShareOfOnlyFilesSavesNothing() {
+        // #2873 review: the files left out still counted, so an empty draft was saved, "Draft saved" with it.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = ComposePrefill(to = "", attachments = shared.attachments))
+        vm.requestClose()
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(false), vm.state.value.result)
+        assertTrue("no draft: ${core.drafts}", core.drafts.isEmpty())
+    }
+
+    @Test
+    fun aSecondBackOnAnUntouchedShareKeepsItsText() {
+        // #2873 self-review: dropping the files made the share unedited, so its text was lost with them.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.requestClose()
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        val saved = core.drafts.values.single()
+        assertEquals("Shared", saved.subject)
+    }
+
+    @Test
+    fun aFailedSaveAfterASecondBackPutsTheFilesBack() {
+        // #2873 self-review: Keep editing after the save failed left Compose open with the files silently gone.
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        val links = vm.state.value.sharedFiles!!
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.fail = true
+        vm.requestClose()
+        assertTrue(vm.state.value.confirmingDiscard)
+        assertEquals(links, vm.state.value.sharedFiles)
+        assertFalse(vm.state.value.filesLeftOut)
+        vm.keepEditing()
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        assertNull("stays open", vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun aPickWhileASecondBacksSaveRunsIsNotTaken() {
+        // #2873 self-review: it was neither read nor saved, and the close said plain "Draft saved".
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.gate = CompletableDeferred()
+        vm.requestClose()
+        vm.filesPicked(listOf(link))
+        assertNull(vm.state.value.pickedFiles)
+        core.gate!!.complete(Unit)
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+    }
+
+    @Test
+    fun formattingAfterBackTakesBackTheCloseThatWaitsForFiles() {
+        // #2873 self-review: bold, a link or plain text only after Back still let the read's end close Compose.
+        val edits: List<(ComposeViewModel) -> Unit> =
+            listOf(
+                { it.format(0, 4, InlineFormat.BOLD) },
+                { it.link(0, 4, "https://example.org") },
+                { it.setPlainTextOnly(true) },
+            )
+        for ((i, edit) in edits.withIndex()) {
+            val vm = viewModel(identityCore())
+            vm.start(1, prefill = shared)
+            vm.requestClose()
+            edit(vm)
+            assertFalse("edit $i clears the wait", vm.state.value.closeWhenRead)
+            vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+            assertNull("edit $i: stays open", vm.state.value.result)
+        }
+    }
+
+    @Test
+    fun anAddressTypedThenCommittedKeepsTheCloseThatWaitsForFiles() {
+        // #2873 self-review: focus leaving To made a chip of it, which took back the close.
+        val vm = viewModel(identityCore())
+        vm.start(1, prefill = shared)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.org")
+        vm.requestClose()
+        vm.commitRecipient(RecipientField.TO)
+        assertTrue(vm.state.value.closeWhenRead)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+    }
+
+    /** A core whose draft saves wait for [gate] when one is set, and then fail when [fail] says so. */
+    private class GatedSaves(
+        val fake: FakeCore,
+    ) : ComposeCore by fake {
+        var gate: CompletableDeferred<Unit>? = null
+        var fail = false
+
+        override suspend fun saveDraft(
+            draftId: Long?,
+            draft: ComposeDraft,
+        ): Long {
+            gate?.await()
+            if (fail) throw DraftFailure.Storage()
+            return fake.saveDraft(draftId, draft)
+        }
+    }
+
+    @Test
+    fun aReadEndingWhileTheSecondBacksSaveWaitsIsNotAdded() {
+        // #2873 review: the reads stayed until the save ended, so one ending meanwhile was attached and saved under
+        // "The files were not added".
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        val links = vm.state.value.sharedFiles!!
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.gate = CompletableDeferred()
+        vm.requestClose()
+        assertNull("the save waits", vm.state.value.result)
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        val attached = vm.state.value.attachments
+        assertTrue("ignored", attached.isEmpty())
+        core.gate!!.complete(Unit)
+        assertEquals(ComposeResult.LeftWithoutFiles(true), vm.state.value.result)
+        assertTrue(
+            "saved without them",
+            core.fake.drafts.values
+                .single()
+                .attachments
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun aThirdBackDuringTheSecondBacksSaveDoesNotWaitAgain() {
+        // #2873 review: it armed the wait again, so a failed save left the discard question and a waiting close both on.
+        val core = GatedSaves(identityCore())
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        core.gate = CompletableDeferred()
+        core.fail = true
+        vm.requestClose()
+        vm.requestClose()
+        assertFalse("no wait again", vm.state.value.closeWhenRead)
+        assertTrue(
+            vm.notices.items.value
+                .none { it.value == ComposeNotice.CLOSE_AFTER_FILES },
+        )
+        core.gate!!.complete(Unit)
+        assertTrue(vm.state.value.confirmingDiscard)
+        assertFalse("never both", vm.state.value.closeWhenRead)
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun anEditThatChangesNothingKeepsTheCloseThatWaitsForFiles() {
+        // #2873 review: a stale echo of the body, a late edit that couldn't be placed, or a blank address committed
+        // as focus left a field took back the close the person asked for, so Compose stayed open.
+        val edits: List<(ComposeViewModel) -> Unit> =
+            listOf(
+                { it.onBodyChange(it.state.value.body) },
+                { it.onBodyChange("x", baseRevision = -1) },
+                { it.commitRecipient(RecipientField.TO) },
+                { it.commitRecipient(RecipientField.CC) },
+            )
+        for ((i, edit) in edits.withIndex()) {
+            val vm = viewModel(identityCore())
+            vm.start(1, prefill = shared)
+            vm.requestClose()
+            edit(vm)
+            assertTrue("edit $i keeps the wait", vm.state.value.closeWhenRead)
+            vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+            assertNotNull("edit $i: closes", vm.state.value.result)
+        }
+    }
+
+    @Test
+    fun keepingEditingAfterDiscardTakesBackACloseThatWaitsForFiles() {
+        // #2041: Back, then More options > Discard > Keep editing: the end of the read closed Compose mid-sentence.
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        assertTrue(vm.state.value.closeWhenRead)
+        vm.requestDiscard()
+        assertFalse("never both", vm.state.value.closeWhenRead && vm.state.value.confirmingDiscard)
+        vm.keepEditing()
+        assertFalse(vm.state.value.closeWhenRead)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertNull("stays open", vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun anEditAfterBackTakesBackTheCloseThatWaitsForFiles() {
+        // #2041: each edit entry point, then the read ends: Compose stays open with the files.
+        val edits: List<(ComposeViewModel) -> Unit> =
+            listOf(
+                { it.onBodyChange("typed") },
+                { it.onSubjectChange("Subject") },
+                { it.onRecipientInput(RecipientField.TO, "x@example.net") },
+                { it.removeAttachment(0) },
+                { it.setPriority(Priority.HIGH) },
+                { it.setRequestReadReceipt(true) },
+            )
+        for ((i, edit) in edits.withIndex()) {
+            val vm = viewModel(identityCore())
+            vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
+            vm.addAttachments(picked(pickedFile()))
+            vm.requestClose()
+            assertTrue("edit $i: waits", vm.state.value.closeWhenRead)
+            edit(vm)
+            assertFalse("edit $i clears the wait", vm.state.value.closeWhenRead)
+            vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+            assertNull("edit $i: stays open", vm.state.value.result)
+        }
+    }
+
+    @Test
+    fun aCloseAfterAnEditWaitsAgainAndClosesWhenTheReadEnds() {
+        // #2041 tricky input: Back, an edit, Back again: waits (the second Back is the first of a new wait).
+        val core = identityCore()
+        val vm = viewModel(core)
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.onBodyChange("typed")
+        vm.requestClose()
+        assertNull("waits, as the first Back", vm.state.value.result)
+        assertTrue(vm.state.value.closeWhenRead)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
     }
 
     @Test

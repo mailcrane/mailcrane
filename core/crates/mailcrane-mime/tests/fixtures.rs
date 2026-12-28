@@ -342,6 +342,69 @@ fn bidi_subject_and_attachment_name() -> R {
     Ok(())
 }
 
+#[test]
+fn rtl_hard_wrapped_paragraph_keeps_its_lines() -> R {
+    // #1867: the app decides a plain body's direction per block of lines,
+    // so the parser must hand over the hard-wrapped lines as sent, the
+    // second starting with a Latin word and the third with a number.
+    let m = load("rtl-hard-wrapped.eml")?;
+    let lines: Vec<&str> = plain(&m).lines().collect();
+    assert!(lines.len() >= 5, "{lines:?}");
+    assert!(lines[0].starts_with("مرحبا"));
+    assert!(lines[1].starts_with("Mailcrane "));
+    assert!(lines[2].starts_with("2026 "));
+    assert!(lines[3].trim().is_empty());
+    assert!(lines[4].starts_with("This English"));
+    Ok(())
+}
+
+#[test]
+fn rtl_wrapped_qa_messages_keep_their_lines() -> R {
+    // #1867: QA delivers these for the PR's device cases 3 to 6, so each
+    // must reach the reader with its lines as sent.
+    let long = "This English paragraph was sent without wrapping and mentions عربي once, "
+        .repeat(6)
+        .trim_end()
+        .to_owned();
+    let cases: [(&str, &str, Vec<&str>); 4] = [
+        (
+            "case3-ordinary-english.eml",
+            "1867 case 3: ordinary English",
+            vec![
+                "Hello Ann,",
+                "",
+                "Thanks for the notes.",
+                "See you on Monday.",
+            ],
+        ),
+        (
+            "case4-two-short-lines.eml",
+            "1867 case 4: two short lines",
+            vec!["Office closed on Friday.", "المكتب مغلق يوم الجمعة."],
+        ),
+        (
+            "case5-sentence-and-translation.eml",
+            "1867 case 5: sentence and translation",
+            vec![
+                "Your verification code is 123456 and expires soon.",
+                "رمز التحقق الخاص بك هو 123456 وتنتهي صلاحيته قريبا.",
+            ],
+        ),
+        (
+            "case6-long-unwrapped-line.eml",
+            "1867 case 6: long unwrapped English line",
+            vec!["مرحبا، هذه رسالة تجريبية مكتوبة باللغة العربية", &long],
+        ),
+    ];
+    for (name, subject, want) in cases {
+        let m = load(&format!("rtl-wrapped-qa/{name}"))?;
+        assert_eq!(m.subject.as_deref(), Some(subject), "{name}");
+        let lines: Vec<&str> = plain(&m).lines().collect();
+        assert_eq!(lines, want, "{name}");
+    }
+    Ok(())
+}
+
 /// #391: in an HTML-only message, block boundaries (headings, paragraphs,
 /// `<br>`, list items, table cells, quotes) become one space in the
 /// snippet, even with no whitespace between the tags; inline tags (`b`,

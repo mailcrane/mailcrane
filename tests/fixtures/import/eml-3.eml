@@ -1,0 +1,9 @@
+Received: from mx.example.net by mail.example.org;
+ Sun, 7 Jan 2024 10:00:00 +0000
+From: Bob Example <bob@example.net>
+To: Alice Example <alice@example.org>
+Subject: File 3
+Date: Thu, 4 Jan 2024 08:00:00 +0000
+Message-ID: <file3@example.net>
+
+Body 3

@@ -37,6 +37,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -193,7 +194,7 @@ class AccountLabelRowTest {
         showRow(MailboxDensity.COMFORTABLE)
         assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
         assertEquals(
-            listOf("Dev Mail 2 · 4", "${lri("test2@example.org")} · ${fsi("Shall we meet at noon?")}"),
+            listOf("Dev Mail 2 · 4", lri("test2@example.org"), "·", "Shall we meet at noon?"),
             rowLinesShown(),
         )
     }
@@ -245,7 +246,10 @@ class AccountLabelRowTest {
     fun aCompactRowShowsItsAccountAfterTheSubject() {
         showRow(MailboxDensity.COMPACT)
         assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
-        assertEquals(listOf("Dev Mail 2 · 4  Shall we meet at noon?", lri("test2@example.org")), rowLinesShown())
+        assertEquals(
+            listOf("Dev Mail 2 · 4  ${fsi("Shall we meet at noon?")}", lri("test2@example.org")),
+            rowLinesShown(),
+        )
     }
 
     /** The drawn preview line, [line]: found in the unmerged tree by its text, for its layout. */
@@ -260,9 +264,12 @@ class AccountLabelRowTest {
         return results.single()
     }
 
-    /** How the preview line, [line], is laid out: its paragraph direction, and the direction of the address in it. */
-    private fun previewLayout(line: String): Pair<ResolvedTextDirection, ResolvedTextDirection> {
-        val layout = textLayout(line)
+    /**
+     * How the address on the preview line, drawn apart from the preview (#1824), is laid out: its paragraph
+     * direction, and the direction of the address in it.
+     */
+    private fun accountLayout(address: String): Pair<ResolvedTextDirection, ResolvedTextDirection> {
+        val layout = textLayout(lri(address))
         // An offset inside the address: past the LRI, on its first letter.
         return layout.getParagraphDirection(1) to layout.getBidiRunDirection(1)
     }
@@ -271,23 +278,24 @@ class AccountLabelRowTest {
     @Config(qualifiers = "ar")
     fun inAnRtlLayoutTheAddressStaysLeftToRight() {
         showRow(MailboxDensity.COMFORTABLE)
-        // The preview line leads with the address in an LTR isolate (#1728).
-        val preview = rowLinesShown()[1]
-        assertEquals("${lri("test2@example.org")} · ${fsi("Shall we meet at noon?")}", preview)
-        // Laid out right to left, as the layout is, with the address itself left to right.
-        assertEquals(ResolvedTextDirection.Rtl to ResolvedTextDirection.Ltr, previewLayout(preview))
+        // The preview line leads with the address in an LTR isolate (#1728), drawn apart from the preview (#1824).
+        assertEquals(lri("test2@example.org"), rowLinesShown()[1])
+        // Laid out left to right, the address and the preview each a paragraph of its own, in its own direction:
+        // the row puts the address on the layout's start side (#1824).
+        assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, accountLayout("test2@example.org"))
+        assertEquals(ResolvedTextDirection.Ltr, textLayout("Shall we meet at noon?").getParagraphDirection(0))
     }
 
     @Test
     @Config(qualifiers = "ar")
     fun inAnRtlLayoutTheLtrPreviewKeepsItsTrailingPunctuationAtItsEnd() {
         showRow(MailboxDensity.COMFORTABLE)
-        val preview = rowLinesShown()[1]
+        val preview = "Shall we meet at noon?"
         val layout = textLayout(preview)
-        // The "?" ends the English preview: in its isolate it resolves left to right with "noon", so it's drawn
-        // after it. Outside one, as a neutral between the preview and the RTL paragraph's end, it would resolve
-        // right to left and go to the line's far left (#1728 review). Robolectric doesn't measure glyphs (every
-        // box is zero wide), so this checks the resolved direction, not where the boxes are.
+        // The "?" ends the English preview: in its own LTR paragraph (#1824) it resolves left to right with "noon",
+        // so it's drawn after it. As a neutral between the preview and an RTL paragraph's end, it would resolve
+        // right to left and go to the line's far left (#1728 review). Robolectric's legacy graphics doesn't
+        // measure glyphs (every box is zero wide), so this checks the resolved direction, not where the boxes are.
         assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(preview.lastIndexOf('?')))
         assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(preview.lastIndexOf('n')))
     }
@@ -295,11 +303,67 @@ class AccountLabelRowTest {
     @Test
     fun anRtlPreviewKeepsTheAddressOnTheStartSideOfAnLtrRow() {
         showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "שלום"))
-        val preview = rowLinesShown()[1]
-        assertEquals("${lri("test2@example.org")} · ${fsi("שלום")}", preview)
-        // An LTR line with the address left to right. This pins the output, not the forced direction: with both
-        // pieces isolated, first-strong detection would also fall back to the LTR layout (#1761 self-review).
-        assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, previewLayout(preview))
+        assertEquals(listOf(lri("test2@example.org"), "·", "שלום"), rowLinesShown().drop(1))
+        // The address left to right, and the preview a paragraph of its own, right to left (#1824); the row puts
+        // the address on the layout's start side, so it stays left in an LTR layout.
+        assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, accountLayout("test2@example.org"))
+        assertEquals(ResolvedTextDirection.Rtl, textLayout("שלום").getParagraphDirection(0))
+    }
+
+    @Test
+    @Config(qualifiers = "ar-w411dp-h891dp")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun inAnRtlLayoutALongLtrPreviewKeepsItsFirstWordsOnScreen() {
+        // #1824: a long English preview after the address, in an RTL layout, ran off the row's left edge, losing
+        // its first words, with a wide gap after " · ". Native graphics, so the glyphs have their widths.
+        val snippet =
+            "This is a deliberately long English preview, " +
+                "long enough to be cut off at the end. ".repeat(4)
+        showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = snippet))
+        val row = compose.onNodeWithTag("row").fetchSemanticsNode().boundsInRoot
+        val node = compose.onNode(hasText("This is a", substring = true), useUnmergedTree = true).fetchSemanticsNode()
+        val text = node.config[SemanticsProperties.Text].joinToString("")
+        val results = mutableListOf<TextLayoutResult>()
+        node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(results)
+        val layout = results.single()
+        val first = text.indexOf("This")
+        // The first word is drawn, not cut, and inside the row.
+        val visibleEnd = layout.getLineEnd(0, visibleEnd = true)
+        assertTrue("$text: cut at $visibleEnd", first < visibleEnd)
+        val box = layout.getBoundingBox(first)
+        val left = node.boundsInRoot.left + box.left
+        val right = node.boundsInRoot.left + box.right
+        assertTrue("first letter at $left, row from ${row.left}", left >= row.left)
+        assertTrue("first letter ends at $right, row to ${row.right}", right <= row.right)
+        // And the preview is cut at its own end, after its first words.
+        assertTrue(layout.isLineEllipsized(0))
+    }
+
+    @Test
+    fun theSeparatorIsWhatTheTemplatePutsBetweenTheAddressAndThePreview() {
+        assertEquals("·", previewSeparatorOf("%1\$s · %2\$s"))
+        assertEquals("50%", previewSeparatorOf("%1\$s 50%% %2\$s"))
+        // A template that puts the address after the preview, text around them, or another format keeps the line
+        // whole.
+        assertNull(previewSeparatorOf("%2\$s · %1\$s"))
+        assertNull(previewSeparatorOf("%1\$s: %2\$s."))
+        assertNull(previewSeparatorOf("De %1\$s · %2\$s"))
+        assertNull(previewSeparatorOf("%1\$s %d %2\$s"))
+    }
+
+    @Test
+    @Config(qualifiers = "ar-w411dp-h891dp", fontScale = 2.0f)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun inAnRtlLayoutALongAddressAtLargeTextLeavesRoomForThePreview() {
+        // #1824 self-review: the address is capped and cut in the middle, so it stays on screen and the preview
+        // keeps part of the line.
+        val long = "averyveryverylongaccountname@subdomain.example.org"
+        showRow(MailboxDensity.COMFORTABLE, accountLabel = long)
+        val row = compose.onNodeWithTag("row").fetchSemanticsNode().boundsInRoot
+        val address = compose.onNode(hasText(lri(long)), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue("address $address, row $row", address.left >= row.left && address.right <= row.right)
+        val preview = textLayout("Shall we meet at noon?")
+        assertTrue("no preview drawn", preview.getLineEnd(0, visibleEnd = true) > 0)
     }
 
     @Test
@@ -326,7 +390,7 @@ class AccountLabelRowTest {
     fun aRemovedAccountFallsBackToTheDotAlone() {
         showRow(MailboxDensity.COMPACT, accountLabel = null)
         assertTrue(rowDescriptionShown(), "Account" !in rowDescriptionShown())
-        assertEquals(listOf("Dev Mail 2 · 4  Shall we meet at noon?"), rowLinesShown())
+        assertEquals(listOf("Dev Mail 2 · 4  ${fsi("Shall we meet at noon?")}"), rowLinesShown())
     }
 
     @Test

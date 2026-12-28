@@ -43,6 +43,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -82,6 +83,7 @@ import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.ArrivalKey
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
@@ -119,16 +121,12 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
-import app.mailcrane.ui.message.SaveAsWriter
 import app.mailcrane.ui.message.actionRefusalText
-import app.mailcrane.ui.message.attachmentCacheDir
-import app.mailcrane.ui.message.copyToDocument
+import app.mailcrane.ui.message.attachmentNoticeText
 import app.mailcrane.ui.message.followLink
-import app.mailcrane.ui.message.isProtectedPart
 import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
-import app.mailcrane.ui.message.rememberSaveAs
 import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
@@ -152,15 +150,17 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -279,32 +279,6 @@ class ConversationViewModel
          */
         val expanded: StateFlow<Set<Long>> = _expanded.asStateFlow()
 
-        /**
-         * The expanded cards' files and the save-as writes (#1871 review): here, not in the screen, so a write a
-         * recreate didn't stop still finds the cards composed again.
-         */
-        internal val cardFiles = CardFiles()
-        val saveAs = SaveAsWriter(viewModelScope)
-
-        /**
-         * A plain (not decrypted) attachment's file, written into [dir] with no card (#1871 review): a save-as
-         * result after a restore whose card isn't composed. Null if it couldn't be written; a decrypted part
-         * needs its card's keys, so it is never written here.
-         */
-        suspend fun attachmentFile(
-            messageId: Long,
-            partId: String,
-            dir: java.io.File,
-        ): java.io.File? {
-            if (isProtectedPart(partId)) return null
-            return try {
-                dir.mkdirs()
-                java.io.File(core.saveAttachment(messageId, partId, dir.path))
-            } catch (_: app.mailcrane.core.AttachmentFailure) {
-                null
-            }
-        }
-
         private val _revealedFolds = MutableStateFlow<Set<Long>>(emptySet())
 
         /** The folds opened into their rows (#1383), by the ids of every message in each. */
@@ -312,6 +286,32 @@ class ConversationViewModel
 
         // Whether a read has set the messages expanded at open (#1383).
         private var expandedAtOpen = false
+
+        // Main thread only: the list shown when the conversation closed, kept while a reopen reads again. A reread
+        // that fails with a passing failure puts it back, so a reopen never shows only the error where the user had a
+        // list (#2005, #781); a read that succeeds drops it.
+        private var lastRead: List<MessageSummary>? = null
+
+        // Main thread only: the pages [lastRead] holds (#3115 review), put back with it, so the pages count stays
+        // with the messages they read and a later visit never pages past [CONVERSATION_MAX_PAGES]. [next] and
+        // [unreadLeftOut] are left as they were until a read sets them.
+        private var lastOlder = OlderMessages()
+
+        // Where the last read's (or page's) whole run from the newest down ends (#2931): a message after it by
+        // arrival that wasn't shown arrived; one before it was taken in from the older end. Null when nothing was
+        // left out.
+        private var next: ArrivalKey? = null
+
+        // The last read left unread messages out (#2905 self-review): an unseen unread one from before [next]
+        // may be one of those, not one that came back.
+        private var unreadLeftOut = false
+
+        private val _older = MutableStateFlow(OlderMessages())
+
+        /** The messages the reads left out, and the pages of them read so far (#2931). */
+        val older: StateFlow<OlderMessages> = _older.asStateFlow()
+
+        private var paging: Job? = null
 
         private val _confirmForGood = MutableStateFlow<MessageSummary?>(null)
 
@@ -339,6 +339,10 @@ class ConversationViewModel
         // the original's id, so a swipe on its header acts on the copy, as the card's buttons do (#1383 review).
         private val follows = HashMap<Long, Pair<Long, Long>>()
 
+        // Main thread only: the copies cards followed that no read has listed yet (#2905 self-review). Kept first in
+        // a read at the cap until one lists them: a follow goes once the original's row leaves, which may be before.
+        private val unlistedCopies = HashSet<Long>()
+
         // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
         // it to, the original's row the swipe was on. Each hold has its own number: a second action on the same message
         // while the first one's row waits to drop is never let go by the first (#1612 self-review).
@@ -347,6 +351,11 @@ class ConversationViewModel
 
         // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
         private val cardsOn = HashSet<Long>()
+
+        // Main thread only: the cards that were on when the screen was torn down for a rotation, until the new
+        // composition has had its first frame. A card composed in that frame is the same card (no read again); one
+        // that wasn't composed in it left the screen, so it reads again when it comes back (#1869).
+        private val keptOver = HashSet<Long>()
 
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
@@ -373,7 +382,14 @@ class ConversationViewModel
                 expandedAtOpen = false
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
+                // Only a non-empty list is put back after a failed reread: an empty one would show a blank
+                // screen with no error and no Try again.
+                lastRead = _messages.value?.takeIf { it.isNotEmpty() }
+                lastOlder = _older.value.copy(loading = false, failed = false)
                 _messages.value = null
+                // The pages read go with the visit (#2931): the next one starts at the newest again.
+                paging?.cancel()
+                _older.value = OlderMessages()
                 _loadFailed.value = false
                 reload()
             }
@@ -387,6 +403,10 @@ class ConversationViewModel
         fun close() {
             closed = true
             closes++
+            paging?.cancel()
+            _older.update { it.copy(loading = false) }
+            cardsOn.clear()
+            keptOver.clear()
             _readThisVisit.value = false
             // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
             cancelDeleteForGood()
@@ -486,11 +506,29 @@ class ConversationViewModel
         }
 
         /** [id]'s card is composed: true when it wasn't already, so a card back after leaving reads again. */
-        fun cardOn(id: Long): Boolean = cardsOn.add(id)
+        fun cardOn(id: Long): Boolean {
+            val kept = keptOver.remove(id)
+            return cardsOn.add(id) && !kept
+        }
+
+        /**
+         * The screen was torn down for a rotation or theme change: the cards on stay on while the new composition
+         * puts its own up, but a card it doesn't put up this time is off, so it counts as back later (#1869).
+         */
+        fun cardsRotated() {
+            keptOver += cardsOn
+            cardsOn.clear()
+        }
+
+        /** The new composition's first frame is done: the cards it didn't compose are off for good (#1869). */
+        fun rotationSettled() {
+            keptOver.clear()
+        }
 
         /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
         fun cardOff(id: Long) {
             cardsOn -= id
+            keptOver -= id
         }
 
         /** Holds [id]'s rows away; returns this hold's number, for [letGo]. */
@@ -555,6 +593,7 @@ class ConversationViewModel
             _expanded.update { it + to }
             seen += to
             follows[from] = to to folder
+            unlistedCopies += to
         }
 
         /** Archive on an expanded message (#1383): the swipe's path, so the Undo is this conversation's. */
@@ -777,20 +816,45 @@ class ConversationViewModel
         private suspend fun load() {
             val at = closes
             try {
-                val read = core.listThreadMessages(threadId, originFolderId)
+                // What it shows stays in a read at the cap once read (#2905): older ones come in unread only. With
+                // the copies its cards followed after a move, which the last read hasn't listed yet.
+                val before = _messages.value.orEmpty()
+                val followed = follows.values.map { it.first } + unlistedCopies
+                val keep = conversationKeep(before.map { it.id }, followed, _expanded.value)
+                val result = core.readConversation(threadId, originFolderId, keep)
+                val read = result.messages
                 // Before the messages, so the screen never shows them with nothing expanded (#1383).
                 if (!expandedAtOpen) {
                     expandedAtOpen = true
                     _expanded.value = initialExpanded(read)
                 } else {
                     val newest = read.lastOrNull()?.id
-                    val arrived = read.filter { it.id !in seen && (!it.isSeen || it.id == newest) }
+                    // A read that left messages out (#2905, #2935) refills from the older end when one leaves:
+                    // those were never shown, but didn't arrive. The core keeps the newest by arrival, not by the
+                    // date the list is in, so a message that arrived after the last read's [next] counts. An
+                    // unread one from before it counts too, unless the last read left unread ones out: it would
+                    // have been read with the older unread ones, so it came back (moved back by another client,
+                    // which keeps its arrival time).
+                    val floor = next
+                    val full = unreadLeftOut
+                    val arrived =
+                        read.filter {
+                            it.id !in seen &&
+                                (!it.isSeen || it.id == newest) &&
+                                (floor == null || arrivedAfter(it, floor) || (!it.isSeen && !full))
+                        }
                     if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
                 }
+                next = result.next
+                unreadLeftOut = result.leftOut > 0u && unreadCut(read)
+                _older.update { it.copy(leftOut = result.leftOut.toInt()) }
                 read.forEach { seen += it.id }
                 // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
-                follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
+                val listed = read.mapTo(HashSet()) { it.id }
+                follows.keys.retainAll(listed)
+                unlistedCopies.removeAll(listed)
                 _messages.value = read
+                lastRead = null
                 // After the messages, so a frame never sees this visit's flag with the last visit's list.
                 if (at == closes && !closed) _readThisVisit.value = true
                 _loadFailed.value = false
@@ -801,11 +865,59 @@ class ConversationViewModel
                     notices.post(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
                 }
                 _loadFailed.value = true
+                // A reopen whose reread failed: the list from before the close, expanded as a first open would,
+                // never an error screen over messages the user had (#2005). Not this visit's read (#1846).
+                val before = lastRead
+                if (_messages.value == null && before != null) {
+                    expandedAtOpen = true
+                    _expanded.value = initialExpanded(before)
+                    // Rows acted on before the close may show again until the next read: it is the list the
+                    // user last saw, and the next change reads again.
+                    _messages.value = before
+                    _older.value = lastOlder
+                    lastRead = null
+                }
             }
         }
 
         /** Try again after a failed first read (#798 review). */
         fun retryLoad() = reload()
+
+        /**
+         * "Show older messages" (#2931): reads the next page of the messages left out, older than the ones shown,
+         * into the list. Once [CONVERSATION_MAX_PAGES] are read, no more: the row says how many are left. The page
+         * goes into the list as it is then, not as it was when the page started: a read may have changed it
+         * meanwhile. Then it reads again, keeping the page's messages, for the exact count and place of the rest.
+         */
+        fun loadOlder() {
+            val state = _older.value
+            val before = next ?: return
+            if (state.loading || state.leftOut == 0 || state.pages >= CONVERSATION_MAX_PAGES) return
+            val at = closes
+            _older.value = state.copy(loading = true, failed = false)
+            paging =
+                viewModelScope.launch {
+                    try {
+                        val asked = _messages.value.orEmpty().map { it.id }
+                        val page = core.listOlderThreadMessages(threadId, originFolderId, before, asked)
+                        if (at != closes) return@launch
+                        page.messages.forEach { seen += it.id }
+                        // Opened as the first read opens them: the unread ones with their body (#2923).
+                        val unread = page.messages.filter { !it.isSeen }.map { it.id }
+                        if (unread.isNotEmpty()) _expanded.update { it + unread }
+                        val shown = _messages.value.orEmpty()
+                        _messages.value = (shown + page.messages).distinctBy { it.id }.sortedWith(BY_DATE)
+                        next = page.next
+                        _older.update {
+                            it.copy(leftOut = page.leftOut.toInt(), pages = it.pages + 1, loading = false)
+                        }
+                        // A read that ran meanwhile, finished or not, didn't keep the page's messages.
+                        reload()
+                    } catch (e: SyncFailure) {
+                        _older.update { it.copy(loading = false, failed = true) }
+                    }
+                }
+        }
 
         private fun reload() {
             loading?.cancel()
@@ -881,25 +993,6 @@ fun ConversationScreen(
     LaunchedEffect(list, current) { if (current) list?.let { messages -> shown(messages.map { it.id }) } }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    // One save-as picker for every card, so a result after a process death that left its card collapsed still
-    // ends in a message (#1871 review).
-    val cardFiles = viewModel.cardFiles
-    // The application's context: the write may outlast this activity.
-    val saveContext = LocalContext.current.applicationContext
-    val saveAs =
-        rememberSaveAs(
-            writer = viewModel.saveAs,
-            file = { target ->
-                cardFiles.file(
-                    target,
-                    plain = { id, part ->
-                        viewModel.attachmentFile(id, part, attachmentCacheDir(saveContext))
-                    },
-                )
-            },
-            copy = { file, uri -> copyToDocument(saveContext, file, uri) },
-            snackbar = snackbar,
-        )
     // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
     CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
     // The newest offer only, for what is left of its own window: one left over from an earlier visit past
@@ -928,7 +1021,24 @@ fun ConversationScreen(
     DisposableEffect(viewModel) {
         viewModel.shown()
         // A rotation or theme change is no close: the expanded cards, folds and scroll stay (#1383 QA).
-        onDispose { if (isClosing() && screenActivity?.isChangingConfigurations != true) viewModel.close() }
+        onDispose {
+            if (screenActivity?.isChangingConfigurations == true) {
+                viewModel.cardsRotated()
+            } else if (isClosing()) {
+                viewModel.close()
+            }
+        }
+    }
+    // The cards of the new composition are up after its first frame; the ones left over from before a rotation are
+    // not on screen, so they read again when they come back (#1869).
+    LaunchedEffect(viewModel, list != null) {
+        // Not before the messages are there: cards composed after the first frame of a screen still loading are the
+        // same cards (#1869 self-review). Two frames, for the lazy list that lays its cards out in the first.
+        if (list != null) {
+            withFrameNanos { }
+            withFrameNanos { }
+            viewModel.rotationSettled()
+        }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->
@@ -944,6 +1054,7 @@ fun ConversationScreen(
     val expanded by viewModel.expanded.collectAsStateWithLifecycle()
     val revealedFolds by viewModel.revealedFolds.collectAsStateWithLifecycle()
     val held by viewModel.held.collectAsStateWithLifecycle()
+    val older by viewModel.older.collectAsStateWithLifecycle()
     // The cards' view models live as long as this opening of the conversation, not the Activity (#1383 review):
     // cleared when it leaves (closed, or covered by a message in one pane), kept across a rotation. Keyed by the
     // conversation, so another one never shares them. Tests have no store and put their own body in.
@@ -966,8 +1077,6 @@ fun ConversationScreen(
                 onOpenMessage = onOpenMessage,
                 conversation = viewModel,
                 store = cards ?: checkNotNull(LocalViewModelStoreOwner.current),
-                cardFiles = cardFiles,
-                saveAs = saveAs,
             )
         }
     ConversationContent(
@@ -992,6 +1101,8 @@ fun ConversationScreen(
         snackbar = snackbar,
         onUndoTapped = { if (it is UndoOffer) viewModel.undoOnce(it) },
         openMessageIds = openMessageIds,
+        older = older,
+        onShowOlder = viewModel::loadOlder,
     )
 }
 
@@ -1026,6 +1137,10 @@ fun ConversationContent(
     onRetry: () -> Unit = {},
     /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
     openMessageIds: Set<Long> = emptySet(),
+    /** The messages the reads left out (#2935, #2931): a row above the oldest shown says how many. */
+    older: OlderMessages = OlderMessages(),
+    /** "Show older messages" tapped (#2931). */
+    onShowOlder: () -> Unit = {},
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -1033,17 +1148,19 @@ fun ConversationContent(
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
-            MailcraneTopBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mc_back),
-                            contentDescription = stringResource(R.string.thread_back),
-                        )
-                    }
-                },
-            )
+            Column {
+                MailcraneTopBar(
+                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mc_back),
+                                contentDescription = stringResource(R.string.thread_back),
+                            )
+                        }
+                    },
+                )
+            }
         },
     ) { padding ->
         if (messages == null) {
@@ -1060,20 +1177,31 @@ fun ConversationContent(
             return@Scaffold
         }
         val rows = remember(messages, expanded, revealedFolds) { conversationItems(messages, expanded, revealedFolds) }
+        // Above the oldest shown, only when a read left messages out (#2935): a conversation of exactly 500 has none.
+        val showOlder = older.leftOut > 0
+        // The list's keys, the row of older messages first: the indexes the list scrolls to (#2931).
+        val keys =
+            remember(rows, showOlder) { listOfNotNull<Any>(OLDER_ROW.takeIf { showOlder }) + rows.map { it.key } }
         // Opens at the first expanded message: the newest, or the first unread (#1383). Saved, so a rotation keeps
         // where the user scrolled to.
         val listState =
             rememberSaveable(saver = LazyListState.Saver) {
-                LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
+                val first = rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0)
+                LazyListState(first + if (showOlder) 1 else 0)
             }
         // A held card has no height: the list goes back to where it was when the card does (#2870). By the held ids, a
         // message's key, not by the rows: a read may drop a held row for a while, and its anchor stays until the hold
         // ends (review of #2909).
         val heldKeys = remember(held) { held.mapTo(HashSet<Any>()) { it } }
         val currentHeldKeys by rememberUpdatedState(heldKeys)
-        val currentRows by rememberUpdatedState(rows)
-        val heldAnchor = remember(listState) { HeldAnchor() }
+        val currentKeys by rememberUpdatedState(keys)
+        // Saved, so a rotation while a card is held keeps the place taken before it (#2914).
+        val heldAnchor = rememberSaveable(saver = HeldAnchor.saver) { HeldAnchor() }
         LaunchedEffect(listState) {
+            // The list's own scroll back to a held card's place, which is no user scroll (#2914). Main thread only.
+            var restoring = false
+            // Holds that ended while no screen watched them leave no place behind (self-review of #2914).
+            heldAnchor.forgetAllBut(currentHeldKeys)
             launch {
                 snapshotFlow {
                     listState.layoutInfo.visibleItemsInfo
@@ -1087,20 +1215,45 @@ fun ConversationContent(
             }
             launch {
                 snapshotFlow { listState.isScrollInProgress }.collect {
-                    if (it) heldAnchor.userScrolled(currentHeldKeys)
+                    if (it && !restoring) heldAnchor.userScrolled(currentHeldKeys)
                 }
             }
-            snapshotFlow { currentHeldKeys.isEmpty() }.collectLatest { none ->
-                if (none) {
-                    // After the card has its height again, so the first visible item is the one that settled. A new
-                    // hold in that frame cancels this (review of #2909).
+            // Each hold gives its place back as it ends, not once every hold has (#2914). The ended holds come from
+            // the anchor's own record, and it is asked again after each restore: this waits a frame or more, and
+            // snapshotFlow drops a held set equal to the last one, so a hold that starts and ends meanwhile sends
+            // nothing new (review of #2926).
+            snapshotFlow { currentHeldKeys }.collect {
+                while (heldAnchor.ended(currentHeldKeys).isNotEmpty()) {
+                    // After the card has its height again, so the first visible item is the one that settled. A card
+                    // held again in that frame keeps its hold (review of #2909).
                     withFrameNanos {}
                     val first =
                         listState.layoutInfo.visibleItemsInfo
                             .firstOrNull()
                             ?.let { it.key to listState.firstVisibleItemScrollOffset }
-                    val at = heldAnchor.restoreOnRelease(currentRows.map { it.key }, first)
-                    if (at != null) listState.scrollToItem(at.first, at.second)
+                    val stillHeld = currentHeldKeys
+                    val left = heldAnchor.ended(stillHeld)
+                    if (left.isEmpty()) break
+                    val at = heldAnchor.release(left, stillHeld, currentKeys, first)
+                    if (at != null) {
+                        restoring = true
+                        try {
+                            listState.scrollToItem(at.first, at.second)
+                            // The offset is in pixels of the layout it was taken in: after a rotation or a font change
+                            // the card may be shorter, which would leave it above the screen; then its top goes to the
+                            // top (#2914).
+                            if (listState.firstVisibleItemIndex != at.first) listState.scrollToItem(at.first, 0)
+                            withFrameNanos {}
+                        } catch (e: CancellationException) {
+                            // The user's own scroll took the list over: the effect goes on, and that scroll is theirs.
+                            currentCoroutineContext().ensureActive()
+                        } finally {
+                            restoring = false
+                        }
+                        // A scroll the user started while the list was being put back was skipped above: count it now
+                        // (self-review of #2914).
+                        if (listState.isScrollInProgress) heldAnchor.userScrolled(currentHeldKeys)
+                    }
                 }
             }
         }
@@ -1134,7 +1287,8 @@ fun ConversationContent(
         }
         // J and K in two panes step through the conversation: its list follows the open message (#2324), to the
         // fold that holds it while folded. Not the one open as the conversation opens: it starts at its first
-        // expanded message, as above.
+        // expanded message, as above. By its index in the list, below the row of older messages when there is one
+        // (#2931).
         FollowOpenRow(
             listState,
             openMessageIds,
@@ -1145,7 +1299,8 @@ fun ConversationContent(
                         is ConversationItem.Expanded -> it.message.id in openMessageIds
                         is ConversationItem.Fold -> it.ids.any { id -> id in openMessageIds }
                     }
-                }.takeIf { it >= 0 },
+                }.takeIf { it >= 0 }
+                ?.plus(if (showOlder) 1 else 0),
             followAtStart = false,
         )
         // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
@@ -1169,6 +1324,7 @@ fun ConversationContent(
             state = listState,
             flingBehavior = tapThroughFling(),
         ) {
+            if (showOlder) item(key = OLDER_ROW, contentType = OLDER_ROW) { OlderRow(older, onShowOlder) }
             items(rows, key = { it.key }, contentType = { it::class }) { item ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).
@@ -1231,6 +1387,52 @@ fun ConversationContent(
                 }
             }
         }
+    }
+}
+
+/**
+ * The messages the reads left out (#2935, #2931), above the oldest shown: "Show 700 older messages", which reads
+ * the next page of them. Once [CONVERSATION_MAX_PAGES] are read it only says how many aren't shown, and does
+ * nothing. A failed page says so and stays, to try again.
+ */
+@Composable
+private fun OlderRow(
+    older: OlderMessages,
+    onShow: () -> Unit,
+) {
+    val count = older.leftOut
+    val atCeiling = older.pages >= CONVERSATION_MAX_PAGES
+    val tappable = !atCeiling && !older.loading
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .then(
+                    if (tappable) {
+                        Modifier.clickable(
+                            onClickLabel = stringResource(R.string.conversation_show_older),
+                            onClick = onShow,
+                        )
+                    } else {
+                        Modifier
+                    },
+                ).padding(horizontal = 24.dp, vertical = 12.dp)
+                .testTag(OLDER_ROW),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text =
+                when {
+                    atCeiling -> pluralStringResource(R.plurals.conversation_older_not_shown, count, count)
+                    older.failed -> stringResource(R.string.conversation_older_failed)
+                    else -> pluralStringResource(R.plurals.conversation_older_messages, count, count)
+                },
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge,
+            color = if (atCeiling) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+        )
+        if (older.loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
     }
 }
 
@@ -1383,9 +1585,6 @@ private fun ExpandedMessageBody(
     conversation: ConversationViewModel,
     /** The conversation's own view model store, cleared with it (#1383 review). */
     store: ViewModelStoreOwner,
-    /** Where this card offers its attachments' files to the conversation's save-as picker (#1871 review). */
-    cardFiles: CardFiles,
-    saveAs: (target: String, AttachmentInfo) -> Unit,
 ) {
     LoadWhenVisible(shown = shown, visible = visible, onLaidOut = onLaidOut) { loadingHeight ->
         LoadedMessageBody(
@@ -1400,8 +1599,6 @@ private fun ExpandedMessageBody(
             onOpenMessage,
             conversation,
             store,
-            cardFiles,
-            saveAs,
         )
     }
 }
@@ -1453,8 +1650,6 @@ private fun LoadedMessageBody(
     onOpenMessage: (Long) -> Unit,
     conversation: ConversationViewModel,
     store: ViewModelStoreOwner,
-    cardFiles: CardFiles,
-    saveAs: (target: String, AttachmentInfo) -> Unit,
 ) {
     val viewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -1517,24 +1712,17 @@ private fun LoadedMessageBody(
             composeTo = composeTo,
         )
     }
-    // The application's context: a save-as write may run on after this activity (#1871 review).
-    val app = context.applicationContext
-    val cardFile: suspend (String) -> java.io.File? =
-        remember(viewModel) {
-            { partId -> viewModel.attachmentFile(partId, attachmentCacheDir(app), afterLoad = true) }
-        }
-    DisposableEffect(cardFiles, message.id, cardFile) {
-        cardFiles.register(message.id, cardFile)
-        onDispose { cardFiles.unregister(message.id, cardFile) }
-    }
-    val attachments =
-        rememberAttachmentHandlers(viewModel, snackbar, save = { a -> saveAs(saveTarget(message.id, a.partId), a) })
+    val attachments = rememberAttachmentHandlers(viewModel)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
+    val copyFailedScope = rememberCoroutineScope()
     linkPreview?.let { preview ->
         LinkPreviewDialog(
             preview = preview,
             onOpen = viewModel::openPreviewedLink,
             onDismiss = viewModel::dismissLinkPreview,
+            onCopyFailed = {
+                copyFailedScope.launch { snackbar.showSnackbar(resources.getString(R.string.link_cant_copy)) }
+            },
         )
     }
     // Per message, kept while it scrolls away, while it is held and across a rotation: the lazy list saves each item's
@@ -1556,6 +1744,7 @@ private fun LoadedMessageBody(
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = attachments.open,
         onSaveAttachment = attachments.save,
+        onUnlockBody = attachments.unlockBody,
         actions =
             CardActions(
                 onReply = { ready, kind ->
@@ -1597,7 +1786,13 @@ internal suspend fun cardEffect(
     when (effect) {
         // A mail link opens Compose from the message's account, as in the reader (#1341).
         is MessageEffect.OpenLink ->
-            followLink(effect.url, accountId, context, composeTo) {
+            followLink(
+                effect.url,
+                accountId,
+                context,
+                composeTo,
+                cantOpen = { notify(resources.getString(R.string.link_cant_open)) },
+            ) {
                 notify(resources.getString(R.string.share_link_refused))
             }
         is MessageEffect.ActionRefused ->
@@ -1612,6 +1807,10 @@ internal suspend fun cardEffect(
             }
         MessageEffect.AttachmentCantOpen ->
             notify(resources.getString(R.string.attachment_cant_open))
+        MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
+        MessageEffect.AttachmentKeysUnavailable, MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved,
+        is MessageEffect.AttachmentNotSaved,
+        -> notify(resources.getString(attachmentNoticeText(effect)))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
         // actions are the full reader's: nothing here sends them.
         MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
@@ -1798,6 +1997,8 @@ internal fun ExpandedMessageCard(
      * a plain-text body has it at once. A failed card is timed out: it has no body to be seen (#2311).
      */
     onLaidOut: (LaidOut) -> Unit = {},
+    /** The crypto banner's Unlock (#2764): null offers none. */
+    onUnlockBody: (() -> Unit)? = null,
 ) {
     val html = (state as? MessageState.Ready)?.message?.body is MessageBody.Html
     // A body that's slow to download doesn't hold the cards below it for ever (#2225 review): after as long as a page
@@ -1859,6 +2060,7 @@ internal fun ExpandedMessageCard(
                     onOpenAttachment = onOpenAttachment,
                     onSaveAttachment = onSaveAttachment,
                     onBodyLaidOut = onLaidOut,
+                    onUnlockBody = onUnlockBody,
                 )
                 // Wraps onto more lines at a large font, never cut off.
                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag(CARD_ACTIONS)) {
@@ -1899,6 +2101,67 @@ internal const val EXPANDED_HEADER = "conversation-expanded-header"
 internal const val EXPANDED_CARD = "conversation-expanded-card"
 internal const val CARD_ACTIONS = "conversation-card-actions"
 internal const val FOLD_ROW = "conversation-fold-row"
+internal const val OLDER_ROW = "conversation-older-row"
+
+/** Most messages the core reads of one conversation (`MAX_THREAD_MESSAGES` in `mailcrane-ffi`, #2905). */
+internal const val CONVERSATION_READ_CAP = 500
+
+/**
+ * Most unread messages older than the newest [CONVERSATION_READ_CAP] the core also reads (`MAX_OLDER` in
+ * `mailcrane-ffi`, #2905 review). A read that holds this many may have left older unread ones out.
+ */
+internal const val CONVERSATION_OLDER_UNREAD = 250
+
+/** Most pages of older messages a visit reads (`MAX_PAGES` in `mailcrane-ffi`, #2931). */
+internal const val CONVERSATION_MAX_PAGES = 20
+
+/** The messages the reads left out (#2935, #2931), and the pages of them read during this visit. */
+data class OlderMessages(
+    /** How many messages of the conversation aren't shown: 0 when every one is. */
+    val leftOut: Int = 0,
+    /** The pages read so far, at most [CONVERSATION_MAX_PAGES]. */
+    val pages: Int = 0,
+    val loading: Boolean = false,
+    /** The last page failed to read: the row says so, and a tap tries again. */
+    val failed: Boolean = false,
+)
+
+/** The order the core picks a conversation's newest by (#2905 review): when each arrived, then id. */
+private val BY_ARRIVAL = compareBy<MessageSummary>({ it.arrival }, { it.id })
+
+/** The order a conversation's messages are listed in, oldest first (#2931): by date, then id, as the core lists. */
+private val BY_DATE = compareBy<MessageSummary>({ it.date }, { it.id })
+
+/** Whether [message] comes after [key] by arrival (#2931): newer than where the read's whole run ends. */
+internal fun arrivedAfter(
+    message: MessageSummary,
+    key: ArrivalKey,
+): Boolean = message.arrival > key.arrival || (message.arrival == key.arrival && message.id > key.id)
+
+/**
+ * Whether [read] may have left older unread messages out (#2905 self-review): it holds [CONVERSATION_OLDER_UNREAD]
+ * unread ones older than its newest [CONVERSATION_READ_CAP] by arrival, the most the core reads. Not by its size:
+ * the messages the screen keeps (read ones pushed out of the newest, mostly) add to it.
+ */
+internal fun unreadCut(read: List<MessageSummary>): Boolean =
+    read.size >= CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD &&
+        read.sortedWith(BY_ARRIVAL.reversed()).drop(CONVERSATION_READ_CAP).count { !it.isSeen } >=
+        CONVERSATION_OLDER_UNREAD
+
+/**
+ * The ids a read at the cap keeps (#2905 review), most needed first, since the core takes at most the first
+ * [CONVERSATION_READ_CAP] + [CONVERSATION_OLDER_UNREAD]: the copies cards [followed] after a move, which no read
+ * may have listed yet, then the [expanded] cards [shown], then the rest of [shown]. An expanded id no longer shown
+ * is left out: it may be long gone, and would take a shown one's place.
+ */
+internal fun conversationKeep(
+    shown: List<Long>,
+    followed: Collection<Long>,
+    expanded: Set<Long>,
+): List<Long> {
+    val listed = shown.toHashSet()
+    return (followed + expanded.filter { it in listed } + shown).distinct()
+}
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the

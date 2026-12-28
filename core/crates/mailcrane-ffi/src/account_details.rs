@@ -24,6 +24,9 @@ pub enum SignInKind {
     Password,
     /// OAuth with a provider (Google so far).
     Oauth,
+    /// An app token a JMAP server issued, such as Fastmail's API tokens,
+    /// sent as a Bearer token (#1194, #1854); kept like a password.
+    Token,
 }
 
 /// An account's connection details, for the read-only server view.
@@ -67,6 +70,8 @@ pub(crate) fn details_of(
     };
     let sign_in = if store.oauth_provider(id)?.is_some() {
         SignInKind::Oauth
+    } else if matches!(protocol, Protocol::Jmap { .. }) && store.jmap_signs_in_with_token(id)? {
+        SignInKind::Token
     } else {
         SignInKind::Password
     };
@@ -211,6 +216,29 @@ mod tests {
         assert_eq!(details.incoming.host, "jmap.example.org");
         assert_eq!(details.incoming.port, 8443);
         assert_eq!(details.outgoing, None);
+    }
+
+    #[test]
+    fn a_jmap_account_says_whether_it_signs_in_with_a_token() {
+        // #1854: the account page names an app token, not a password.
+        let store = Store::open_in_memory().expect("store");
+        let id = store
+            .insert_jmap_account(
+                &new_account("ana@example.org"),
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let sign_in = |store: &Store| {
+            details_of(store, id)
+                .expect("reads")
+                .expect("exists")
+                .sign_in
+        };
+        assert_eq!(sign_in(&store), SignInKind::Password);
+        store.set_jmap_signs_in_with_token(id, true).expect("kind");
+        assert_eq!(sign_in(&store), SignInKind::Token);
+        store.set_jmap_signs_in_with_token(id, false).expect("kind");
+        assert_eq!(sign_in(&store), SignInKind::Password);
     }
 
     #[test]

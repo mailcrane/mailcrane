@@ -66,6 +66,7 @@ class SettingsGroupsTest {
             "after_move_action" to SettingsScreenId.General,
             "start_view" to SettingsScreenId.General,
             "undo_send_seconds" to SettingsScreenId.General,
+            "attachment_reminder" to SettingsScreenId.General,
             "swipe_right" to SettingsScreenId.General,
             "swipe_left" to SettingsScreenId.General,
             "notifications_enabled" to SettingsScreenId.Notifications,

@@ -46,6 +46,10 @@ Check ($null -ne (Get-SelfReviewProblem 'nothing' $false @('docs/a.md', 'src/b/c
 Check ($null -ne (Get-SelfReviewProblem 'nothing' $false @('docs/a.md') $false)) 'a list cut short is not docs-only'
 Check ($null -ne (Get-SelfReviewProblem 'nothing' $false @() $true)) 'no files is not docs-only'
 
+# #1620: an unreadable main copy (offline or rate-limited gh) falls back to the local file, and never refuses by itself.
+Check ($null -eq (Get-SelfReviewProblem $ok $false @('core/a.rs') $true 'mailcrane/mailcrane')) 'gh cannot read main: the local pattern accepts a good line'
+Check ((Get-SelfReviewProblem 'Closes #1' $false @('core/a.rs') $true 'mailcrane/mailcrane') -match "checkout's pattern copy, main's couldn't be read") 'a refusal on the local copy says it may be stale'
+
 # The release window (#2195).
 $script:called = 0
 $open = { $script:called++; $true }

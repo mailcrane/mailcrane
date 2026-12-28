@@ -276,6 +276,24 @@ class AccountPageStructureTest {
     }
 
     @Test
+    fun aTokenAccountSaysItSignsInWithAnAppTokenAndCanChangeIt() {
+        // #1854: a JMAP account that signs in with an app token says so, never "a password".
+        val shown = mutableListOf<String>()
+        showRows(shown = shown, state = AccountPageState(details = TOKEN_DETAILS))
+        compose.onNodeWithText("Signs in with an app token").assertIsDisplayed()
+        compose.onAllNodesWithText("Signs in with a password").assertCountEquals(0)
+        compose.onNodeWithTag("account-update-password").performClick()
+        assertEquals(listOf("update-password"), shown)
+    }
+
+    @Test
+    fun onlyATokenAccountMentionsAnAppToken() {
+        // #1854: an IMAP or OAuth account never shows the token line.
+        showRows(state = AccountPageState(details = IMAP_DETAILS))
+        compose.onAllNodesWithText("Signs in with an app token").assertCountEquals(0)
+    }
+
+    @Test
     fun theServerViewShowsEachServerAndNothingEditable() {
         compose.setContent {
             MailcraneTheme { ServerSettingsView(details = IMAP_DETAILS, failed = false, onBack = {}) }
@@ -314,5 +332,12 @@ class AccountPageStructureTest {
 
     private companion object {
         val OAUTH_DETAILS = IMAP_DETAILS.copy(signIn = SignInKind.OAUTH)
+        val TOKEN_DETAILS =
+            IMAP_DETAILS.copy(
+                protocol = AccountProtocol.JMAP,
+                signIn = SignInKind.TOKEN,
+                incoming = ServerConfig("api.example.com", 443u, ConnectionSecurity.TLS),
+                outgoing = null,
+            )
     }
 }

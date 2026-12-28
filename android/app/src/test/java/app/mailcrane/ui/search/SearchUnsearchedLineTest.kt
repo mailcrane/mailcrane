@@ -38,6 +38,13 @@ class SearchUnsearchedLineTest {
         count,
     )
 
+    private fun dropped(count: Int) = resources.getQuantityString(R.plurals.search_dropped_text, count, count)
+
+    private fun both(
+        toCome: String,
+        dropped: String,
+    ) = resources.getString(R.string.search_unsearched_and_dropped, toCome, dropped)
+
     private fun show(
         state: SearchState,
         onSearchServer: () -> Unit = {},
@@ -86,6 +93,25 @@ class SearchUnsearchedLineTest {
     private fun lineNode() = compose.onNodeWithTag("search-unsearched", useUnmergedTree = true)
 
     @Test
+    fun underTheResultsItSaysTheServerSearchedOnlyTheNewerMessages() {
+        // #2699: the server stopped at its cap; its matches are shown, and that older messages weren't searched is said.
+        show(found.copy(unsearched = 0, serverSearched = true, serverIncomplete = true))
+        lineNode().assertIsDisplayed()
+        compose
+            .onNodeWithText(
+                string(R.string.search_server_older_unsearched),
+                useUnmergedTree = true,
+            ).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
+    fun aWholeServerAnswerSaysNothingOfOlderMessages() {
+        show(found.copy(unsearched = 0, serverSearched = true))
+        compose.onNodeWithText(string(R.string.search_server_older_unsearched)).assertDoesNotExist()
+    }
+
+    @Test
     fun underTheResultsItSaysHowManyWereNotSearchedAndOffersTheServer() {
         var serverSearches = 0
         show(found, onSearchServer = { serverSearches++ })
@@ -93,6 +119,35 @@ class SearchUnsearchedLineTest {
         compose.onNodeWithText(line(3)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_the_server)).performClick()
         compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun textDroppedForTheBudgetIsSaidApartFromTextStillToCome() {
+        // #2890: 3 messages searched without their text, 1 of them dropped for the budget: 2 still to come, 1 not
+        // kept, each counted once, and "Getting their text now." only for the 2.
+        show(found.copy(dropped = 1, indexing = true))
+        compose.onNodeWithText(both(line(2, indexing = true), dropped(1))).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed()
+    }
+
+    @Test
+    fun onlyDroppedTextSaysNothingOfGettingIt() {
+        show(found.copy(dropped = 3, indexing = true))
+        compose.onNodeWithText(dropped(3)).assertIsDisplayed()
+        compose.onNodeWithText(line(3, indexing = true)).assertDoesNotExist()
+    }
+
+    /** #3126 review: the budget drops only the search text; a downloaded body still opens, so the line says "searched". */
+    @Test
+    fun theDroppedLineSaysTheTextIsNotSearchedNotThatItIsGone() {
+        assertEquals("Text of 1 older message isn't searched on this phone, to save space.", dropped(1))
+        assertEquals("Text of 3 older messages isn't searched on this phone, to save space.", dropped(3))
+    }
+
+    @Test
+    fun withNothingFoundTheEmptyStateSaysTheDroppedPartToo() {
+        show(found.copy(results = emptyList(), dropped = 1))
+        compose.onNodeWithText(both(line(2), dropped(1)), substring = true).assertIsDisplayed()
     }
 
     /** [n] results, newest first. */

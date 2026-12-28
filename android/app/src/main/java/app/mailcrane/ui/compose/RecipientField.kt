@@ -85,6 +85,8 @@ fun RecipientField(
     trailing: (@Composable () -> Unit)? = null,
     /** Each chip's Autocrypt recommendation (#529), for a key mark; null shows none (the crypto flag off). */
     keyOf: (RecipientChip) -> AutocryptRecommendation? = { null },
+    /** Whether a chip's address is outside the From account's own domains (#3020), for a tint and its label. */
+    isOutside: (RecipientChip) -> Boolean = { false },
 ) {
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
@@ -134,7 +136,13 @@ fun RecipientField(
         ) {
             state.chips.forEachIndexed { index, chip ->
                 Box(Modifier.onPlaced { placed[index] = ItemSpan.of(it) }) {
-                    RecipientChipView(chip = chip, enabled = enabled, onRemove = { onRemove(index) }, key = keyOf(chip))
+                    RecipientChipView(
+                        chip = chip,
+                        enabled = enabled,
+                        onRemove = { onRemove(index) },
+                        key = keyOf(chip),
+                        outside = isOutside(chip),
+                    )
                 }
             }
             BasicTextField(
@@ -223,8 +231,11 @@ private fun RecipientChipView(
     enabled: Boolean,
     onRemove: () -> Unit,
     key: AutocryptRecommendation? = null,
+    outside: Boolean = false,
 ) {
     val invalid = !chip.isValid
+    // Outside the account's own domains (#3020): tinted, and said in words, so colour is never the only sign.
+    val tinted = outside && !invalid
     // A valid chip with a recommendation (#529): marked with the shield when its recipient has a key.
     val hasKey = !invalid && key != null && key != AutocryptRecommendation.DISABLE
     val described =
@@ -234,12 +245,13 @@ private fun RecipientChipView(
             chip.email.takeIf { chip.shownName.isNotBlank() }?.let { "${isolate(chip.shownName)}, ${ltrIsolate(it)}" }
                 ?: chip.label
         }
-    val description =
+    val withKey =
         when {
             invalid || key == null -> described
             hasKey -> stringResource(R.string.pgp_compose_chip_has_key, described)
             else -> stringResource(R.string.pgp_compose_chip_no_key, described)
         }
+    val description = if (tinted) stringResource(R.string.compose_chip_outside, withKey) else withKey
     val removeLabel = stringResource(R.string.compose_remove_recipient, isolate(chip.label))
     InputChip(
         selected = false,
@@ -303,6 +315,13 @@ private fun RecipientChipView(
                     labelColor = MaterialTheme.colorScheme.onErrorContainer,
                     trailingIconColor = MaterialTheme.colorScheme.onErrorContainer,
                 )
+            } else if (tinted) {
+                InputChipDefaults.inputChipColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                    labelColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    leadingIconColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    trailingIconColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
             } else {
                 InputChipDefaults.inputChipColors()
             },
@@ -316,6 +335,9 @@ private fun RecipientChipView(
             } else {
                 InputChipDefaults.inputChipBorder(enabled = enabled, selected = false)
             },
-        modifier = Modifier.semantics { contentDescription = description },
+        modifier =
+            Modifier
+                .semantics { contentDescription = description }
+                .then(if (tinted) Modifier.testTag("compose-chip-outside") else Modifier),
     )
 }

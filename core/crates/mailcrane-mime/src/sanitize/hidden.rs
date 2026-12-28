@@ -51,7 +51,7 @@ pub(super) const VISIBILITY_MARK: &str = "mailcrane-hidden-v ";
 
 /// How an inline style hides its element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Hiding {
+pub(crate) enum Hiding {
     /// It doesn't, or this can't tell (fail safe).
     No,
     /// Certainly, with all its content.

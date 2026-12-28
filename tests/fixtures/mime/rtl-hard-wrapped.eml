@@ -1,0 +1,15 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Hard-wrapped Arabic paragraph
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <rtl-hard-wrapped@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+مرحبا، هذه رسالة تجريبية مكتوبة باللغة العربية وملفوفة يدويا عند
+Mailcrane لكي نتحقق من أن كل سطر في الفقرة يبقى من اليمين إلى
+2026 اليسار حتى عندما يبدأ السطر بكلمة لاتينية أو برقم.
+
+This English paragraph stays left to right, even when a line
+عربي is an Arabic word at the start of this one.

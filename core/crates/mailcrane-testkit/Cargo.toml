@@ -18,6 +18,9 @@ getrandom = "0.4.3"
 zeroize = "1.9.2"
 mailcrane-core = { path = "../mailcrane-core" }
 mailcrane-mime = { path = "../mailcrane-mime" }
+# The search-text budget's synthetic mailbox and size measurement (#2124)
+# write into a real store. In the workspace already, through mailcrane-core.
+mailcrane-store = { path = "../mailcrane-store" }
 # dev-mail's JMAP account dates its messages with it, and its tests sign in
 # and send through the client the core uses (#1687). Already in the tree
 # through mailcrane-core.

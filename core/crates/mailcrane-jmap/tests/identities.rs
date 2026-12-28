@@ -5,9 +5,9 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    discover, get_identity_list, identity_changes, parse_identity_list, refresh_identities,
-    send_message, Auth, ClientConfig, IdentityUpdate, JmapError, Outgoing, Session,
-    MAX_SIGNATURE_CHARS,
+    discover, get_identities, get_identity_list, identity_changes, parse_identity_list,
+    refresh_identities, send_message, Auth, ClientConfig, IdentityUpdate, JmapError, Outgoing,
+    Session, MAX_CALL_RESPONSE_BYTES, MAX_SIGNATURE_CHARS,
 };
 use mailcrane_testkit::FakeJmap;
 use serde_json::json;
@@ -313,4 +313,194 @@ async fn a_submission_from_another_address_is_forbidden() {
         .await
         .expect("matching pair");
     assert_eq!(server.submissions()[0].identity_id, "id-admin");
+}
+
+/// An identity `n` whose `htmlSignature` is about `bytes` long: a logo as
+/// an inline `data:` image, as a webmail signature editor writes one
+/// (#2455), with the person's name first so each is told apart.
+fn signed(n: usize, text: &str, bytes: usize) -> serde_json::Value {
+    let html = format!(
+        "<p>Person {n}</p><img src=\"data:image/png;base64,{}\">",
+        "iVBORw0KGgo".repeat(bytes / 11)
+    );
+    json!({"id": format!("id-{n:02}"), "name": format!("Person {n}"),
+        "email": format!("p{n}@example.org"), "replyTo": null, "bcc": null,
+        "textSignature": text, "htmlSignature": html, "mayDelete": true})
+}
+
+/// The `htmlSignature` of identity JSON `i`, as the client keeps it.
+fn kept_html(i: &serde_json::Value) -> String {
+    i["htmlSignature"]
+        .as_str()
+        .expect("html")
+        .chars()
+        .take(MAX_SIGNATURE_CHARS)
+        .collect()
+}
+
+/// The ids an `Identity/get` asked for, sorted; empty for all.
+fn asked_ids(call: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = call["ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+/// #2455, criteria 1 and 2: 20 identities with 256 KiB HTML signatures,
+/// over 5 MiB with every property, were `TooLarge` on every sync. The list
+/// is read without `htmlSignature`, then the HTML signature of the ten
+/// with no text signature in one call of its own; the ten with a text
+/// signature get none and aren't asked for.
+#[tokio::test]
+async fn identities_whose_signatures_pass_the_call_cap_still_sync() {
+    let (server, cfg, auth, session) = setup().await;
+    server.remove_identity("id-1");
+    let all: Vec<serde_json::Value> = (0..20)
+        .map(|n| signed(n, if n % 2 == 0 { "" } else { "-- \nText" }, 256 * 1024))
+        .collect();
+    for i in &all {
+        server.put_identity(i.clone());
+    }
+    let full = serde_json::to_vec(&all).expect("json").len();
+    assert!(
+        full > MAX_CALL_RESPONSE_BYTES + MAX_CALL_RESPONSE_BYTES / 4,
+        "{full}"
+    );
+
+    let list = get_identity_list(&session, &auth, &cfg)
+        .await
+        .expect("identities");
+    assert_eq!(list.list.len(), 20);
+    assert_eq!(list.state, server.identity_state());
+    for i in &all {
+        let got = list
+            .list
+            .iter()
+            .find(|g| g.id == i["id"])
+            .expect("identity");
+        let want = if i["textSignature"] == "" {
+            kept_html(i)
+        } else {
+            String::new()
+        };
+        assert!(got.html_signature == want, "{}", got.id);
+        assert_eq!(got.text_signature, i["textSignature"]);
+    }
+    let calls = server.method_calls("Identity/get");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let first = calls[0]["properties"].as_array().expect("properties");
+    assert!(!first.iter().any(|p| p == "htmlSignature"), "{first:?}");
+    assert!(first.iter().any(|p| p == "textSignature"), "{first:?}");
+    assert_eq!(calls[1]["properties"], json!(["id", "htmlSignature"]));
+    let even: Vec<String> = (0..20).step_by(2).map(|n| format!("id-{n:02}")).collect();
+    assert_eq!(asked_ids(&calls[1]), even);
+}
+
+/// #2455, criterion 6: HTML signatures over the cap together are asked
+/// for again one identity at a time; one over the cap on its own leaves
+/// that identity without one, with no error, and isn't asked again in a
+/// loop: the next sync makes the same calls.
+#[tokio::test]
+async fn a_signature_over_the_cap_alone_is_left_out_and_the_rest_kept() {
+    let (server, cfg, auth, session) = setup().await;
+    server.remove_identity("id-1");
+    let big = MAX_CALL_RESPONSE_BYTES * 5 / 8;
+    let all = [
+        signed(0, "", big),
+        signed(1, "", big),
+        signed(2, "", MAX_CALL_RESPONSE_BYTES + 1024),
+        signed(3, "", 1024),
+    ];
+    for i in &all {
+        server.put_identity(i.clone());
+    }
+    for round in 0..2 {
+        let list = get_identity_list(&session, &auth, &cfg)
+            .await
+            .expect("identities");
+        assert_eq!(list.list.len(), 4, "{round}");
+        for (n, i) in all.iter().enumerate() {
+            let got = list
+                .list
+                .iter()
+                .find(|g| g.id == i["id"])
+                .expect("identity");
+            let want = if n == 2 { String::new() } else { kept_html(i) };
+            assert!(got.html_signature == want, "{round} {n}");
+        }
+        // The list, the four together, then each alone.
+        let calls = server.method_calls("Identity/get");
+        assert_eq!(calls.len(), 6 * (round + 1), "{round}");
+        let ours = &calls[6 * round..];
+        assert_eq!(asked_ids(&ours[1]).len(), 4);
+        for (n, call) in ours[2..].iter().enumerate() {
+            assert_eq!(asked_ids(call), [format!("id-{n:02}")]);
+        }
+    }
+}
+
+/// #2455, criterion 7: three changed identities are read with one
+/// `Identity/get` for their ids and at most one for their HTML signatures.
+#[tokio::test]
+async fn changed_identities_get_their_signatures_in_one_more_call() {
+    let (server, cfg, auth, session) = setup().await;
+    let since = server.identity_state();
+    let changed: Vec<serde_json::Value> = (0..3).map(|n| signed(n, "", 2048)).collect();
+    for i in &changed {
+        server.put_identity(i.clone());
+    }
+    let before = server.method_calls("Identity/get").len();
+    let update = identity_changes(&session, &auth, &cfg, &since)
+        .await
+        .expect("changes");
+    let IdentityUpdate::Changes { changed: got, .. } = update else {
+        panic!("changes, not a full list: {update:?}");
+    };
+    assert_eq!(got.len(), 3);
+    for i in &changed {
+        let g = got.iter().find(|g| g.id == i["id"]).expect("identity");
+        assert!(g.html_signature == kept_html(i), "{}", g.id);
+    }
+    assert_eq!(server.method_calls("Identity/get").len() - before, 2);
+}
+
+/// #2455 self-review: a method error on the `htmlSignature` call fails
+/// the read, so its state isn't kept and no empty signature is stored over
+/// a good one; the next sync asks again.
+#[tokio::test]
+async fn a_refused_signature_call_fails_the_read() {
+    let (server, cfg, auth, session) = setup().await;
+    server.remove_identity("id-1");
+    for n in 0..3 {
+        server.put_identity(signed(n, if n == 1 { "Text 1" } else { "" }, 1024));
+    }
+    server.fail_html_signature_get("serverFail");
+    let got = get_identity_list(&session, &auth, &cfg).await;
+    assert!(matches!(got, Err(JmapError::Method(_))), "{got:?}");
+
+    server.accept_api();
+    let got = get_identity_list(&session, &auth, &cfg)
+        .await
+        .expect("list");
+    let zero = got.list.iter().find(|i| i.id == "id-00").expect("id-00");
+    assert_eq!(zero.html_signature, kept_html(&signed(0, "", 1024)));
+}
+
+/// #2455 self-review: the identities read for a send skip the HTML
+/// signatures, which a send never uses: one `Identity/get`.
+#[tokio::test]
+async fn the_identities_for_a_send_need_one_call() {
+    let (server, cfg, auth, session) = setup().await;
+    server.put_identity(signed(0, "", 1024));
+    let got = get_identities(&session, &auth, &cfg)
+        .await
+        .expect("identities");
+    assert!(got.iter().all(|i| i.html_signature.is_empty()));
+    assert_eq!(server.method_calls("Identity/get").len(), 1);
 }
