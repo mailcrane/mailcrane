@@ -853,6 +853,11 @@ async fn a_server_that_answers_every_header_batch_over_the_limit_costs_a_few_com
     let mut skipped: Vec<Option<u32>> = got.skipped.clone();
     skipped.sort_unstable();
     assert_eq!(skipped, uids.iter().map(|&u| Some(u)).collect::<Vec<_>>());
+    // #3219 review: UIDs 1 to 8 were each asked for alone and answered over
+    // the limit; the rest was never asked for, and says so.
+    let mut unasked = got.unasked.clone();
+    unasked.sort_unstable();
+    assert_eq!(unasked, (9..=64).collect::<Vec<u32>>());
     assert!(!session.is_poisoned());
     session.noop().await.expect("the next command runs");
 }

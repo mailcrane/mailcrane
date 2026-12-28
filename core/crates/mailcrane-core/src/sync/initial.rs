@@ -26,6 +26,12 @@ pub struct SyncConfig {
     /// How far ahead of the system clock the reconcile judges whether a keeping session has
     /// ended (#1129): tests move time past the server's autologout with it. Default zero.
     pub session_clock_ahead: std::time::Duration,
+    /// How long a message whose headers couldn't be read on a retry waits
+    /// before the next one (#3214, #3219 review), so syncs run back to back
+    /// can't use up its attempts within a minute of a passing fault. The
+    /// first retry is on the next sync. Default 15 minutes; tests set zero
+    /// to retry on every sync.
+    pub header_retry_gap: std::time::Duration,
 }
 
 impl Default for SyncConfig {
@@ -34,6 +40,7 @@ impl Default for SyncConfig {
             initial_count: 200,
             batch_size: 50,
             session_clock_ahead: std::time::Duration::ZERO,
+            header_retry_gap: std::time::Duration::from_secs(15 * 60),
         }
     }
 }
@@ -260,6 +267,9 @@ pub(super) struct HeaderRead {
     /// Whether every answer carried its UID: without one, a UID missing from
     /// `answered` may still be on the server.
     pub(super) complete: bool,
+    /// UIDs never asked for ([`mailcrane_imap::FetchedHeaders::unasked`]):
+    /// neither answered nor gone.
+    pub(super) unasked: HashSet<u32>,
 }
 
 /// Syncs the folders of one account over one connection. Holding the
@@ -727,7 +737,10 @@ impl<'a> FolderSyncer<'a> {
                 .copied()
                 .filter(|uid| !stored.contains(uid))
                 .collect();
-            self.store.owe_headers(folder, &owed, by_search)?;
+            // The first retry is due at once (the next sync), as before
+            // #3214 (#1401 item 1); only later ones wait.
+            self.store
+                .owe_headers(folder, &owed, by_search, super::incremental::unix_now())?;
         }
         Ok(total)
     }
@@ -742,16 +755,25 @@ impl<'a> FolderSyncer<'a> {
         by_search: bool,
     ) -> Result<HeaderRead, SyncError> {
         let fetched = self.session.uid_fetch_headers(batch).await?;
+        let unasked: HashSet<u32> = fetched.unasked.iter().copied().collect();
         let mut answered: HashSet<u32> = HashSet::new();
         let mut complete = true;
         for uid in &fetched.skipped {
-            // Only the UID is logged, never what the server sent.
-            tracing::warn!(uid = ?uid, "skipped a message with an unreadable envelope or structure");
             match uid {
+                // Never asked for: nothing was read (#3219 review).
+                Some(uid) if unasked.contains(uid) => {}
                 Some(uid) => {
+                    // Only the UID is logged, never what the server sent.
+                    tracing::warn!(
+                        uid,
+                        "skipped a message with an unreadable envelope or structure"
+                    );
                     answered.insert(*uid);
                 }
-                None => complete = false,
+                None => {
+                    tracing::warn!("skipped a message with an unreadable envelope or structure");
+                    complete = false;
+                }
             }
         }
         let mut rows = Vec::with_capacity(fetched.messages.len());
@@ -783,6 +805,7 @@ impl<'a> FolderSyncer<'a> {
                 stored,
                 answered,
                 complete,
+                unasked,
             });
         }
         // List-Id, for rules (M4-09), and the sender's priority (#264), from the header
@@ -821,6 +844,7 @@ impl<'a> FolderSyncer<'a> {
             stored,
             answered,
             complete,
+            unasked,
         })
     }
 

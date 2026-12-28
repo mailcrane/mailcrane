@@ -150,6 +150,7 @@ import app.mailcrane.ui.compose.parseMailto
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
+import app.mailcrane.ui.messagelist.shownSubject
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.isolate
@@ -912,7 +913,14 @@ internal fun Headers(
     ) {
         SelectionContainer {
             Text(
-                text = message.subject.ifBlank { stringResource(R.string.message_no_subject) },
+                // A placeholder (#3214) says what it is rather than "No subject" (#3219 review).
+                text =
+                    shownSubject(
+                        message.subject,
+                        message.unreadable,
+                        noSubject = stringResource(R.string.message_no_subject),
+                        unreadableSubject = stringResource(R.string.message_unreadable_subject),
+                    ),
                 // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
                 style =
                     MaterialTheme.typography.headlineSmall.let { style ->

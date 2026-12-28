@@ -177,7 +177,12 @@ impl FolderSyncer<'_> {
     ) -> Result<SyncReport, SyncError> {
         // Owed before this sync: one this sync's own read just owed isn't
         // read again in the same sync (#3214).
-        let owed_before = self.store.headers_owed(folder, HEADERS_OWED_PER_SYNC)?;
+        let owed_before = self.store.headers_owed_due(
+            folder,
+            unix_now(),
+            self.header_retry_gap_secs(),
+            HEADERS_OWED_PER_SYNC,
+        )?;
         let mut report = self.sync_strategy(folder).await?;
         // Not selected (not selectable): nothing to read the owed flags from.
         if report.strategy != Strategy::NotSelectable {
@@ -338,15 +343,31 @@ impl FolderSyncer<'_> {
         Ok(())
     }
 
-    /// Re-reads the flags of `folder`'s owed messages that nothing is queued
-    /// on any more, stores the server's, and forgets the debt (#708, #961).
-    /// Reads again the headers owed in `snapshot` (taken before this sync)
-    /// that are still owed (#3214). A row read at last is stored and paid;
-    /// a UID the server no longer has (missing from a complete answer) isn't
-    /// owed any more; one still unreadable has one more attempt counted, and
-    /// at [`MAX_HEADER_ATTEMPTS`] a placeholder row takes its place, so the
-    /// message is listed rather than lost. An `Err` (the read failing as a
-    /// whole) counts no attempt. Returns how many rows were stored.
+    /// When a header read that gave no row may be tried again (unix
+    /// seconds): `SyncConfig::header_retry_gap` from now.
+    pub(super) fn header_retry_at(&self) -> i64 {
+        unix_now().saturating_add(self.header_retry_gap_secs())
+    }
+
+    /// `SyncConfig::header_retry_gap` in seconds.
+    fn header_retry_gap_secs(&self) -> i64 {
+        i64::try_from(self.config.header_retry_gap.as_secs()).unwrap_or(i64::MAX)
+    }
+
+    /// Reads again the headers owed in `snapshot` (taken before this sync,
+    /// due by then) that are still owed (#3214). A row read at last is
+    /// stored and paid; a UID the server no longer has (missing from a
+    /// complete answer) isn't owed any more; one still unreadable has one
+    /// more attempt counted and waits `SyncConfig::header_retry_gap`
+    /// before the next, and at [`MAX_HEADER_ATTEMPTS`] a placeholder row
+    /// takes its place, so the message is listed rather than lost. A UID
+    /// the read never asked for (its cap on answers over the limit) counts
+    /// nothing. When an answer came without its UID, the UIDs it may belong
+    /// to are asked for one at a time, so each answer is known to be its
+    /// own (#3219 review); one the server refuses (`NO`/`BAD`) counts an
+    /// attempt. Any other `Err` (the connection failing) counts no attempt
+    /// for that UID or those after it, but what was already learned is kept
+    /// before it is returned. Returns how many rows were stored.
     async fn pay_owed_headers(
         &mut self,
         folder: FolderId,
@@ -355,6 +376,9 @@ impl FolderSyncer<'_> {
         if snapshot.is_empty() {
             return Ok(0);
         }
+        // What the session answers is stored as this folder's: a reconnect
+        // or another SELECT since the sync's own reads must not (#1129).
+        self.check_selected(folder)?;
         // Still owed: this sync may have read some, or cleared them all.
         let now_owed: HashMap<u32, OwedHeader> = self
             .store
@@ -382,18 +406,53 @@ impl FolderSyncer<'_> {
             let read_now: HashSet<u32> = read.stored.iter().copied().collect();
             let mut gone = Vec::new();
             let mut unreadable = Vec::new();
+            let mut unsettled = Vec::new();
             for uid in uids.into_iter().filter(|uid| !read_now.contains(uid)) {
-                if read.answered.contains(&uid) {
+                if read.unasked.contains(&uid) {
+                    // Never asked for: still owed, nothing counted.
+                } else if read.answered.contains(&uid) {
                     unreadable.push(uid);
                 } else if read.complete {
                     // An OK UID FETCH that didn't list it: expunged.
                     gone.push(uid);
+                } else {
+                    // An answer without its UID may be this one.
+                    unsettled.push(uid);
                 }
-                // Otherwise an answer without its UID may be this one:
-                // nothing is known, nothing counted.
+            }
+            // Asked for alone, a UID's answer is its own whether it carries
+            // the UID or not; otherwise a server that always leaves the UID
+            // out would keep these owed for good (#3219 review).
+            let mut failed = None;
+            for uid in unsettled {
+                let one = match self.fetch_header_batch(folder, &[uid], by_search).await {
+                    Ok(one) => one,
+                    // Refused for this UID alone: an attempt like any other,
+                    // or a server that always refuses it keeps it owed for
+                    // good (#3219 review).
+                    Err(SyncError::Imap(ImapError::CommandFailed)) => {
+                        unreadable.push(uid);
+                        continue;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                };
+                if one.stored.contains(&uid) {
+                    stored = stored.saturating_add(1);
+                } else if one.unasked.contains(&uid) {
+                    // Not asked after all: nothing known.
+                } else if one.answered.contains(&uid) || !one.complete {
+                    unreadable.push(uid);
+                } else {
+                    gone.push(uid);
+                }
             }
             self.store.drop_headers_owed(folder, &gone)?;
-            let counted = self.store.headers_still_unreadable(folder, &unreadable)?;
+            let counted =
+                self.store
+                    .headers_still_unreadable(folder, &unreadable, self.header_retry_at())?;
             let mut last: Vec<u32> = Vec::new();
             for (uid, attempts) in counted {
                 // By UID only, never what the server sent (AGENTS.md §4.4).
@@ -430,10 +489,15 @@ impl FolderSyncer<'_> {
                         .on_event(CoreEvent::MessagesChanged { folder_id: folder });
                 }
             }
+            if let Some(e) = failed {
+                return Err(e);
+            }
         }
         Ok(stored)
     }
 
+    /// Re-reads the flags of `folder`'s owed messages that nothing is queued
+    /// on any more, stores the server's, and forgets the debt (#708, #961).
     async fn pay_owed_flags(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let ready = self.store.flags_owed_ready(folder)?;
         if ready.is_empty() {

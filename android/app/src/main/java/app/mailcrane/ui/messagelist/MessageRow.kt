@@ -123,11 +123,12 @@ fun MessageRow(
     val sender = senderLabel(message, resources)
     // A placeholder for a message whose headers couldn't be read (#3214) has no subject of its own: it says so.
     val subject =
-        if (message.unreadable) {
-            stringResource(R.string.message_unreadable_subject)
-        } else {
-            message.subject.ifBlank { stringResource(R.string.message_no_subject) }
-        }
+        shownSubject(
+            message.subject,
+            message.unreadable,
+            noSubject = stringResource(R.string.message_no_subject),
+            unreadableSubject = stringResource(R.string.message_unreadable_subject),
+        )
     val account = remember(accountLabel, showAccount) { shownAccount(accountLabel, showAccount) }
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
     val date =
@@ -735,3 +736,19 @@ internal fun previewSeparatorOf(template: String): String? {
     if (between.replace("%%", "").contains('%')) return null
     return between.replace("%%", "%").trim()
 }
+
+/**
+ * The subject a row, the open message or the widget shows: [unreadableSubject] for a placeholder whose headers couldn't
+ * be read (#3214, #3219 review), [noSubject] for a blank one.
+ */
+internal fun shownSubject(
+    subject: String,
+    unreadable: Boolean,
+    noSubject: String,
+    unreadableSubject: String,
+): String =
+    when {
+        unreadable -> unreadableSubject
+        subject.isBlank() -> noSubject
+        else -> subject
+    }

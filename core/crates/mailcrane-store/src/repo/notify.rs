@@ -46,8 +46,11 @@ impl Store {
     /// [`MAX_DELIVERIES`] times in all.
     ///
     /// A message qualifies if it is in `inbox`, unread, not deleted, not a
-    /// draft, not from `own_address`, not hidden by a snooze, arrived at or
-    /// after `since` (unix seconds), and was not acknowledged before. A
+    /// draft, not from `own_address`, not hidden by a snooze, not a
+    /// placeholder for one whose headers couldn't be read (#3219 review: it
+    /// has no sender or subject to show, and a date borrowed from its
+    /// neighbour), arrived at or after `since` (unix seconds), and was not
+    /// acknowledged before. A
     /// returned message that stops qualifying (read, deleted, moved,
     /// snoozed) counts as acknowledged, so it isn't returned later either.
     ///
@@ -98,7 +101,7 @@ impl Store {
              (SELECT 1 FROM blocked_senders b WHERE b.account_id = ?4))";
         let condition = format!(
             "m.folder_id = ?1 AND m.seen = 0 AND m.deleted = 0 AND m.draft = 0 \
-             AND m.internal_date >= ?2 \
+             AND m.unreadable = 0 AND m.internal_date >= ?2 \
              AND lower(COALESCE(m.from_addr, '')) <> lower(?3) \
              AND NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.local_message_id = m.id) \
              AND NOT EXISTS (SELECT 1 FROM notified n \

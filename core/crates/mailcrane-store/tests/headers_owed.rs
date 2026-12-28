@@ -71,10 +71,10 @@ fn row(s: &Store, folder: FolderId, uid: u32) -> Result<Option<MessageHeader>, S
 #[test]
 fn owing_counts_one_attempt_and_keeps_the_count_when_owed_again() -> R {
     let (s, f) = setup()?;
-    s.owe_headers(f, &[3, 7], false)?;
-    assert_eq!(s.headers_still_unreadable(f, &[3])?, [(3, 2)]);
+    s.owe_headers(f, &[3, 7], false, 0)?;
+    assert_eq!(s.headers_still_unreadable(f, &[3], 0)?, [(3, 2)]);
     // Owed again by another path in the same sync: the count stands.
-    s.owe_headers(f, &[3], true)?;
+    s.owe_headers(f, &[3], true, 0)?;
     let all = owed(&s, f)?;
     assert_eq!(
         all,
@@ -82,19 +82,60 @@ fn owing_counts_one_attempt_and_keeps_the_count_when_owed_again() -> R {
             OwedHeader {
                 uid: 7,
                 attempts: 1,
-                by_search: false
+                by_search: false,
+                next_attempt_at: 0,
             },
             OwedHeader {
                 uid: 3,
                 attempts: 2,
-                by_search: false
+                by_search: false,
+                next_attempt_at: 0,
             },
         ]
     );
     // A search row's only while every path owing it was a search.
-    s.owe_headers(f, &[9], true)?;
+    s.owe_headers(f, &[9], true, 0)?;
     assert!(owed(&s, f)?.iter().any(|o| o.uid == 9 && o.by_search));
     assert_eq!(s.headers_owed(f, 1)?.len(), 1);
+    Ok(())
+}
+
+/// The longest wait between attempts the tests pass.
+const GAP: i64 = 900;
+
+#[test]
+fn a_retry_time_set_by_a_clock_that_was_ahead_is_due_at_once() -> R {
+    // #3219 review: a clock a year ahead when the read failed, corrected
+    // since, mustn't hold the message back for a year.
+    let (s, f) = setup()?;
+    s.owe_headers(f, &[3], false, 1_000 + GAP)?;
+    s.owe_headers(f, &[4], false, 1_000 + GAP + 1)?;
+    s.owe_headers(f, &[5], false, 1_000 + 365 * 86_400)?;
+    let due: Vec<u32> = s
+        .headers_owed_due(f, 1_000, GAP, 10)?
+        .iter()
+        .map(|o| o.uid)
+        .collect();
+    assert_eq!(due, [5, 4]);
+    Ok(())
+}
+
+#[test]
+fn an_owed_uid_is_due_only_from_its_retry_time() -> R {
+    // #3219 review: syncs back to back mustn't use up every attempt.
+    let (s, f) = setup()?;
+    s.owe_headers(f, &[3], false, 1_000)?;
+    assert!(s.headers_owed_due(f, 999, GAP, 10)?.is_empty());
+    assert_eq!(s.headers_owed_due(f, 1_000, GAP, 10)?.len(), 1);
+    // Owed again by another path: its time stands.
+    s.owe_headers(f, &[3], false, 5_000)?;
+    assert_eq!(s.headers_owed_due(f, 1_000, GAP, 10)?.len(), 1);
+    // Another attempt that gave nothing: not due before the new time.
+    assert_eq!(s.headers_still_unreadable(f, &[3], 2_000)?, [(3, 2)]);
+    assert!(s.headers_owed_due(f, 1_999, GAP, 10)?.is_empty());
+    assert_eq!(s.headers_owed_due(f, 2_000, GAP, 10)?.len(), 1);
+    // Owed, due or not.
+    assert_eq!(owed(&s, f)?.len(), 1);
     Ok(())
 }
 
@@ -102,19 +143,19 @@ fn owing_counts_one_attempt_and_keeps_the_count_when_owed_again() -> R {
 fn a_stored_uid_is_never_owed_and_storing_one_pays_it() -> R {
     let (s, f) = setup()?;
     s.store_header_batch(f, &[header(f, 1, 100)], &[], &[])?;
-    s.owe_headers(f, &[1, 2], false)?;
+    s.owe_headers(f, &[1, 2], false, 0)?;
     assert_eq!(owed(&s, f)?.iter().map(|o| o.uid).collect::<Vec<_>>(), [2]);
     s.store_header_batch(f, &[header(f, 2, 200)], &[], &[])?;
     assert!(owed(&s, f)?.is_empty());
     // An unknown UID counts nothing.
-    assert!(s.headers_still_unreadable(f, &[5])?.is_empty());
+    assert!(s.headers_still_unreadable(f, &[5], 0)?.is_empty());
     Ok(())
 }
 
 #[test]
 fn dropping_an_owed_uid_stores_nothing() -> R {
     let (s, f) = setup()?;
-    s.owe_headers(f, &[4], false)?;
+    s.owe_headers(f, &[4], false, 0)?;
     s.drop_headers_owed(f, &[4])?;
     assert!(owed(&s, f)?.is_empty());
     assert!(s.list_uids(f)?.is_empty());
@@ -125,7 +166,7 @@ fn dropping_an_owed_uid_stores_nothing() -> R {
 fn a_placeholder_takes_its_neighbours_dates_and_a_real_read_replaces_it() -> R {
     let (s, f) = setup()?;
     s.store_header_batch(f, &[header(f, 2, 200), header(f, 9, 900)], &[], &[])?;
-    s.owe_headers(f, &[1, 5, 12], false)?;
+    s.owe_headers(f, &[1, 5, 12], false, 0)?;
     assert_eq!(
         s.store_unreadable_placeholders(f, &[1, 5, 12], 5_000)?,
         [1, 5, 12]
@@ -171,7 +212,7 @@ fn a_placeholder_takes_its_neighbours_dates_and_a_real_read_replaces_it() -> R {
 #[test]
 fn a_placeholder_in_an_empty_folder_is_dated_now() -> R {
     let (s, f) = setup()?;
-    s.owe_headers(f, &[3], false)?;
+    s.owe_headers(f, &[3], false, 0)?;
     s.store_unreadable_placeholders(f, &[3], 5_000)?;
     let m = row(&s, f, 3)?.ok_or(StoreError::Invalid { field: "row" })?;
     assert_eq!((m.details.date, m.details.internal_date), (5_000, 5_000));
@@ -181,7 +222,7 @@ fn a_placeholder_in_an_empty_folder_is_dated_now() -> R {
 #[test]
 fn resetting_the_folder_clears_what_it_owed() -> R {
     let (s, f) = setup()?;
-    s.owe_headers(f, &[3], false)?;
+    s.owe_headers(f, &[3], false, 0)?;
     s.reset_folder(f, 2, 1)?;
     assert!(owed(&s, f)?.is_empty());
     Ok(())

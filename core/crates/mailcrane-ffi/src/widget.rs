@@ -22,6 +22,11 @@ pub struct WidgetMessage {
     /// Unix seconds.
     pub date: i64,
     pub is_seen: bool,
+    /// A placeholder for a message whose headers couldn't be read (#3214,
+    /// #3219 review): no sender or subject. The widget shows its own words
+    /// in the subject's place.
+    #[uniffi(default = false)]
+    pub unreadable: bool,
 }
 
 /// What the widget shows.
@@ -60,6 +65,7 @@ pub fn widget_snapshot(db_path: String, limit: u32) -> Result<WidgetSnapshot, Sy
                 subject: crate::messages::display_line(&d.subject),
                 date: d.date,
                 is_seen: d.flags.seen,
+                unreadable: h.unreadable,
             }
         })
         .collect();
@@ -198,6 +204,31 @@ mod tests {
         let snap = widget_snapshot(path, 5).expect("snapshot");
         assert_eq!(snap.messages[0].from_name, "x@example.net");
         assert_eq!(snap.messages[1].from_name, "Ana Example");
+    }
+
+    /// #3219 review: a placeholder is marked, so the widget doesn't show
+    /// it as a message with no subject.
+    #[test]
+    fn a_placeholder_is_marked_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let a = account(&store, "a@example.org");
+        let ia = inbox(&store, a);
+        message(&store, ia, 1, 2, false, Some("Ana"));
+        store.owe_headers(ia, &[2], false, 0).expect("owe");
+        store
+            .store_unreadable_placeholders(ia, &[2], 3)
+            .expect("placeholder");
+        drop(store);
+        let snap = widget_snapshot(path, 5).expect("snapshot");
+        let mut flags: Vec<(String, bool)> = snap
+            .messages
+            .iter()
+            .map(|m| (m.subject.clone(), m.unreadable))
+            .collect();
+        flags.sort();
+        assert_eq!(flags, [(String::new(), true), ("s1".to_string(), false)]);
     }
 
     /// The widget's budget: `cargo test -p mailcrane-ffi --release widget -- --ignored`. Ignored by default,

@@ -625,6 +625,11 @@ pub struct MessageDetail {
     /// the app quotes the address instead.
     #[uniffi(default = "")]
     pub quote_name: String,
+    /// A placeholder for a message whose headers couldn't be read (#3214,
+    /// #3219 review): no sender or subject. The app shows its own words in
+    /// the subject's place.
+    #[uniffi(default = false)]
+    pub unreadable: bool,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -1088,6 +1093,7 @@ pub(crate) fn read_message(
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
         crypto_sender: crate::sender::crypto_addr(d.from_addr.as_deref().unwrap_or_default()),
         quote_name: String::new(),
+        unreadable: header.unreadable,
     };
     // A look-alike name stays only beside the banner that names it. With no
     // sender check (no body yet, or one that doesn't parse), or a check
@@ -1895,12 +1901,12 @@ pub(crate) mod tests {
         store
             .upsert_message_headers(&[header(folder, 1, 1_000), header(folder, 3, 3_000)])
             .expect("insert");
-        store.owe_headers(folder, &[2], false).expect("owe");
+        store.owe_headers(folder, &[2], false, 0).expect("owe");
         store
             .store_unreadable_placeholders(folder, &[2], 9_999)
             .expect("placeholder");
         drop(store);
-        let rows = list_messages(path, folder.0, 0, 10).expect("list");
+        let rows = list_messages(path.clone(), folder.0, 0, 10).expect("list");
         assert_eq!(rows.len(), 3);
         let placeholder = rows.iter().find(|r| r.unreadable).expect("placeholder");
         assert_eq!(placeholder.subject, "");
@@ -1908,6 +1914,17 @@ pub(crate) mod tests {
         assert_eq!(placeholder.date, 1_000);
         assert!(placeholder.is_seen);
         assert_eq!(rows.iter().filter(|r| r.unreadable).count(), 1);
+        // Opened, it is marked too, so the screen says what it is rather
+        // than showing an empty header (#3219 review).
+        let opened = get_message(path.clone(), placeholder.id, false).expect("message");
+        assert!(opened.unreadable);
+        assert_eq!(opened.subject, "");
+        let other = rows.iter().find(|r| !r.unreadable).expect("a real row");
+        assert!(
+            !get_message(path, other.id, false)
+                .expect("message")
+                .unreadable
+        );
     }
 
     #[test]

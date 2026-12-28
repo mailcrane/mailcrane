@@ -7,13 +7,16 @@
 -- few per sync; `attempts` counts the completed reads that gave no row. At the last attempt a
 -- placeholder row takes its place (`messages.unreadable`), and a UID the server no longer lists
 -- is dropped. `by_search`: owed by a server search's matches, so the row it gets is a search row
--- too (#3116) and doesn't move the paging floor. Goes with the folder, and with its cache when
--- UIDVALIDITY changes (RFC 9051 §2.3.1.1).
+-- too (#3116) and doesn't move the paging floor. `next_attempt_at` (unix seconds): not read again
+-- before then, so syncs run back to back (IDLE, a refresh) can't use up every attempt within a
+-- minute of a passing fault. Goes with the folder, and with its cache when UIDVALIDITY changes
+-- (RFC 9051 §2.3.1.1).
 CREATE TABLE headers_owed (
-    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
-    uid       INTEGER NOT NULL,
-    attempts  INTEGER NOT NULL DEFAULT 1,
-    by_search INTEGER NOT NULL DEFAULT 0 CHECK (by_search IN (0, 1)),
+    folder_id       INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    uid             INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 1,
+    by_search       INTEGER NOT NULL DEFAULT 0 CHECK (by_search IN (0, 1)),
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (folder_id, uid)
 ) WITHOUT ROWID;
 

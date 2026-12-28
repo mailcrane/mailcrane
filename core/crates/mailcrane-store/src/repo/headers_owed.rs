@@ -19,12 +19,15 @@ pub struct OwedHeader {
     /// Owed by a server search's matches only: its row is stored as a search
     /// row (#3116).
     pub by_search: bool,
+    /// Unix seconds before which it isn't read again.
+    pub next_attempt_at: i64,
 }
 
 impl Store {
     /// A completed header read of `folder` gave no row for these UIDs: each
-    /// is owed a read on the next syncs, with one attempt counted. A UID
-    /// owed already keeps its count (two paths can owe it in one sync), and
+    /// is owed a read on a sync from `retry_at` (unix seconds), with one
+    /// attempt counted. A UID owed already keeps its count and its time (two
+    /// paths can owe it in one sync), and
     /// is a search row's only while every path that owed it was a search. A
     /// UID with a row already (a placeholder) isn't owed: it is shown.
     pub fn owe_headers(
@@ -32,6 +35,7 @@ impl Store {
         folder: FolderId,
         uids: &[u32],
         by_search: bool,
+        retry_at: i64,
     ) -> Result<(), StoreError> {
         if uids.is_empty() {
             return Ok(());
@@ -39,66 +43,97 @@ impl Store {
         let tx = self.write_tx()?;
         {
             let mut insert = tx.prepare(
-                "INSERT INTO headers_owed (folder_id, uid, attempts, by_search) \
-                 SELECT ?1, ?2, 1, ?3 \
+                "INSERT INTO headers_owed (folder_id, uid, attempts, by_search, next_attempt_at) \
+                 SELECT ?1, ?2, 1, ?3, ?4 \
                  WHERE NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2) \
                  ON CONFLICT (folder_id, uid) DO UPDATE SET \
                    by_search = headers_owed.by_search AND excluded.by_search",
             )?;
             for uid in uids {
-                insert.execute(params![folder.0, uid, by_search])?;
+                insert.execute(params![folder.0, uid, by_search, retry_at])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Up to `limit` of `folder`'s owed UIDs, newest first.
+    /// Up to `limit` of `folder`'s owed UIDs, newest first, due or not.
     pub fn headers_owed(
         &self,
         folder: FolderId,
         limit: usize,
     ) -> Result<Vec<OwedHeader>, StoreError> {
+        self.owed_where(folder, i64::MAX, i64::MAX, limit)
+    }
+
+    /// Up to `limit` of `folder`'s owed UIDs due a read at `now` (unix
+    /// seconds), newest first. A retry time more than `max_gap` seconds
+    /// after `now` can only come from a clock that was ahead when it was
+    /// set: that UID is due too, or it would wait as long as the clock was
+    /// off (#3219 review).
+    pub fn headers_owed_due(
+        &self,
+        folder: FolderId,
+        now: i64,
+        max_gap: i64,
+        limit: usize,
+    ) -> Result<Vec<OwedHeader>, StoreError> {
+        self.owed_where(folder, now, now.saturating_add(max_gap.max(0)), limit)
+    }
+
+    /// Owed rows whose retry time is at most `now` or after `beyond`.
+    fn owed_where(
+        &self,
+        folder: FolderId,
+        now: i64,
+        beyond: i64,
+        limit: usize,
+    ) -> Result<Vec<OwedHeader>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT uid, attempts, by_search FROM headers_owed WHERE folder_id = ?1 \
-             ORDER BY uid DESC LIMIT ?2",
+            "SELECT uid, attempts, by_search, next_attempt_at FROM headers_owed \
+             WHERE folder_id = ?1 AND (next_attempt_at <= ?2 OR next_attempt_at > ?3) \
+             ORDER BY uid DESC LIMIT ?4",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![folder.0, limit], |r| {
+        let rows = stmt.query_map(params![folder.0, now, beyond, limit], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, bool>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (uid, attempts, by_search) = row?;
+            let (uid, attempts, by_search, next_attempt_at) = row?;
             out.push(OwedHeader {
                 uid: narrow(uid, "uid")?,
                 attempts: narrow(attempts, "attempts")?,
                 by_search,
+                next_attempt_at,
             });
         }
         Ok(out)
     }
 
     /// Another completed read gave no row for these owed UIDs: one more
-    /// attempt each. Returns each one still owed with its new count.
+    /// attempt each, and none before `retry_at` (unix seconds). Returns each
+    /// one still owed with its new count.
     pub fn headers_still_unreadable(
         &self,
         folder: FolderId,
         uids: &[u32],
+        retry_at: i64,
     ) -> Result<Vec<(u32, u32)>, StoreError> {
         let tx = self.write_tx()?;
         let mut out = Vec::with_capacity(uids.len());
         {
             let mut bump = tx.prepare(
-                "UPDATE headers_owed SET attempts = attempts + 1 \
+                "UPDATE headers_owed SET attempts = attempts + 1, next_attempt_at = ?3 \
                  WHERE folder_id = ?1 AND uid = ?2 RETURNING attempts",
             )?;
             for uid in uids {
-                let mut rows = bump.query(params![folder.0, uid])?;
+                let mut rows = bump.query(params![folder.0, uid, retry_at])?;
                 if let Some(r) = rows.next()? {
                     out.push((*uid, narrow(r.get::<_, i64>(0)?, "attempts")?));
                 }
