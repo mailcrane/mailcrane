@@ -7,6 +7,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.time.ZoneOffset
 import java.util.Locale
 
@@ -429,5 +431,73 @@ class LinkifyTest {
             shownLinkUrl("https://evil.example/\u202Emoc.lapyap.www//:sptth"),
         )
         assertEquals("https://example.org/a", shownLinkUrl("https://example.org/a"))
+    }
+
+    /**
+     * The plain body of tests/fixtures/mime/[name] as parsed: after the blank line, quoted-printable decoded as UTF-8,
+     * with LF line ends. Its bidi controls are still in it; the reader's copy drops them ([asTheReaderGetsIt]).
+     */
+    private fun fixtureBody(name: String): String {
+        val eml = File("../../tests/fixtures/mime/$name").readText(Charsets.US_ASCII).replace("\r\n", "\n")
+        val qp = eml.substringAfter("\n\n").replace("=\n", "")
+        val bytes = ByteArrayOutputStream()
+        var i = 0
+        while (i < qp.length) {
+            if (qp[i] == '=') {
+                bytes.write(qp.substring(i + 1, i + 3).toInt(16))
+                i += 3
+            } else {
+                bytes.write(qp[i].code)
+                i++
+            }
+        }
+        return bytes.toString(Charsets.UTF_8.name())
+    }
+
+    /**
+     * [body] as the core hands a plain body to the screen: without bidi embeddings, overrides and isolates
+     * (`mailcrane_mime::shown_chars`, #2549). The core's test
+     * `the_bidi_link_fixtures_reach_the_reader_without_their_overrides` checks its copy has the same link lines.
+     */
+    private fun asTheReaderGetsIt(body: String): String = body.filterNot { it in bidiDropped }
+
+    /** The embeddings, overrides and isolates: U+202A-U+202E and U+2066-U+2069. */
+    private val bidiDropped = "\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069"
+
+    /** The bidi fixtures of #3168 QA, and the links the screen shows for each. */
+    private val bidiFixtures =
+        listOf(
+            "link-bidi-override-before.eml" to listOf("https://example.org/moc.lapyap.www"),
+            "link-bidi-inside.eml" to listOf("https://example.org/moc.lapyap.www//:sptth"),
+            "link-lri-wrapped.eml" to List(2) { "https://example.org/isolated" },
+            "link-override-closed.eml" to listOf("https://example.org/closed", "https://example.org/open"),
+        )
+
+    @Test
+    fun the_bidi_qa_fixtures_link_what_the_reader_shows() {
+        // #3215 QA: on a device the reader never gets the override, so each line shows in stored order and its link
+        // is underlined whole and opens what it shows.
+        for ((name, want) in bidiFixtures) {
+            val shown = asTheReaderGetsIt(fixtureBody(name))
+            assertEquals(name, want.map { it to it }, links(shown))
+        }
+    }
+
+    @Test
+    fun the_bidi_qa_fixtures_keep_the_guard_if_an_override_got_through() {
+        // linkify's own guard, for text that still holds its overrides: nothing drawn reversed is linked.
+        assertEquals(emptyList<Pair<String, String>>(), links(fixtureBody("link-bidi-override-before.eml")))
+        assertEquals(
+            listOf("https://example.org/" to "https://example.org/"),
+            links(fixtureBody("link-bidi-inside.eml")),
+        )
+        assertEquals(
+            List(2) { "https://example.org/isolated" to "https://example.org/isolated" },
+            links(fixtureBody("link-lri-wrapped.eml")),
+        )
+        assertEquals(
+            listOf("https://example.org/closed" to "https://example.org/closed"),
+            links(fixtureBody("link-override-closed.eml")),
+        )
     }
 }

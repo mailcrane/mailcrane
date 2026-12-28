@@ -8,7 +8,7 @@ Content-Type: text/plain; charset=utf-8
 Content-Transfer-Encoding: quoted-printable
 
 An override (U+202E) sits inside the link.
-QA: the underline ends at the character: only https://example.org/ is
-underlined, and a tap opens https://example.org/.
+QA: the reader drops the override (#2549), so the whole line shows in
+stored order as one link, underlined whole; a tap opens it as shown.
 
 https://example.org/=E2=80=AEmoc.lapyap.www//:sptth

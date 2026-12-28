@@ -8,6 +8,7 @@ Content-Type: text/plain; charset=utf-8
 Content-Transfer-Encoding: quoted-printable
 
 An override (U+202E) opens before the scheme and is never closed.
-QA: the address shows reversed and nothing on its line is underlined.
+QA: the reader drops the override (#2549), so the link shows in stored
+order and is underlined whole; a tap opens the address as shown.
 
 =E2=80=AEhttps://example.org/moc.lapyap.www

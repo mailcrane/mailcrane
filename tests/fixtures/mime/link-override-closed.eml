@@ -9,7 +9,8 @@ Content-Transfer-Encoding: quoted-printable
 
 Line 1: an override (U+202E) closed by U+202C, then a link.
 Line 2: an override still open, then a link.
-QA: the first link is underlined whole; the second is not underlined.
+QA: the reader drops the overrides (#2549), so both lines show in stored
+order and both links are underlined whole.
 
 =E2=80=AEabc=E2=80=AC https://example.org/closed
 =E2=80=AEabc https://example.org/open
