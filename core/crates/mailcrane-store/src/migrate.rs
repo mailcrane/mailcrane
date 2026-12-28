@@ -93,6 +93,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0085_one_time_fixup_failures.sql"),
     include_str!("../migrations/0086_gone_copies.sql"),
     include_str!("../migrations/0087_recipient_checks.sql"),
+    include_str!("../migrations/0088_database_id.sql"),
     include_str!("../migrations/0089_copied_uid.sql"),
 ];
 
@@ -1673,10 +1674,10 @@ mod tests {
 
     #[test]
     fn queued_moves_keep_their_messages_with_no_copy_found_yet() -> R {
-        // #2995: an op's messages queued before v88 keep their rows, with no
+        // #2995: an op's messages queued before v89 keep their rows, with no
         // destination copy recorded; one can be recorded and read back.
         let mut conn = Connection::open_in_memory()?;
-        run(&mut conn, before("-- Schema v88")?)?;
+        run(&mut conn, before("-- Schema v89")?)?;
         let at = user_version(&conn)?;
         conn.execute_batch(
             "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \

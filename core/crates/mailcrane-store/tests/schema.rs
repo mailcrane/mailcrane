@@ -69,6 +69,8 @@ fn every_table_and_index_exists() -> R {
             "messages_fts_data",
             "messages_fts_docsize",
             "messages_fts_idx",
+            // Names the database for the secrets kept outside it (#437).
+            "meta",
             // A moved message's body until its new folder syncs (#1457).
             "moved_bodies",
             // A folder a move went to, until its next sync (#1448).
@@ -166,7 +168,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 88);
+    assert_eq!(store.schema_version()?, 89);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -177,7 +179,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 88);
+    assert_eq!(store.schema_version()?, 89);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

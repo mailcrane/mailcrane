@@ -129,4 +129,128 @@ class LinkifyTest {
         assertEquals("", formatFullDate(Long.MAX_VALUE, ZoneOffset.UTC, Locale.UK))
         assertEquals("", formatFullDate(Long.MIN_VALUE, ZoneOffset.UTC, Locale.UK))
     }
+
+    // #1964: a plain-text link ends at a bidi control or zero-width character, so what it shows is what it opens.
+    private val controls =
+        listOf('\u061C', '\u200B', '\u200E', '\u200F') + ('\u202A'..'\u202E') + ('\u2066'..'\u2069') + '\uFEFF'
+
+    @Test
+    fun an_override_inside_a_link_ends_it() {
+        val body = "see https://evil.example/\u202Emoc.lapyap.www//:sptth now"
+        assertEquals(listOf("https://evil.example/" to "https://evil.example/"), links(body))
+        assertEquals(body, linkify(body) {}.text)
+    }
+
+    @Test
+    fun every_bidi_and_zero_width_character_ends_a_link() {
+        for (c in controls) {
+            assertEquals(
+                "U+%04X".format(c.code),
+                listOf(
+                    "https://example.org/a" to "https://example.org/a",
+                    "www.example.org/x" to "https://www.example.org/x",
+                ),
+                // A new line, so an override the first link leaves open can't unlink the second.
+                links("https://example.org/a${c}b\nwww.example.org/x${c}y"),
+            )
+        }
+    }
+
+    @Test
+    fun a_link_without_them_is_unchanged() {
+        assertEquals(
+            listOf(
+                "https://example.org/a?b=c#d" to "https://example.org/a?b=c#d",
+                "www.example.org/x" to "https://www.example.org/x",
+            ),
+            links("https://example.org/a?b=c#d, www.example.org/x."),
+        )
+    }
+
+    @Test
+    fun a_left_to_right_control_before_the_scheme_still_links_the_url() {
+        for (c in listOf('\u202A', '\u202D', '\u2066', '\u200E', '\u200F', '\u200B')) {
+            assertEquals(
+                "U+%04X".format(c.code),
+                listOf("https://example.org" to "https://example.org"),
+                links("${c}https://example.org"),
+            )
+        }
+    }
+
+    @Test
+    fun an_override_before_the_scheme_links_nothing() {
+        // #1964 review: shown as https://www.paypal.com/elpmaxe.live//:sptth, it would open evil.example.
+        assertTrue(links("\u202Ehttps://evil.example/moc.lapyap.www//:sptth").isEmpty())
+        assertTrue(links("hi \u202Ewww.evil.example/moc.lapyap.www").isEmpty())
+        assertTrue(links("\u202Emoc.lapyap@evil.example").isEmpty())
+        for (c in listOf('\u202B', '\u202E', '\u2067', '\u2068')) {
+            assertTrue("U+%04X".format(c.code), links("a ${c}b https://example.org").isEmpty())
+        }
+    }
+
+    @Test
+    fun a_closed_override_or_a_new_line_links_again() {
+        val ok = listOf("https://example.org" to "https://example.org")
+        assertEquals(ok, links("\u202Eabc\u202C https://example.org"))
+        assertEquals(ok, links("\u2067abc\u2069 https://example.org"))
+        assertEquals(ok, links("\u202Eabc\nhttps://example.org"))
+        // A PDI also closes the override opened inside its isolate.
+        assertEquals(ok, links("\u2066a\u202Eb\u2069 https://example.org"))
+        // An LRE or LRI inside an override shows its text in stored order; closing it reopens the override.
+        assertEquals(ok, links("\u202E\u202Ahttps://example.org\u202C"))
+        assertTrue(links("\u202E\u202Aa\u202C https://example.org").isEmpty())
+    }
+
+    @Test
+    fun a_stray_close_neither_closes_an_isolate_nor_errs() {
+        // A PDF can't close an isolate, and a PDI with none open is ignored (UAX #9).
+        assertTrue(links("\u2067a\u202C https://example.org").isEmpty())
+        assertTrue(links("\u202E\u2069 https://example.org").isEmpty())
+        assertEquals(
+            listOf("https://example.org" to "https://example.org"),
+            links("\u202C\u2069 https://example.org"),
+        )
+    }
+
+    @Test
+    fun too_many_open_at_once_links_nothing_until_the_next_line() {
+        val ok = listOf("https://example.org" to "https://example.org")
+        val lre = "\u202A"
+        assertEquals(ok, links(lre.repeat(60) + "https://example.org"))
+        assertTrue(links(lre.repeat(61) + "https://example.org").isEmpty())
+        // Past UAX #9's depth of 125 an LRE is ignored, so the RLO before it would still reverse the link.
+        assertTrue(links("\u202B\u202A".repeat(62) + "\u202E\u202Ahttps://evil.example/moc.lapyap.www").isEmpty())
+        assertTrue(links(lre.repeat(61) + "\u202C".repeat(61) + " https://example.org").isEmpty())
+        assertEquals(ok, links(lre.repeat(1000) + "\nhttps://example.org"))
+    }
+
+    @Test
+    fun a_zero_width_joiner_or_non_joiner_keeps_the_link_whole() {
+        val persian = "https://fa.wikipedia.org/wiki/\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645"
+        assertEquals(listOf(persian to persian), links("$persian ok"))
+        val emoji = "https://example.org/\uD83D\uDC69\u200D\uD83D\uDCBB"
+        assertEquals(listOf(emoji to emoji), links(emoji))
+        assertEquals(persian, shownLinkUrl(persian))
+    }
+
+    @Test
+    fun a_control_right_after_the_scheme_links_nothing() {
+        assertTrue(links("https://\u202Eexample.org").isEmpty())
+        assertTrue(links("\u202E\u200B\u2066").isEmpty())
+    }
+
+    @Test
+    fun punctuation_before_a_control_is_still_trimmed() {
+        assertEquals(listOf("https://example.org" to "https://example.org"), links("https://example.org.\u202E"))
+    }
+
+    @Test
+    fun the_preview_dialog_shows_no_control() {
+        assertEquals(
+            "https://evil.example/moc.lapyap.www//:sptth",
+            shownLinkUrl("https://evil.example/\u202Emoc.lapyap.www//:sptth"),
+        )
+        assertEquals("https://example.org/a", shownLinkUrl("https://example.org/a"))
+    }
 }

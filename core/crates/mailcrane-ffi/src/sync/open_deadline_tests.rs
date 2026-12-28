@@ -1470,7 +1470,7 @@ fn sync_folder_waits_behind_a_holder_that_keeps_hearing() {
 
 /// A move of `s`'s account to another incoming port, planned.
 fn planned_move(s: &Synced) -> mailcrane_core::account::stored::ServerMove {
-    let secrets = crate::secrets::secret_store().expect("secrets");
+    let secrets = crate::secrets::secret_store_at(&s.path).expect("secrets");
     let store = Store::open(&s.path).expect("store");
     let server = |port: u16, security| mailcrane_core::account::setup::ServerConfig {
         host: "localhost".into(),
@@ -1509,7 +1509,9 @@ fn a_server_move_gives_up_behind_a_holder_that_hears_nothing() {
     let (engine, account) = (s.engine.clone(), s.account);
     let (moved, took) = guarded(move || {
         engine.apply_server_move(
-            crate::secrets::secret_store().expect("secrets").as_ref(),
+            crate::secrets::secret_store_at(&engine.db_path)
+                .expect("secrets")
+                .as_ref(),
             account,
             &planned,
         )
@@ -2127,7 +2129,9 @@ fn a_server_move_behind_a_stuck_live_thread_waits_and_live_updates_come_back() {
     let engine = s.engine.clone();
     let (moved, _) = guarded(move || {
         engine.apply_server_move(
-            crate::secrets::secret_store().expect("secrets").as_ref(),
+            crate::secrets::secret_store_at(&engine.db_path)
+                .expect("secrets")
+                .as_ref(),
             AccountId(account),
             &planned,
         )

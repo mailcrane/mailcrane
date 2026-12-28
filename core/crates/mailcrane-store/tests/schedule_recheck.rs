@@ -137,6 +137,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+             DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -182,7 +183,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 88);
+    assert_eq!(store.schema_version()?, 89);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -217,6 +218,7 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+             DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -448,6 +450,7 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
          ALTER TABLE accounts DROP COLUMN outside_note_enabled;
          ALTER TABLE accounts DROP COLUMN reply_all_threshold;
          ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+         DROP TABLE meta;
          DROP TABLE blocked_senders;
          PRAGMA user_version = 76;",
     )?;

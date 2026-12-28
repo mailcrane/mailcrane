@@ -1,4 +1,4 @@
--- Schema v88: which destination copy a move's message was found to have (#2995).
+-- Schema v89: which destination copy a move's message was found to have (#2995).
 --
 -- copied_uid: the UID, in the move's destination at its recorded target_uidvalidity (0064),
 -- of the copy a replay found for this message by Message-ID and size after a COPY whose OK

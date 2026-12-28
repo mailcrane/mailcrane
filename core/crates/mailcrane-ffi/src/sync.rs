@@ -990,7 +990,8 @@ impl SyncEngine {
         account_id: i64,
     ) -> Result<(), crate::account::RemoveAccountFailure> {
         use crate::account::RemoveAccountFailure;
-        let secrets = crate::secrets::secret_store().map_err(|_| RemoveAccountFailure::Storage)?;
+        let secrets = crate::secrets::secret_store_at(&self.db_path)
+            .map_err(|_| RemoveAccountFailure::Storage)?;
         self.remove_account_using(secrets.as_ref(), account_id)
     }
 
@@ -1719,7 +1720,7 @@ impl SyncEngine {
         // Same errors as before #520: a missing or local-only account is
         // `NotFound` even when the secret store can't be opened.
         stored::remote_account(store, account)?;
-        let secrets = crate::secrets::secret_store_for_sync()?;
+        let secrets = crate::secrets::secret_store_for_sync(store)?;
         stored::connect(
             store,
             secrets.as_ref(),
@@ -1796,7 +1797,7 @@ fn imap_login(
     // Never for a missing or local-only account (#289), whatever path got
     // here, and before the secret store is asked.
     stored::remote_account(store, account)?;
-    let secrets = crate::secrets::secret_store_for_sync()?;
+    let secrets = crate::secrets::secret_store_for_sync(store)?;
     // Outside an async runtime (the connection pool), an OAuth account's
     // token is refreshed here; inside one, the async paths did it first.
     if tokio::runtime::Handle::try_current().is_err() {
@@ -1831,7 +1832,7 @@ fn sieve_login(
         return None;
     }
     let row = store.get_account(account).ok()??;
-    let password = crate::secrets::secret_store()
+    let password = crate::secrets::secret_store_for(store)
         .and_then(|s| s.get(&SecretKey::account_password(account.0)))
         .ok()??;
     // Copied straight into the wiping secret, with no plain `String` between (#521).

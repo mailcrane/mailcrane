@@ -45,8 +45,11 @@ The flow file has one step per line; blank lines and lines starting with # are i
   kill-app                     process death (#2974): HOME, polls `dumpsys window` until the debug app has no focus, then
                                `am kill app.mailcrane.debug` (sent once more if the process survives; that package only, fixed in the script: no argument, and
                                nothing from the flow file reaches it), then polls `pidof` until the process is gone.
-                               Fails when it is still there after 10 s (QA_FLOW_KILL_S for tests). `am kill` only
-                               kills a background process, which is why HOME comes first. Saved state stays on disk.
+                               `am kill` spares a process with a foreground service (#3053): if it is still there after half
+                               the timeout (once, after it, when a slow adb used the window up), the step runs `run-as app.mailcrane.debug kill -9 <pid>` (the debug build is
+                               debuggable; emulator only) and prints which way it went. That is a real process death, not
+                               force-stop, so relaunch restores saved state. Fails when it is still there after 10 s
+                               (QA_FLOW_KILL_S for tests). HOME comes first. Saved state stays on disk.
   relaunch                     starts the debug app again (`monkey -p app.mailcrane.debug -c LAUNCHER 1`) and polls
                                until it has the focus (up to 20 s, QA_FLOW_LAUNCH_S), so it restores its saved state
                                after a kill-app. Fails when it never comes up; waits until the screen settles.
@@ -307,6 +310,20 @@ function Get-AppPid {
     if ($r.Code -eq 1 -and -not $r.Out) { return '' }
     return $null
 }
+# am kill spares a process with a foreground service (the sync service). The debug package is debuggable, so run-as runs
+# `kill -9` as the app's own uid: a real process death the system restores from saved state, not a force-stop. Prints which way
+# it went; returns a failure note ('' when the signal was sent) for the step's error message.
+function Send-RunAsKill([string] $Pids) {
+    $sent = 0; $denied = ''
+    foreach ($p in ($Pids -split '\s+')) {
+        if ($p -notmatch '^\d+$') { continue }
+        $k = Invoke-Adb $Serial @('shell', 'run-as', $debugPackage, 'kill', '-9', $p)
+        if ($k.Code -eq 0) { $sent++ } else { $denied = "$($k.Out)".Trim() }
+    }
+    if ($sent -gt 0) { Write-Host "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as."; return '' }
+    $hint = if ($denied -match 'debuggable|package|not found|unknown') { ': is this the debug build?' } else { '' }
+    return "; run-as kill failed ($denied)$hint"
+}
 function Stop-AppProcess {
     Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_HOME')
     $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
@@ -320,21 +337,44 @@ function Stop-AppProcess {
     Invoke-Step @('shell', 'am', 'kill', $debugPackage)
     $deadline = [DateTime]::UtcNow.AddSeconds($killSeconds)
     $retried = $false
+    $forced = $false
+    $forceAt = [DateTime]::UtcNow.AddSeconds($killSeconds / 2.0)
     $unknown = 0
+    $lastAlive = ''
+    $readAfterForce = $true
+    $forceNote = ''
     do {
         $now = Get-AppPid
+        if (-not $readAfterForce) { $readAfterForce = $true }
         if ($null -eq $now) { $unknown++ }
         # Gone, or only a new process (the system restarted it): the one that was running is dead. An unknown reading is neither.
         elseif ($now -eq '' -or $now -ne $oldPid) { return }
-        elseif (-not $retried) {
-            # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
-            $retried = $true
-            Invoke-Step @('shell', 'am', 'kill', $debugPackage)
+        else {
+            $lastAlive = $now
+            if (-not $retried) {
+                # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
+                $retried = $true
+                Invoke-Step @('shell', 'am', 'kill', $debugPackage)
+            }
+            elseif (-not $forced -and [DateTime]::UtcNow -ge $forceAt) {
+                $forced = $true; $readAfterForce = $false
+                $forceNote = Send-RunAsKill $now
+            }
         }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
-    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone" }
-    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill (am kill spares a process with a foreground service or a visible window)"
+    # A slow adb can use up the whole window before the fallback went out, or before pidof was read after it: the fallback is
+    # still sent when the process was last seen alive, and pidof is read once more after it, however late (a fixed number of
+    # extra calls, so a stuck adb still ends the step).
+    if ($lastAlive -and -not $forced) { $forced = $true; $readAfterForce = $false; $forceNote = Send-RunAsKill $lastAlive }
+    if ($forced -and -not $readAfterForce) {
+        Start-Sleep -Milliseconds $pollMs
+        $now = Get-AppPid
+        if ($null -eq $now) { $unknown++ }
+        elseif ($now -eq '' -or $now -ne $oldPid) { return }
+    }
+    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone$forceNote" }
+    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill and run-as kill -9$forceNote"
 }
 function Start-AppAgain {
     Invoke-Step @('shell', 'monkey', '-p', $debugPackage, '-c', 'android.intent.category.LAUNCHER', '1')

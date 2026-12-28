@@ -151,6 +151,15 @@ fn the_unified_inbox_merges_every_inbox_and_pages_stably() {
     assert_ne!(account_color(a.0), account_color(b.0));
 }
 
+/// Where the app's store keeps the password of account `id` of the
+/// database at `path` (#437).
+fn password_key(path: &str, id: i64) -> String {
+    let id_of_db = Store::open(path)
+        .and_then(|store| store.database_id())
+        .expect("database id");
+    format!("db/{id_of_db}/account/{id}/password")
+}
+
 #[test]
 fn removing_an_account_deletes_its_secrets_and_data() {
     let platform = Arc::new(Platform::default());
@@ -166,10 +175,10 @@ fn removing_an_account_deletes_its_secrets_and_data() {
     message(&store, ib, 1, 200, false);
     drop(store);
     platform
-        .put(format!("account/{}/password", a.0), b"pw".to_vec())
+        .put(password_key(&path, a.0), b"pw".to_vec())
         .expect("put");
     platform
-        .put(format!("account/{}/password", b.0), b"other".to_vec())
+        .put(password_key(&path, b.0), b"other".to_vec())
         .expect("put");
 
     // Through the engine, the only way the app can remove one (#1452).
@@ -185,14 +194,9 @@ fn removing_an_account_deletes_its_secrets_and_data() {
             .len(),
         1
     );
-    assert_eq!(
-        platform
-            .get(format!("account/{}/password", a.0))
-            .expect("get"),
-        None
-    );
+    assert_eq!(platform.get(password_key(&path, a.0)).expect("get"), None);
     assert!(platform
-        .get(format!("account/{}/password", b.0))
+        .get(password_key(&path, b.0))
         .expect("get")
         .is_some());
     assert_eq!(

@@ -23,6 +23,9 @@ import app.mailcrane.R
 import app.mailcrane.core.LinkWarning
 import app.mailcrane.ui.text.ltrIsolate
 
+/** [url] as the dialog shows it: no bidi control or zero-width character reorders or hides part of it (#1964). */
+internal fun shownLinkUrl(url: String): String = url.replace(LINK_STOPS, "")
+
 /**
  * Shows where a link goes before it opens (M5-07). Everything shown, the host and each warning,
  * comes from the core's `check_link`; this only draws it. A hint, never a block: Open is always
@@ -41,7 +44,8 @@ fun LinkPreviewDialog(
     val context = LocalContext.current
     // Both cut (#3127): a sender's link, and so its host, can be of any length.
     val host = shownLink(preview.check.displayHost)
-    val shown = shownLink(preview.url)
+    // No bidi control or zero-width character reorders or hides part of the URL shown (#1964).
+    val shown = shownLink(shownLinkUrl(preview.url))
     // Over the cap, the app's own warning replaces the core's milder "very long" one (#3127).
     val warnings = if (preview.tooLong) preview.check.warnings - LinkWarning.TooLong else preview.check.warnings
     AlertDialog(
@@ -88,6 +92,7 @@ fun LinkPreviewDialog(
             Column {
                 if (!preview.tooLong) {
                     TextButton(onClick = {
+                        // The URL Open goes to, as it is: a pasted link opens the same page (#1964 self-review).
                         val copied = copy(context, preview.url)
                         onDismiss()
                         if (!copied) onCopyFailed()
