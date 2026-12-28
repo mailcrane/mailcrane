@@ -932,6 +932,17 @@ class MessageListViewModel
         }
 
         /**
+         * The conversations [messageIds] are in (#2336): the threads view marks and scrolls to their rows. Empty when
+         * the read fails: the list then stays as it is, with no row marked.
+         */
+        suspend fun openThreadIds(messageIds: List<Long>): Set<Long> =
+            try {
+                core.threadIdsOf(messageIds).values.toSet()
+            } catch (_: SyncFailure) {
+                emptySet()
+            }
+
+        /**
          * The list is near its end. Shows more stored messages if there are any, otherwise asks the
          * server for one more page. Does nothing while a call is running or once the end is reached.
          */

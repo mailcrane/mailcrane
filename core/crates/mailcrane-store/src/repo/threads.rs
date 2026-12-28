@@ -245,6 +245,31 @@ impl Store {
         Ok(())
     }
 
+    /// The conversation of each of `messages` that is in one (#2336): a
+    /// `(message, thread)` pair per id, in the order given, each id once. A
+    /// message not threaded yet, or an id with no row, gives no pair. A read:
+    /// it threads nothing. Meant for the one or two open messages, so it
+    /// reads them one by one.
+    pub fn thread_ids_of(
+        &self,
+        messages: &[MessageId],
+    ) -> Result<Vec<(MessageId, ThreadId)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT thread_id FROM messages WHERE id = ?1 AND thread_id IS NOT NULL",
+        )?;
+        let mut out: Vec<(MessageId, ThreadId)> = Vec::new();
+        for id in messages {
+            if out.iter().any(|(seen, _)| seen == id) {
+                continue;
+            }
+            let mut rows = stmt.query(params![id.0])?;
+            if let Some(row) = rows.next()? {
+                out.push((*id, ThreadId(row.get(0)?)));
+            }
+        }
+        Ok(out)
+    }
+
     /// Forgets every thread of `account`, for a full rebuild.
     pub fn clear_threads(&self, account: AccountId) -> Result<(), StoreError> {
         self.conn.execute(
