@@ -1521,8 +1521,13 @@ private const val EMOJI_TAG_SEQUENCE =
     "\\x{1F3F4}\\x{E0067}\\x{E0062}" +
         "(?:\\x{E0065}\\x{E006E}\\x{E0067}|\\x{E0073}\\x{E0063}\\x{E0074}|\\x{E0077}\\x{E006C}\\x{E0073})\\x{E007F}"
 
-/** A run of [LINK_STOP_CHARS] and nothing else, as between two links that would draw as one. */
-private val LINK_STOP_RUN = Regex("[$LINK_STOP_CHARS]+")
+/**
+ * A run of characters that draw as nothing between two links, so they would draw as one: [LINK_STOP_CHARS] plus the
+ * zero-width non-joiner and joiner and the variation selectors (U+180B-U+180D, U+180F, U+FE00-U+FE0F,
+ * U+E0100-U+E01EF), which a link may hold but which show nothing between ASCII characters (#3215 review).
+ */
+private val LINK_STOP_RUN =
+    Regex("[$LINK_STOP_CHARS\\u200C\\u200D\\u180B-\\u180D\\u180F\\uFE00-\\uFE0F\\x{E0100}-\\x{E01EF}]+")
 
 /** [LINK_STOP_CHARS] as a pattern, for the link preview; a flag's tag sequence is group 1, so it can be kept. */
 private val LINK_STOPS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS]")
@@ -1981,8 +1986,9 @@ internal fun linkify(
         // One matcher for every find, so `\G` is where the previous match ended.
         val matcher = LINK.matcher(text)
         val scope = BidiScope(text)
-        // Where the previous match ended: a link that starts after nothing but stop characters would draw as part of
-        // it, one underline that opens two places, so it isn't linked (#3159 review).
+        // Where the previous match ended: a link that starts after nothing but characters that draw as nothing
+        // ([LINK_STOP_RUN]) would draw as part of it, one underline that opens two places, so it isn't linked (#3159,
+        // #3215 review).
         var previousEnd = -1
         while (matcher.find()) {
             val start = matcher.start()

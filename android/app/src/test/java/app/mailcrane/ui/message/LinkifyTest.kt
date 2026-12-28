@@ -308,6 +308,14 @@ class LinkifyTest {
             assertEquals(name(c), whole("https://example.org/a"), links("https://example.org/a${c}https://b.example"))
             assertEquals(name(c), whole("https://example.org/a"), links("https://example.org/a$c${c}bob@b.example"))
         }
+        // A joiner, non-joiner or variation selector in the gap draws as nothing too (#3215 review).
+        val a = whole("https://example.org/a")
+        assertEquals(a, links("https://example.org/a\u2060\u200Dbob@evil.example"))
+        assertEquals(a, links("https://example.org/a\u2060\u200D\u2060https://evil.example"))
+        assertEquals(a, links("https://example.org/a\u2060\u200Cbob@evil.example"))
+        assertEquals(a, links("https://example.org/a\u2060\uFE0Fbob@evil.example"))
+        assertEquals(a, links("https://example.org/a\u2060\uFE00\u2060www.evil.example/login"))
+        assertEquals(a, links("https://example.org/a\u2060\uDB40\uDD00bob@evil.example"))
         // Anything visible between them, a space here, keeps them apart.
         assertEquals(
             whole("https://example.org/a") + whole("https://b.example"),
