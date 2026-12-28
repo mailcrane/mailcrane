@@ -2112,7 +2112,14 @@ impl Depth {
                 {
                     self.pop_to(index)
                 }
-                _ if html.is_some() => self.html_end(name),
+                // With no HTML element in `open`, html5ever's first HTML
+                // element down from the top is the copy: its in-body rules
+                // run there too (HTML Standard 13.2.6.5, "any other end
+                // tag", step 6), and a `</i>` adopts the copy, popping the
+                // `<svg>` above it. Keeping the `<svg>` current read the
+                // HTML after it as SVG, and a breakout tag then popped
+                // what html5ever keeps (#1815).
+                _ if html.is_some() || copy.is_some() => self.html_end(name),
                 _ => {}
             }
             return;
@@ -2660,6 +2667,68 @@ impl Depth {
         }
     }
 
+    /// The entries the adoption agency's inner loop takes off the list, for
+    /// an adoption whose formatting element is just under `open[from]`.
+    /// Each outer round counts the elements under its furthest block, the
+    /// first special element above the formatting element (or its clone),
+    /// and takes a formatting element more than 3 under it off the list,
+    /// then off the stack (HTML Standard 13.2.6.4.7, "adoption agency
+    /// algorithm", inner loop steps 4.3 to 4.5); the outer loop runs at
+    /// most 8 rounds, one per special element. The model keeps such an
+    /// element counted but inert, and with its entry, a later end tag for
+    /// it adopted it ([`Depth::adopt_inert`]), making what html5ever keeps
+    /// above the last special inert, so a closer skipped that and closed a
+    /// lower element of its name (#1813). So its entry goes.
+    ///
+    /// Only where html5ever certainly dropped it: the count takes only the
+    /// elements html5ever's stack certainly holds (not inert, dead or
+    /// unnamed). The copies html5ever opened again, which `open` leaves
+    /// out, only add to it, and so does a special element `open` holds and
+    /// html5ever doesn't (its round's furthest block is then higher). The
+    /// clones an earlier adoption left in inert ranges aren't counted, so a
+    /// count can come out short and keep an entry html5ever dropped: that
+    /// entry behaves as it did before #1813 (random oracle runs found no
+    /// input where that makes the estimate low). Inert ranges are skipped
+    /// whole, and what this passes over the caller makes inert, so each
+    /// element is looked at once while it is live.
+    fn drop_far_entries(&mut self, from: usize) {
+        let mut blocks = [0usize; 8];
+        let mut found = 0;
+        if let Some(stack) = self.class.get(SPECIAL) {
+            let first = stack.partition_point(|&j| j < from);
+            for (slot, &j) in blocks.iter_mut().zip(stack.iter().skip(first)) {
+                *slot = j;
+                found += 1;
+            }
+        }
+        let mut lo = from;
+        for &block in blocks.iter().take(found) {
+            let mut under = 0usize;
+            let mut j = block;
+            while j > lo {
+                j = j.saturating_sub(1);
+                let k = self.inert.partition_point(|&(start, _)| start <= j);
+                if let Some(&(start, end)) = k.checked_sub(1).and_then(|k| self.inert.get(k)) {
+                    if end > j {
+                        j = start.max(lo);
+                        continue;
+                    }
+                }
+                let Some(elem) = self.open.get_mut(j) else {
+                    break;
+                };
+                if elem.dead || elem.key == UNNAMED {
+                    continue;
+                }
+                if under >= 3 {
+                    elem.entry = None;
+                }
+                under = under.saturating_add(1);
+            }
+            lo = block.saturating_add(1);
+        }
+    }
+
     /// Where the copy of a pending element popped at `popped` is: just
     /// under `open[r]`, the first place reopened since the pop (a later
     /// place holds only copies of what was popped after it), if the
@@ -2769,10 +2838,12 @@ impl Depth {
                     let unsure = scope.is_some() || self.is_inert(top);
                     match self.live_specials_from(r) {
                         Some(n) if n >= 8 && !unsure => {
+                            self.drop_far_entries(r);
                             self.inert_up_to_eighth_special(r);
                             return Adoption::Cloned;
                         }
                         Some(_) if !unsure => {
+                            self.drop_far_entries(r);
                             self.inert_but_specials(r, top);
                             self.popped_inert(top.saturating_add(1));
                             if let Some(segment) = self.segments.last_mut() {
@@ -2810,6 +2881,7 @@ impl Depth {
                     .len()
                     .saturating_sub(stack.partition_point(|&j| j <= index))
             });
+            self.drop_far_entries(index.saturating_add(1));
             if specials < 8 {
                 if let Some(elem) = self.open.get_mut(index) {
                     elem.entry = None;
@@ -5583,6 +5655,150 @@ mod tests {
             }
         }
         assert!(low.is_empty(), "{low:#?}");
+    }
+
+    /// #1813: the adoption agency's inner loop takes a formatting element
+    /// off the list once its counter passes 3 (HTML Standard, 13.2.6.4.7,
+    /// "adoption agency algorithm", inner loop step 4.4), and then off the
+    /// stack (step 4.5). html5ever then ignores an end tag for it, so a
+    /// closer for a non-special element above the furthest block closes
+    /// that element, not a lower one of the same name. Tested with 3, 4, 8
+    /// and 9 formatting elements in each gap and 1, 3, 4, 8 and 9 special
+    /// elements (the outer loop's 8 rounds), with an end tag for each of
+    /// them.
+    #[test]
+    fn an_end_tag_for_an_element_the_inner_loop_dropped_bounds_the_depth() {
+        const FORMATTING: [&str; 9] = ["i", "u", "s", "em", "strong", "small", "tt", "big", "code"];
+        let after = "<div>".repeat(8);
+        let mut low = Vec::new();
+        for n in [3, 4, 8, 9] {
+            let names = FORMATTING.get(..n).unwrap_or_default();
+            let gap: String = names.iter().map(|f| format!("<{f}>")).collect();
+            for specials in [1, 3, 4, 8, 9] {
+                let middle = format!("{gap}<div>").repeat(specials);
+                for (name, closed) in names.iter().flat_map(|n| [(n, 0), (n, 1), (n, specials)]) {
+                    // Closing the furthest blocks first leaves no special
+                    // element between the dropped one and a lower `<span>`.
+                    let closers = "</div>".repeat(closed);
+                    for tail in [
+                        format!("{closers}<span></{name}></span>"),
+                        format!("{closers}<span></{name}><sub></span><sup>"),
+                        format!("{closers}<span></{name}></{name}></span></span>"),
+                    ] {
+                        let html = format!("<span><b>{middle}</b>{tail}{after}");
+                        let (got, real) = (estimate(&html), oracle(&html));
+                        if got < real {
+                            low.push(format!("{html}: estimate {got} < {real}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(low.is_empty(), "{} low: {low:#?}", low.len());
+    }
+
+    /// #1813, the same root cause on the other paths that run the adoption
+    /// agency: an `<a>` or `<nobr>` start tag for an element the inner loop
+    /// dropped, and an adoption of a copy html5ever opened again (`x` opens
+    /// the `<b>` again on top) under the furthest block.
+    #[test]
+    fn a_tag_for_an_element_the_inner_loop_dropped_bounds_the_depth() {
+        let after = "<div>".repeat(8);
+        let mut low = Vec::new();
+        for gap in [
+            "<a><nobr><u><s><em>",
+            "<nobr><a><u><s><em>",
+            "<a><u><s>",
+            "<i><u><s><em>",
+        ] {
+            for head in ["<span><b>", "<span><p><b></p>x<span>"] {
+                for specials in [1, 4, 8, 9] {
+                    let middle = format!("{gap}<div>").repeat(specials);
+                    for closed in [0, 1, specials] {
+                        let closers = "</div>".repeat(closed);
+                        for tag in ["<a>", "<nobr>", "</a>", "</nobr>", "</i>", "</u>"] {
+                            let html = format!(
+                                "{head}{middle}</b>{closers}<span>{tag}<sub></span><sup>{after}"
+                            );
+                            let (got, real) = (estimate(&html), oracle(&html));
+                            if got < real {
+                                low.push(format!("{html}: estimate {got} < {real}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(low.is_empty(), "{} low: {low:#?}", low.len());
+    }
+
+    /// #1815: misnested `<a>` and `<nobr>` with `<object>` and `<td>`
+    /// markers and MathML, as recorded in the issue: 10 against 11, and 9
+    /// against 11, on main.
+    #[test]
+    fn misnested_a_and_nobr_with_markers_and_mathml_bound_the_depth() {
+        let divs = "<div>".repeat(8);
+        let mut low = Vec::new();
+        for head in [
+            "<input><a><math><b><math><a><i><mi></a></nobr><svg></nobr><object></i><mi><a>",
+            "</p></font><nobr><mi><td><b><td></nobr><math><foreignObject><svg><foreignObject></svg></div></b><a><object><p>x</b></p><mi>",
+        ] {
+            let html = format!("{head}{divs}");
+            let (got, real) = (estimate(&html), oracle(&html));
+            if got < real {
+                low.push(format!("{html}: estimate {got} < {real}"));
+            }
+        }
+        assert!(low.is_empty(), "{low:#?}");
+    }
+
+    /// #1815, the root cause: an end tag in SVG or MathML with no HTML
+    /// element in `open`, over copies html5ever opened again under the
+    /// `<svg>` or `<math>`. html5ever reaches the copy and runs its in-body
+    /// rules there; for a copy's name it adopts the copy and pops the
+    /// foreign elements above it, so what follows is HTML. The end tags of
+    /// other elements, in and out of an integration point, are pinned too.
+    #[test]
+    fn an_end_tag_in_foreign_content_over_a_copy_bounds_the_depth() {
+        let divs = "<div>".repeat(8);
+        let mut low = Vec::new();
+        for head in [
+            "<p><b></p>",
+            "<p><b><i></p>",
+            "<p><i></p>",
+            "<b><p></b>x</p>",
+            "<a><b></a>",
+        ] {
+            for foreign in [
+                "<svg>",
+                "<math>",
+                "<svg><g>",
+                "<math><mrow>",
+                "<svg><desc>",
+                "<math><mi>",
+                "<math><foreignObject><svg>",
+                "<svg><object>",
+                // Text in an integration point reopens the copy inside it, above the `<svg>` or `<math>`, so the
+                // end tag pops only that copy (review of #3146).
+                "<math><mi>x",
+                "<svg><desc>x",
+                "<svg><foreignObject>x",
+                "<math><mtext>x",
+            ] {
+                for end in [
+                    "</b>", "</i>", "</a>", "</nobr>", "</span>", "</div>", "</svg>",
+                ] {
+                    for tail in ["<a><object><p>", "<mi><a>", "<span><sub><div>"] {
+                        let html = format!("{head}{foreign}{end}{tail}{divs}");
+                        let (got, real) = (estimate(&html), oracle(&html));
+                        if got < real {
+                            low.push(format!("{html}: estimate {got} < {real}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(low.is_empty(), "{} low: {low:#?}", low.len());
     }
 
     proptest! {

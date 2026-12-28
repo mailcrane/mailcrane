@@ -161,6 +161,19 @@ class FolderDrawerTest {
     }
 
     @Test
+    fun blankSiblingsThatReadAlikeAreShownNumbered() {
+        // #2757: the core leaves both names empty and numbers them, so the rows differ in the app's own language.
+        val res = ApplicationProvider.getApplicationContext<Application>().resources
+        val first =
+            FolderSummary(id = 5, displayName = "", role = null, depth = 0u, unreadCount = 0u, unnamedNumber = 1u)
+        val second = first.copy(id = 6, unnamedNumber = 2u)
+        assertEquals("Unnamed folder 1", folderName(first, res))
+        assertEquals("Unnamed folder 2", folderName(second, res))
+        // A folder with a name keeps it, whatever the number.
+        assertEquals("Work", folderName(first.copy(displayName = "Work"), res))
+    }
+
+    @Test
     fun nestedFoldersAreIndented() {
         show()
         val top = compose.onNodeWithContentDescription("\u2068Work\u2069, 1 unread").fetchSemanticsNode().boundsInRoot

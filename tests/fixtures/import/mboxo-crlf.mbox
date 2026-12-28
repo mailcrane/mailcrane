@@ -1,0 +1,35 @@
+From alice@example.org Thu Feb  1 10:00:00 2024
+From: Alice Example <alice@example.org>
+Subject: Twin one
+Message-ID: <twin@example.org>
+X-Mozilla-Status: 0001
+
+>From an mboxo body, kept as it is
+
+From alice@example.org Fri Feb  2 10:00:00 2024
+From: Alice Example <alice@example.org>
+Subject: Twin two
+Message-ID: <twin@example.org>
+
+Same Message-ID as the first: skipped.
+
+From alice@example.org Sat Feb  3 10:00:00 2024
+From: Alice Example <alice@example.org>
+Subject: No id
+
+No Message-ID: imported, and counted.
+
+From alice@example.org Sun Feb  4 10:00:00 2024
+From: Alice Example <alice@example.org>
+Subject: Deleted
+Message-ID: <gone@example.org>
+X-Status: D
+
+Marked deleted: skipped.
+
+From alice@example.org Wed Dec 31 23:59:59 1969
+From: Alice Example <alice@example.org>
+Subject: Café in Latin-1
+Message-ID: <old@example.org>
+
+Dated before 1970: sent without a date.

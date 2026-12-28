@@ -17,6 +17,7 @@ mod android_tls;
 pub mod attachments;
 pub mod autoconfig;
 pub mod autocrypt;
+pub mod blocked;
 pub mod calendar;
 pub mod compose;
 pub mod contacts;
@@ -26,6 +27,7 @@ pub mod drafts;
 pub mod fixtures;
 pub mod folders;
 pub mod identities;
+pub mod import;
 pub mod key_wrap;
 pub mod links;
 pub mod logging;
@@ -45,6 +47,7 @@ pub mod smime_certs;
 pub mod smime_keys;
 pub mod snooze;
 pub mod store_check;
+pub mod templates;
 // `build.rs` reads the role names with this; compiled here for its tests.
 #[cfg(test)]
 mod strings_reader;

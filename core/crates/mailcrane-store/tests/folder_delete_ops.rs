@@ -381,7 +381,7 @@ fn a_folder_marked_not_selectable_undoes_the_moves_into_it() -> R {
     f.move_to(f.x, &[f.m[0]])?;
     f.move_to(f.x, &[f.m[1]])?;
     f.move_to(f.y, &[f.m[2]])?;
-    assert_eq!(f.shown()?, []);
+    assert_eq!(f.shown()?, Vec::<u32>::new());
     let dropped = mark(&f, f.x)?;
     // Oldest first, as for a removed folder; the move into Y stays.
     assert_eq!(

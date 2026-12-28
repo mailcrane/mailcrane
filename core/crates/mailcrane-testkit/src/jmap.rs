@@ -29,6 +29,8 @@ const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub struct JmapSentRequest {
     pub method: String,
     pub path: String,
+    /// The raw query string as sent, without the `?`; empty for none (#2577).
+    pub query: String,
     /// The `Host` header as sent (`localhost:<port>` or `127.0.0.1:<port>`).
     pub host: String,
     /// Whether the request carried an `Authorization` header at all.
@@ -156,6 +158,9 @@ struct State {
     api_bodies: Vec<String>,
     /// When not 0, API requests with an `Email/query` call answer this HTTP status (#1912).
     fail_email_query_status: u16,
+    /// The most ids one `Email/query` answer lists, whatever `limit` asks:
+    /// a server's own maximum (RFC 8620 §5.5). `None` honours `limit`.
+    email_query_limit_max: Option<u64>,
     /// When set, this method answers this method error (#1912 self-review).
     fail_method: Option<(String, String)>,
     /// The method error an `Identity/get` asking for `htmlSignature`
@@ -720,6 +725,10 @@ impl FakeJmap {
             .email(id)
             .map(|e| e.keywords.iter().cloned().collect())
     }
+    /// An email's `receivedAt`, or `None` if it doesn't exist.
+    pub fn email_received_at(&self, id: &str) -> Option<String> {
+        lock(&self.state).email(id).map(|e| e.received_at.clone())
+    }
     /// An email's raw message, or `None` if it doesn't exist.
     pub fn email_raw(&self, id: &str) -> Option<Vec<u8>> {
         lock(&self.state).email(id).map(|e| e.raw.clone())
@@ -855,6 +864,13 @@ impl FakeJmap {
     /// server failing on a folder's query does (#1912). Ended by [`Self::accept_api`].
     pub fn fail_email_query_with(&self, status: u16) {
         lock(&self.state).fail_email_query_status = status;
+    }
+
+    /// From now on, an `Email/query` answer lists at most `max` ids, however many `limit`
+    /// asks, as a server that lowers the limit to its own maximum does (RFC 8620 §5.5;
+    /// #2868 review).
+    pub fn clamp_email_query_limit(&self, max: u64) {
+        lock(&self.state).email_query_limit_max = Some(max);
     }
 
     /// From now on, `method` (such as `Email/query` or `Email/get`) answers the method error
@@ -1518,15 +1534,33 @@ fn email_import(
                     .map(|o| o.keys().cloned().collect())
                     .unwrap_or_default()
             };
+            // A mailbox that doesn't exist (deleted by another client) is
+            // an invalid `mailboxIds` (RFC 8621 §4.8, RFC 8620 §5.3).
+            let mailboxes = keys("mailboxIds");
+            if !mailboxes
+                .iter()
+                .all(|m| state.mailboxes.iter().any(|b| &b.id == m))
+            {
+                not_created.insert(
+                    cid.clone(),
+                    json!({"type": "invalidProperties", "properties": ["mailboxIds"]}),
+                );
+                continue;
+            }
             let new_id = state.next_id("imp");
             state.emails.push(Stored {
                 id: new_id.clone(),
                 blob_id: blob_id.to_owned(),
-                received_at: "2026-11-25T08:00:00Z".into(),
+                // The client's `receivedAt` (RFC 8621 §4.8), else a fixed now.
+                received_at: spec
+                    .get("receivedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2026-11-25T08:00:00Z")
+                    .into(),
                 subject: header(&raw, "Subject"),
                 from: header(&raw, "From"),
                 raw: raw.clone(),
-                mailboxes: keys("mailboxIds"),
+                mailboxes,
                 keywords: keys("keywords"),
             });
             created_ids.insert(cid.clone(), new_id.clone());
@@ -1840,6 +1874,9 @@ fn method_responses(
                 None => args.get("position").and_then(Value::as_u64).unwrap_or(0),
             };
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100);
+            let limit = state
+                .email_query_limit_max
+                .map_or(limit, |max| limit.min(max));
             let ids: Vec<&str> = matching
                 .iter()
                 .skip(usize::try_from(position).unwrap_or(usize::MAX))
@@ -1992,6 +2029,7 @@ async fn jmap_response(
     requests.write().await.push(JmapSentRequest {
         method: method.clone(),
         path: path.clone(),
+        query: request.uri().query().unwrap_or_default().to_owned(),
         host: headers
             .get(hyper::header::HOST)
             .and_then(|v| v.to_str().ok())

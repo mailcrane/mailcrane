@@ -419,6 +419,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -497,6 +498,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: s.account,
         to: vec!["Bob Example <bob@example.net>".into()],
         cc: vec![],
@@ -573,6 +575,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: other,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -736,6 +739,7 @@ impl Sender {
             security: Default::default(),
             priority: Default::default(),
             request_read_receipt: false,
+            keep_photo_details: false,
             account_id: self.account,
             to: vec!["bob@example.net".into()],
             cc: vec![],
@@ -1744,6 +1748,88 @@ async fn a_stored_session_url_takes_a_new_password(server: &FakeJmap, stored: &s
     )
     .await;
     assert!(updated.is_ok(), "{stored}: {updated:?}");
+}
+
+/// #2577: a URL saved before #2570 with a token in its query (and one in its
+/// fragment) is read without the token: the server is never sent it, and the
+/// other parameter goes through byte for byte. A server that rejects the
+/// credentials on the cleaned URL answers 401, which the password check
+/// reports as a rejected password, the same as for any account; one that
+/// accepts it is not marked.
+#[tokio::test]
+async fn a_saved_token_in_the_session_url_is_never_sent() {
+    use mailcrane_core::account::setup::{AddAccountError, Protocol, SetupOptions};
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "new-s3cret")
+        .start()
+        .await
+        .expect("server");
+    let stored = format!(
+        "{}/jmap/session?account=1&access_token=old-tok&Token=t2#api_key=frag",
+        server.base_url()
+    );
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &stored,
+        )
+        .expect("account");
+    let secrets = MemorySecretStore::new();
+    let options = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    let wrong = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("old-guess".into()),
+        &options,
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong,
+            Err(AddAccountError::AuthFailed {
+                server: Protocol::Imap
+            })
+        ),
+        "{wrong:?}"
+    );
+    let right = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("new-s3cret".into()),
+        &options,
+    )
+    .await;
+    assert!(right.is_ok(), "{right:?}");
+    let sent = server.requests().await;
+    assert!(!sent.is_empty());
+    for request in &sent {
+        // The literal text the server saw: no token, the other parameter
+        // as stored.
+        assert!(
+            request.query.is_empty() || request.query == "account=1",
+            "{request:?}"
+        );
+    }
+    assert!(sent.iter().any(|r| r.query == "account=1"), "{sent:?}");
 }
 
 #[tokio::test]
@@ -3129,8 +3215,9 @@ async fn a_first_sync_run_again_that_leaves_an_email_out_fetches_it_later() {
     j.sync_folder(trash).await.expect("run again");
     assert_eq!(subjects(&s.store, trash), ["Subject t2"]);
     assert!(listed(&s, trash), "kept for t1");
-    // t2 was progress: the run isn't counted.
-    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    // The run went through the whole listing, so what it left out counts, even
+    // though it stored t2 (#1934).
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 1);
 
     s.server.accept_api();
     j.sync_folder(trash).await.expect("next sync");
@@ -3167,6 +3254,159 @@ async fn a_catch_up_gives_up_an_email_the_server_always_fails_after_three_tries(
     j.sync_folder(trash).await.expect("sync after giving up");
     j.sync_folder(trash).await.expect("and again");
     assert_eq!(asked(&s), before, "t1 isn't asked for again");
+}
+
+/// #1934: a busy folder still gives up on an email the server always fails on:
+/// each sync stores new mail too, which isn't progress on the left-out email.
+#[tokio::test]
+async fn a_busy_folder_still_gives_up_on_an_email_the_server_fails_on() {
+    let s = setup().await;
+    let (mut j, _, trash) = listed_trash(&s, &NoListener, &["t1"]).await;
+    s.server.fail_email_get_for("t1");
+    let asked = |s: &Setup| {
+        s.server
+            .failed_api_bodies()
+            .iter()
+            .chain(s.server.api_bodies().iter())
+            .filter(|b| b.contains("Email/get") && b.contains("\"t1\""))
+            .count()
+    };
+    for run in 1..=3u32 {
+        let id = format!("n{run}");
+        s.server.deliver(email(
+            &id,
+            "mb-trash",
+            &format!("2026-11-27T0{run}:00:00Z"),
+            false,
+        ));
+        j.sync_folder(trash).await.expect("sync");
+        assert!(subjects(&s.store, trash).contains(&format!("Subject {id}")));
+        assert_eq!(listed(&s, trash), run < 3, "listed after {run}");
+        if run < 3 {
+            assert_eq!(s.store.first_sync_failures(trash).expect("count"), run);
+        }
+    }
+    let before = asked(&s);
+    s.server
+        .deliver(email("n4", "mb-trash", "2026-11-27T09:00:00Z", false));
+    j.sync_folder(trash).await.expect("sync 4");
+    assert_eq!(asked(&s), before, "t1 isn't asked for after the give-up");
+}
+
+/// Stops the server's `Email/get` (HTTP 500) once the first batch is stored,
+/// after `arm`, and with `delete` deletes the rows of `folder` the run stored
+/// as a local delete would (#1934). `db` is the syncer's store file, which the
+/// listener opens on its own: a `Store` isn't `Sync`.
+struct CutAfterOneBatch<'a> {
+    server: &'a FakeJmap,
+    db: std::path::PathBuf,
+    folder: FolderId,
+    delete: Option<&'static str>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl mailcrane_core::events::EventListener for CutAfterOneBatch<'_> {
+    fn on_event(&self, event: mailcrane_core::events::CoreEvent) {
+        use std::sync::atomic::Ordering;
+        if !matches!(
+            event,
+            mailcrane_core::events::CoreEvent::MessagesChanged { folder_id } if folder_id == self.folder
+        ) || !self.armed.swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Some(subject) = self.delete {
+            let store = Store::open(&self.db).expect("second handle");
+            let ids: Vec<_> = store
+                .list_messages(self.folder, 100, 0)
+                .expect("list")
+                .into_iter()
+                .filter(|m| m.details.subject == subject)
+                .map(|m| m.id)
+                .collect();
+            store.delete_message_rows(&ids).expect("delete");
+        }
+        self.server.fail_email_get();
+    }
+}
+
+/// #1934: a first sync that stored a batch and then failed with a lasting
+/// error made progress: the count starts again, even when the rows it stored
+/// were deleted locally before the run ended, which the folder's row count
+/// can't tell from no progress.
+#[tokio::test]
+async fn a_cut_first_sync_counts_what_it_stored() {
+    for delete in [None, Some("Subject m1")] {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("m.db");
+        let s = setup_with(Store::open(&path).expect("store")).await;
+        s.server
+            .deliver(email("m0", "mb-inbox", "2026-11-19T08:00:00Z", true));
+        let inbox = half_synced_inbox(&s).await;
+        // m2 is stored; m1 then m0 are missing. The server heals, then fails
+        // after the next batch (m1).
+        s.server.accept_api();
+        assert_eq!(
+            s.store.first_sync_failures(inbox).expect("count"),
+            0,
+            "m2 was progress"
+        );
+        // One failure counted already, so that a reset shows.
+        s.store.bump_first_sync_failures(inbox).expect("bump");
+        let cut = CutAfterOneBatch {
+            server: &s.server,
+            db: path.clone(),
+            folder: inbox,
+            delete,
+            armed: std::sync::atomic::AtomicBool::new(true),
+        };
+        let mut j = syncer_with(&s, &cut).await;
+        assert!(j.sync_folder(inbox).await.is_err(), "fails at m0");
+        assert_eq!(
+            s.store.first_sync_failures(inbox).expect("count"),
+            0,
+            "progress ({delete:?})"
+        );
+    }
+}
+
+/// #1934 review: a first sync with no state kept stores its batch, then the
+/// read of a held email's state fails with a lasting error. The batch it
+/// stored is progress, so the failure resets the count rather than adds to
+/// it. Before the fix the failure arrived with nothing stored and was
+/// counted.
+#[tokio::test]
+async fn a_failed_state_read_after_a_stored_batch_is_progress() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    s.server.omit_state_from_get(true);
+    let inbox = half_synced_inbox(&s).await;
+    s.server.accept_api();
+    s.store.bump_first_sync_failures(inbox).expect("bump");
+    // The empty get (refused) and the batch of m1 are answered; the state read of m2 then fails (500).
+    s.server.fail_email_get_after(2);
+    let mut j = syncer(&s).await;
+    assert!(j.sync_folder(inbox).await.is_err(), "the state read fails");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(
+        s.store.first_sync_failures(inbox).expect("count"),
+        0,
+        "the stored batch was progress"
+    );
+}
+
+/// #1934: a first sync that stored nothing before a lasting failure is
+/// counted, and the third marks the folder synced (#1347).
+#[tokio::test]
+async fn a_first_sync_that_stored_nothing_before_it_failed_is_counted() {
+    let s = setup().await;
+    let inbox = half_synced_inbox(&s).await;
+    let mut j = syncer(&s).await;
+    for run in 1..=3u32 {
+        assert!(j.sync_folder(inbox).await.is_err(), "fails at m1");
+        assert_eq!(s.store.first_sync_failures(inbox).expect("count"), run % 3);
+    }
+    assert!(is_synced(&s, inbox), "given up on the third");
 }
 
 /// #1912: a listed folder whose `Email/query` keeps failing with a lasting
@@ -3515,12 +3755,12 @@ async fn an_encrypted_message_to_bcc_only_still_has_a_sent_copy() {
     let draft = mailcrane_core::compose::ComposeDraft {
         to: vec![],
         bcc: vec!["bob@example.net".into()],
-        security: ComposeSecurity {
+        security: Some(ComposeSecurity {
             sign: false,
             encrypt: true,
             allow_unencrypted: false,
             scheme: Default::default(),
-        },
+        }),
         ..s.draft("Bcc only")
     };
     let id =
@@ -6061,4 +6301,47 @@ async fn a_start_over_clears_the_debt_and_keeps_the_mail() {
     assert_eq!(owed(&s, inbox), 0);
     j.sync_folder(inbox).await.expect("next sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+}
+
+/// #3013: over JMAP the message stored and submitted carries the photo
+/// without its details too; the strip is before the protocols split.
+#[tokio::test]
+async fn strip_photo_details_from_a_jmap_send() {
+    let s = sender(&[], &[]).await;
+    let path = format!(
+        "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let original = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut draft = s.draft("Photo");
+    draft.attachments.push(mailcrane_mime::OutgoingAttachment {
+        filename: "beach.jpg".into(),
+        mime_type: "image/jpeg".into(),
+        bytes: original,
+    });
+    mailcrane_core::compose::send(&s.store, &s.secrets, &draft, &s.options())
+        .await
+        .expect("sent");
+    let submissions = s.server.submissions();
+    assert_eq!(submissions.len(), 1);
+    let raw = s
+        .server
+        .email_raw(&submissions[0].email_id)
+        .expect("the message on the server");
+    let files = mailcrane_mime::attachments_of(&raw).expect("parse");
+    assert_eq!(files.len(), 1);
+    for detail in [
+        "ExampleCam",
+        "Ann Example",
+        "owner@example.org",
+        "12.345678",
+    ] {
+        assert!(
+            !files[0]
+                .bytes
+                .windows(detail.len())
+                .any(|w| w == detail.as_bytes()),
+            "{detail} reached the server"
+        );
+    }
 }

@@ -1,0 +1,21 @@
+From MAILER-DAEMON Mon Jan  1 10:00:00 2024
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+From: Mail System Internal Data <MAILER-DAEMON@example.org>
+Subject: DON'T DELETE THIS MESSAGE -- FOLDER INTERNAL DATA
+Message-ID: <1704103200@example.org>
+X-IMAP: 1704103200 0000000002
+Status: RO
+
+This text is part of the internal format of your mail folder, and is not
+a real message.  It is created automatically by the mail system software.
+
+From MAILER-DAEMON Tue Jan  2 10:00:00 2024
+From: Mail Delivery System <MAILER-DAEMON@example.org>
+To: ann@example.org
+Subject: Undelivered Mail Returned to Sender
+Date: Tue, 2 Jan 2024 09:59:00 +0000
+Message-ID: <bounce@example.org>
+
+The quoted line below is text, not mboxrd quoting:
+>From the original message
+
