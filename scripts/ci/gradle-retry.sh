@@ -16,8 +16,8 @@
 # attempt 3 is twice that. GRADLE_RETRY_429_FLOORS="<a>,<b>" (whole seconds) raises them to at least <a> and <b>: the
 # nightly sets 120,300 (#3134: the nightly of 26 Dec failed three times inside one 90 s rate-limit window), and so do
 # every Android step of ci.yml and cache-warm.yml (#3197: waits of 60 s and 120 s ejected a PR from the merge queue,
-# run 52253482779). Three 429s then cost about 7 minutes of sleep (a step with no 429 pays nothing), so ci.yml's
-# android-apk job, which runs android-release too, has 45 minutes. Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
+# run 52253482779). Three 429s then cost about 7 minutes of sleep (a step with no 429 pays nothing), so the
+# Android jobs of both have 40 minutes, and ci.yml's android-apk, which runs android-release too, 60. Attempt 3 runs only if attempt 2 was rate limited too and passes the checks, so a real compile, test or
 # lint failure, or a different resolution error, on attempt 2 ends it. A 429 on attempt 3 ends the step with an error line that names it.
 # Every other resolution error keeps its single retry (2 attempts) after <wait-seconds> exactly. The tests stub sleep,
 # so the 429 floors cost them no time. Callers: release.yml's nightly

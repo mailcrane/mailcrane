@@ -879,7 +879,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 40, not 30 (#3197): a green run takes up to 13 min, and a 429 storm adds two failed attempts (about 6 and 3 min)
+    # and the 120 s + 300 s floor waits before the attempt that passes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -902,7 +904,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 40, not 30 (#3197): a green run takes up to 13 min, and a 429 storm adds two failed attempts (about 6 and 3 min)
+    # and the 120 s + 300 s floor waits before the attempt that passes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -936,9 +940,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.apk == 'true'
     runs-on: ubuntu-latest
-    # 45, not 30 (#3197): a green merge_group/push run takes up to 26 min (android-apk then android-release), and a
-    # 429 storm on the first step adds two failed attempts (about 6 and 3 min) and 7 min of floor waits.
-    timeout-minutes: 45
+    # 60, not 30 (#3197): a green merge_group/push run takes up to 26 min (android-apk then android-release), and a
+    # 429 storm on each of the two steps adds two failed attempts (about 6 and 3 min) and 7 min of floor waits.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
