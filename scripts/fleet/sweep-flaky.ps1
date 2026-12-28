@@ -180,6 +180,10 @@ function Read-FlakyState([string] $Path) {
         $o = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
         $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{}; hits = @(@($o.hits) | Where-Object { $_ -and $_.test -and $_.at -and (Test-FlakyDate $_.at) }); repeatFilledAt = $o.repeatFilledAt; mgWritten = @{} }
         foreach ($k in 'jobs', 'logs', 'issues', 'mgWritten') { if ($o.$k) { foreach ($p in $o.$k.PSObject.Properties) { $s[$k][$p.Name] = $p.Value } } }
+        # Before #3191 a job list or a name list could be saved nested (one job holding every id, a list inside the list):
+        # such an entry is dropped, so the next sweep reads it again.
+        foreach ($key in @($s.jobs.Keys)) { if (@(@($s.jobs[$key].jobs) | Where-Object { $_ -and ($_.Id -is [array] -or $_.Name -is [array]) }).Count -gt 0) { $s.jobs.Remove($key) } }
+        foreach ($key in @($s.logs.Keys)) { if (@(@($s.logs[$key].names) | Where-Object { $_ -is [array] }).Count -gt 0) { $s.logs.Remove($key) } }
         return $s
     } catch { return $empty }
 }
@@ -573,6 +577,10 @@ function Get-MergeGroupFailRows($Io, $State, [datetime] $Now, [string] $Repo = '
     $ledger = if ($NoLedger) { @{} } else { $State.mgWritten }
     $opened = @{}   # search name -> the issue row opened in this call (the search index lags)
     if (-not $State.listing) { return [pscustomobject]@{ Rows = @(); Notes = @() } }
+    # Only this sweep's run list: an old one (the listing could not be read) could write for runs long past the ledger.
+    if (-not (Test-FlakyFresh $State.listing $now $FlakyListingTtl)) {
+        return [pscustomobject]@{ Rows = @(); Notes = @('merge-group fail: skipped, the run list could not be read this sweep.') }
+    }
     $writes = @{ n = 0 }
     $runs = @(@($State.listing.runs) | Where-Object {
             $_ -and "$($_.event)" -eq 'merge_group' -and "$($_.conclusion)" -in 'failure', 'timed_out', 'cancelled' -and $_.created_at -and (Test-FlakyDate $_.created_at) } |
@@ -619,7 +627,8 @@ function Get-MergeGroupFailRows($Io, $State, [datetime] $Now, [string] $Repo = '
                 else {
                     $seg = Get-FlakySearchName $name
                     $ik = $seg.ToLowerInvariant()
-                    $wk = "$([int64]$r.id)|$ik"
+                    # The ledger holds the whole name: two tests that share a last segment are two writes.
+                    $wk = "$([int64]$r.id)|$($name.ToLowerInvariant())"
                     $found = $null
                     if (Test-FlakyFresh $State.issues[$ik] $now $FlakyIssueTtl) { $found = @($State.issues[$ik].found) }
                     else {
@@ -648,7 +657,7 @@ function Get-MergeGroupFailRows($Io, $State, [datetime] $Now, [string] $Repo = '
                             $ok = $null
                             try { $ok = & $Io.FileIssue @{ Kind = 'comment'; Number = $issueNo; Body = $body } } catch { $ok = $null }
                             if ($ok) { $ledger[$wk] = @{ at = $iso; issue = $issueNo }; $status = "filed #$issueNo (run link added)" }
-                            else { $status = 'issue search failed (the comment could not be written)' }
+                            else { $status = 'issue search failed (the comment could not be written)'; $flag = $true }
                         }
                     } elseif ($issue -and $issue.Since) {
                         # Closed after this run: the fix came after the failure, nothing new to file.
@@ -670,7 +679,7 @@ function Get-MergeGroupFailRows($Io, $State, [datetime] $Now, [string] $Repo = '
                             $opened[$ik] = [pscustomobject]@{ number = $issueNo; title = "Flaky: $span"; state = 'OPEN'; authorAssociation = 'OWNER'; closedAt = $null }
                             if (-not $NoLedger) { $State.issues[$ik] = @{ at = $iso; found = @(@($found) + @($opened[$ik])) } }
                             $status = "filed #$issueNo (opened)"
-                        } else { $status = 'issue search failed (the issue could not be opened)' }
+                        } else { $status = 'issue search failed (the issue could not be opened)'; $flag = $true }
                     }
                 }
                 $rows += [pscustomobject][ordered]@{

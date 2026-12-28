@@ -2573,6 +2573,29 @@ $mg8 = Invoke-Mg $mgBase $null $mgNow @{ Issues = { param($n) $null } }
 Check ($mg8.Rows.Count -eq 1 -and $mg8.Rows[0].text -eq "MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  issue search failed  $mgLink" -and $mg8.Writes.Count -eq 0) "MERGE-GROUP FAIL: a failed search prints the row (got '$(@($mg8.Rows).text)')"
 $mg8b = Invoke-Mg (Merge-Fl $mgBase @{ flakyWriteFail = $true })
 Check ($mg8b.Rows.Count -eq 1 -and $mg8b.Rows[0].text -match 'issue search failed \(the issue could not be opened\)' -and $mg8b.State.mgWritten.Count -eq 0) "MERGE-GROUP FAIL: a failed write prints the row and is tried again next sweep (got '$(@($mg8b.Rows).text)')"
+Check ($mg8b.Rows[0].flagged) 'MERGE-GROUP FAIL: an issue that could not be opened flags the row (exit 1)'
+$mg8d = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen; flakyComments = @{ '3200' = @('x') }; flakyWriteFail = $true })
+Check ($mg8d.Rows.Count -eq 1 -and $mg8d.Rows[0].text -match 'the comment could not be written' -and $mg8d.Rows[0].flagged) "MERGE-GROUP FAIL: a comment that could not be written flags the row (got '$(@($mg8d.Rows).text)')"
+# Two tests that share a last segment are two writes in the ledger, not one.
+$mgSameSeg = "        FAIL [   1.0s] crate-a mod_x::it_parses`n        FAIL [   1.0s] crate-b mod_y::it_parses"
+$mg8e = Invoke-Mg (Merge-Fl $mgBase @{ flakyLogs = @{ '161529324608' = $mgSameSeg } })
+Check ($mg8e.Rows.Count -eq 2 -and $mg8e.Writes.Count -eq 2 -and $mg8e.State.mgWritten.Count -eq 2) "MERGE-GROUP FAIL: two tests with one last segment are written twice (got $($mg8e.Writes.Count) writes, $($mg8e.State.mgWritten.Count) ledger)"
+# An old run list (this sweep could not read one) writes nothing.
+$mg8fState = Read-FlakyState ''
+$mg8fState.listing = @{ at = $mgNow.AddDays(-8).ToString('o'); runs = @((& $mgRun)) }
+$mg8fIo = New-FlakyFixtureIo (ConvertTo-FlFixture $mgBase)
+$mg8fRes = Get-MergeGroupFailRows $mg8fIo $mg8fState $mgNow 'mailcrane/mailcrane'
+$mg8fW = & $mg8fIo.Writes
+Check (@($mg8fRes.Rows).Count -eq 0 -and @($mg8fW).Count -eq 0 -and (@($mg8fRes.Notes) -join ' ') -match 'run list could not be read') "MERGE-GROUP FAIL: an old run list gives no row and no write (got '$(@($mg8fRes.Notes) -join ' ')')"
+# A cache saved nested before #3191 (one job holding every id, a list in the name list) is dropped on read.
+$mgNestFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-mg-nest-$PID.json"
+try {
+    $nest = @{ jobs = @{ '1/1' = @{ at = $mgNow.ToString('o'); jobs = @(@{ Id = @('5001', '5002'); Name = @('a', 'b'); Step = @('s', 's') }) }; '2/1' = @{ at = $mgNow.ToString('o'); jobs = @(@{ Id = '7'; Name = 'test'; Step = 's' }) } }
+        logs = @{ '1/1/5' = @{ at = $mgNow.ToString('o'); names = @(, @('x y', 'x z')) }; '2/1/7' = @{ at = $mgNow.ToString('o'); names = @('x y') } } }
+    Set-Content -LiteralPath $mgNestFile -Encoding utf8 -Value ($nest | ConvertTo-Json -Depth 12)
+    $nestState = Read-FlakyState $mgNestFile
+    Check (-not $nestState.jobs.ContainsKey('1/1') -and $nestState.jobs.ContainsKey('2/1') -and -not $nestState.logs.ContainsKey('1/1/5') -and $nestState.logs.ContainsKey('2/1/7')) "MERGE-GROUP FAIL: nested cache entries from before the fix are dropped, others kept (jobs: $($nestState.jobs.Keys -join ','); logs: $($nestState.logs.Keys -join ','))"
+} finally { Remove-Item -LiteralPath $mgNestFile -ErrorAction SilentlyContinue }
 $mg8c = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen }) $null $mgNow @{ Comments = { param($n) throw 'gh broke' } }
 Check ($mg8c.Rows.Count -eq 1 -and $mg8c.Rows[0].text -match 'issue search failed' -and $mg8c.Writes.Count -eq 0) 'MERGE-GROUP FAIL: a throwing comment read is a row, not an error'
 $mg8d = Invoke-Mg (Merge-Fl $mgBase @{ flakyRuns = @((& $mgRun), (& $mgRun 800 'failure')) }) $null $mgNow @{ Jobs = { param($id, $att) if ("$id" -eq '800') { throw 'boom' } else { , @($mgJobs) } } }

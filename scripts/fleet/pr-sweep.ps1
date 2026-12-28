@@ -6,8 +6,8 @@ One table of every open PR's real state, so nothing sits conflicting, red or cle
 FLAKY REPEAT (#2553, sweep-flaky.ps1): a test that failed in CI in 2 or more distinct PRs (or main) in 7 days, from re-run passes,
 merge-queue ejections and failed pushes to main, with its Flaky: issue or UNFILED; UNFILED fails the sweep, `flakyRepeat` in -Out json.
 MERGE-GROUP FAIL (#3191, sweep-flaky.ps1): each failing test of a failed merge-queue run in 24 h (PR, job, test, its Flaky:
-issue, the run link). The live table sweep opens one Flaky: issue per test, or adds the run link to the open one (at most 5
-writes a sweep; -NoIssueWrites only prints them); it never re-queues, labels or comments on the PR. `mergeGroupFail` in -Out json.
+issue, the run link). The lead's live table sweep (DEV_SYNC_SEAT mailbot.lead) opens one Flaky: issue per test, or adds the run link to the open one (at most 5
+writes a sweep; on another seat or with -NoIssueWrites it only prints them); it never re-queues, labels or comments on the PR. `mergeGroupFail` in -Out json.
 Read-only apart from the schedule kick (below) and those issue writes. One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
 Each row has:
 - the merge state (mergeable, mergeStateStatus);
@@ -1722,15 +1722,17 @@ if ($flakyFixture -or $flakyLive) {
             $flakyNow = $Now.ToUniversalTime()
             $flakyRes = Get-FlakeTestRows $flakyIo $flakyState $flakyNow
             # MERGE-GROUP FAIL (#3191), before FLAKY REPEAT so its log reads note when more than 5 tests failed.
-            # A dry run (-NoIssueWrites) swaps the live writer for the fixture's recorder.
+            # The issues are written only by the lead's live sweep (they are signed mailbot.lead); any other seat, and a dry
+            # run (-NoIssueWrites), swaps the live writer for the fixture's recorder.
             try {
                 $mgIo = $flakyIo
-                if ($NoIssueWrites -and -not $flakyFixture) {
+                $mgDry = $NoIssueWrites -or ("$env:DEV_SYNC_SEAT" -notmatch '^(mailbot\.)?lead$')
+                if ($mgDry -and -not $flakyFixture) {
                     $rec = New-FlakyFixtureIo ([pscustomobject]@{})
                     $mgIo = @{}; foreach ($k in $flakyIo.Keys) { $mgIo[$k] = $flakyIo[$k] }
                     $mgIo.FileIssue = $rec.FileIssue; $mgIo.Writes = $rec.Writes
                 }
-                $mgRes = Get-MergeGroupFailRows $mgIo $flakyState $flakyNow $Repo -NoLedger:($flakyFixture -or $NoIssueWrites)
+                $mgRes = Get-MergeGroupFailRows $mgIo $flakyState $flakyNow $Repo -NoLedger:($flakyFixture -or $mgDry)
                 $mergeGroupFail = @($mgRes.Rows); $flakyNotes += @($mgRes.Notes)
                 if ($mgIo.ContainsKey('Writes')) { $mgW = & $mgIo.Writes; $mergeGroupWrites = @($mgW) }
             } catch { $flakyNotes += "merge-group fail: the check failed ($($_.Exception.Message))." }
