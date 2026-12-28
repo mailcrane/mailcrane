@@ -47,6 +47,19 @@ fn client_config(extra_roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>, Unsubscri
     Ok(Arc::new(config))
 }
 
+/// A failed handshake is `Tls` only when TLS itself said no (a certificate
+/// the verifier refused, an alert); a connection that dropped or reset
+/// mid-handshake is `Network`, so one-click stays for another try.
+fn handshake_error(e: &std::io::Error) -> UnsubscribeError {
+    if e.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some())
+    {
+        UnsubscribeError::Tls
+    } else {
+        UnsubscribeError::Network
+    }
+}
+
 /// The request bytes for `url` (already checked to be `https`).
 pub(crate) fn request(url: &url::Url) -> Option<String> {
     let host = url.host_str()?;
@@ -103,7 +116,7 @@ async fn post_inner(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<u16, Unsu
     let mut tls = connector
         .connect(name, tcp)
         .await
-        .map_err(|_| UnsubscribeError::Tls)?;
+        .map_err(|e| handshake_error(&e))?;
     tls.write_all(request.as_bytes())
         .await
         .map_err(|_| UnsubscribeError::Network)?;

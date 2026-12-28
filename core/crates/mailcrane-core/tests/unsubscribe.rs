@@ -165,6 +165,23 @@ async fn an_http_2_status_line_is_a_network_failure() {
     assert!(matches!(got, Err(UnsubscribeError::Network)), "{got:?}");
 }
 
+/// A connection dropped during the TLS handshake is the network, not the
+/// certificate: the next tap may try one-click again.
+#[tokio::test]
+async fn a_connection_dropped_in_the_handshake_is_a_network_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    let got = post_one_click(&format!("https://127.0.0.1:{port}/u"), &[]).await;
+    assert!(matches!(got, Err(UnsubscribeError::Network)), "{got:?}");
+}
+
 #[tokio::test]
 async fn an_untrusted_certificate_is_refused_before_sending() {
     let server = FakeHttps::builder().start().await.expect("server");
