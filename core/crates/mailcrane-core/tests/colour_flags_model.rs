@@ -20,8 +20,11 @@
 //!   replayed, doesn't take it away. A colour shown only by a stale mirror (another client
 //!   changed it, not synced yet) isn't the user's, so a sync may take it away (#1309).
 //!
-//! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
-//! the step kinds); `PROPTEST_CASES` overrides it, for a long soak.
+//! 32 cases under nextest's `ci` profile and 96 elsewhere, the nightly included ([`cases_for`],
+//! #3178); `PROPTEST_CASES` overrides both, for a long soak. On a debug build on Windows, 96
+//! cases took about 100 s locally (185 s before each case copied a migrated store, #3178) and
+//! 394 to 444 s on Windows CI before that change; Linux CI took 103 to 180 s. Each run draws new
+//! cases, so its time varies by tens of seconds.
 
 // Lets clippy's test allowances (clippy.toml) cover the helpers too.
 #![cfg(test)]
@@ -37,6 +40,7 @@ use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const USER: &str = "alice@example.org";
@@ -245,6 +249,23 @@ fn db_path(dir: &Path) -> PathBuf {
     dir.join("m.db")
 }
 
+/// A database file already migrated to the newest schema, made once per test process (#3178).
+/// Each case starts from a copy of it: running every migration for each case took about half
+/// the run (0.9 s of a 1.9 s case on Windows). The store is closed before the file is read, so
+/// its WAL is checkpointed and gone. [`Harness::upgrade_from_37`] still migrates for real.
+fn migrated_db() -> &'static [u8] {
+    static TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        drop(Store::open(db_path(dir.path())).expect("store"));
+        assert!(
+            !dir.path().join("m.db-wal").exists(),
+            "the template store left a WAL behind"
+        );
+        std::fs::read(db_path(dir.path())).expect("template")
+    })
+}
+
 /// The client's wait for each IMAP command (#3174). The fake server is local, so a command
 /// answers in milliseconds; 2 s was tripped on a loaded Windows runner, the case failed, and
 /// every shrink step tripped it again until nextest's 600 s limit. 15 s leaves load no room to
@@ -313,6 +334,7 @@ impl Harness {
             .set_bump_modseq_on_session_end(case.bump)
             .await;
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(db_path(dir.path()), migrated_db()).expect("copy the migrated store");
         let store = Store::open(db_path(dir.path())).expect("store");
         let account = store
             .insert_account(&NewAccount {
@@ -1021,11 +1043,54 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// How many cases the property runs (#3178): [`cases_for`] with this process's environment.
 fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(96)
+    cases_for(
+        std::env::var("PROPTEST_CASES").ok().as_deref(),
+        std::env::var("NEXTEST_PROFILE").ok().as_deref(),
+    )
+}
+
+/// `PROPTEST_CASES` when it is a positive number (a long soak); else 32 under nextest's `ci`
+/// profile (PR and merge-group runs, `release.yml`, and a local `cargo nextest run --profile
+/// ci`); else 96 (the nightly with its new seed each night, and a local run). 96 cases took 394
+/// to 444 s of nextest's 600 s on Windows CI (#3178), so a slow runner could fail a passing run
+/// and eject an unrelated PR from the merge queue; the nightly is the net for what 32 misses.
+/// Takes the values rather than reading them, so its test doesn't touch the environment.
+fn cases_for(proptest_cases: Option<&str>, nextest_profile: Option<&str>) -> u32 {
+    if let Some(n) = proptest_cases
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+    {
+        return n;
+    }
+    if nextest_profile == Some("ci") {
+        32
+    } else {
+        96
+    }
+}
+
+/// The case count per environment (#3178), from the numbers in the spec, not from `cases_for`.
+#[test]
+fn the_case_count_follows_the_profile() {
+    assert_eq!(cases_for(None, None), 96, "a local run");
+    assert_eq!(cases_for(None, Some("nightly")), 96, "the nightly");
+    assert_eq!(cases_for(None, Some("default")), 96, "nextest's default");
+    assert_eq!(cases_for(None, Some("ci")), 32, "PR and merge-group runs");
+    assert_eq!(cases_for(Some("500"), Some("ci")), 500, "a soak wins on CI");
+    assert_eq!(cases_for(Some("7"), None), 7, "a soak wins locally");
+    assert_eq!(cases_for(Some("0"), Some("ci")), 32, "zero falls through");
+    assert_eq!(
+        cases_for(Some("lots"), None),
+        96,
+        "not a number falls through"
+    );
+    assert_eq!(
+        cases_for(Some(""), Some("nightly")),
+        96,
+        "empty falls through"
+    );
 }
 
 proptest! {

@@ -16,16 +16,19 @@ test-threads = 4
 # CI: one test process per CPU (a runner has nothing else to run). A test is
 # named as slow after 60 s and stopped after 6 minutes, so a hung test fails
 # the job by name instead of running into its timeout: each windows test
-# shard fits the build and its half of the tests into 30 minutes (#1617), and
-# the slowest test (a colour-flags property test) takes 3 to 4 minutes there.
+# shard fits the build and its half of the tests into 30 minutes (#1617).
+# The slowest test, the colour-flags property test, runs 32 cases under this
+# profile (#3178); its 96 took 394 to 444 s on Windows CI before #3178.
 # nextest retries nothing by default: a flaky test should fail, and be fixed.
 [profile.ci]
 test-threads = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
 failure-output = "immediate-final"
 
-# The colour-flags model test takes 3 to 4 minutes on Windows: it gets 10, so
-# a slow runner doesn't fail it while every other test keeps the 6-minute stop.
+# The colour-flags model test took 394 to 444 s on Windows CI with 96 cases;
+# #3178 cut it to 32 cases here and made each case cheaper. It keeps 10
+# minutes until two merge groups show it under 180 s, then the lead may lower
+# it; every other test keeps the 6-minute stop.
 # It hashes onto one of CI's four Windows shards (hash:m/4); the doctests run
 # in the last part and the fixture lib runs are split like the rest (xtask,
 # #1617, #2543), so renaming it can move it: check the shards' times if you do.
