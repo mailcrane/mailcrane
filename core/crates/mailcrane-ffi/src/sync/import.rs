@@ -1,13 +1,15 @@
 //! Importing mbox and `.eml` files into a folder from the apps (#3026).
 //! The types are in `crate::import`; the core reads and uploads.
 
+use super::jmap::{JobError, JobStop};
 use super::*;
 use crate::import::{
     ImportByteSource, ImportCancelToken, ImportFailure, ImportProgress, ImportReport, SourceReader,
     Watch,
 };
 use mailcrane_core::import::{
-    Batch, ImportReport as CoreImportReport, ImportRun, ImportSource, BATCH_MESSAGES,
+    Batch, ImportError, ImportReport as CoreImportReport, ImportRun, ImportSource, ImportStopped,
+    BATCH_MESSAGES,
 };
 use mailcrane_store::Protocol;
 
@@ -166,16 +168,20 @@ impl SyncEngine {
         loop {
             let report = run.report();
             let batch_watch = watch.clone();
-            let ran = self.run_jmap_user(account, move |syncer| {
+            // A stop is the job's error, so a rejected password in it is
+            // recorded as for any other JMAP call (#3218).
+            let ran = self.run_jmap_user_job(account, move |syncer| {
                 Box::pin(async move {
-                    let batch = run.jmap_batch(syncer, account, folder, &batch_watch).await;
+                    let batch = run
+                        .jmap_batch(syncer, account, folder, &batch_watch)
+                        .await?;
                     Ok((run, batch))
                 })
             });
             match ran {
-                Some(Ok((_, Ok(Batch::Done(report))))) => return Ok(report.into()),
-                Some(Ok((next, Ok(Batch::More)))) => run = next,
-                Some(Ok((_, Err(stopped)))) => return Err(stopped.into()),
+                Some(Ok(Ok((_, Batch::Done(report))))) => return Ok(report.into()),
+                Some(Ok(Ok((next, Batch::More)))) => run = next,
+                Some(Ok(Err(stop))) => return Err(stop_failure(stop)),
                 Some(Err(SyncFailure::Failed { kind })) => {
                     return Err(ImportFailure::Sync {
                         kind,
@@ -184,6 +190,26 @@ impl SyncEngine {
                 }
                 None => return Err(ImportFailure::Unsupported),
             }
+        }
+    }
+}
+
+/// What an import stopped by its own error reports: the stop's failure,
+/// with a rejected password's kind as `jmap_inner` recorded it (#3218).
+fn stop_failure(stop: JobStop<ImportStopped>) -> ImportFailure {
+    let mut failure = ImportFailure::from(stop.error);
+    if let (Some(rejection), ImportFailure::Sync { kind, .. }) = (stop.rejection, &mut failure) {
+        *kind = rejection.into();
+    }
+    failure
+}
+
+impl JobError for ImportStopped {
+    fn rejects_password(&self) -> bool {
+        match &*self.error {
+            ImportError::Jmap(e) => CoreSyncError::Jmap(e.clone()).rejects_password(),
+            // Not the JMAP server's answer to the password.
+            _ => false,
         }
     }
 }

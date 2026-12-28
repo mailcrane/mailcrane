@@ -139,6 +139,9 @@ struct State {
     failing_blobs: std::collections::BTreeMap<String, u16>,
     /// Whether uploads answer HTTP 403 (#814).
     refuse_uploads: bool,
+    /// [`FakeJmap::fail_uploads_after`]: the uploads still accepted, then
+    /// the HTTP status every later upload answers (#3218).
+    uploads_before_failing: Option<(usize, u16)>,
     /// Whether every request answers HTTP 401, as after the user revoked
     /// the password at the provider (#1814 review).
     password_revoked: bool,
@@ -418,6 +421,20 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether this upload fails ([`FakeJmap::fail_uploads_after`]); one that
+/// doesn't is counted against the uploads still accepted.
+fn upload_fails(state: &Mutex<State>) -> bool {
+    let mut state = lock(state);
+    match state.uploads_before_failing.as_mut() {
+        None => false,
+        Some((0, _)) => true,
+        Some((left, _)) => {
+            *left = left.saturating_sub(1);
+            false
+        }
+    }
 }
 
 impl FakeJmapBuilder {
@@ -843,6 +860,14 @@ impl FakeJmap {
     /// From now on, every upload answers HTTP 403 (RFC 8620 §6.1, #814).
     pub fn refuse_uploads(&self) {
         lock(&self.state).refuse_uploads = true;
+    }
+
+    /// From now on, `n` more uploads are accepted, then every upload
+    /// answers HTTP `status` with an empty body, as a server that rejects
+    /// the password partway through an import does (401, RFC 9110
+    /// §15.5.2) or fails for now (#3218).
+    pub fn fail_uploads_after(&self, n: usize, status: u16) {
+        lock(&self.state).uploads_before_failing = Some((n, status));
     }
 
     /// From now on, every API request answers HTTP 403, as a server refusing
@@ -2179,6 +2204,13 @@ async fn jmap_response(
         "/upload/A1/" if is_post && lock(&config.state).refuse_uploads => {
             reply(StatusCode::FORBIDDEN, String::new(), None)
         }
+        "/upload/A1/" if is_post && upload_fails(&config.state) => {
+            let status = lock(&config.state)
+                .uploads_before_failing
+                .map_or(500, |(_, status)| status);
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            reply(status, String::new(), None)
+        }
         "/upload/A1/" if is_post => {
             let content_type = request
                 .headers()
@@ -2213,7 +2245,7 @@ async fn jmap_response(
                     .is_none_or(|id| text.contains(&format!("\"{id}\"")));
                 if let Some(left) = state.email_gets_before_failing.as_mut() {
                     if *left > 0 && text.contains("\"Email/get\"") {
-                        *left -= 1;
+                        *left = left.saturating_sub(1);
                         named = false;
                     }
                 }
