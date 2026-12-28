@@ -95,7 +95,7 @@ These are known and tracked. You don't need to report them, but tell us on the i
 - **Search** doesn't find mail that's still waiting in the Outbox ([#1302](https://github.com/mailcrane/mailcrane/issues/1302)).
 - **Screen readers and very large text** have gaps. The full accessibility pass comes after the alpha ([#68](https://github.com/mailcrane/mailcrane/issues/68)).
 - **OpenPGP and S/MIME** encryption are built but unfinished. Their screens are on in the nightly test build only ([#529](https://github.com/mailcrane/mailcrane/issues/529)). Don't depend on them for anything you can't afford to get wrong.
-- **Importing and blocking** have no screens yet: the app can't import mbox or `.eml` files, or block a sender, until they land ([#3027](https://github.com/mailcrane/mailcrane/issues/3027)).
+- **Importing and blocking** have no screens yet: the app can't import mbox or `.eml` files, or block a sender, until they land ([#3027](https://github.com/mailcrane/mailcrane/issues/3027), [#3025](https://github.com/mailcrane/mailcrane/issues/3025)).
 - **Coming in the first alpha updates:** templates and canned replies ([#253](https://github.com/mailcrane/mailcrane/issues/253)), settings backup to an encrypted file ([#254](https://github.com/mailcrane/mailcrane/issues/254)) and an attachments browser ([#261](https://github.com/mailcrane/mailcrane/issues/261)).
 - The rest of the current list is on GitHub: [open issues labelled alpha-known](https://github.com/mailcrane/mailcrane/issues?q=is%3Aissue+is%3Aopen+label%3Aalpha-known).
 
