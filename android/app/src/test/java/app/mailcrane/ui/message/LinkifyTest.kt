@@ -301,6 +301,21 @@ class LinkifyTest {
     }
 
     @Test
+    fun a_link_glued_on_by_an_invisible_character_is_not_linked() {
+        // One underline would open two places (#3159 review): "…/a" then, unseen, "www.evil.example/login".
+        assertEquals(whole("https://example.org/a"), links("https://example.org/a\u2060www.evil.example/login"))
+        for (c in invisible) {
+            assertEquals(name(c), whole("https://example.org/a"), links("https://example.org/a${c}https://b.example"))
+            assertEquals(name(c), whole("https://example.org/a"), links("https://example.org/a$c${c}bob@b.example"))
+        }
+        // Anything visible between them, a space here, keeps them apart.
+        assertEquals(
+            whole("https://example.org/a") + whole("https://b.example"),
+            links("https://example.org/a \u2060https://b.example"),
+        )
+    }
+
+    @Test
     fun a_hangul_filler_alone_as_the_host_links_nothing() {
         assertTrue(links("https://\u3164").isEmpty())
         assertTrue(links("https://\u3164.example.org").isEmpty())
@@ -329,6 +344,9 @@ class LinkifyTest {
         assertEquals(whole(link), links(link))
         val two = "https://example.org/$scotland$scotland"
         assertEquals(whole(two), links(two))
+        // Right after the scheme too.
+        assertEquals(whole("https://\uD83C\uDFF4.example.org/"), links("https://\uD83C\uDFF4.example.org/"))
+        assertEquals(whole("https://$scotland.example.org/"), links("https://$scotland.example.org/"))
         // A black flag with no tags is an ordinary character in a link.
         assertEquals(whole("https://example.org/\uD83C\uDFF4/x"), links("https://example.org/\uD83C\uDFF4/x"))
     }
@@ -340,6 +358,16 @@ class LinkifyTest {
         assertEquals(whole("https://example.org/$scotland"), links("https://example.org/$scotland${tag}b"))
         assertEquals(whole("https://example.org/a"), links("https://example.org/a${tag}b"))
         assertEquals(whole("https://example.org/\uD83C\uDFF4"), links("https://example.org/\uD83C\uDFF4${tag}b"))
+    }
+
+    @Test
+    fun the_preview_cut_does_not_leave_half_a_flag() {
+        // The cut at LINK_PREVIEW_SHOWN_CHARS falls inside the flag: its tags would be left, drawn as nothing.
+        val head = "https://example.org/" + "a".repeat(LINK_PREVIEW_SHOWN_CHARS - 24)
+        val shown = shownPreviewUrl(head + scotland + "b".repeat(100))
+        assertEquals(head + "\uD83C\uDFF4…", shown)
+        // A flag wholly before the cut is kept.
+        assertEquals("https://example.org/$scotland", shownPreviewUrl("https://example.org/$scotland"))
     }
 
     @Test

@@ -301,7 +301,7 @@ data class LinkPreview(
      * isn't quite the one Open goes to (#3159). ZWNJ and ZWJ don't count: they're ordinary text. Nor do the tags of a
      * flag such as Scotland's.
      */
-    val hiddenChars: Boolean get() = holdsLinkStops(url)
+    val hiddenChars: Boolean = holdsLinkStops(url)
 }
 
 /** How "Unsubscribe" will work for a message, best first (M4-10). */

@@ -1498,7 +1498,7 @@ private val BIDI_CONTROLS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS\\u200
 /**
  * The bidi controls and invisible characters that end a plain-text link and that the link preview drops (#1964), as
  * the inside of a character class: Unicode's Default_Ignorable_Code_Point set (the same list as `DEFAULT_IGNORABLE` in
- * `ui/text/Bidi.kt`) without the characters ordinary text needs, plus the Hangul fillers (#3159). Each is drawn as
+ * `ui/text/Bidi.kt`) without the characters ordinary text needs; the Hangul fillers are in it too (#3159). Each is drawn as
  * nothing, so a link carrying one would look like an address it isn't. [BIDI_CONTROLS] adds back the zero-width
  * non-joiner and joiner (U+200C, U+200D): they reorder nothing and are ordinary parts of words in Persian, Indic
  * scripts and emoji, so a link keeps them (#1964 review). Also left out, for the same reason: the variation selectors
@@ -1520,6 +1520,9 @@ private const val LINK_STOP_CHARS =
 private const val EMOJI_TAG_SEQUENCE =
     "\\x{1F3F4}\\x{E0067}\\x{E0062}" +
         "(?:\\x{E0065}\\x{E006E}\\x{E0067}|\\x{E0073}\\x{E0063}\\x{E0074}|\\x{E0077}\\x{E006C}\\x{E0073})\\x{E007F}"
+
+/** A run of [LINK_STOP_CHARS] and nothing else, as between two links that would draw as one. */
+private val LINK_STOP_RUN = Regex("[$LINK_STOP_CHARS]+")
 
 /** [LINK_STOP_CHARS] as a pattern, for the link preview; a flag's tag sequence is group 1, so it can be kept. */
 private val LINK_STOPS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS]")
@@ -1836,7 +1839,7 @@ internal fun formatFullDate(
 // wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """(?:\b|(?<=[$LINK_STOP_CHARS]))(?i:https?://|www\.)$LINK_CHAR+""" +
+        """(?:\b|(?<=[$LINK_STOP_CHARS]))(?i:https?://|www\.)(?=[^\s<>"$LINK_STOP_CHARS])$LINK_CHAR*""" +
             """(?:(?:$EMOJI_TAG_SEQUENCE|\x{1F3F4})$LINK_CHAR*){0,$MAX_LINK_FLAGS}""" +
             """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
             """\.[A-Za-z]{2,}\b""",
@@ -1978,8 +1981,14 @@ internal fun linkify(
         // One matcher for every find, so `\G` is where the previous match ended.
         val matcher = LINK.matcher(text)
         val scope = BidiScope(text)
+        // Where the previous match ended: a link that starts after nothing but stop characters would draw as part of
+        // it, one underline that opens two places, so it isn't linked (#3159 review).
+        var previousEnd = -1
         while (matcher.find()) {
             val start = matcher.start()
+            val joined = previousEnd in 0 until start && LINK_STOP_RUN.matches(text.subSequence(previousEnd, start))
+            previousEnd = matcher.end()
+            if (joined) continue
             // An override or embedding opened before the link could draw it out of order (#1964 review).
             if (!scope.inOrderAt(start)) continue
             var end = matcher.end()
