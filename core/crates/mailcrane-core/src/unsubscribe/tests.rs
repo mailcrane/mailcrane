@@ -506,10 +506,10 @@ fn ways_split_over_two_signed_lines_keep_one_click() {
     );
 }
 
-/// #3160 review: each line is parsed on its own. An unclosed `<` doesn't reach into the next
-/// line, and a bare URI on one line is read when another line uses brackets.
+/// #3160 review: each line is parsed on its own, so an unclosed `<` doesn't reach into the next
+/// line.
 #[test]
-fn each_list_unsubscribe_line_is_parsed_on_its_own() {
+fn an_unclosed_bracket_stays_in_its_line() {
     let truncated = "<https://a.example/u\r\nList-Unsubscribe: <mailto:u@example.org>";
     let o = options_from_raw(&raw(None, "news@example.net", truncated, None)).expect("options");
     assert_eq!(
@@ -517,7 +517,12 @@ fn each_list_unsubscribe_line_is_parsed_on_its_own() {
         Some("u@example.org")
     );
     assert_eq!(o.web, None);
+}
 
+/// #3160 review: bracket or bare mode is chosen per line, so a bare URI on one line is read when
+/// another line uses brackets.
+#[test]
+fn a_bare_line_is_read_beside_a_bracketed_one() {
     let mixed = "<mailto:u@example.org>\r\nList-Unsubscribe: https://example.org/u";
     let o = options_from_raw(&raw(None, "news@example.net", mixed, None)).expect("options");
     assert_eq!(
