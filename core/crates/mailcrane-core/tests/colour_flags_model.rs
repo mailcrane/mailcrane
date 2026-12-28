@@ -1055,7 +1055,10 @@ fn cases() -> u32 {
 /// profile (PR and merge-group runs, `release.yml`, and a local `cargo nextest run --profile
 /// ci`); else 96 (the nightly with its new seed each night, and a local run). 96 cases took 394
 /// to 444 s of nextest's 600 s on Windows CI (#3178), so a slow runner could fail a passing run
-/// and eject an unrelated PR from the merge queue; the nightly is the net for what 32 misses.
+/// and eject an unrelated PR from the merge queue. CI pins the seed (`PROPTEST_RNG_SEED=1311`,
+/// xtask), so PR and merge-group runs check the same first 32 of the 96 cases they checked before:
+/// a break that only cases 33 to 96 would find now merges, and the nightly, with 96 cases and a
+/// new seed each night, is what finds it. #3178 took that trade on purpose.
 /// Takes the values rather than reading them, so its test doesn't touch the environment.
 fn cases_for(proptest_cases: Option<&str>, nextest_profile: Option<&str>) -> u32 {
     if let Some(n) = proptest_cases
