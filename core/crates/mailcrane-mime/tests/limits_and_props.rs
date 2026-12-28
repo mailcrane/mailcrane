@@ -103,7 +103,7 @@ fn all_header_values_clean(m: &mailcrane_mime::ParsedMessage) -> bool {
         && m.message_id.as_deref().is_none_or(no_bad_chars)
         && m.in_reply_to.iter().all(|s| no_bad_chars(s))
         && m.references.iter().all(|s| no_bad_chars(s))
-        && m.list_unsubscribe.as_deref().is_none_or(no_bad_chars)
+        && m.list_unsubscribe.iter().all(|s| no_bad_chars(s))
         && m.list_unsubscribe_post.as_deref().is_none_or(no_bad_chars)
         && m.attachments.iter().all(|a| {
             no_bad_chars(&a.mime_type)

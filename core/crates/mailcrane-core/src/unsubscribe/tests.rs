@@ -72,8 +72,13 @@ fn without_the_post_header_there_is_no_one_click() {
     let ok = Some("mx.example.org; dkim=pass header.d=example.net");
     let o = options_from_raw(&raw(ok, "news@example.net", LIST, None)).expect("options");
     assert_eq!(o.one_click, None);
-    let o = options_from_raw(&raw(ok, "news@example.net", "<http://example.net/u>", POST));
-    assert_eq!(o, None, "http only: nothing to offer");
+    // http only: a web page, never one-click (#3160).
+    let o = options_from_raw(&raw(ok, "news@example.net", "<http://example.net/u>", POST))
+        .expect("options");
+    assert_eq!(
+        (o.one_click, o.web.as_deref()),
+        (None, Some("http://example.net/u"))
+    );
     let o = options_from_raw(&raw(ok, "news@example.net", "<mailto:u@example.net>", POST))
         .expect("options");
     assert_eq!((o.one_click, o.web), (None, None));
@@ -350,4 +355,202 @@ fn another_private_suffix_tenants_signature_offers_no_one_click() {
         let o = options_from_raw(&raw(Some(own.as_str()), &from, LIST, POST)).expect("options");
         assert!(o.one_click.is_some(), "{s}");
     }
+}
+
+/// #3160: an `http:` page, a bare link, a multi-address mailto and ways split over two header
+/// lines are each offered. The expected values are written by hand from RFC 2369 §2, RFC 6068 §2
+/// and RFC 8058 §3.1 (one-click posts only to `https:`).
+#[test]
+fn loosely_written_headers_are_offered() {
+    let ok = Some("mx.example.org; dkim=pass header.d=example.net");
+    // An aligned DKIM pass and the Post header, but only http: a page, no one-click, no mailto.
+    let o = options_from_raw(&raw(
+        ok,
+        "news@example.net",
+        "<http://lists.example.org/u?id=1>",
+        POST,
+    ))
+    .expect("options");
+    assert_eq!(o.web.as_deref(), Some("http://lists.example.org/u?id=1"));
+    assert_eq!(o.one_click, None);
+    assert_eq!(o.mailto, None);
+
+    // http first, https second: the https page, and one-click posts to it.
+    let o = options_from_raw(&raw(
+        ok,
+        "news@example.net",
+        "<http://a.example/u>, <https://b.example/u>",
+        POST,
+    ))
+    .expect("options");
+    assert_eq!(o.web.as_deref(), Some("https://b.example/u"));
+    assert_eq!(o.one_click.as_deref(), Some("https://b.example/u"));
+
+    // Bare links.
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "https://example.com/u/abc",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(o.web.as_deref(), Some("https://example.com/u/abc"));
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "mailto:leave@example.com, https://example.com/u",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("leave@example.com")
+    );
+    assert_eq!(o.web.as_deref(), Some("https://example.com/u"));
+    for prose in [
+        "no brackets here https://example.net",
+        "see https://example.net/u",
+    ] {
+        assert_eq!(
+            options_from_raw(&raw(None, "news@example.net", prose, None)),
+            None,
+            "{prose}"
+        );
+    }
+
+    // Several mailto addresses: the first valid one.
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:a@example.org,b@example.org?subject=x>",
+        None,
+    ))
+    .expect("options");
+    let m = o.mailto.expect("mailto");
+    assert_eq!(
+        (m.address.as_str(), m.subject.as_deref()),
+        ("a@example.org", Some("x"))
+    );
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:bad@@x,b@example.org>",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("b@example.org")
+    );
+
+    // Two List-Unsubscribe lines: both ways.
+    let two = "<mailto:u@example.org>\r\nList-Unsubscribe: <https://example.org/u>";
+    let o = options_from_raw(&raw(None, "news@example.net", two, None)).expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("u@example.org")
+    );
+    assert_eq!(o.web.as_deref(), Some("https://example.org/u"));
+}
+
+/// #3160 review: with several List-Unsubscribe lines, the last one is the instance a DKIM
+/// signature covers (RFC 6376 §5.4.2) and a relay adds lines above it. Its ways come first, and
+/// one-click only ever posts to an https URI from it.
+#[test]
+fn a_line_added_above_the_signed_one_is_never_preferred() {
+    let ok = Some("mx.example.org; dkim=pass header.d=example.net");
+    let added = "<https://evil.example/x>, <mailto:collect@evil.example>\r\n\
+                 List-Unsubscribe: <https://example.net/u/1>, <mailto:u@example.net>";
+    let o = options_from_raw(&raw(ok, "news@example.net", added, POST)).expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+    assert_eq!(o.web.as_deref(), Some("https://example.net/u/1"));
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("u@example.net")
+    );
+    // The signed line has only a mailto: the added https is never posted to.
+    let added = "<https://evil.example/x>\r\nList-Unsubscribe: <mailto:u@example.net>";
+    let o = options_from_raw(&raw(ok, "news@example.net", added, POST)).expect("options");
+    assert_eq!(o.one_click, None);
+    // The page is the only one there is; the confirmation names its host before it opens.
+    assert_eq!(o.web.as_deref(), Some("https://evil.example/x"));
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("u@example.net")
+    );
+    // The signed line's http page beats an https one added above it.
+    let added = "<https://evil.example/x>\r\nList-Unsubscribe: <http://example.net/u>";
+    let o = options_from_raw(&raw(ok, "news@example.net", added, POST)).expect("options");
+    assert_eq!(
+        (o.one_click, o.web.as_deref()),
+        (None, Some("http://example.net/u"))
+    );
+    // One line with the same aligned pass: one-click, as before.
+    let o = options_from_raw(&raw(
+        ok,
+        "news@example.net",
+        "<https://example.net/u/1>",
+        POST,
+    ))
+    .expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+    // An empty second line doesn't count.
+    let empty = "<https://example.net/u/1>\r\nList-Unsubscribe:";
+    let o = options_from_raw(&raw(ok, "news@example.net", empty, POST)).expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+}
+
+/// #3160 review: a signed sender that puts its mailto on one line and its https page on the last
+/// gets one-click, as it did when only the last line was read.
+#[test]
+fn ways_split_over_two_signed_lines_keep_one_click() {
+    let ok = Some("mx.example.org; dkim=pass header.d=example.net");
+    let two = "<mailto:u@example.net>\r\nList-Unsubscribe: <https://example.net/u>";
+    let o = options_from_raw(&raw(ok, "news@example.net", two, POST)).expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u"));
+    assert_eq!(o.web.as_deref(), Some("https://example.net/u"));
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("u@example.net")
+    );
+}
+
+/// #3160 review: each line is parsed on its own, so an unclosed `<` doesn't reach into the next
+/// line.
+#[test]
+fn an_unclosed_bracket_stays_in_its_line() {
+    let truncated = "<https://a.example/u\r\nList-Unsubscribe: <mailto:u@example.org>";
+    let o = options_from_raw(&raw(None, "news@example.net", truncated, None)).expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("u@example.org")
+    );
+    assert_eq!(o.web, None);
+}
+
+/// #3160 review: bracket or bare mode is chosen per line, so a bare URI on one line is read when
+/// another line uses brackets.
+#[test]
+fn a_bare_line_is_read_beside_a_bracketed_one() {
+    let mixed = "<mailto:u@example.org>\r\nList-Unsubscribe: https://example.org/u";
+    let o = options_from_raw(&raw(None, "news@example.net", mixed, None)).expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("u@example.org")
+    );
+    assert_eq!(o.web.as_deref(), Some("https://example.org/u"));
+}
+
+/// #3160: the fixture's only way is a plain http page, offered as the page (the literal URL in its
+/// header), never one-click.
+#[test]
+fn the_http_only_fixture_offers_its_page() {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/unsubscribe-http-only.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let o = options_from_raw(&raw).expect("options");
+    assert_eq!(o.web.as_deref(), Some("http://lists.example.org/u?id=1"));
+    assert_eq!((o.one_click, o.mailto), (None, None));
 }

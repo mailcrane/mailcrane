@@ -81,3 +81,9 @@ account has no other authserv-id set.
 (#3127): over the app's 8,192-character link cap, for QA to tap on a device.
 Both are quoted-printable, so no line is over 76 characters, and the decoded
 link is one line.
+
+`unsubscribe-http-only.eml` offers only a plain `http:` unsubscribe page,
+`<http://lists.example.org/u?id=1>`, with `List-Unsubscribe-Post:
+List-Unsubscribe=One-Click` (#3160). The app offers the page in the browser
+after a confirmation with the "Not secure" warning, and never one-click: RFC
+8058 §3.1 posts only to `https:`.
