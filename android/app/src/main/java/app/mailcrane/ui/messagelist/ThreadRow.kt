@@ -2,6 +2,12 @@ package app.mailcrane.ui.messagelist
 
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import app.mailcrane.core.MessageSummary
@@ -72,11 +78,40 @@ internal fun ThreadRow(
 }
 
 /**
- * Whether [thread] holds a message of [openMessageIds], open in the other pane (#1450). Only a thread of one can
- * tell: [ThreadSummary] carries its newest message's id, not its members', so a longer thread is never marked (a
- * non-goal of #1450).
+ * Whether [thread] holds a message of [openMessageIds], open in the other pane (#1450): its newest one, known at
+ * once, or any other, by the conversation [openThreadIds] says it is in (#2336). [ThreadSummary] carries only its
+ * newest message's id, so an older one is found by the core's lookup, [rememberOpenThreadIds].
  */
 internal fun isCurrentThread(
     thread: ThreadSummary,
     openMessageIds: Set<Long>,
-): Boolean = thread.messageCount <= 1u && thread.newestMessageId in openMessageIds
+    openThreadIds: Set<Long> = emptySet(),
+): Boolean = thread.newestMessageId in openMessageIds || thread.threadId in openThreadIds
+
+/** A lookup's answer, with the open messages it was asked for. */
+private class OpenThreads(
+    val forIds: Set<Long>,
+    val threadIds: Set<Long>,
+)
+
+/**
+ * The conversations the open messages are in (#2336), read from the core off the main thread by [lookup]: empty
+ * outside the threads view, and until the answer for exactly these [openMessageIds] arrives, so a lookup that
+ * finishes after J or K opened another message never marks the old row. Read again when the open messages change
+ * (the old read is cancelled) or the list's conversations do, so the mark follows a merge and a row's page loading.
+ */
+@Composable
+internal fun rememberOpenThreadIds(
+    showThreads: Boolean,
+    openMessageIds: Set<Long>,
+    threads: List<ThreadSummary>,
+    lookup: suspend (List<Long>) -> Set<Long>,
+): Set<Long> {
+    val read by rememberUpdatedState(lookup)
+    var answer by remember { mutableStateOf<OpenThreads?>(null) }
+    LaunchedEffect(showThreads, openMessageIds, threads) {
+        if (!showThreads || openMessageIds.isEmpty()) return@LaunchedEffect
+        answer = OpenThreads(openMessageIds, read(openMessageIds.toList()))
+    }
+    return answer?.takeIf { showThreads && it.forIds == openMessageIds }?.threadIds.orEmpty()
+}

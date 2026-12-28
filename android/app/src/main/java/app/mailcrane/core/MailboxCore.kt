@@ -332,6 +332,13 @@ interface MailboxCore {
     ): List<ThreadSummary> = emptyList()
 
     /**
+     * The conversation each of [messageIds] is in, as message id to thread id (#2336), for the threads view to find
+     * the row of an open message that isn't its conversation's newest. A message not threaded yet, or gone, is left
+     * out. Reads only; at most 16 ids are read. @throws SyncFailure
+     */
+    suspend fun threadIdsOf(messageIds: List<Long>): Map<Long, Long> = emptyMap()
+
+    /**
      * A conversation's messages across folders, oldest first: the newest 500 by arrival, and up to 250 older ones
      * that are unread or in [keep] (#2905), so a message the screen shows doesn't leave once it is read. Opened from
      * a conversation row of a Trash or Spam folder ([originFolderId], #2150), that folder's messages of it instead,
@@ -729,6 +736,9 @@ class UniffiMailboxCore(
         withContext(io) {
             listThreads(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
+
+    override suspend fun threadIdsOf(messageIds: List<Long>): Map<Long, Long> =
+        withContext(io) { threadIdsOfMessages(dbPath, messageIds).associate { it.messageId to it.threadId } }
 
     override suspend fun listThreadMessages(
         threadId: Long,

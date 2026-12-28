@@ -260,7 +260,10 @@ class CurrentRowTest {
         val one = ThreadSummary(4, "Hi", listOf("Ana"), 1u, 1u, 1_000, false, false, 4)
         assertTrue(isCurrentThread(one, setOf(4L)))
         assertTrue(isCurrentThread(one.copy(messageCount = 0u), setOf(4L)))
-        assertFalse(isCurrentThread(one.copy(messageCount = 2u), setOf(4L)))
+        // #2336: a longer conversation is marked too, by its newest message or by the thread an older one is in.
+        assertTrue(isCurrentThread(one.copy(messageCount = 2u), setOf(4L)))
+        assertTrue(isCurrentThread(one.copy(messageCount = 3u), setOf(2L), setOf(4L)))
+        assertFalse(isCurrentThread(one.copy(messageCount = 3u), setOf(2L), setOf(9L)))
         assertFalse(isCurrentThread(one, setOf(5L)))
     }
 
