@@ -191,4 +191,6 @@
     <string name="link_cant_open">Couldn\'t open this link.</string>
     <!-- #3127: the clipboard refused a link from the link preview's Copy link. -->
     <string name="link_cant_copy">Couldn\'t copy this link.</string>
+    <!-- #3159: the link preview shows the URL without the invisible characters or bidi controls it holds. -->
+    <string name="link_warning_hidden_characters">This link holds hidden characters.</string>
 </resources>

@@ -1,0 +1,20 @@
+From: Ann <ann@example.org>
+To: bob@example.com
+Date: Mon, 28 Dec 2026 10:06:00 +0000
+Subject: 3168 link 7: invisible characters in links
+Message-ID: <link-invisible-chars@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Each link holds an invisible character between a and b: U+2060 WORD
+JOINER, U+00AD SOFT HYPHEN, U+034F COMBINING GRAPHEME JOINER, U+3164
+HANGUL FILLER and U+E0041 TAG LATIN CAPITAL LETTER A.
+QA: the underlined text should end at the character: on each line
+only the part up to the a is underlined, and a tap opens that part.
+
+https://example.org/word-joiner/a=E2=81=A0b
+https://example.org/soft-hyphen/a=C2=ADb
+https://example.org/grapheme-joiner/a=CD=8Fb
+https://example.org/hangul-filler/a=E3=85=A4b
+https://example.org/tag/a=F3=A0=81=81b

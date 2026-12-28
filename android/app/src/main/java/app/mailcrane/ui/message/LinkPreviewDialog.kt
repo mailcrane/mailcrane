@@ -73,6 +73,15 @@ fun LinkPreviewDialog(
                     style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     modifier = Modifier.padding(top = 8.dp),
                 )
+                // What the line above dropped, so "/log\u200Bin" isn't taken for "/login" (#3159).
+                if (preview.hiddenChars) {
+                    Text(
+                        stringResource(R.string.link_warning_hidden_characters),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
                 for (warning in warnings) {
                     Text(
                         warningText(warning, host),

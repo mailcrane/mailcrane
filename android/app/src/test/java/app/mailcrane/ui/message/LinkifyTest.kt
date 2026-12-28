@@ -245,6 +245,91 @@ class LinkifyTest {
         assertEquals(listOf("https://example.org" to "https://example.org"), links("https://example.org.\u202E"))
     }
 
+    /**
+     * #3159: the invisible characters a link also ends at, by Unicode name: SOFT HYPHEN, COMBINING GRAPHEME JOINER,
+     * HANGUL CHOSEONG FILLER, HANGUL JUNGSEONG FILLER, MONGOLIAN VOWEL SEPARATOR, WORD JOINER, FUNCTION APPLICATION,
+     * INVISIBLE TIMES, INVISIBLE SEPARATOR, INVISIBLE PLUS, HANGUL FILLER, HALFWIDTH HANGUL FILLER, and the tag block
+     * U+E0000-U+E007F (LANGUAGE TAG, TAG SPACE, TAG LATIN CAPITAL LETTER A, CANCEL TAG among them).
+     */
+    private val invisible =
+        listOf(
+            "\u00AD",
+            "\u034F",
+            "\u115F",
+            "\u1160",
+            "\u180E",
+            "\u2060",
+            "\u2061",
+            "\u2062",
+            "\u2063",
+            "\u2064",
+            "\u3164",
+            "\uFFA0",
+            String(Character.toChars(0xE0000)),
+            String(Character.toChars(0xE0001)),
+            String(Character.toChars(0xE0020)),
+            String(Character.toChars(0xE0041)),
+            String(Character.toChars(0xE007F)),
+        )
+
+    private fun name(c: String) = "U+%04X".format(c.codePointAt(0))
+
+    @Test
+    fun every_invisible_character_ends_a_link() {
+        for (c in invisible) {
+            assertEquals(
+                name(c),
+                listOf(
+                    "https://example.org/a" to "https://example.org/a",
+                    "www.example.org/x" to "https://www.example.org/x",
+                ),
+                links("https://example.org/a${c}b\nwww.example.org/x$c$c"),
+            )
+        }
+    }
+
+    @Test
+    fun an_invisible_character_before_the_scheme_still_links_the_rest() {
+        for (c in invisible) {
+            val ok = listOf("https://example.org/a" to "https://example.org/a")
+            assertEquals(name(c), ok, links("${c}https://example.org/a"))
+            assertEquals(name(c), ok, links("see $c${c}https://example.org/a"))
+            // A letter before it doesn't make the scheme part of a word.
+            assertEquals(name(c), ok, links("x${c}https://example.org/a"))
+        }
+    }
+
+    @Test
+    fun a_hangul_filler_alone_as_the_host_links_nothing() {
+        assertTrue(links("https://\u3164").isEmpty())
+        assertTrue(links("https://\u3164.example.org").isEmpty())
+    }
+
+    @Test
+    fun a_variation_selector_keeps_an_emoji_link_whole() {
+        // VARIATION SELECTOR-16 is part of how emoji are written, as ZWJ is; it hides nothing.
+        val flag = "https://example.org/\uD83C\uDFF3\uFE0F\u200D\uD83C\uDF08"
+        assertEquals(listOf(flag to flag), links(flag))
+    }
+
+    @Test
+    fun a_file_name_drops_the_invisible_characters_too() {
+        // The preview and a file name share the set (#3159): "a\u2060b" can't hide a character in an attachment name.
+        assertEquals("ab", oneLine("a\u2060b"))
+        assertEquals("ab", oneLine("a" + String(Character.toChars(0xE0041)) + "b"))
+        for (c in invisible) assertEquals(name(c), "ab", oneLine("a${c}b"))
+        // ZWNJ and ZWJ are dropped from a name as before.
+        assertEquals("ab", oneLine("a\u200Cb"))
+    }
+
+    @Test
+    fun the_preview_drops_the_invisible_characters() {
+        assertEquals("https://example.org/login", shownLinkUrl("https://example.org/log\u200Bin"))
+        for (c in invisible) {
+            assertEquals(name(c), "https://example.org/login", shownLinkUrl("https://example.org/log${c}in"))
+        }
+    }
+
     @Test
     fun the_preview_dialog_shows_no_control() {
         assertEquals(

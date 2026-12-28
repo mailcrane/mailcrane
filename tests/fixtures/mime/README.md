@@ -101,3 +101,13 @@ one-click.
 List-Unsubscribe=One-Click` (#3160). The app offers the page in the browser
 after a confirmation with the "Not secure" warning, and never one-click: RFC
 8058 §3.1 posts only to `https:`.
+
+The `link-*.eml` files are plain-text messages, subjects "3168 link 1" to
+"3168 link 7", whose links hold bidi controls or invisible characters
+(#3168): an override before the scheme, an override inside the link, a link
+in an LRI isolate, a closed override then an open one, a ZWNJ in a Persian
+path, a ZWJ emoji sequence, and the word joiner, soft hyphen, combining
+grapheme joiner, Hangul filler and a tag character. Each body says what QA
+should see; the characters are written as quoted-printable escapes. QA
+delivers them one file at a time with `scripts/fleet/qa/deliver.ps1`
+(this folder holds more than its 20-file limit).

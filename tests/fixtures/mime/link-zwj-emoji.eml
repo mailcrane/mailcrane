@@ -1,0 +1,13 @@
+From: Ann <ann@example.org>
+To: bob@example.com
+Date: Mon, 28 Dec 2026 10:05:00 +0000
+Subject: 3168 link 6: ZWJ emoji sequence in the path
+Message-ID: <link-zwj-emoji@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+A ZWJ emoji sequence (woman, U+200D, laptop) in the path.
+QA: the link is underlined whole, the emoji included.
+
+https://example.org/=F0=9F=91=A9=E2=80=8D=F0=9F=92=BB

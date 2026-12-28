@@ -295,6 +295,12 @@ data class LinkPreview(
 ) {
     /** Over [MAX_WEB_LINK_CHARS]: shown cut, with no Open or Copy (#3127). */
     val tooLong: Boolean get() = tooLongToOpen(url)
+
+    /**
+     * Holds a character the preview drops ([LINK_STOPS]: a bidi control or an invisible character), so the URL shown
+     * isn't quite the one Open goes to (#3159). ZWNJ and ZWJ don't count: they're ordinary text.
+     */
+    val hiddenChars: Boolean get() = LINK_STOPS.containsMatchIn(url)
 }
 
 /** How "Unsubscribe" will work for a message, best first (M4-10). */

@@ -1079,3 +1079,111 @@ fn read_receipt_requests() -> R {
     assert_eq!(plain.return_path, None);
     Ok(())
 }
+
+/// #3168: the plain-text messages QA delivers to check how links with bidi
+/// controls and invisible characters are underlined (#2846, #3159). Each
+/// link line must reach the reader with its characters where they were
+/// sent; the expected code points are written here, not read from the files.
+#[test]
+fn link_control_qa_messages_keep_their_characters() -> R {
+    let link_lines: [(&str, Vec<String>); 7] = [
+        (
+            "link-bidi-override-before.eml",
+            vec!["\u{202E}https://example.org/moc.lapyap.www".into()],
+        ),
+        (
+            "link-bidi-inside.eml",
+            vec!["https://example.org/\u{202E}moc.lapyap.www//:sptth".into()],
+        ),
+        (
+            "link-lri-wrapped.eml",
+            vec!["\u{2066}https://example.org/isolated\u{2069}".into()],
+        ),
+        (
+            "link-override-closed.eml",
+            vec![
+                "\u{202E}abc\u{202C} https://example.org/closed".into(),
+                "\u{202E}abc https://example.org/open".into(),
+            ],
+        ),
+        (
+            "link-zwnj-persian.eml",
+            // ARABIC LETTER MEEM, FARSI YEH, ZWNJ, KHAH, WAW, ALEF, HEH, MEEM.
+            vec![
+                "https://example.org/wiki/\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}"
+                    .into(),
+            ],
+        ),
+        (
+            "link-zwj-emoji.eml",
+            // WOMAN, ZWJ, PERSONAL COMPUTER.
+            vec!["https://example.org/\u{1F469}\u{200D}\u{1F4BB}".into()],
+        ),
+        (
+            "link-invisible-chars.eml",
+            [
+                ("word-joiner", '\u{2060}'),
+                ("soft-hyphen", '\u{AD}'),
+                ("grapheme-joiner", '\u{34F}'),
+                ("hangul-filler", '\u{3164}'),
+                ("tag", '\u{E0041}'),
+            ]
+            .iter()
+            .map(|(path, c)| format!("https://example.org/{path}/a{c}b"))
+            .collect(),
+        ),
+    ];
+    for (i, (name, want)) in link_lines.iter().enumerate() {
+        let m = load(name)?;
+        let subject = m.subject.clone().unwrap_or_default();
+        assert!(
+            subject.starts_with(&format!("3168 link {}: ", i + 1)),
+            "{name}: {subject}"
+        );
+        assert_eq!(m.from[0].email, "ann@example.org", "{name}");
+        assert_eq!(m.to[0].email, "bob@example.com", "{name}");
+        assert!(m.text_html.is_none(), "{name}");
+        let text = plain(&m);
+        // The link lines are the last ones, after the QA note and an empty line.
+        let lines: Vec<&str> = text.lines().collect();
+        let want: Vec<&str> = want.iter().map(String::as_str).collect();
+        let tail = lines.get(lines.len().saturating_sub(want.len())..);
+        assert_eq!(tail, Some(&want[..]), "{name}");
+        assert!(text.contains("QA: "), "{name}: says what QA should see");
+        // Only example.org and example.com, in the headers and the body.
+        let raw = std::fs::read_to_string(format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))?;
+        let headers = raw.split("\n\n").next().unwrap_or_default();
+        for host in hosts(headers).chain(hosts(text)) {
+            assert!(
+                host == "example.org" || host == "example.com",
+                "{name}: host {host}"
+            );
+        }
+    }
+    // Dated a minute apart, so they sort together and in order.
+    let dates: Vec<i64> = link_lines
+        .iter()
+        .map(|(name, _)| load(name).map(|m| m.date.unwrap_or_default()))
+        .collect::<Result<_, _>>()?;
+    assert!(dates.windows(2).all(|w| w[1] - w[0] == 60), "{dates:?}");
+    Ok(())
+}
+
+/// The host after each `://` and the domain after each `@` in [text], up to
+/// the first character a host can't hold.
+fn hosts(text: &str) -> impl Iterator<Item = &str> {
+    let starts = text
+        .match_indices("://")
+        .map(|(i, _)| i + 3)
+        .chain(text.match_indices('@').map(|(i, _)| i + 1));
+    starts.map(move |start| {
+        let rest = text.get(start..).unwrap_or_default();
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .unwrap_or(rest.len());
+        rest.get(..end).unwrap_or_default()
+    })
+}

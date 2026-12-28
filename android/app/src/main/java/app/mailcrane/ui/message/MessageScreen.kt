@@ -1493,12 +1493,19 @@ private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
 private val BIDI_CONTROLS = Regex("[$LINK_STOP_CHARS\\u200C\\u200D]")
 
 /**
- * The bidi controls and invisible marks that end a plain-text link and that the link preview drops (#1964), as the
- * inside of a character class. [BIDI_CONTROLS] adds the zero-width non-joiner and joiner (U+200C, U+200D): they
- * reorder nothing and are ordinary parts of words in Persian, Indic scripts and emoji, so a link keeps them (#1964
- * review).
+ * The bidi controls and invisible characters that end a plain-text link and that the link preview drops (#1964), as
+ * the inside of a character class: Unicode's Default_Ignorable_Code_Point set (the same list as `DEFAULT_IGNORABLE` in
+ * `ui/text/Bidi.kt`) without the characters ordinary text needs, plus the Hangul fillers (#3159). Each is drawn as
+ * nothing, so a link carrying one would look like an address it isn't. [BIDI_CONTROLS] adds back the zero-width
+ * non-joiner and joiner (U+200C, U+200D): they reorder nothing and are ordinary parts of words in Persian, Indic
+ * scripts and emoji, so a link keeps them (#1964 review). Also left out, for the same reason: the variation selectors
+ * (U+180B-U+180D and U+180F in Mongolian, U+FE00-U+FE0F after an emoji, U+E0100-U+E01EF in CJK). The class is read
+ * by code point (`\\x{...}`), so a tag character (U+E0000-U+E007F) ends a link whole rather than half a surrogate pair.
  */
-private const val LINK_STOP_CHARS = "\\u061C\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF"
+private const val LINK_STOP_CHARS =
+    "\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180E\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2060-\\u206F" +
+        "\\u3164\\uFEFF\\uFFA0\\uFFF0-\\uFFF8\\x{1BCA0}-\\x{1BCA3}\\x{1D173}-\\x{1D17A}\\x{E0000}-\\x{E00FF}" +
+        "\\x{E01F0}-\\x{E0FFF}"
 
 /** [LINK_STOP_CHARS] as a pattern, for the link preview. */
 internal val LINK_STOPS = Regex("[$LINK_STOP_CHARS]")
@@ -1808,7 +1815,7 @@ internal fun formatFullDate(
 // wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """\b(?i:https?://|www\.)[^\s<>"$LINK_STOP_CHARS]+""" +
+        """(?:\b|(?<=[$LINK_STOP_CHARS]))(?i:https?://|www\.)[^\s<>"$LINK_STOP_CHARS]+""" +
             """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
             """\.[A-Za-z]{2,}\b""",
     ).toPattern()
