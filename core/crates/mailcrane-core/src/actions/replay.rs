@@ -574,7 +574,7 @@ async fn copies_before_renumber(
                 .is_some_and(|h| headers.contains(h));
             if shares
                 && row.copied_uid.is_none()
-                && claimed.settled.insert((other.id, row.message_id))
+                && !claimed.settled.contains(&(other.id, row.message_id))
             {
                 claimants.push(Claimant {
                     op: other.id,
@@ -603,6 +603,14 @@ async fn copies_before_renumber(
             }
             let copied =
                 copied_since(store, session, &claimants, &mut claimed.uids, op.attempts).await?;
+            // Looked for: not again for a later op of the loop. One whose
+            // search failed is looked for again then.
+            claimed.settled.extend(
+                claimants
+                    .iter()
+                    .take(siblings)
+                    .map(|c| (c.op, c.row.message_id)),
+            );
             let copied = copied.get(siblings..).unwrap_or_default().to_vec();
             found_copy = copied.contains(&true);
             Ok(copied)
