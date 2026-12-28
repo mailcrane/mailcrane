@@ -96,11 +96,13 @@ fn the_sanitiser_leaves_our_html_unchanged() {
     assert_eq!(clean.html, html);
 }
 
-/// #1860: every paragraph and list item says `dir="auto"` (HTML Living
+/// #1860: every paragraph and list says `dir="auto"` (HTML Living
 /// Standard §3.2.6.4, "The dir attribute": `auto` takes the direction from
 /// the element's own first strong character), so an Arabic or Hebrew
 /// paragraph beside an English one reads right to left in any client. The
-/// lists stay bare. Expected strings by hand; each survives the sanitiser.
+/// items carry no `dir`: each takes its list's, so its marker sits on the
+/// side of the list's indent (#3169 review). Expected strings by hand; each
+/// survives the sanitiser.
 #[test]
 fn each_paragraph_and_list_item_takes_its_own_direction() {
     let arabic = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}";
@@ -116,7 +118,7 @@ fn each_paragraph_and_list_item_takes_its_own_direction() {
             },
             format!(
                 "<p dir=\"auto\">{arabic}</p>\n<p dir=\"auto\">Hello</p>\n\
-                 <ul><li dir=\"auto\">one</li><li dir=\"auto\">{hebrew}</li></ul>\n"
+                 <ul dir=\"auto\"><li>one</li><li>{hebrew}</li></ul>\n"
             ),
         ),
         // An empty paragraph, one of only a link, one of only an emoji, and
@@ -150,15 +152,39 @@ fn each_paragraph_and_list_item_takes_its_own_direction() {
                 ])],
             },
             format!(
-                "<ol><li dir=\"auto\"><b>first</b></li>\
-                 <li dir=\"auto\">\u{202B}{hebrew}</li></ol>\n"
+                "<ol dir=\"auto\"><li><b>first</b></li>\
+                 <li>\u{202B}{hebrew}</li></ol>\n"
+            ),
+        ),
+        // A right-to-left list, and a mixed one whose first item has no
+        // strong character: one direction each, from the list's first strong
+        // character (the Arabic item's, then every item right to left).
+        (
+            RichDoc {
+                blocks: vec![
+                    Block::BulletList(vec![vec![span(arabic)], vec![span(hebrew)]]),
+                    Block::NumberedList(vec![
+                        vec![span("\u{1F600} 42")],
+                        vec![span(arabic)],
+                        vec![span("Hello")],
+                    ]),
+                ],
+            },
+            format!(
+                "<ul dir=\"auto\"><li>{arabic}</li><li>{hebrew}</li></ul>\n\
+                 <ol dir=\"auto\"><li>\u{1F600} 42</li><li>{arabic}</li><li>Hello</li></ol>\n"
             ),
         ),
     ];
     for (doc, want) in cases {
         let html = to_html(&doc);
         assert_eq!(html, want);
-        assert!(!html.contains("<p>") && !html.contains("<li>"), "{html}");
+        assert!(!html.contains("<p>"), "{html}");
+        // A list's items carry no `dir` of their own, or `auto` on the list
+        // would skip them and the list would always be left to right
+        // (§3.2.6.4, "contained text auto directionality").
+        assert!(!html.contains("<li dir"), "{html}");
+        assert!(!html.contains("<ul>") && !html.contains("<ol>"), "{html}");
         // The sanitiser keeps every `dir="auto"` (`dir` is a generic attribute).
         let clean = sanitize_html(
             &UnsanitisedHtml::new(html.clone()),

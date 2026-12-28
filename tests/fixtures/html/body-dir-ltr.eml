@@ -8,7 +8,7 @@ Content-Type: text/html; charset=utf-8
 
 <!DOCTYPE html>
 <html dir="rtl"><head><meta charset="utf-8"></head>
-<body dir="LTR ">
+<body dir="LTR">
 <p>An English message, its body set left to right.</p>
 <p>مرحبا</p>
 </body></html>

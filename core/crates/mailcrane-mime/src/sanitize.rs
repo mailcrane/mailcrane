@@ -305,6 +305,17 @@ impl std::fmt::Debug for SanitizedHtml {
     }
 }
 
+/// The sender's direction for the whole of `html`, as
+/// [`SanitizedHtml::message_dir`] reads it: a valid `dir` on the document's
+/// `<body>`, else on its `<html>` (#1861). Read it from the whole message
+/// before [`crate::split_html_quote`]: each part it returns starts
+/// elsewhere, so each could find a different body (#3169 review). Linear in
+/// the length of the document's head.
+#[must_use]
+pub fn message_dir(html: &UnsanitisedHtml) -> Option<Dir> {
+    message_dir::message_dir(html.as_unsanitised_str())
+}
+
 /// Sanitises message HTML. Never panics.
 pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> SanitizedHtml {
     sanitize_within(html, opts, &LIMITS)
@@ -2171,7 +2182,9 @@ mod tests {
                 Some(Dir::Rtl),
             ),
             ("<html dir=rtl><body><p>x</p></body></html>", Some(Dir::Rtl)),
-            ("<body dir=\"LTR \"><p>x</p>", Some(Dir::Ltr)),
+            ("<body dir=\"LTR\"><p>x</p>", Some(Dir::Ltr)),
+            // Not trimmed (HTML §2.3.3): invalid, so the root's.
+            ("<html dir=rtl><body dir=\"LTR \"><p>x</p>", Some(Dir::Rtl)),
             (
                 "<html dir=\"ltr\"><body dir=\"rtl\"><p>x</p>",
                 Some(Dir::Rtl),

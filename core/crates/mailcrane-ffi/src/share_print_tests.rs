@@ -375,6 +375,23 @@ fn print_keeps_the_messages_direction() {
     assert!(doc.find("<body dir=\"rtl\">").expect("dir") < header_at);
     assert!(header_at < new_at && new_at < quote_at, "{doc}");
     assert!(doc.ends_with("</body></html>"));
+
+    // #3169 review: content before the sender's `<html>` leaves the message with no
+    // direction, in print as in the reader, the unfolded quote included.
+    let raw = html_message(
+        "<p>[EXTERNAL]</p><html><head></head><body dir=\"rtl\">\
+         <p>\u{0634}\u{0643}\u{0631}\u{0627}</p>\
+         <blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}</blockquote></body></html>",
+    );
+    let id = with_body(&path, folder, 3, &raw);
+    let doc = print(&path, id, false);
+    assert_eq!(doc.matches("<body").count(), 1, "{doc}");
+    assert!(doc.contains("</head><body>"), "{doc}");
+    assert!(!doc.contains("dir=\"rtl\""), "{doc}");
+    assert!(
+        doc.contains("<blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}"),
+        "{doc}"
+    );
 }
 
 #[test]

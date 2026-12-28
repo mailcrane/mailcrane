@@ -836,7 +836,7 @@ use mailcrane_mime::cid_url;
 /// one), while its text aligns to its paragraph.
 ///
 /// `dir` is the sender's direction for the whole message, from a `dir` on
-/// their `<html>` or `<body>` ([`mailcrane_mime::SanitizedHtml::message_dir`], #1861): it
+/// their `<html>` or `<body>` ([`mailcrane_mime::message_dir`], #1861): it
 /// goes on this document's `<body>`, a `[dir]` ancestor of every block, so
 /// the message reads as if the sender's own body were kept. It is one of
 /// three fixed keywords, never the sender's text.
@@ -1470,6 +1470,11 @@ fn render_body(
                 allow_remote_content: allow_remote,
                 cid_url,
             };
+            // The message's direction, read once from the whole source: the new text and the
+            // quote each lose part of it, so each could find a different `<body>` (#1861, #3169
+            // review). Both documents carry this one, and print, which moves the quote's body
+            // into the new text's document, agrees with the reader.
+            let dir = mailcrane_mime::message_dir(&html);
             let (new_text, quote) = mailcrane_mime::split_html_quote(&html);
             let clean = sanitize_html(&new_text, &opts);
             let quoted = quote.map(|q| sanitize_html(&q, &opts));
@@ -1493,11 +1498,11 @@ fn render_body(
                     }
                 }
                 links.extend(q.links);
-                html_document(&q.html, q.message_dir, allow_remote)
+                html_document(&q.html, dir, allow_remote)
             });
             links.truncate(mailcrane_mime::MAX_LINKS);
             MessageBody::Html {
-                html: html_document(&clean.html, clean.message_dir, allow_remote),
+                html: html_document(&clean.html, dir, allow_remote),
                 remote_blocked,
                 trackers_removed,
                 trackers,
@@ -2253,8 +2258,14 @@ pub(crate) mod tests {
         let (_dir, path, folder) = setup();
         let cases: Vec<(Vec<u8>, &str)> = vec![
             (fixture("html", "body-dir-rtl.eml"), "<body dir=\"rtl\">"),
-            // `<html dir="rtl">` with `<body dir="LTR ">`: the body's, trimmed and lower-cased.
+            // `<html dir="rtl">` with `<body dir="LTR">`: the body's, lower-cased.
             (fixture("html", "body-dir-ltr.eml"), "<body dir=\"ltr\">"),
+            // `<body dir="LTR ">` is invalid, not trimmed (HTML §2.3.3): the body inherits
+            // the root's, as in a browser.
+            (
+                html_message("<html dir=\"rtl\"><body dir=\"LTR \"><p>x</p></body></html>"),
+                "<body dir=\"rtl\">",
+            ),
             (
                 html_message("<html dir=\"rtl\"><body><p>x</p></body></html>"),
                 "<body dir=\"rtl\">",
@@ -2308,6 +2319,38 @@ pub(crate) mod tests {
             quoted.contains("<body dir=\"rtl\"><blockquote>"),
             "{quoted}"
         );
+    }
+
+    /// #3169 review: the direction is read once, from the whole message, so the new text and
+    /// the folded quote always agree. Here content before the sender's `<html>` starts the
+    /// body, so the message has no direction; the quote's document, which loses that content,
+    /// would find `<body dir="rtl">` first if it were read on its own.
+    #[test]
+    fn the_new_text_and_its_folded_quote_have_one_direction() {
+        let (_dir, path, folder) = setup();
+        let raw = html_message(
+            "<p>[EXTERNAL]</p><html><head></head><body dir=\"rtl\">\
+             <p>\u{0634}\u{0643}\u{0631}\u{0627}</p>\
+             <blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}</blockquote></body></html>",
+        );
+        let id = with_body(&path, folder, 1, &raw);
+        let m = get_message(path, id, false).expect("message");
+        let MessageBody::Html {
+            html, quoted_html, ..
+        } = &m.body
+        else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        let quoted = quoted_html.as_deref().expect("a folded quote");
+        assert!(html.contains("[EXTERNAL]"), "{html}");
+        assert!(
+            quoted.contains("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}"),
+            "{quoted}"
+        );
+        for doc in [html, quoted] {
+            assert!(doc.contains("</head><body>"), "{doc}");
+            assert!(!doc.contains("dir=\"rtl\""), "{doc}");
+        }
     }
 
     #[test]

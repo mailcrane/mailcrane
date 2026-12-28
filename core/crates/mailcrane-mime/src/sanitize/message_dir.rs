@@ -3,8 +3,11 @@
 //! (it parses the message as a fragment), so the value is read here and
 //! handed on as a typed [`Dir`], never as markup: only `ltr`, `rtl` and
 //! `auto` are taken (HTML Living Standard §3.2.6.4, "The `dir` attribute",
-//! whose keywords match without regard to ASCII case), each compared after
-//! trimming ASCII whitespace, and anything else is ignored.
+//! whose keywords match without regard to ASCII case), and anything else is
+//! ignored. `dir` is an enumerated attribute, so its value is compared whole,
+//! with no whitespace trimmed (HTML Living Standard §2.3.3, "Keywords and
+//! enumerated attributes": an ASCII case-insensitive match for a keyword):
+//! `dir="LTR "` is an invalid value, as it is to a browser.
 //!
 //! A linear scan of the document's start, as far as its body: whitespace,
 //! comments, the doctype, `<html>`, `<head>` and what may go in a head
@@ -46,10 +49,10 @@ impl Dir {
         }
     }
 
-    /// The direction `value` names, compared without regard to ASCII case
-    /// after trimming ASCII whitespace; `None` for anything else.
+    /// The direction `value` names, compared whole without regard to ASCII
+    /// case; `None` for anything else, whitespace around a keyword included
+    /// (§2.3.3: an enumerated attribute's value isn't trimmed).
     fn parse(value: &[u8]) -> Option<Self> {
-        let value = value.trim_ascii();
         [Self::Ltr, Self::Rtl, Self::Auto]
             .into_iter()
             .find(|d| value.eq_ignore_ascii_case(d.as_str().as_bytes()))
@@ -284,9 +287,15 @@ mod tests {
             ("<body dir=\"rtl\">x", Some(Dir::Rtl)),
             ("<html dir=\"rtl\"><body>x", Some(Dir::Rtl)),
             ("<html dir=rtl><body>x", Some(Dir::Rtl)),
-            ("<body dir=\"LTR \">x", Some(Dir::Ltr)),
             ("<BODY DIR=\"Auto\">x", Some(Dir::Auto)),
-            ("<body dir=\"\n rtl\n\">x", Some(Dir::Rtl)),
+            ("<body dir=\"LTR\">x", Some(Dir::Ltr)),
+            // An enumerated attribute's value isn't trimmed (§2.3.3): with
+            // whitespace it's invalid, and the body inherits the root's.
+            ("<body dir=\"LTR \">x", None),
+            ("<body dir=\"\n rtl\n\">x", None),
+            ("<body dir=\" rtl\">x", None),
+            ("<html dir=\"rtl\"><body dir=\"LTR \">x", Some(Dir::Rtl)),
+            ("<html dir=\" rtl\"><body>x", None),
             ("<html dir=\"ltr\"><body dir=\"rtl\">x", Some(Dir::Rtl)),
             ("<html dir=\"rtl\"><body dir=\"evil\">x", Some(Dir::Rtl)),
             // Not a direction: ignored.
