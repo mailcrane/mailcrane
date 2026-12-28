@@ -81,3 +81,10 @@ account has no other authserv-id set.
 (#3127): over the app's 8,192-character link cap, for QA to tap on a device.
 Both are quoted-printable, so no line is over 76 characters, and the decoded
 link is one line.
+
+`unsubscribe-oneclick.eml` and `unsubscribe-oneclick-only.eml` offer
+one-click unsubscribe (#3161), with a DKIM pass for the From domain above
+their own `Received`, so the app trusts it once they are APPENDed. Their link's
+host is under `.invalid` (RFC 6761 §6.4), so every one-click request fails to
+connect: QA uses them for the network-failure cases on a device. The first
+also offers a mailto to fall back to; the second offers nothing else.

@@ -364,3 +364,34 @@ fn another_private_suffix_tenants_signature_offers_no_one_click() {
         assert!(o.one_click.is_some(), "{s}");
     }
 }
+
+/// #3161 QA: the device fixtures offer one-click (a trusted, aligned DKIM pass
+/// above their own `Received`, as dev-mail stores an APPEND) to a host under
+/// `.invalid`, so every tap fails to connect; one also offers a mailto to fall
+/// back to, the other nothing else.
+#[test]
+fn the_one_click_qa_fixtures_offer_one_click() {
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    for (name, url, mailto) in [
+        (
+            "unsubscribe-oneclick.eml",
+            "https://unsubscribe.example.invalid/u/1",
+            Some("unsub@example.net"),
+        ),
+        (
+            "unsubscribe-oneclick-only.eml",
+            "https://unsubscribe.example.invalid/u/2",
+            None,
+        ),
+    ] {
+        let o = options_from_raw(&fixture(name)).unwrap_or_else(|| panic!("{name}: options"));
+        assert_eq!(o.one_click.as_deref(), Some(url), "{name}");
+        assert_eq!(o.mailto.map(|m| m.address).as_deref(), mailto, "{name}");
+    }
+}
