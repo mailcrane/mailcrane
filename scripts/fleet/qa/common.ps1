@@ -45,6 +45,23 @@ function Invoke-GhLines([string[]] $GhArgs) {
     return @($r.Out -split "`n")
 }
 
+# gh run list's rows, newest first by createdAt (ties: the larger databaseId), so a list that comes back out of order
+# never makes the walk start at an old run (#3212). A row whose createdAt is missing or can't be read is dropped,
+# as a bad sha is.
+function Sort-QaRuns($Runs) {
+    $keyed = foreach ($run in @($Runs)) {
+        $t = [datetime]::MinValue
+        $v = $run.createdAt
+        if ($v -is [datetime]) { $t = $v.ToUniversalTime() }
+        elseif (-not [datetime]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t)) { continue }
+        $id = 0L
+        if (-not [long]::TryParse("$($run.databaseId)", [ref]$id)) { continue }
+        [pscustomobject]@{ Run = $run; Time = $t; Id = $id }
+    }
+    if (@($Runs).Count -gt 0 -and @($keyed).Count -eq 0) { Exit-Refused "none of gh run list's rows has a readable createdAt and databaseId." }
+    return @($keyed | Sort-Object -Property @{ Expression = { $_.Time }; Descending = $true }, @{ Expression = { $_.Id }; Descending = $true } | ForEach-Object { $_.Run })
+}
+
 # Whether the debug app has the focus: dumpsys window's mCurrentFocus names app.mailcrane.debug.
 function Test-Foreground([string] $Serial) {
     $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')

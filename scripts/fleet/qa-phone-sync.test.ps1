@@ -78,6 +78,13 @@ if "%1 %2"=="run download" (
 )
 if "%1 %2"=="run list" (if defined FAKE_NO_RUNS (echo []) else (type "%FAKE_RUNS%")& exit /b 0)
 if "%1"=="api" (
+  echo %2| findstr /c:"/compare/" >nul && (
+    echo gh compare %2>>"%FAKE_LOG%"
+    if "%FAKE_COMPARE%"=="fail" (echo HTTP 404 1>&2& exit /b 1)
+    if "%FAKE_COMPARE%"=="empty" exit /b 0
+    if defined FAKE_COMPARE (echo %FAKE_COMPARE%& exit /b 0)
+    echo ahead& exit /b 0
+  )
   if defined FAKE_NO_ARTIFACT (echo screenshot-diffs& exit /b 0)
   echo %2| findstr /c:"/runs/600/" >nul && (echo android-debug-apk) || (echo screenshot-diffs)
   exit /b 0
@@ -88,7 +95,7 @@ Set-Content -LiteralPath (Join-Path $dir 'aapt2.cmd') -Encoding ascii -Value @'
 @echo off
 if defined FAKE_PKG (echo %FAKE_PKG%) else (echo app.mailcrane.debug)
 '@
-Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding ascii -Value ('[{"databaseId":700,"headSha":"' + $new + '","headBranch":"main","event":"push","conclusion":"success"},{"databaseId":600,"headSha":"' + $cur + '","headBranch":"main","event":"push","conclusion":"success"}]')
+Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding ascii -Value ('[{"databaseId":700,"headSha":"' + $new + '","headBranch":"main","event":"push","conclusion":"success","createdAt":"2026-12-20T10:00:00Z"},{"databaseId":600,"headSha":"' + $cur + '","headBranch":"main","event":"push","conclusion":"success","createdAt":"2026-12-20T09:00:00Z"}]')
 $env:FAKE_RUNS = Join-Path $dir 'runs.json'
 $env:QA_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_GH = Join-Path $dir 'gh.cmd'
@@ -99,7 +106,7 @@ function Run([hashtable] $EnvVars, [string] $State, [string[]] $ScriptArgs = @()
     $script:n++
     $env:FAKE_LOG = Join-Path $dir "log-$($script:n).txt"
     [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL', 'FAKE_PM', 'FAKE_PM_FAIL', 'FAKE_HANG', 'FAKE_GETPROP_HANG', 'FAKE_PM_HANG') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_DEVICES', 'FAKE_PHONES', 'FAKE_INSTALL_FAIL', 'FAKE_NO_RUNS', 'FAKE_NO_ARTIFACT', 'FAKE_PKG', 'FAKE_GETPROP_FAIL', 'FAKE_PM', 'FAKE_PM_FAIL', 'FAKE_HANG', 'FAKE_GETPROP_HANG', 'FAKE_PM_HANG', 'FAKE_COMPARE') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     $devFile = Join-Path $dir 'devices.txt'
     [IO.File]::WriteAllText($devFile, '')
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -215,6 +222,57 @@ foreach ($form in @(@('adb error', @{ FAKE_PM_FAIL = '1' }), @('non-zero with ou
 $st = State 's7-dry' "R5CT123 $cur`n"
 $r = Run ($phone + @{ FAKE_PM = 'absent0' }) $st @('-DryRun')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dry run' -and $r.Out -match 'debug app is not installed' -and $r.Log -match 'shell pm path app\.mailcrane\.debug' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq "R5CT123 $cur") '-DryRun runs the read-only query and says the app is not installed'
+
+# 8. #3212: never a downgrade. The recorded sha must be an ancestor of the picked one (gh api compare).
+$comparing = '(?m)^gh compare repos/\S+/compare/' + $old + '\.\.\.' + $cur + '\r?$'
+$st = State 's8-ahead' "R5CT123 $old`n"
+$r = Run $phone $st
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match $comparing -and $r.Log -match 'adb -s R5CT123 install -r ' -and (StateText $st) -eq "R5CT123 $cur") 'recorded is behind the picked one (ahead): compares recorded...picked, installs, records it'
+$st = State 's8-behind' "R5CT123 $new`n"
+$r = Run ($phone + @{ FAKE_COMPARE = 'behind' }) $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "kept $new on R5CT123" -and $r.Out -match $cur -and $r.Out -match 'run 600' -and $r.Log -notmatch ' install ' -and $r.Log -notmatch 'run download' -and (StateText $st) -eq "R5CT123 $new") 'the newest APK is older than the recorded sha (behind): kept, exit 0, no install, state unchanged, both shas named'
+$r = Run ($phone + @{ FAKE_COMPARE = 'behind'; FAKE_PM = 'absent0' }) $st
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'refused:.*not installed' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq "R5CT123 $new") 'behind and the app absent: refused, exit 2, nothing installed'
+$r = Run ($phone + @{ FAKE_COMPARE = 'behind' }) $st @('-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'gh compare' -and $r.Out -match 'kept' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq "R5CT123 $new") '-DryRun runs the same check: kept, nothing changed'
+$r = Run $phone $st @('-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'gh compare' -and $r.Out -match 'dry run: would install' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq "R5CT123 $new") '-DryRun with ahead: says what it would install, changes nothing'
+foreach ($ans in 'diverged', 'fail', 'empty', 'weird', 'Ahead') {
+    $st = State 's8-bad' "R5CT123 $old`n"
+    $r = Run ($phone + @{ FAKE_COMPARE = $ans }) $st
+    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'refused:' -and $r.Log -notmatch ' install ' -and (StateText $st) -eq "R5CT123 $old") "compare answers '$ans': refused, exit 2, nothing installed, state unchanged"
+}
+$st = State 's8-same' "R5CT123 $cur`n"
+$r = Run ($phone + @{ FAKE_COMPARE = 'diverged' }) $st
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'current' -and $r.Log -notmatch 'gh compare') 'the same sha: current, no compare call'
+foreach ($case in @(@('no state line', $null), @('another serial', "R5CT999 $new`n"))) {
+    $st = State 's8-none' $case[1]
+    $r = Run ($phone + @{ FAKE_COMPARE = 'behind' }) $st
+    CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'gh compare' -and $r.Log -match 'adb -s R5CT123 install -r ') "$($case[0]): no compare call, installs"
+}
+
+# 9. #3212: the newest run by createdAt is taken, whatever order gh lists them in; ties take the larger databaseId;
+# a row without a readable createdAt is skipped.
+function Write-Runs([object[]] $Rows) {
+    $json = ($Rows | ForEach-Object { '{"databaseId":' + $_[0] + ',"headSha":"' + $_[1] + '","headBranch":"main","event":"push","conclusion":"success"' + $_[2] + '}' }) -join ','
+    Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding ascii -Value "[$json]"
+}
+$runsOrig = Get-Content -LiteralPath (Join-Path $dir 'runs.json') -Raw
+$t1 = ',"createdAt":"2026-12-20T10:00:00Z"'; $t0 = ',"createdAt":"2026-12-20T09:00:00Z"'
+Write-Runs @(@(500, $old, ',"createdAt":"2026-12-19T09:00:00Z"'), @(600, $cur, $t1), @(700, $new, $t0))
+$st = State 's9-order' $null
+$r = Run $phone $st
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'run download 600 ' -and (StateText $st) -eq "R5CT123 $cur") 'rows listed oldest first: the run with the newest createdAt that has the artifact is picked'
+Write-Runs @(@(500, $old, $t1), @(600, $cur, $t1))
+$r = Run $phone (State 's9-tie' $null)
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'run download 600 ') 'the same createdAt: the larger databaseId is tried first'
+Write-Runs @(@(700, $new, ''), @(600, $cur, ',"createdAt":"junk"'), @(500, $old, ',"createdAt":"2026-12-19T09:00:00Z"'))
+$r = Run ($phone + @{ FAKE_NO_ARTIFACT = '1' }) (State 's9-bad' $null)
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'no successful push run' -and $r.Log -notmatch ' install ') 'rows without a readable createdAt are skipped; none left with the artifact: refused'
+Write-Runs @(@(700, $new, ''), @(600, $cur, ',"createdAt":"junk"'), @(500, $old, ',"createdAt":"2026-12-19T09:00:00Z"'))
+$r = Run $phone (State 's9-skip' $null)
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'no successful push run' -and $r.Log -notmatch ' install ') 'only rows with a createdAt count; run 600 is skipped for its bad one'
+Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding ascii -Value $runsOrig
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

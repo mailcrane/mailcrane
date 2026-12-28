@@ -10,14 +10,18 @@ and ro.boot.qemu both not 1: the opposite of Resolve-QaDevice). No phone, or onl
 exits 0. Two phones: refused (which one is meant is not guessed). A device that is `unauthorized`, `offline` or
 not answering getprop is "not ready", exit 0 (never taken for the phone).
 
-With one ready phone it finds main's newest successful push run of ci.yml that still has the android-debug-apk
+With one ready phone it finds main's newest successful push run of ci.yml (newest by createdAt, whatever order gh lists
+them in; a row with no readable createdAt is skipped) that still has the android-debug-apk
 artifact (a docs-only push has none: the run before it is taken), and compares its headSha with the state file
 (<qa-artifacts>/phone-installed-sha.txt: one line, `<serial> <sha>`). The same sha, and `adb shell pm path
 app.mailcrane.debug` still prints a `package:` line (#2696): prints "current", exit 0. The app gone: installs anyway.
 The query failing (not a clean absent answer): refused, exit 2, nothing installed.
 Otherwise it downloads the artifact, checks with aapt2, on a private copy, that the package is
 app.mailcrane.debug, and runs `adb -s <serial> install -r` on that copy: never an uninstall, `pm clear` or
-another package. The state file is written only after adb prints Success, with the sha of the run that was
+another package. When the state file records another sha for this phone, `gh api compare/<recorded>...<picked>` must say `ahead`
+(#3212): `behind` keeps the phone ("kept <sha>", exit 0; with the app absent, refused), `identical` is current, and
+`diverged`, a gh failure or any other answer is refused, exit 2; no recorded sha, no call (-DryRun asks too).
+The state file is written only after adb prints Success, with the sha of the run that was
 downloaded. A failed install: exit 2, state unchanged, so the next wake-up tries again; say so in `qa`, don't
 work around it (docs/fleet.md, The maintainer's phone).
 
@@ -114,9 +118,9 @@ function Invoke-GhLines([string[]] $GhArgs) {
     return @($r.Out -split "`n")
 }
 $rows = Invoke-GhLines @('run', 'list', '--repo', $QaRepo, '--workflow', 'ci.yml', '--branch', 'main', '--event', 'push',
-    '--status', 'success', '--limit', '100', '--json', 'databaseId,headSha,headBranch,event,conclusion')
+    '--status', 'success', '--limit', '100', '--json', 'databaseId,headSha,headBranch,event,conclusion,createdAt')
 if ($null -eq $rows) { Exit-Refused "can't list main's CI runs (gh failed)." }
-try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { Exit-Refused "can't read main's CI runs." }
+try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }); $runs = Sort-QaRuns $runs } catch { Exit-Refused "can't read main's CI runs." }
 $runId = $null
 $sha = $null
 foreach ($run in $runs) {
@@ -156,6 +160,21 @@ if ($pmFound -and $pm.Code -eq 0) { $appAbsent = $false }
 # error that exits 0 included) is unknown, so not ready (exit 2), never a reinstall.
 elseif ($pmLines.Count -eq 0 -and ($pm.Code -eq 0 -or $pm.Code -eq 1)) { $appAbsent = $true }
 else { Exit-Refused "pm path $QaPackage on $serial failed (exit $($pm.Code)): the phone is not ready. Nothing was installed; the state file is unchanged." }
+# Never a downgrade (#3212): a recorded sha that differs from the picked one must be an ancestor of it. Asked of
+# GitHub, never guessed: only `ahead` installs; `behind` keeps the phone (the app absent: refused, a person looks);
+# `diverged`, a failed call, an empty answer or any other word is refused. No recorded sha: no call.
+if ($last -and $last -ne $sha) {
+    $cmp = Invoke-GhLines @('api', "repos/$QaRepo/compare/$last...$sha", '--jq', '.status')
+    $rel = if ($null -ne $cmp) { "$($cmp -join '')".Trim() } else { '' }
+    if ($null -eq $cmp) { Exit-Refused "can't compare the recorded $last with $sha on $serial (gh failed, or GitHub no longer knows the recorded sha). Nothing was installed; if the recorded sha is gone for good, a person deletes the $serial line from $StateFile." }
+    elseif ($rel -ceq 'behind') {
+        if ($appAbsent) { Exit-Refused "the debug app is not installed on $serial, but the newest APK I found ($sha, run $runId) is older than the recorded $last. Nothing was installed; a person looks." }
+        Say "kept $last on ${serial}: the newest APK I found ($sha, run $runId) is older, nothing installed."
+        exit 0
+    }
+    elseif ($rel -ceq 'identical') { $last = $sha }
+    elseif ($rel -cne 'ahead') { Exit-Refused "the recorded $last and the newest APK $sha on $serial compare as '$rel', not ahead. Nothing was installed." }
+}
 if ($appAbsent -and $last -eq $sha -and -not $DryRun) { Say "the debug app is not installed on $serial although the state file says $sha." }
 if (-not $appAbsent -and $last -eq $sha) { Say "phone $serial is current at $sha."; exit 0 }
 if ($DryRun) {

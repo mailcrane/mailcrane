@@ -33,9 +33,9 @@ $mainHead = if ($null -ne $h) { "$($h -join '')".Trim() } else { '' }
 if ($mainHead -notmatch '^[0-9a-f]{40}$') { Exit-Refused "can't read main's head (gh failed)." }
 
 $rows = Invoke-GhLines @('run', 'list', '--repo', $QaRepo, '--workflow', 'ci.yml', '--branch', 'main',
-    '--status', 'success', '--limit', '100', '--json', 'databaseId,headSha,headBranch,event,conclusion')
+    '--status', 'success', '--limit', '100', '--json', 'databaseId,headSha,headBranch,event,conclusion,createdAt')
 if ($null -eq $rows) { Exit-Refused "can't list CI runs on main." }
-try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { Exit-Refused "can't read the CI runs." }
+try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }); $runs = Sort-QaRuns $runs } catch { Exit-Refused "can't read the CI runs." }
 $runId = $null
 $sha = $null
 foreach ($run in $runs) {
