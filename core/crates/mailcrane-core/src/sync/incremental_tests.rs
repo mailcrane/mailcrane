@@ -82,9 +82,22 @@ async fn connect(imap: &FakeImap) -> Session {
 /// real hang still fails in 15 s.
 const PROPERTY_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The most time proptest spends shrinking a failing case (#3174): past it, the smallest case
-/// found so far is reported with its seed, well inside nextest's 600 s limit.
-const MAX_SHRINK_TIME_MS: u32 = 120_000;
+/// The most time proptest spends shrinking a failing case, in ms (#3174): past it, the smallest
+/// case found so far is reported with its seed, well inside nextest's 600 s limit.
+/// `PROPTEST_MAX_SHRINK_TIME` overrides it, and nightly's seed hunt (`NEXTEST_PROFILE=nightly`)
+/// keeps shrinking unbounded (0), as core/.config/nextest.toml's nightly profile intends.
+fn max_shrink_time() -> u32 {
+    if let Some(ms) = std::env::var("PROPTEST_MAX_SHRINK_TIME")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return ms;
+    }
+    if std::env::var("NEXTEST_PROFILE").is_ok_and(|p| p == "nightly") {
+        return 0;
+    }
+    120_000
+}
 
 /// [`connect`] with another command timeout: a flood of untagged responses
 /// takes longer than 500 ms to read in a debug build (#1510).
@@ -569,7 +582,7 @@ async fn run_strategy(quirk: Option<Quirk>, rounds: &[Vec<Op>]) -> Vec<RemoteFla
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 8,
-        max_shrink_time: MAX_SHRINK_TIME_MS,
+        max_shrink_time: max_shrink_time(),
         ..ProptestConfig::default()
     })]
 
@@ -1590,7 +1603,7 @@ async fn a_skip_without_a_uid_keeps_the_old_modseq_and_asks_again() {
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 16,
-        max_shrink_time: MAX_SHRINK_TIME_MS,
+        max_shrink_time: max_shrink_time(),
         ..ProptestConfig::default()
     })]
 

@@ -252,9 +252,22 @@ fn db_path(dir: &Path) -> PathBuf {
 /// [`Step::AdvanceTime`] moves the model's clock and calls the server's autologout directly.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The most time proptest spends shrinking a failing case (#3174): past it, the smallest case
-/// found so far is reported with its seed, well inside nextest's 600 s limit.
-const MAX_SHRINK_TIME_MS: u32 = 120_000;
+/// The most time proptest spends shrinking a failing case, in ms (#3174): past it, the smallest
+/// case found so far is reported with its seed, well inside nextest's 600 s limit.
+/// `PROPTEST_MAX_SHRINK_TIME` overrides it, and nightly's seed hunt (`NEXTEST_PROFILE=nightly`)
+/// keeps shrinking unbounded (0), as core/.config/nextest.toml's nightly profile intends.
+fn max_shrink_time() -> u32 {
+    if let Some(ms) = std::env::var("PROPTEST_MAX_SHRINK_TIME")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return ms;
+    }
+    if std::env::var("NEXTEST_PROFILE").is_ok_and(|p| p == "nightly") {
+        return 0;
+    }
+    120_000
+}
 
 async fn connect(imap: &FakeImap) -> Session {
     let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
@@ -1018,7 +1031,7 @@ proptest! {
     #![proptest_config(ProptestConfig {
         cases: cases(),
         max_shrink_iters: 4096,
-        max_shrink_time: MAX_SHRINK_TIME_MS,
+        max_shrink_time: max_shrink_time(),
         ..ProptestConfig::default()
     })]
     #[test]
