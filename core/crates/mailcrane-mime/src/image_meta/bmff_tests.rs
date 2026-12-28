@@ -461,7 +461,7 @@ fn image_meta_bmff_tracks_it_cant_follow_are_unreadable() {
     unreadable(&bytes, "samples in another file");
 }
 
-/// The `n`th track's `mdia`, and its `stbl`, in `sequence.heic`.
+/// The `n`th track's `trak`, `mdia`, `minf` and `stbl` in `sequence.heic`.
 fn track_boxes(bytes: &[u8], n: usize) -> (B, B, B, B) {
     let inside = |b: B, kind: &[u8; 4]| one(&walk(bytes, b.payload, b.end), kind);
     let moov = one(&top(bytes), b"moov");
@@ -827,7 +827,17 @@ fn image_meta_bmff_reads_at_most_4096_items() {
 /// offset from a `stco` (or `co64` when `wide`) to the next byte of `mdat`
 /// after the Exif's.
 fn burst(chunks: &[u32], wide: bool, handler: &[u8; 4]) -> Vec<u8> {
+    let tables: Vec<_> = chunks.iter().map(|&n| (n, 1)).collect();
+    burst_of(&tables, false, wide, handler)
+}
+
+/// As [`burst`], with a sample table for each `(chunks, samples per
+/// chunk)`: a chunk of no samples is empty and its offset is the first
+/// sample's. With `nested`, every table after the first is inside the
+/// first one's `stbl` instead of a track of its own.
+fn burst_of(tables: &[(u32, u32)], nested: bool, wide: bool, handler: &[u8; 4]) -> Vec<u8> {
     const EXIF: &[u8] = b"\0\0\0\0Exif\0\0ExampleCam";
+    let samples: u32 = tables.iter().map(|&(n, per)| n * per).sum();
     let layout = |mdat_payload: usize| {
         let mut infe = 1u16.to_be_bytes().to_vec();
         infe.extend_from_slice(b"\0\0Exif\0");
@@ -840,23 +850,39 @@ fn burst(chunks: &[u32], wide: bool, handler: &[u8; 4]) -> Vec<u8> {
         let mut meta = full(b"iinf", 0, &iinf);
         meta.extend(full(b"iloc", 0, &iloc));
 
+        let first = (mdat_payload + EXIF.len()) as u64;
+        let mut next = first;
+        let mut stbls: Vec<Vec<u8>> = Vec::new();
+        for &(n, per_chunk) in tables {
+            let offsets: Vec<u64> = (0..u64::from(n))
+                .map(|i| {
+                    if per_chunk == 0 {
+                        first
+                    } else {
+                        next + i * u64::from(per_chunk)
+                    }
+                })
+                .collect();
+            next += u64::from(n * per_chunk);
+            let mut stsc = vec![0, 0, 0, 1, 0, 0, 0, 1];
+            stsc.extend_from_slice(&per_chunk.to_be_bytes());
+            stsc.extend_from_slice(&[0, 0, 0, 1]);
+            let mut stsz = 1u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&(n * per_chunk).to_be_bytes());
+            let mut stbl = full(b"stsc", 0, &stsc);
+            stbl.extend(full(b"stsz", 0, &stsz));
+            stbl.extend(offsets_box(if wide { b"co64" } else { b"stco" }, &offsets));
+            stbls.push(stbl);
+        }
+        if nested {
+            let inner: Vec<u8> = stbls.drain(1..).flat_map(|t| bx(b"stbl", &t)).collect();
+            stbls[0].extend(inner);
+        }
         let mut traks = Vec::new();
-        let mut next = (mdat_payload + EXIF.len()) as u64;
-        for &n in chunks {
+        for stbl in stbls {
             let mut hdlr = vec![0; 4];
             hdlr.extend_from_slice(handler);
             hdlr.extend_from_slice(&[0; 13]);
-            let offsets: Vec<u64> = (next..next + u64::from(n)).collect();
-            next += u64::from(n);
-            let mut stsz = 1u32.to_be_bytes().to_vec();
-            stsz.extend_from_slice(&n.to_be_bytes());
-            let mut stbl = full(
-                b"stsc",
-                0,
-                &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
-            );
-            stbl.extend(full(b"stsz", 0, &stsz));
-            stbl.extend(offsets_box(if wide { b"co64" } else { b"stco" }, &offsets));
             let mut mdia = full(b"hdlr", 0, &hdlr);
             mdia.extend(bx(b"minf", &bx(b"stbl", &stbl)));
             traks.extend(bx(b"trak", &bx(b"mdia", &mdia)));
@@ -869,10 +895,7 @@ fn burst(chunks: &[u32], wide: bool, handler: &[u8; 4]) -> Vec<u8> {
     let head = layout(0).len() + 8;
     let mut bytes = layout(head);
     let mut mdat = EXIF.to_vec();
-    mdat.resize(
-        EXIF.len() + chunks.iter().map(|&n| n as usize).sum::<usize>(),
-        b'S',
-    );
+    mdat.resize(EXIF.len() + samples as usize, b'S');
     bytes.extend(bx(b"mdat", &mdat));
     bytes
 }
@@ -901,6 +924,29 @@ fn image_meta_bmff_reads_at_most_4096_chunks() {
     }
     // Over the cap in a track that would be refused for its handler too.
     unreadable(&burst(&[4097], false, b"meta"), "4097 chunks of metadata");
+}
+
+#[test]
+fn image_meta_bmff_empty_and_nested_chunks_count_towards_4096() {
+    // Every offset is moved, so a chunk of no samples counts as well, and
+    // so does a table inside another table.
+    for nested in [false, true] {
+        let what = |tables: &[(u32, u32)]| format!("{tables:?}, nested {nested}");
+        for tables in [&[(1, 1), (4095, 0)][..], &[(2048, 1), (2048, 1)]] {
+            let out = removed(&burst_of(tables, nested, false, b"pict"));
+            assert_no_details(&out);
+            let offsets = chunk_offsets(&out);
+            assert_eq!(offsets.len(), 4096, "{}", what(tables));
+            assert!(
+                offsets.iter().all(|&at| out[at] == b'S'),
+                "{}",
+                what(tables)
+            );
+        }
+        for tables in [&[(1, 1), (4096, 0)][..], &[(2048, 1), (2049, 1)]] {
+            unreadable(&burst_of(tables, nested, false, b"pict"), &what(tables));
+        }
+    }
 }
 
 #[test]

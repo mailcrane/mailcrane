@@ -226,7 +226,7 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
     // can't be told apart from the picture, so they'd go out as they are.
     if let Some(moov) = moov {
         let mut chunks = Vec::new();
-        track_chunks(bytes, moov, 1, &mut chunks)?;
+        track_chunks(bytes, moov, 1, &mut chunks, &mut 0)?;
         for (start, end) in chunks {
             mdats
                 .iter_mut()
@@ -1123,7 +1123,7 @@ fn movie(
     }
     let children = boxes(bytes, at.payload, at.end)?;
     if &at.kind == b"stbl" {
-        for (start, end) in chunk_ranges(bytes, &children)? {
+        for (start, end) in chunk_ranges(bytes, &children)?.1 {
             let last = end.checked_sub(start)?.checked_sub(1)?;
             if map(start.checked_add(last)?)?.checked_sub(map(start)?)? != last {
                 return None;
@@ -1188,28 +1188,32 @@ fn undated(payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Every track chunk's bytes (absolute, from its offset to its end) in a
-/// movie box, read down to the sample tables.
+/// movie box, read down to the sample tables through the same boxes as
+/// [`movie`], a table inside a table too. `seen` counts the chunks read so
+/// far, empty ones included (each offset is still moved): more than
+/// [`MAX_ITEMS`] over every table together makes it `None`.
 fn track_chunks(
     bytes: &[u8],
     at: BoxAt,
     depth: usize,
     out: &mut Vec<(usize, usize)>,
+    seen: &mut usize,
 ) -> Option<()> {
     if depth > MAX_DEPTH {
         return None;
     }
     let children = boxes(bytes, at.payload, at.end)?;
     if &at.kind == b"stbl" {
-        out.extend(chunk_ranges(bytes, &children)?);
-        // The chunks of every track together, not only of each table.
-        if out.len() > MAX_ITEMS {
+        let (count, ranges) = chunk_ranges(bytes, &children)?;
+        *seen = seen.checked_add(count)?;
+        if *seen > MAX_ITEMS {
             return None;
         }
-        return Some(());
+        out.extend(ranges);
     }
     for child in children {
         if matches!(&child.kind, b"trak" | b"mdia" | b"minf" | b"stbl") {
-            track_chunks(bytes, child, depth.checked_add(1)?, out)?;
+            track_chunks(bytes, child, depth.checked_add(1)?, out, seen)?;
         }
     }
     Some(())
@@ -1242,13 +1246,13 @@ fn in_this_file(bytes: &[u8], dinf: BoxAt) -> Option<()> {
 
 /// Where each chunk of a track's samples is (ISO/IEC 14496-12 §8.7.4,
 /// §8.7.3 and §8.7.5: samples per chunk, sample sizes and chunk offsets),
-/// from a sample table's children: absolute, from its offset to its end,
-/// empty chunks left out. A chunk keeps its bytes together only if nothing
+/// from a sample table's children, after how many chunks it has: absolute,
+/// from its offset to its end, empty chunks left out. A chunk keeps its bytes together only if nothing
 /// is removed from inside it, so that moving its offset moves every sample.
 /// A table with more than one chunk offset, sample size or sample-to-chunk
 /// box, or with more than [`MAX_ITEMS`] chunks, is unreadable: only the
 /// first would be checked, while every chunk offset box is written again.
-fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>> {
+fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<(usize, Vec<(usize, usize)>)> {
     let count = |kinds: &[&[u8; 4]]| children.iter().filter(|c| kinds.contains(&&c.kind)).count();
     if count(&[b"stco", b"co64"]) > 1 || count(&[b"stsz", b"stz2"]) > 1 || count(&[b"stsc"]) > 1 {
         return None;
@@ -1256,7 +1260,7 @@ fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>>
     let find = |kind: &[u8; 4]| children.iter().find(|c| &c.kind == kind);
     let mut out = Vec::new();
     let Some(offsets) = find(b"stco").or_else(|| find(b"co64")) else {
-        return Some(out);
+        return Some((0, out));
     };
     if find(b"stz2").is_some() {
         return None;
@@ -1265,7 +1269,8 @@ fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>>
     let mut chunks = Reader::new(offsets.payload(bytes)?);
     chunks.take(4)?;
     let chunk_count = chunks.u32()?;
-    if usize::try_from(chunk_count).ok()? > MAX_ITEMS {
+    let count = usize::try_from(chunk_count).ok()?;
+    if count > MAX_ITEMS {
         return None;
     }
 
@@ -1312,7 +1317,7 @@ fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>>
             out.push((start, start.checked_add(len)?));
         }
     }
-    Some(out)
+    Some((count, out))
 }
 
 /// A chunk offset box's payload (ISO/IEC 14496-12 §8.7.5) with each offset
