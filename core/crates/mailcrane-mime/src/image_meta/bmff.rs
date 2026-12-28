@@ -1131,6 +1131,11 @@ fn movie(
         }
     }
     if &at.kind == b"mdia" {
+        // One handler per track (ISO/IEC 14496-12 §8.4.3): a second one
+        // would be copied without being checked.
+        if children.iter().filter(|c| &c.kind == b"hdlr").count() != 1 {
+            return None;
+        }
         let hdlr = children.iter().find(|c| &c.kind == b"hdlr")?;
         let handler = hdlr.payload(bytes)?.get(8..12)?;
         if !KEPT_TRACKS.iter().any(|k| k.as_slice() == handler) {
@@ -1196,6 +1201,10 @@ fn track_chunks(
     let children = boxes(bytes, at.payload, at.end)?;
     if &at.kind == b"stbl" {
         out.extend(chunk_ranges(bytes, &children)?);
+        // The chunks of every track together, not only of each table.
+        if out.len() > MAX_ITEMS {
+            return None;
+        }
         return Some(());
     }
     for child in children {
@@ -1236,7 +1245,14 @@ fn in_this_file(bytes: &[u8], dinf: BoxAt) -> Option<()> {
 /// from a sample table's children: absolute, from its offset to its end,
 /// empty chunks left out. A chunk keeps its bytes together only if nothing
 /// is removed from inside it, so that moving its offset moves every sample.
+/// A table with more than one chunk offset, sample size or sample-to-chunk
+/// box, or with more than [`MAX_ITEMS`] chunks, is unreadable: only the
+/// first would be checked, while every chunk offset box is written again.
 fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>> {
+    let count = |kinds: &[&[u8; 4]]| children.iter().filter(|c| kinds.contains(&&c.kind)).count();
+    if count(&[b"stco", b"co64"]) > 1 || count(&[b"stsz", b"stz2"]) > 1 || count(&[b"stsc"]) > 1 {
+        return None;
+    }
     let find = |kind: &[u8; 4]| children.iter().find(|c| &c.kind == kind);
     let mut out = Vec::new();
     let Some(offsets) = find(b"stco").or_else(|| find(b"co64")) else {
@@ -1249,6 +1265,9 @@ fn chunk_ranges(bytes: &[u8], children: &[BoxAt]) -> Option<Vec<(usize, usize)>>
     let mut chunks = Reader::new(offsets.payload(bytes)?);
     chunks.take(4)?;
     let chunk_count = chunks.u32()?;
+    if usize::try_from(chunk_count).ok()? > MAX_ITEMS {
+        return None;
+    }
 
     let mut sizes = Reader::new(find(b"stsz")?.payload(bytes)?);
     sizes.take(4)?;

@@ -461,6 +461,161 @@ fn image_meta_bmff_tracks_it_cant_follow_are_unreadable() {
     unreadable(&bytes, "samples in another file");
 }
 
+/// The `n`th track's `mdia`, and its `stbl`, in `sequence.heic`.
+fn track_boxes(bytes: &[u8], n: usize) -> (B, B, B, B) {
+    let inside = |b: B, kind: &[u8; 4]| one(&walk(bytes, b.payload, b.end), kind);
+    let moov = one(&top(bytes), b"moov");
+    let trak = walk(bytes, moov.payload, moov.end)
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+        .nth(n)
+        .unwrap();
+    let mdia = inside(trak, b"mdia");
+    let minf = inside(mdia, b"minf");
+    (trak, mdia, minf, inside(minf, b"stbl"))
+}
+
+/// `sequence.heic` with `extra` put in at `at`, inside `parents` (whose
+/// sizes grow with it). The movie's own `udta`, which is dropped, gives up
+/// as many bytes, so the `mdat` and every offset into it stay where they
+/// were.
+fn with_box(original: &[u8], parents: &[B], at: usize, extra: &[u8]) -> Vec<u8> {
+    let moov = one(&top(original), b"moov");
+    let udta = walk(original, moov.payload, moov.end)
+        .into_iter()
+        .rfind(|b| &b.kind == b"udta")
+        .unwrap();
+    assert!(at <= udta.start && extra.len() <= udta.end - udta.payload);
+    let mut bytes = original[..udta.end - extra.len()].to_vec();
+    bytes.extend_from_slice(&original[udta.end..]);
+    let size = (udta.end - udta.start - extra.len()) as u32;
+    bytes[udta.start..udta.start + 4].copy_from_slice(&size.to_be_bytes());
+    for parent in parents {
+        assert!(parent.start < at && at <= parent.end);
+        let size = be(&bytes[parent.start..parent.start + 4]) as usize + extra.len();
+        bytes[parent.start..parent.start + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    }
+    bytes.splice(at..at, extra.iter().copied());
+    assert_eq!(bytes.len(), original.len());
+    bytes
+}
+
+/// A chunk offset box (ISO/IEC 14496-12 §8.7.5): `stco` with 32-bit
+/// offsets, `co64` with 64-bit ones.
+fn offsets_box(kind: &[u8; 4], offsets: &[u64]) -> Vec<u8> {
+    let mut payload = (offsets.len() as u32).to_be_bytes().to_vec();
+    for &offset in offsets {
+        if kind == b"co64" {
+            payload.extend_from_slice(&offset.to_be_bytes());
+        } else {
+            payload.extend_from_slice(&(offset as u32).to_be_bytes());
+        }
+    }
+    full(kind, 0, &payload)
+}
+
+#[test]
+fn image_meta_bmff_a_sample_table_with_two_of_a_box_is_unreadable() {
+    let original = fixture("sequence.heic");
+    let (trak, mdia, minf, stbl) = track_boxes(&original, 0);
+    let parents = [trak, mdia, minf, stbl];
+    let children = walk(&original, stbl.payload, stbl.end);
+    let copy = |kind: &[u8; 4]| {
+        let b = one(&children, kind);
+        original[b.start..b.end].to_vec()
+    };
+    let (first, last) = (stbl.payload, stbl.end);
+    let between = one(&children, b"stsz").start;
+
+    // The control: a box the table may hold, put in the same way, strips.
+    let bytes = with_box(&original, &parents, last, &full(b"stss", 0, &[0; 4]));
+    let samples = |out: &[u8]| -> Vec<Vec<u8>> {
+        chunk_offsets(out)
+            .into_iter()
+            .map(|at| out[at..at + 16].to_vec())
+            .collect()
+    };
+    let out = removed(&bytes);
+    assert_no_details(&out);
+    assert_eq!(samples(&out), samples(&removed(&original)));
+
+    // The issue's case: an empty stco first, and a co64 whose chunk starts
+    // in the image and runs across the Exif. Only the first was checked,
+    // and the second was written again all the same.
+    let exif = at(&original, b"\0\0\0\x06Exif");
+    let mut empty_then_wide = offsets_box(b"stco", &[]);
+    empty_then_wide.extend(offsets_box(b"co64", &[exif as u64 - 4]));
+    unreadable(
+        &with_box(&original, &parents, first, &empty_then_wide),
+        "an empty stco and a co64 across the Exif",
+    );
+
+    for (what, extra) in [
+        (
+            "a co64 across the Exif",
+            offsets_box(b"co64", &[exif as u64 - 4]),
+        ),
+        ("a second stco", copy(b"stco")),
+        ("an empty second stco", offsets_box(b"stco", &[])),
+        ("a second stsz", copy(b"stsz")),
+        ("a stz2", full(b"stz2", 0, &[0, 0, 0, 8, 0, 0, 0, 0])),
+        ("a second stsc", copy(b"stsc")),
+    ] {
+        for (place, at) in [("first", first), ("between", between), ("last", last)] {
+            unreadable(
+                &with_box(&original, &parents, at, &extra),
+                &format!("{what}, {place}"),
+            );
+        }
+    }
+
+    // Two co64, in the track that has one.
+    let (trak, mdia, minf, stbl) = track_boxes(&original, 1);
+    let co64 = one(&walk(&original, stbl.payload, stbl.end), b"co64");
+    for (place, at) in [("first", stbl.payload), ("last", stbl.end)] {
+        unreadable(
+            &with_box(
+                &original,
+                &[trak, mdia, minf, stbl],
+                at,
+                &original[co64.start..co64.end],
+            ),
+            &format!("a second co64, {place}"),
+        );
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_table_with_no_chunk_offsets_reads_its_other_boxes() {
+    // One stsz and no chunk offset box: nothing in mdat to follow.
+    let stsz = full(b"stsz", 0, &[0; 8]);
+    let file = |table: &[u8]| {
+        let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
+        bytes.extend(bx(b"moov", &bx(b"trak", &bx(b"stbl", table))));
+        bytes
+    };
+    assert_eq!(strip_photo_details(&file(&stsz)), Stripped::Clean);
+    let mut two = stsz.clone();
+    two.extend_from_slice(&stsz);
+    unreadable(&file(&two), "two stsz and no stco");
+}
+
+#[test]
+fn image_meta_bmff_a_track_with_two_handlers_is_unreadable() {
+    // A second hdlr was copied without being read: a timed metadata track
+    // behind a picture one.
+    let original = fixture("sequence.heic");
+    let (trak, mdia, _, _) = track_boxes(&original, 0);
+    let hdlr = one(&walk(&original, mdia.payload, mdia.end), b"hdlr");
+    let mut second = original[hdlr.start..hdlr.end].to_vec();
+    let handler = at(&second, b"pict");
+    second[handler..handler + 4].copy_from_slice(b"meta");
+    unreadable(
+        &with_box(&original, &[trak, mdia], hdlr.end, &second),
+        "a second handler",
+    );
+}
+
 #[test]
 fn image_meta_bmff_matches_xmp_by_its_media_type() {
     assert!(super::is_xmp(b"application/rdf+xml"));
@@ -664,6 +819,106 @@ fn image_meta_bmff_reads_at_most_4096_items() {
         bytes.extend(full(b"meta", 0, &full(b"iinf", 1, &entries)));
         assert_eq!(strip_photo_details(&bytes), expected, "{count} items");
     }
+}
+
+/// A photo (an Exif item and nothing else in `meta`) with a track for each
+/// of `chunks`, of that many one-byte chunks, laid out by ISO/IEC 14496-12
+/// §8.7.3 to §8.7.5: one sample per chunk, every sample one byte, each
+/// offset from a `stco` (or `co64` when `wide`) to the next byte of `mdat`
+/// after the Exif's.
+fn burst(chunks: &[u32], wide: bool, handler: &[u8; 4]) -> Vec<u8> {
+    const EXIF: &[u8] = b"\0\0\0\0Exif\0\0ExampleCam";
+    let layout = |mdat_payload: usize| {
+        let mut infe = 1u16.to_be_bytes().to_vec();
+        infe.extend_from_slice(b"\0\0Exif\0");
+        let mut iinf = 1u16.to_be_bytes().to_vec();
+        iinf.extend(full(b"infe", 2, &infe));
+        // iloc version 0: 4-byte offsets and lengths, no base offset.
+        let mut iloc = vec![0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        iloc.extend_from_slice(&(mdat_payload as u32).to_be_bytes());
+        iloc.extend_from_slice(&(EXIF.len() as u32).to_be_bytes());
+        let mut meta = full(b"iinf", 0, &iinf);
+        meta.extend(full(b"iloc", 0, &iloc));
+
+        let mut traks = Vec::new();
+        let mut next = (mdat_payload + EXIF.len()) as u64;
+        for &n in chunks {
+            let mut hdlr = vec![0; 4];
+            hdlr.extend_from_slice(handler);
+            hdlr.extend_from_slice(&[0; 13]);
+            let offsets: Vec<u64> = (next..next + u64::from(n)).collect();
+            next += u64::from(n);
+            let mut stsz = 1u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&n.to_be_bytes());
+            let mut stbl = full(
+                b"stsc",
+                0,
+                &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+            );
+            stbl.extend(full(b"stsz", 0, &stsz));
+            stbl.extend(offsets_box(if wide { b"co64" } else { b"stco" }, &offsets));
+            let mut mdia = full(b"hdlr", 0, &hdlr);
+            mdia.extend(bx(b"minf", &bx(b"stbl", &stbl)));
+            traks.extend(bx(b"trak", &bx(b"mdia", &mdia)));
+        }
+        let mut bytes = FTYP_HEIC.to_vec();
+        bytes.extend(full(b"meta", 0, &meta));
+        bytes.extend(bx(b"moov", &traks));
+        bytes
+    };
+    let head = layout(0).len() + 8;
+    let mut bytes = layout(head);
+    let mut mdat = EXIF.to_vec();
+    mdat.resize(
+        EXIF.len() + chunks.iter().map(|&n| n as usize).sum::<usize>(),
+        b'S',
+    );
+    bytes.extend(bx(b"mdat", &mdat));
+    bytes
+}
+
+#[test]
+fn image_meta_bmff_reads_at_most_4096_chunks() {
+    for wide in [false, true] {
+        for chunks in [&[0][..], &[1], &[4096], &[2048, 2048]] {
+            let bytes = burst(chunks, wide, b"pict");
+            let out = removed(&bytes);
+            assert_no_details(&out);
+            let total: u32 = chunks.iter().sum();
+            let offsets = chunk_offsets(&out);
+            assert_eq!(offsets.len(), total as usize, "{chunks:?}");
+            // Every chunk moved back by the Exif's bytes, onto its sample.
+            assert!(offsets.iter().all(|&at| out[at] == b'S'), "{chunks:?}");
+            assert_eq!(items(&bytes).len(), 1);
+            assert!(items(&out).is_empty(), "{chunks:?}: the Exif item is gone");
+        }
+        for chunks in [&[4097][..], &[2049, 2049], &[1, 4096]] {
+            unreadable(
+                &burst(chunks, wide, b"pict"),
+                &format!("{chunks:?} chunks, wide {wide}"),
+            );
+        }
+    }
+    // Over the cap in a track that would be refused for its handler too.
+    unreadable(&burst(&[4097], false, b"meta"), "4097 chunks of metadata");
+}
+
+#[test]
+fn image_meta_bmff_counts_past_their_box_are_unreadable() {
+    // A chunk count of u32::MAX in a box with room for one offset.
+    let mut bytes = burst(&[1], false, b"pict");
+    let stco = at(&bytes, b"stco") + 8;
+    bytes[stco..stco + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    unreadable(&bytes, "u32::MAX chunks");
+
+    // u32::MAX samples in one chunk, each with its own size, in a stsz
+    // with room for none.
+    let mut bytes = burst(&[1], false, b"pict");
+    let per_chunk = at(&bytes, b"stsc") + 16;
+    bytes[per_chunk..per_chunk + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let uniform = at(&bytes, b"stsz") + 8;
+    bytes[uniform..uniform + 4].copy_from_slice(&[0; 4]);
+    unreadable(&bytes, "u32::MAX samples in a chunk");
 }
 
 #[test]
