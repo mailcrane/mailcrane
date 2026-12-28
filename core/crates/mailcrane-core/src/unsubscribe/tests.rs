@@ -154,6 +154,19 @@ fn status_lines() {
     assert_eq!(http::parse_status(b"garbage\r\n"), None);
     assert_eq!(http::parse_status(b"HTTP/1.1 99 x\r\n"), None);
     assert_eq!(http::parse_status(b"HTTP/1.1 abc x\r\n"), None);
+    // #3161: a bare LF ends the line too (RFC 9112 §2.2), and only that line is read.
+    assert_eq!(http::parse_status(b"HTTP/1.1 200 OK\n\n"), Some(200));
+    assert_eq!(
+        http::parse_status(b"HTTP/1.1 302\nLocation: x\n"),
+        Some(302)
+    );
+    assert_eq!(http::parse_status(b"HTTP/1.0 200 OK\n"), Some(200));
+    assert_eq!(http::parse_status(b"HTTP/2 200\n"), None);
+    // What follows the line can't spoil it: bytes that aren't UTF-8 in the headers or body.
+    assert_eq!(
+        http::parse_status(b"HTTP/1.1 204 No Content\r\nX: \xff\xfe\r\n"),
+        Some(204)
+    );
 }
 
 #[test]

@@ -27,8 +27,9 @@ pub enum UnsubscribeError {
     /// The message or its body isn't stored.
     #[error("unknown message")]
     UnknownMessage,
-    /// The sender's server answered with this status (a redirect counts as
-    /// failure: redirects aren't followed).
+    /// The sender's server answered with this status: anything but a 2xx or
+    /// one of the redirects [`OneClickOutcome::Redirected`] names, 300 and
+    /// 304 included (RFC 9110 §15).
     #[error("the server answered {0}")]
     Refused(u16),
     /// No answer in 15 seconds.
@@ -43,6 +44,19 @@ pub enum UnsubscribeError {
     /// The local database failed.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+}
+
+/// How the sender's server took a one-click request it didn't refuse
+/// (RFC 8058, with the status classes of RFC 9110 §15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneClickOutcome {
+    /// A 2xx (RFC 9110 §15.3): the sender confirmed it.
+    Confirmed,
+    /// A redirect, 301, 302, 303, 307 or 308 (RFC 9110 §15.4), with its
+    /// status: the request reached the sender, which answered by pointing
+    /// elsewhere, so it isn't known to have worked. The redirect is never
+    /// followed and its `Location` never read (M4-10, decision 0006).
+    Redirected(u16),
 }
 
 /// What the message offers, best first.
@@ -152,7 +166,7 @@ pub async fn one_click_unsubscribe(
     store: &Store,
     message: MessageId,
     extra_roots: &[Vec<u8>],
-) -> Result<(), UnsubscribeError> {
+) -> Result<OneClickOutcome, UnsubscribeError> {
     let raw = store
         .get_body(message)?
         .ok_or(UnsubscribeError::UnknownMessage)?;
@@ -164,16 +178,21 @@ pub async fn one_click_unsubscribe(
     post_one_click(&target, extra_roots).await
 }
 
-/// Posts to `target`: a 2xx is success, anything else (redirects included)
-/// is failure.
-pub async fn post_one_click(target: &str, extra_roots: &[Vec<u8>]) -> Result<(), UnsubscribeError> {
+/// Posts to `target`. A 2xx is [`OneClickOutcome::Confirmed`]; a 301, 302,
+/// 303, 307 or 308 is [`OneClickOutcome::Redirected`], not followed (RFC 9110
+/// §15.3, §15.4; M4-10); any other status, other 3xx included, is
+/// [`UnsubscribeError::Refused`].
+pub async fn post_one_click(
+    target: &str,
+    extra_roots: &[Vec<u8>],
+) -> Result<OneClickOutcome, UnsubscribeError> {
     let url = url::Url::parse(target).map_err(|_| UnsubscribeError::NotOffered)?;
     let status = http::post(&url, extra_roots).await?;
     tracing::debug!(status, "one-click unsubscribe answered");
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(UnsubscribeError::Refused(status))
+    match status {
+        200..=299 => Ok(OneClickOutcome::Confirmed),
+        301 | 302 | 303 | 307 | 308 => Ok(OneClickOutcome::Redirected(status)),
+        _ => Err(UnsubscribeError::Refused(status)),
     }
 }
 

@@ -3,7 +3,7 @@
 //! the method it will use, and only then calls `one_click_unsubscribe`, or
 //! opens compose with the `mailto` target, or opens the web page.
 
-use mailcrane_core::unsubscribe::{self, UnsubscribeError};
+use mailcrane_core::unsubscribe::{self, OneClickOutcome, UnsubscribeError};
 use mailcrane_store::{MessageId, Store};
 
 /// Why unsubscribing failed.
@@ -12,15 +12,22 @@ pub enum UnsubscribeFailure {
     /// One-click isn't offered for this message.
     #[error("one-click unsubscribe is not offered")]
     NotOffered,
-    /// The sender's server refused (or redirected), with this HTTP status.
+    /// The sender's server refused, with this HTTP status: anything but a 2xx
+    /// or a redirect [`OneClickResult::Redirected`] covers (RFC 9110 §15).
     #[error("the server answered {status}")]
     Refused {
         /// The HTTP status.
         status: u16,
     },
-    /// No connection, no answer in time, or a bad certificate.
+    /// No connection to the sender's server.
     #[error("network failure")]
     Network,
+    /// The sender's server didn't answer in time.
+    #[error("timed out")]
+    Timeout,
+    /// The sender's server's certificate wasn't trusted: nothing was sent.
+    #[error("untrusted certificate")]
+    Certificate,
     /// The message or its body isn't stored, or the database failed.
     #[error("storage failure")]
     Storage,
@@ -31,10 +38,29 @@ impl From<UnsubscribeError> for UnsubscribeFailure {
         match error {
             UnsubscribeError::NotOffered => Self::NotOffered,
             UnsubscribeError::Refused(status) => Self::Refused { status },
-            UnsubscribeError::Timeout | UnsubscribeError::Network | UnsubscribeError::Tls => {
-                Self::Network
-            }
+            UnsubscribeError::Timeout => Self::Timeout,
+            UnsubscribeError::Network => Self::Network,
+            UnsubscribeError::Tls => Self::Certificate,
             UnsubscribeError::UnknownMessage | UnsubscribeError::Store(_) => Self::Storage,
+        }
+    }
+}
+
+/// How the sender's server took a one-click request it didn't refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OneClickResult {
+    /// A 2xx: the sender confirmed it.
+    Confirmed,
+    /// A redirect (301, 302, 303, 307 or 308): the request reached the sender
+    /// but isn't known to have worked. The redirect wasn't followed.
+    Redirected,
+}
+
+impl From<OneClickOutcome> for OneClickResult {
+    fn from(outcome: OneClickOutcome) -> Self {
+        match outcome {
+            OneClickOutcome::Confirmed => Self::Confirmed,
+            OneClickOutcome::Redirected(_) => Self::Redirected,
         }
     }
 }
@@ -87,17 +113,20 @@ pub fn unsubscribe_options(
 /// Sends the one-click unsubscribe request (RFC 8058) for the message.
 /// Call only after the user confirmed. Blocking, at most about 15 seconds.
 #[uniffi::export]
-pub fn one_click_unsubscribe(db_path: String, message_id: i64) -> Result<(), UnsubscribeFailure> {
+pub fn one_click_unsubscribe(
+    db_path: String,
+    message_id: i64,
+) -> Result<OneClickResult, UnsubscribeFailure> {
     // Never on the caller's stack (#462).
     crate::worker::on_job_thread(|| {
         let store = Store::open(&db_path).map_err(|_| UnsubscribeFailure::Storage)?;
         let runtime = crate::sync::runtime().map_err(|_| UnsubscribeFailure::Network)?;
-        runtime.block_on(unsubscribe::one_click_unsubscribe(
+        let outcome = runtime.block_on(unsubscribe::one_click_unsubscribe(
             &store,
             MessageId(message_id),
             &[],
         ))?;
-        Ok(())
+        Ok(outcome.into())
     })
     .unwrap_or(Err(UnsubscribeFailure::Network))
 }
@@ -115,7 +144,23 @@ mod tests {
         );
         assert_eq!(
             UnsubscribeFailure::from(UnsubscribeError::Tls),
+            UnsubscribeFailure::Certificate
+        );
+        assert_eq!(
+            UnsubscribeFailure::from(UnsubscribeError::Timeout),
+            UnsubscribeFailure::Timeout
+        );
+        assert_eq!(
+            UnsubscribeFailure::from(UnsubscribeError::Network),
             UnsubscribeFailure::Network
+        );
+        assert_eq!(
+            OneClickResult::from(OneClickOutcome::Redirected(303)),
+            OneClickResult::Redirected
+        );
+        assert_eq!(
+            OneClickResult::from(OneClickOutcome::Confirmed),
+            OneClickResult::Confirmed
         );
         assert_eq!(
             UnsubscribeFailure::from(UnsubscribeError::Store(StoreError::Invalid { field: "x" })),
