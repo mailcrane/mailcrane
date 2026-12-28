@@ -1180,27 +1180,30 @@ async fn a_long_line_for_another_message_each_time_fails_after_one_retry() {
 async fn an_expunge_lost_with_an_answer_over_the_budget_poisons() {
     // #1915: the refused body is read past, and with it an expunge, before
     // or after it, that nothing handled. The session is given up, so the
-    // next one's SELECT tells the store again.
+    // next one's SELECT tells the store again. A `VANISHED` line that
+    // can't be read is news too (#3193 self-review).
     let limits = Limits {
         max_literal: 1024,
         ..Limits::default()
     };
-    for before in [true, false] {
-        let mut script = Script::new();
-        if before {
-            script = script.text("* 5 EXPUNGE\r\n");
+    for news in ["* 5 EXPUNGE\r\n", "* VANISHED 7:0\r\n"] {
+        for before in [true, false] {
+            let mut script = Script::new();
+            if before {
+                script = script.text(news);
+            }
+            script = script.literal(1, "BODY[]", 4096);
+            if !before {
+                script = script.text(news);
+            }
+            let (mut session, _) = script.text("A0001 OK done\r\n").session_with(limits);
+            let result = session.uid_fetch_body(1).await;
+            assert!(
+                matches!(result, Err(ImapError::ResponseTooLarge)),
+                "{news:?} {before}: {result:?}"
+            );
+            assert!(session.is_poisoned(), "{news:?} before: {before}");
         }
-        script = script.literal(1, "BODY[]", 4096);
-        if !before {
-            script = script.text("* 5 EXPUNGE\r\n");
-        }
-        let (mut session, _) = script.text("A0001 OK done\r\n").session_with(limits);
-        let result = session.uid_fetch_body(1).await;
-        assert!(
-            matches!(result, Err(ImapError::ResponseTooLarge)),
-            "{before}: {result:?}"
-        );
-        assert!(session.is_poisoned(), "before: {before}");
     }
 }
 
