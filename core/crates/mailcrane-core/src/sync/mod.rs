@@ -19,7 +19,7 @@ pub use search::{drop_other_copies, server_match_keeps, server_search_would_ask,
 
 pub use incremental::{Strategy, SyncReport};
 pub use initial::{log_failure, repair_snippets, FailureLog, FolderSyncer, SyncConfig, SyncError};
-pub use jmap::{jmap_path_names, JmapSyncer};
+pub use jmap::{jmap_path_names, JmapSyncer, TEXT_DOWNLOAD_MAX_BYTES};
 pub use local::push_local_changes;
 pub use write_lock::WriteLock;
 

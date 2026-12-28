@@ -561,6 +561,9 @@ class MessageViewModel
          */
         val quoteShownFor: StateFlow<Long?> = saved.getStateFlow<Long?>(quoteKey, null)
 
+        /** The reader's save waiting for the save-as picker's answer, held here for the same reason (#1871 review). */
+        internal val waitingSave = WaitingSave(saved, "save-as-message-$openedId")
+
         /** Shows the quoted text of message [id], or folds it again if shown. */
         fun toggleQuote(id: Long) {
             saved[quoteKey] = if (saved.get<Long>(quoteKey) == id) null else id

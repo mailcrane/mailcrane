@@ -344,6 +344,57 @@ fn print_unfolds_the_quote() {
     assert!(doc.ends_with("</body></html>"));
 }
 
+/// #1861: a message-wide `dir` prints as the reader shows it, on the one `<body>`, with the
+/// header first in it and the folded quote after the new text.
+#[test]
+fn print_keeps_the_messages_direction() {
+    let (_dir, path, folder) = setup();
+    let id = with_body(&path, folder, 1, &fixture("html", "body-dir-rtl.eml"));
+    let doc = print(&path, id, false);
+    assert_eq!(doc.matches("<body").count(), 1, "{doc}");
+    let body_at = doc
+        .find("<body dir=\"rtl\">")
+        .expect("the sender's direction");
+    let header_at = doc.find("Subject</th>").expect("header");
+    assert!(body_at < header_at, "{doc}");
+
+    let raw = html_message(
+        "<html><body dir=\"rtl\"><p>\u{0634}\u{0643}\u{0631}\u{0627}</p>\
+         <blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}</blockquote></body></html>",
+    );
+    let id = with_body(&path, folder, 2, &raw);
+    let doc = print(&path, id, false);
+    assert_eq!(doc.matches("<body").count(), 1, "{doc}");
+    let header_at = doc.find("Subject</th>").expect("header");
+    let new_at = doc
+        .find("\u{0634}\u{0643}\u{0631}\u{0627}")
+        .expect("new text");
+    let quote_at = doc
+        .find("<blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}")
+        .expect("the quote");
+    assert!(doc.find("<body dir=\"rtl\">").expect("dir") < header_at);
+    assert!(header_at < new_at && new_at < quote_at, "{doc}");
+    assert!(doc.ends_with("</body></html>"));
+
+    // #3169 review: content before the sender's `<html>` leaves the message with no
+    // direction (`message_dir` reads no `<body>` after content), in print as in the reader,
+    // the unfolded quote included.
+    let raw = html_message(
+        "<p>[EXTERNAL]</p><html><head></head><body dir=\"rtl\">\
+         <p>\u{0634}\u{0643}\u{0631}\u{0627}</p>\
+         <blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}</blockquote></body></html>",
+    );
+    let id = with_body(&path, folder, 3, &raw);
+    let doc = print(&path, id, false);
+    assert_eq!(doc.matches("<body").count(), 1, "{doc}");
+    assert!(doc.contains("</head><body>"), "{doc}");
+    assert!(!doc.contains("dir=\"rtl\""), "{doc}");
+    assert!(
+        doc.contains("<blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}"),
+        "{doc}"
+    );
+}
+
 #[test]
 fn print_of_plain_text_is_escaped_in_a_pre() {
     let (_dir, path, folder) = setup();
