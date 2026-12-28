@@ -10,7 +10,7 @@ pub(super) const COLS: &str =
     "id, folder_id, uid, message_id_header, in_reply_to, references_json, \
     thread_id, subject, from_name, from_addr, to_json, cc_json, date, internal_date, size, \
     seen, flagged, answered, draft, deleted, keywords_json, has_attachments, snippet, body_state, \
-    local_keywords_json, priority";
+    local_keywords_json, priority, unreadable";
 
 /// `COLS` with an `m.` prefix, for queries that join `folders f`.
 pub(super) fn prefixed_cols() -> String {
@@ -120,6 +120,7 @@ pub(super) fn from_row(r: &Row<'_>) -> Result<MessageHeader, StoreError> {
         body_state,
         local_keywords_json: r.get(24)?,
         priority: crate::Priority::parse(&r.get::<_, String>(25)?),
+        unreadable: flag(r, 26, "unreadable")?,
     })
 }
 
@@ -286,7 +287,8 @@ impl Store {
                  OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id) \
                  THEN messages.has_attachments ELSE excluded.has_attachments END, \
                snippet = CASE WHEN messages.body_state = 'fetched' OR excluded.snippet = '' \
-                 THEN messages.snippet ELSE excluded.snippet END \
+                 THEN messages.snippet ELSE excluded.snippet END, \
+               unreadable = 0 \
              RETURNING id, body_state = 'none'",
             params![
                 m.folder_id.0,
@@ -397,6 +399,12 @@ impl Store {
             })?;
             for id in &ids {
                 list.execute([id.0])?;
+            }
+            // A row read at last pays what was owed for it (#3214).
+            let mut paid =
+                tx.prepare_cached("DELETE FROM headers_owed WHERE folder_id = ?1 AND uid = ?2")?;
+            for h in headers {
+                paid.execute(params![h.folder_id.0, h.uid])?;
             }
         }
         if !list_ids.is_empty() {

@@ -28,7 +28,7 @@ use crate::events::{CoreEvent, FolderId};
 use mailcrane_imap::{
     uid_run_sets, FetchedFlags, ImapError, QresyncParams, SelectInfo, SEARCH_WINDOW, UID_SET_BYTES,
 };
-use mailcrane_store::{RemoteApplied, RemoteFlags, Store};
+use mailcrane_store::{OwedHeader, RemoteApplied, RemoteFlags, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How a folder was brought up to date.
@@ -175,6 +175,14 @@ impl FolderSyncer<'_> {
         &mut self,
         folder: FolderId,
     ) -> Result<SyncReport, SyncError> {
+        // Owed before this sync: one this sync's own read just owed isn't
+        // read again in the same sync (#3214).
+        let owed_before = self.store.headers_owed_due(
+            folder,
+            unix_now(),
+            self.header_retry_gap_secs(),
+            HEADERS_OWED_PER_SYNC,
+        )?;
         let mut report = self.sync_strategy(folder).await?;
         // Not selected (not selectable): nothing to read the owed flags from.
         if report.strategy != Strategy::NotSelectable {
@@ -182,6 +190,18 @@ impl FolderSyncer<'_> {
             match self.pay_owed_flags(folder).await {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
                 Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
+            }
+            // Also after an Initial sync: a folder whose only messages were
+            // unreadable stores nothing, so it syncs as Initial every time and
+            // `fill_newest` leaves its owed UIDs to this (#3214 self-review).
+            // A renumbering cleared the table, so nothing stale is paid.
+            // Best effort too: a failed read leaves them owed, with no
+            // attempt counted.
+            match self.pay_owed_headers(folder, &owed_before).await {
+                Ok(n) => report.new = report.new.saturating_add(n),
+                Err(e) => {
+                    tracing::warn!(folder = folder.0, error = %e, "owed headers not read yet")
+                }
             }
             let before = self.session.selected_info();
             self.reconcile_kept_colours(folder).await;
@@ -321,6 +341,159 @@ impl FolderSyncer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// When a header read that gave no row may be tried again (unix
+    /// seconds): `SyncConfig::header_retry_gap` from now.
+    pub(super) fn header_retry_at(&self) -> i64 {
+        unix_now().saturating_add(self.header_retry_gap_secs())
+    }
+
+    /// `SyncConfig::header_retry_gap` in seconds.
+    fn header_retry_gap_secs(&self) -> i64 {
+        i64::try_from(self.config.header_retry_gap.as_secs()).unwrap_or(i64::MAX)
+    }
+
+    /// Reads again the headers owed in `snapshot` (taken before this sync,
+    /// due by then) that are still owed (#3214). A row read at last is
+    /// stored and paid; a UID the server no longer has (missing from a
+    /// complete answer) isn't owed any more; one still unreadable has one
+    /// more attempt counted and waits `SyncConfig::header_retry_gap`
+    /// before the next, and at [`MAX_HEADER_ATTEMPTS`] a placeholder row
+    /// takes its place, so the message is listed rather than lost. A UID
+    /// the read never asked for (its cap on answers over the limit) counts
+    /// nothing. When an answer came without its UID, the UIDs it may belong
+    /// to are asked for one at a time, so each answer is known to be its
+    /// own (#3219 review); one the server refuses (`NO`/`BAD`) counts an
+    /// attempt. Any other `Err` (the connection failing) counts no attempt
+    /// for that UID or those after it, but what was already learned is kept
+    /// before it is returned. Returns how many rows were stored.
+    async fn pay_owed_headers(
+        &mut self,
+        folder: FolderId,
+        snapshot: &[OwedHeader],
+    ) -> Result<usize, SyncError> {
+        if snapshot.is_empty() {
+            return Ok(0);
+        }
+        // What the session answers is stored as this folder's: a reconnect
+        // or another SELECT since the sync's own reads must not (#1129).
+        self.check_selected(folder)?;
+        // Still owed: this sync may have read some, or cleared them all.
+        let now_owed: HashMap<u32, OwedHeader> = self
+            .store
+            .headers_owed(folder, usize::MAX)?
+            .into_iter()
+            .map(|o| (o.uid, o))
+            .collect();
+        let owed: Vec<OwedHeader> = snapshot
+            .iter()
+            .filter_map(|o| now_owed.get(&o.uid).copied())
+            .collect();
+        let mut stored = 0usize;
+        for by_search in [false, true] {
+            let mut uids: Vec<u32> = owed
+                .iter()
+                .filter(|o| o.by_search == by_search)
+                .map(|o| o.uid)
+                .collect();
+            if uids.is_empty() {
+                continue;
+            }
+            uids.sort_unstable();
+            let read = self.fetch_header_batch(folder, &uids, by_search).await?;
+            stored = stored.saturating_add(read.stored.len());
+            let read_now: HashSet<u32> = read.stored.iter().copied().collect();
+            let mut gone = Vec::new();
+            let mut unreadable = Vec::new();
+            let mut unsettled = Vec::new();
+            for uid in uids.into_iter().filter(|uid| !read_now.contains(uid)) {
+                if read.unasked.contains(&uid) {
+                    // Never asked for: still owed, nothing counted.
+                } else if read.answered.contains(&uid) {
+                    unreadable.push(uid);
+                } else if read.complete {
+                    // An OK UID FETCH that didn't list it: expunged.
+                    gone.push(uid);
+                } else {
+                    // An answer without its UID may be this one.
+                    unsettled.push(uid);
+                }
+            }
+            // Asked for alone, a UID's answer is its own whether it carries
+            // the UID or not; otherwise a server that always leaves the UID
+            // out would keep these owed for good (#3219 review).
+            let mut failed = None;
+            for uid in unsettled {
+                let one = match self.fetch_header_batch(folder, &[uid], by_search).await {
+                    Ok(one) => one,
+                    // Refused for this UID alone: an attempt like any other,
+                    // or a server that always refuses it keeps it owed for
+                    // good (#3219 review).
+                    Err(SyncError::Imap(ImapError::CommandFailed)) => {
+                        unreadable.push(uid);
+                        continue;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                };
+                if one.stored.contains(&uid) {
+                    stored = stored.saturating_add(1);
+                } else if one.unasked.contains(&uid) {
+                    // Not asked after all: nothing known.
+                } else if one.answered.contains(&uid) || !one.complete {
+                    unreadable.push(uid);
+                } else {
+                    gone.push(uid);
+                }
+            }
+            self.store.drop_headers_owed(folder, &gone)?;
+            let counted =
+                self.store
+                    .headers_still_unreadable(folder, &unreadable, self.header_retry_at())?;
+            let mut last: Vec<u32> = Vec::new();
+            for (uid, attempts) in counted {
+                // By UID only, never what the server sent (AGENTS.md §4.4).
+                tracing::warn!(
+                    folder = folder.0,
+                    uid,
+                    attempts,
+                    "owed headers still unreadable"
+                );
+                if attempts >= MAX_HEADER_ATTEMPTS {
+                    last.push(uid);
+                }
+            }
+            if !last.is_empty() {
+                let placed = self
+                    .store
+                    .store_unreadable_placeholders(folder, &last, unix_now())?;
+                if !placed.is_empty() {
+                    stored = stored.saturating_add(placed.len());
+                    // Its flags are read like a search row's: unread only if
+                    // the server says so. A failed read owes them, so the
+                    // next sync reads them whatever its strategy.
+                    if let Err(e) = self.refresh_flags_of(folder, &placed).await {
+                        tracing::warn!(folder = folder.0, error = %e, "placeholder flags not read yet");
+                        let ids: Vec<_> = self
+                            .store
+                            .message_ids_for_uids(folder, &placed)?
+                            .into_iter()
+                            .map(|(_, id)| id)
+                            .collect();
+                        self.store.owe_flags(&ids)?;
+                    }
+                    self.listener
+                        .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+        Ok(stored)
     }
 
     /// Re-reads the flags of `folder`'s owed messages that nothing is queued
@@ -993,6 +1166,16 @@ mod tests;
 /// The most owed UIDs read in one `UID FETCH` (#965 review): a UID set of
 /// this many stays well under the usual 8 KiB command-line limits.
 pub(super) const OWED_PER_FETCH: usize = 500;
+
+/// Completed reads of a message's headers that gave no row before a
+/// placeholder row takes its place (#3214): a parser gap or a server that
+/// sends a broken envelope gets two more syncs' tries, then the message is
+/// at least listed.
+pub(super) const MAX_HEADER_ATTEMPTS: u32 = 3;
+
+/// Owed header reads tried per folder sync, newest first (#3214), so a
+/// folder with many unreadable messages can't make every sync long.
+pub(super) const HEADERS_OWED_PER_SYNC: usize = 50;
 
 /// Syncs in a row that may keep JMAP's Email state behind a held-back change
 /// before it moves on (#708). IMAP's cursor no longer waits: a held change is

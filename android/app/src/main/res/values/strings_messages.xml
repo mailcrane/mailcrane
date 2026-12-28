@@ -18,6 +18,10 @@
          message's text. -->
     <string name="message_row_account_preview">%1$s · %2$s</string>
     <string name="colour_flags_title">Colour flags</string>
+    <!-- #3214: in the subject's place (message row, open message, widget) for a message whose headers the app couldn't
+         read after several tries. It has no sender or subject; it is listed so it isn't lost, and the message itself is
+         untouched on the server, so nothing is needed from the user (#3219 review; ux-principles rule 1). -->
+    <string name="message_unreadable_subject">This message couldn\'t be read. It\'s still on your mail server.</string>
     <!-- The menu item and the selection bar's button that open the sheet. -->
     <string name="colour_flags_action">Colour flags…</string>
     <string name="colour_flags_local_only">Your mail server can’t store colour flags, so they’re kept on this phone.</string>

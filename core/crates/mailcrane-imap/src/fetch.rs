@@ -154,6 +154,10 @@ pub struct FetchedHeaders {
     /// UIDs (where known) of messages whose response could not be read.
     /// Their content is never logged, only the UID.
     pub skipped: Vec<Option<u32>>,
+    /// Of `skipped`, the UIDs never asked for: what was left once too many
+    /// answers were over the limit ([`MAX_OVER_LIMIT`]). Nothing was read
+    /// for them, so nothing is known about them (#3219 review).
+    pub unasked: Vec<u32>,
 }
 
 /// The items fetched for each message in the message list.
@@ -853,6 +857,7 @@ impl Session {
                     "skipped messages after too many answers over the limit"
                 );
                 out.skipped.extend(part.iter().map(|&uid| Some(uid)));
+                out.unasked.extend_from_slice(part);
                 continue;
             }
             match self.uid_fetch_header_batch(part).await {
