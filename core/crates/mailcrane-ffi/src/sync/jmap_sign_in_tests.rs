@@ -380,3 +380,161 @@ fn a_rejection_of_a_replaced_password_shows_no_sign_in_prompt() {
     assert!(signed_out(&path, account));
     assert!(prompted(&listener, account));
 }
+
+/// An mbox file of three messages, for the import tests (#3218).
+struct Mbox(std::sync::Mutex<Vec<u8>>);
+
+impl Mbox {
+    fn three() -> Arc<dyn crate::import::ImportByteSource> {
+        let mut file = String::new();
+        for n in 1..=3 {
+            file.push_str(&format!(
+                "From bob@example.net Mon Nov 23 08:00:00 2026\n\
+                 From: bob@example.net\nMessage-ID: <import-{n}@example.net>\n\
+                 Subject: Imported {n}\n\nBody {n}\n\n"
+            ));
+        }
+        Arc::new(Self(std::sync::Mutex::new(file.into_bytes())))
+    }
+}
+
+impl crate::import::ImportByteSource for Mbox {
+    fn read(&self, max: u32) -> Option<Vec<u8>> {
+        let mut data = self.0.lock().ok()?;
+        let n = data.len().min(max as usize);
+        Some(data.drain(..n).collect())
+    }
+}
+
+struct NoProgress;
+
+impl crate::import::ImportProgress for NoProgress {
+    fn on_progress(&self, _report: crate::import::ImportReport, _bytes_read: u64) {}
+}
+
+fn import_three(
+    engine: &SyncEngine,
+    account: AccountId,
+    folder: FolderId,
+) -> Result<crate::import::ImportReport, crate::import::ImportFailure> {
+    engine.import_mbox(
+        account.0,
+        folder.0,
+        Mbox::three(),
+        Arc::new(NoProgress),
+        crate::import::ImportCancelToken::new(),
+    )
+}
+
+/// How many times the app was told to sign in to `account`.
+fn prompts(listener: &Collect, account: AccountId) -> usize {
+    listener
+        .0
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CoreEvent::SyncError { account_id, kind: SyncErrorKind::SignInAgain }
+                    if *account_id == account.0
+            )
+        })
+        .count()
+}
+
+/// #3218: an upload rejected with 401 partway through an import records
+/// the sign-out and asks the app to sign in, once, as any other JMAP call
+/// does; the report keeps what was imported before it.
+#[test]
+fn a_password_rejected_during_a_jmap_import_marks_the_account_for_sign_in() {
+    let runtime = runtime_for_fakes();
+    let server = server_with_mail(&runtime);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = synced_inbox(&engine, account);
+    server.fail_uploads_after(1, 401);
+
+    match import_three(&engine, account, inbox) {
+        Err(crate::import::ImportFailure::Sync { kind, report }) => {
+            assert_eq!(kind, SyncErrorKind::SignInAgain);
+            assert_eq!(report.imported, 1, "{report:?}");
+        }
+        other => panic!("expected a sign-in failure, got {other:?}"),
+    }
+    assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    assert_eq!(prompts(&listener, account), 1, "one sign-in prompt");
+
+    // And the next import doesn't send the old password again.
+    let before = runtime.block_on(server.requests()).len();
+    assert!(matches!(
+        import_three(&engine, account, inbox),
+        Err(crate::import::ImportFailure::Sync {
+            kind: SyncErrorKind::SignInAgain,
+            ..
+        })
+    ));
+    assert_eq!(runtime.block_on(server.requests()).len(), before);
+}
+
+/// #3218: an upload that fails for another reason signs nothing out and
+/// keeps its own kind.
+#[test]
+fn an_upload_failure_that_is_not_a_401_keeps_the_jmap_account_signed_in() {
+    let runtime = runtime_for_fakes();
+    let server = server_with_mail(&runtime);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let inbox = synced_inbox(&engine, account);
+    server.fail_uploads_after(1, 500);
+
+    match import_three(&engine, account, inbox) {
+        Err(crate::import::ImportFailure::Sync { kind, report }) => {
+            assert_ne!(kind, SyncErrorKind::SignInAgain);
+            assert_eq!(report.imported, 1, "{report:?}");
+        }
+        other => panic!("expected a sync failure, got {other:?}"),
+    }
+    assert!(!signed_out(&path, account));
+    assert!(!prompted(&listener, account));
+}
+
+/// #3218: a folder change the server rejects with 401 records the
+/// sign-out and asks the app to sign in, as a sync does.
+#[test]
+fn a_password_rejected_on_a_jmap_folder_change_marks_the_account_for_sign_in() {
+    let runtime = runtime_for_fakes();
+    let server = runtime.block_on(async {
+        FakeJmap::builder()
+            .user("ana@example.org", "pw")
+            .open_session()
+            .mailbox("mb-work", "Work", None, None)
+            .start()
+            .await
+            .expect("fake jmap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    engine.refresh_folders(account.0).expect("folders");
+    let work = Store::open(&path)
+        .expect("store")
+        .list_folders(account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.display_name == "Work")
+        .expect("Work");
+    // The session still loads; the Mailbox/set call gets 401.
+    server.revoke_password();
+
+    assert!(matches!(
+        engine.rename_folder(work.id.0, "Projects".into()),
+        Err(super::folder_admin::FolderFailure::Sync {
+            kind: SyncErrorKind::SignInAgain
+        })
+    ));
+    assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    assert_eq!(prompts(&listener, account), 1, "one sign-in prompt");
+}
