@@ -316,6 +316,9 @@ class LinkifyTest {
         assertEquals(a, links("https://example.org/a\u2060\uFE0Fbob@evil.example"))
         assertEquals(a, links("https://example.org/a\u2060\uFE00\u2060www.evil.example/login"))
         assertEquals(a, links("https://example.org/a\u2060\uDB40\uDD00bob@evil.example"))
+        // So does any other format character, such as an interlinear annotation mark or a hieroglyph control.
+        assertEquals(a, links("https://example.org/a\u2060\uFFF9bob@evil.example"))
+        assertEquals(a, links("https://example.org/a\u2060\uD80D\uDC30bob@evil.example"))
         // Anything visible between them, a space here, keeps them apart.
         assertEquals(
             whole("https://example.org/a") + whole("https://b.example"),

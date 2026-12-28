@@ -164,6 +164,20 @@ internal fun visibleName(name: String): String = shownName(name).takeIf(::hasVis
  */
 internal fun hasVisibleCharacter(text: String): Boolean = text.codePoints().anyMatch { !isInvisible(it) }
 
+/**
+ * Whether [text] isn't empty and every character in it is one [hasVisibleCharacter] counts as invisible but isn't
+ * white space: nothing in it leaves a gap, so what stands on either side of it draws as one run. Between two links
+ * that is one underline that opens two places (#3159, #3215 review); a space, which shows as a gap, keeps them apart.
+ */
+internal fun drawsAsNothing(text: CharSequence): Boolean =
+    text.isNotEmpty() &&
+        text.codePoints().allMatch {
+            isInvisible(it) &&
+                !Character.isWhitespace(it) &&
+                !Character.isSpaceChar(it) &&
+                WHITE_SPACE.none { r -> it in r }
+        }
+
 private fun isInvisible(c: Int): Boolean =
     Character.isWhitespace(c) ||
         Character.isSpaceChar(c) ||

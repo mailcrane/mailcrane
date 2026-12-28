@@ -152,6 +152,7 @@ import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.drawsAsNothing
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.text.subjectDirection
@@ -1521,14 +1522,6 @@ private const val EMOJI_TAG_SEQUENCE =
     "\\x{1F3F4}\\x{E0067}\\x{E0062}" +
         "(?:\\x{E0065}\\x{E006E}\\x{E0067}|\\x{E0073}\\x{E0063}\\x{E0074}|\\x{E0077}\\x{E006C}\\x{E0073})\\x{E007F}"
 
-/**
- * A run of characters that draw as nothing between two links, so they would draw as one: [LINK_STOP_CHARS] plus the
- * zero-width non-joiner and joiner and the variation selectors (U+180B-U+180D, U+180F, U+FE00-U+FE0F,
- * U+E0100-U+E01EF), which a link may hold but which show nothing between ASCII characters (#3215 review).
- */
-private val LINK_STOP_RUN =
-    Regex("[$LINK_STOP_CHARS\\u200C\\u200D\\u180B-\\u180D\\u180F\\uFE00-\\uFE0F\\x{E0100}-\\x{E01EF}]+")
-
 /** [LINK_STOP_CHARS] as a pattern, for the link preview; a flag's tag sequence is group 1, so it can be kept. */
 private val LINK_STOPS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS]")
 
@@ -1987,12 +1980,12 @@ internal fun linkify(
         val matcher = LINK.matcher(text)
         val scope = BidiScope(text)
         // Where the previous match ended: a link that starts after nothing but characters that draw as nothing
-        // ([LINK_STOP_RUN]) would draw as part of it, one underline that opens two places, so it isn't linked (#3159,
-        // #3215 review).
+        // ([drawsAsNothing]: stop characters, joiners, variation selectors, other format characters) would draw as part
+        // of it, one underline that opens two places, so it isn't linked (#3159, #3215 review).
         var previousEnd = -1
         while (matcher.find()) {
             val start = matcher.start()
-            val joined = previousEnd in 0 until start && LINK_STOP_RUN.matches(text.subSequence(previousEnd, start))
+            val joined = previousEnd in 0 until start && drawsAsNothing(text.subSequence(previousEnd, start))
             previousEnd = matcher.end()
             if (joined) continue
             // An override or embedding opened before the link could draw it out of order (#1964 review).
