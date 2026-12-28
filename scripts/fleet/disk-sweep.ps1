@@ -30,6 +30,15 @@ per category, and with -Apply deletes:
    (offline, rate-limited) every agent worktree is kept, "PR state unknown", and the targets are still
    swept. One `gh pr list` per branch per run, never on a timer: disk-watch's hourly dry run passes
    -SkipAgentWorktrees.
+2b. Helper worktrees, .worktrees\helper-* and .worktrees\fixci-* (#3190): the same checks and the same
+   `git worktree remove` as 2. Seat worktrees (dev1, qa, ...), qa-artifacts and sccache never match. A
+   worktree's own target folder, .worktrees\target-<its name>, goes with it, after it: one that a process or
+   job names, or that was written within -AgentIdleHours, keeps the worktree too; a junction stays (the cargo
+   rules report it). A target folder whose worktree is already gone is left to the rules of 0 and 1. At most
+   -HelperWorktreeCap (60) past the file checks (junction, no .git, stale, locked) are checked per run, least
+   recently active first and those the last capped -Apply run checked last (.worktrees\.disk-sweep-helpers-
+   checked); the report says how many waited. gh failing for any branch keeps every agent and helper worktree
+   this run. `git worktree remove` runs with `-c core.longpaths=true` for paths past 260 characters (2 and 2b).
 3. QA: *.apk files in .worktrees/qa-artifacts/<pr>-*/ whose PR is merged or
    closed, and main-* APKs older than the newest; and screenshots, videos and logs older than -QaKeepDays (7)
    in the folders of merged or closed PRs and in main-* and flow-* (an open PR's stay, #2145).
@@ -90,8 +99,11 @@ param(
     [int] $KeepNewest = 8,
     # A sub-agent worktree whose git admin files (HEAD, index, logs/HEAD) changed more recently is kept.
     [double] $AgentIdleHours = 2,
-    # Leaves the sub-agent worktrees out (so no gh calls): disk-watch's hourly dry run.
+    # Leaves the sub-agent and helper worktrees out (so no gh calls): disk-watch's hourly dry run.
     [switch] $SkipAgentWorktrees,
+    # At most this many .worktrees\helper-* and fixci-* worktrees are checked per run (#3190): each can cost a
+    # gh call (rule 128). Junction, stale, locked and no-.git folders don't count; the rest wait for the next run.
+    [int] $HelperWorktreeCap = 60,
     # For the tests: another .worktrees folder, and the crate and target names to treat as the workspace's.
     # With -WorktreesDir and no -AgentWorktreesDir, there is no second root.
     [string] $WorktreesDir,
@@ -395,11 +407,15 @@ if ($Apply -and $env:MAILCRANE_HEAVY -ne '1') {
 $report = [ordered]@{}
 $kept = New-Object System.Collections.Generic.List[string]
 $keptTops = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+# The helper worktrees under .worktrees (#3190), named .worktrees/<name> in the report.
+$helperTops = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 $script:deleted = 0.0
+$script:dryCounted = @{}
 $script:failures = 0
 
 # How a top folder is named in the report: its name, under .claude/worktrees/ for the second root.
 function Get-Label([string] $Top) {
+    if ($helperTops.Contains($Top)) { return '.worktrees/' + (Split-Path $Top -Leaf) }
     if ($agentRoot -and $Top.StartsWith($agentRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
         return '.claude/worktrees/' + $Top.Substring($agentRoot.Length + 1)
     }
@@ -629,7 +645,12 @@ function Remove-Swept([string] $Category, $Items, [string] $Top) {
         $m = Measure-Tree $full
         if ($m.reparse) { $kept.Add("$full`: holds a junction or symlink, not followed or deleted"); continue }
         if (-not $m.complete) { $kept.Add("$full`: a folder in it couldn't be listed, so it wasn't checked for junctions"); continue }
-        if (-not $Apply) { Add-Report $Category $m.bytes; continue }
+        if (-not $Apply) {
+            Add-Report $Category $m.bytes
+            # What a dry run already counted in each top folder, so a helper's target folder isn't counted twice (#3190).
+            if ($Top) { $script:dryCounted[$Top] = [double]$script:dryCounted[$Top] + $m.bytes }
+            continue
+        }
         if ($Apply) {
             try {
                 Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
@@ -844,7 +865,8 @@ function Test-WorktreeListed([string] $Path) {
 }
 
 # Why an agent worktree stays, or '' when it can go: each check in the spec's order (#1952).
-function Get-AgentKeepReason([string] $Path) {
+# -Cheap stops before the first git call: only the file checks (no .git, stale admin dir, locked).
+function Get-AgentKeepReason([string] $Path, [switch] $Cheap) {
     $dotGit = Join-Path $Path '.git'
     if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) {
         # git worktree remove deletes .git early and stops at a locked file: git still lists such a folder (#2067).
@@ -877,6 +899,7 @@ function Get-AgentKeepReason([string] $Path) {
         if (-not $reason) { $reason = '(no reason given)' }
         return "locked: $reason$alive"
     }
+    if ($Cheap) { return '' }
     # 2. Clean. Ignored files (android/.gradle, build/, target/) don't count; git worktree remove deletes them.
     $status = @(Invoke-Git @('-C', $Path, 'status', '--porcelain'))
     if ($LASTEXITCODE -ne 0) { return "git status failed: $(@($status)[0])" }
@@ -906,50 +929,158 @@ function Get-AgentKeepReason([string] $Path) {
 }
 
 $plans = New-Object System.Collections.Generic.List[string]
+
+# git worktree remove, never --force, with core.longpaths set for that call only (#3190): a path past 260
+# characters would otherwise fail part-way through the delete, after which git drops the admin dir anyway, so a
+# retry could only fail ("not a working tree") and leave the folder half-removed. ok, and git's first line.
+function Invoke-WorktreeRemove([string] $Path) {
+    $out = @(Invoke-Git @('-c', 'core.longpaths=true', '-C', $repoDir, 'worktree', 'remove', $Path))
+    $ok = ($LASTEXITCODE -eq 0)
+    return [pscustomobject]@{ ok = $ok; first = "$(@($out | Where-Object { $_.Trim() })[0])" }
+}
+
+# When a worktree's git admin files last changed (MinValue when unknown), for the order of the helper cap.
+function Get-AdminWrite([string] $Path) {
+    $newest = [datetime]::MinValue
+    $line = "$(Get-Content -LiteralPath (Join-Path $Path '.git') -TotalCount 1 -Encoding UTF8 -ErrorAction SilentlyContinue)"
+    if ($line -notmatch '^gitdir:\s*(.+?)\s*$') { return $newest }
+    $admin = $Matches[1].Replace('/', '\')
+    if (-not [IO.Path]::IsPathRooted($admin)) { $admin = Join-Path $Path $admin }
+    foreach ($f in 'HEAD', 'index', 'logs\HEAD') {
+        $item = Get-Item -LiteralPath (Join-Path $admin $f) -Force -ErrorAction SilentlyContinue
+        if ($item -and $item.LastWriteTimeUtc -gt $newest) { $newest = $item.LastWriteTimeUtc }
+    }
+    return $newest
+}
+
 $sweepAgents = $agentRoot -and -not $SkipAgentWorktrees -and ((-not $CargoOnly) -or $PSBoundParameters.ContainsKey('AgentWorktreesDir'))
+# Helper worktrees (#3190): skipped by the same switches, so disk-watch's hourly dry run makes no gh call.
+$sweepHelpers = (-not $SkipAgentWorktrees) -and ((-not $CargoOnly) -or $PSBoundParameters.ContainsKey('AgentWorktreesDir'))
+# Each removable worktree: path, report category, and its own target folder (helpers only), or $null.
+$removable = @()
+# A run that scans no processes can't tell a busy worktree from an idle one.
+if (($sweepAgents -or $sweepHelpers) -and -not $scanProcesses) { $script:procsUnknown = $true }
 if ($sweepAgents) {
-    # A run that scans no processes can't tell a busy worktree from an idle one.
-    if (-not $scanProcesses) { $script:procsUnknown = $true }
-    $removable = @()
     foreach ($wt in @(Get-ChildItem -LiteralPath $agentRoot -Directory -Filter 'agent-*' -ErrorAction SilentlyContinue)) {
         $path = $wt.FullName.TrimEnd('\')
         # The main checkout and .claude\worktrees itself are never candidates; neither is a junction.
         if ($root -and [string]::Equals($path, $root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { continue }
         if (-not (Test-SweepPath $path)) { Add-Kept $path 'a junction or symlink, or outside the roots'; continue }
         $why = Get-AgentKeepReason $path
-        if ($why) { Add-Kept $path $why } else { $removable += $path }
+        if ($why) { Add-Kept $path $why } else { $removable += [pscustomobject]@{ path = $path; category = 'agent worktrees'; target = $null } }
     }
-    # gh failing for one branch means it may fail for any: no agent worktree is removed this run.
-    if ($script:ghDown) {
-        foreach ($path in $removable) { Add-Kept $path 'PR state unknown (gh failed)' }
-        $removable = @()
+}
+if ($sweepHelpers) {
+    # Only helper-* and fixci-* (any case): never a seat worktree, qa-artifacts, sccache or a target folder.
+    $helpers = @(Get-ChildItem -LiteralPath $worktrees -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(?i)(helper|fixci)-' })
+    foreach ($h in $helpers) { [void]$helperTops.Add($h.FullName.TrimEnd('\')) }
+    # The file checks cost no git or gh call, so they run on every helper and the cap counts only the rest:
+    # a pile of junctions, stale or locked folders can't use up the cap run after run.
+    $toCheck = @()
+    foreach ($wt in $helpers) {
+        $path = $wt.FullName.TrimEnd('\')
+        if (-not (Test-SweepPath $path)) { Add-Kept $path 'a junction or symlink, or outside the roots'; continue }
+        $why = Get-AgentKeepReason $path -Cheap
+        if ($why) { Add-Kept $path $why } else { $toCheck += $wt }
     }
-    if ($script:staleSeen) {
-        foreach ($l in @(Invoke-Git @('-C', $repoDir, 'worktree', 'prune', '--dry-run', '--verbose'))) { if ($l.Trim()) { $plans.Add("prune --dry-run: $l") } }
+    # Least recently active first, so the cap leaves the newest (most likely still in use) for later; those the
+    # last capped -Apply run checked go after the rest, so dirty or open-PR ones can't hold the cap for good.
+    $orderFile = Join-Path $worktrees '.disk-sweep-helpers-checked'
+    $lastChecked = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @(Get-Content -LiteralPath $orderFile -Encoding UTF8 -ErrorAction SilentlyContinue)) { if ("$n".Trim()) { [void]$lastChecked.Add("$n".Trim()) } }
+    $toCheck = @($toCheck | Sort-Object @{ Expression = { $lastChecked.Contains($_.Name) } }, @{ Expression = { Get-AdminWrite $_.FullName } }, Name)
+    $cap = [Math]::Max(0, $HelperWorktreeCap)
+    $waiting = [Math]::Max(0, $toCheck.Count - $cap)
+    if ($waiting -gt 0) {
+        $plans.Add("$waiting of $($toCheck.Count) helper worktrees not checked this run (cap $HelperWorktreeCap, -HelperWorktreeCap); the next run checks them first")
+        $toCheck = @($toCheck | Select-Object -First $cap)
     }
-    foreach ($path in $removable) {
-        $m = Measure-Tree $path 60
-        if ($m.reparse) { Add-Kept $path 'holds a junction or symlink, not followed or removed'; continue }
-        # A junction below where the walk got to would never be seen: only a finished walk clears it.
-        if (-not $m.complete) { Add-Kept $path 'junction check unfinished (over 60 s, or a folder that could not be listed)'; continue }
-        $size = Format-GB $m.bytes
-        $bytes = $m.bytes
-        if (-not $Apply) {
-            Add-Report 'agent worktrees' $bytes
-            $plans.Add("would remove $(Get-Label $path) ($size)")
-            continue
+    if ($Apply) {
+        # Remembered only while the cap leaves some waiting; a run that checks them all starts the order afresh.
+        if ($waiting -gt 0) { [IO.File]::WriteAllLines($orderFile, [string[]]@($toCheck | ForEach-Object { $_.Name })) }
+        elseif (Test-Path -LiteralPath $orderFile -PathType Leaf) { Remove-Item -LiteralPath $orderFile -Force -ErrorAction SilentlyContinue }
+    }
+    $helperCutoff = [datetime]::UtcNow.AddHours(-$AgentIdleHours)
+    foreach ($wt in $toCheck) {
+        $path = $wt.FullName.TrimEnd('\')
+        $why = Get-AgentKeepReason $path
+        if ($why) { Add-Kept $path $why; continue }
+        # Its own target folder: removed only with it. A junction is never followed (the cargo rules report it),
+        # and one the idle-folder rule already took (or counted) needs nothing more.
+        $target = Join-Path $worktrees ('target-' + $wt.Name)
+        $tItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if (-not $tItem -or -not $tItem.PSIsContainer -or (Test-Reparse $tItem) -or $wholeDone.Contains($target)) { $target = $null }
+        if ($target) {
+            # A build in the target is the helper's work too: busy or recently written, both stay.
+            $tWhy = Get-BusyReason $busy $target -Agent
+            if ($tWhy) { Add-Kept $path "its target folder target-$($wt.Name) is $tWhy"; continue }
+            $tWrite = Get-CachedWrite $target
+            if ($tWrite -gt $helperCutoff) {
+                Add-Kept $path ('active: its target folder target-{0} written {1:0.0} h ago (under {2} h)' -f $wt.Name, ([datetime]::UtcNow - $tWrite).TotalHours, $AgentIdleHours)
+                continue
+            }
         }
-        if (Test-BusyNow $path -Agent) { continue }
-        # Never --force: git refuses a dirty or locked worktree once more. The branch stays.
-        $out = @(Invoke-Git @('-C', $repoDir, 'worktree', 'remove', $path))
-        if ($LASTEXITCODE -ne 0) {
-            $first = @($out | Where-Object { $_.Trim() })[0]
-            Add-Kept $path "git worktree remove failed: $first"
-            continue
+        $removable += [pscustomobject]@{ path = $path; category = 'helper worktrees'; target = $target }
+    }
+}
+# gh failing for one branch means it may fail for any: no agent or helper worktree is removed this run.
+if ($script:ghDown) {
+    foreach ($r in $removable) { Add-Kept $r.path 'PR state unknown (gh failed)' }
+    $removable = @()
+}
+if ($script:staleSeen) {
+    foreach ($l in @(Invoke-Git @('-C', $repoDir, 'worktree', 'prune', '--dry-run', '--verbose'))) { if ($l.Trim()) { $plans.Add("prune --dry-run: $l") } }
+}
+foreach ($r in $removable) {
+    $path = $r.path
+    $m = Measure-Tree $path 60
+    if ($m.reparse) { Add-Kept $path 'holds a junction or symlink, not followed or removed'; continue }
+    # A junction below where the walk got to would never be seen: only a finished walk clears it.
+    if (-not $m.complete) { Add-Kept $path 'junction check unfinished (over 60 s, or a folder that could not be listed)'; continue }
+    $size = Format-GB $m.bytes
+    $bytes = $m.bytes
+    $tName = if ($r.target) { Split-Path $r.target -Leaf } else { '' }
+    if (-not $Apply) {
+        Add-Report $r.category $bytes
+        $plans.Add("would remove $(Get-Label $path) ($size)")
+        if ($r.target) {
+            $tm = Measure-Tree $r.target 60
+            if ($tm.reparse) { Add-Kept $r.target 'holds a junction or symlink, not followed or deleted' }
+            elseif (-not $tm.complete) { Add-Kept $r.target 'junction check unfinished (over 60 s, or a folder that could not be listed)' }
+            else {
+                # The cargo rules above already counted their part of it.
+                $tBytes = [Math]::Max(0.0, $tm.bytes - [double]$script:dryCounted[$r.target])
+                Add-Report 'helper target folders' $tBytes
+                $plans.Add("would remove $tName with it ($(Format-GB $tBytes))")
+            }
         }
-        Add-Report 'agent worktrees' $bytes
-        $script:deleted += $bytes
-        $plans.Add("removed $(Get-Label $path) ($size)")
+        continue
+    }
+    # The target first: a build that started in it keeps the worktree too.
+    if ($r.target -and (Test-BusyNow $r.target -Agent)) { Add-Kept $path "its target folder $tName is busy"; continue }
+    if (Test-BusyNow $path -Agent) { continue }
+    # Never --force: git refuses a dirty or locked worktree once more. The branch stays.
+    $res = Invoke-WorktreeRemove $path
+    if (-not $res.ok) { Add-Kept $path "git worktree remove failed: $($res.first)"; continue }
+    Add-Report $r.category $bytes
+    $script:deleted += $bytes
+    $plans.Add("removed $(Get-Label $path) ($size)")
+    if ($r.target) {
+        # Measured now: what the cargo rules above deleted in it is gone and already counted.
+        $tm = Measure-Tree $r.target 60
+        if ($tm.reparse) { Add-Kept $r.target 'holds a junction or symlink, not followed or deleted'; continue }
+        if (-not $tm.complete) { Add-Kept $r.target 'junction check unfinished (over 60 s, or a folder that could not be listed)'; continue }
+        if (-not (Test-SweepPath $r.target)) { Add-Kept $r.target 'outside the roots or behind a junction or symlink, not touched'; continue }
+        try {
+            Remove-Item -LiteralPath $r.target -Recurse -Force -ErrorAction Stop
+            Add-Report 'helper target folders' $tm.bytes
+            $script:deleted += $tm.bytes
+            $plans.Add("removed $tName with it ($(Format-GB $tm.bytes))")
+        } catch {
+            $script:failures++
+            Add-Kept $r.target "couldn't delete (in use?): $($_.Exception.Message)"
+        }
     }
 }
 
