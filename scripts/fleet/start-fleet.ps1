@@ -537,6 +537,18 @@ function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '',
 # Only these session markers go: settings set on purpose (CLAUDE_CODE_USE_POWERSHELL_TOOL,
 # CLAUDE_CODE_GIT_BASH_PATH, a provider's variables) stay, whoever started the window.
 $InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(AGENT|ENTRYPOINT|EXECPATH|CHILD_\w+|MESSAGING_\w+|SESSION_\w+))$'
+# The compiler cache lines of a seat's window (#531), decided when the seat is launched, -Restart included.
+# With sccache installed: the shared cache. Without it (#3189): no wrapper is exported, and a RUSTC_WRAPPER or
+# CARGO_BUILD_RUSTC_WRAPPER the window would inherit from this one that names a program that isn't installed
+# (sccache removed since this shell started) is cleared, so the seat's cargo runs don't fail on it.
+. (Join-Path $PSScriptRoot 'rustc-wrapper.ps1')
+function Get-SeatCacheText([bool] $UseSccache, [string] $SccacheDir) {
+    if ($UseSccache) {
+        return "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $SccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
+    }
+    return (@(Get-MissingRustcWrapper | ForEach-Object { "Remove-Item -ErrorAction SilentlyContinue -LiteralPath 'Env:\$_'" }) -join '; ')
+}
+
 # ENABLE_CLAUDEAI_MCP_SERVERS=false (#1098 B): no claude.ai connectors in the seat's session (Claude
 # Code's documented switch; the fleet uses none of them). Only this window's process gets it.
 function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '', [bool] $Unattended = $false) {
@@ -1812,6 +1824,9 @@ if ($DryRun) {
         $modelText = if ($seatModel) { $seatModel } else { 'account default' }
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
         Write-Host "    with --strict-mcp-config --mcp-config $(Get-SeatMcpPath $seat) (synapse, --channels $(Get-SeatChannels $seat)) --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings $isUnattended)"
+        # #3189: the compiler cache lines its window runs, or that it runs none.
+        $dryCache = Get-SeatCacheText $useSccache $sccacheDir
+        Write-Host "    compiler cache: $(if ($dryCache) { $dryCache } else { 'none' })"
     }
     exit 0
 }
@@ -2070,9 +2085,7 @@ function Start-SeatWindow([string] $seat, [string] $ResumeId) {
     # An unattended seat gets one instruction, not two (#2770): the powershell -NoProfile -File form, and for review and QA no heavy.ps1.
     if ($isUnattended -and $trustedUsable -and $seat -in 'review', 'qa') { $trustedLine = " The trusted copy of scripts/fleet is $trustedUsable (also in the MAILCRANE_FLEET_TRUSTED environment variable)." + (Get-UnattendedTrustedNote $seat $trustedUsable) + " lychee runs only as lychee --offline --config $trustedUsable/lychee.toml <path>." }
     $prompt += $trustedLine
-    $cacheText = if ($useSccache) {
-        "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
-    } else { '' }
+    $cacheText = Get-SeatCacheText $useSccache $sccacheDir
     $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText $isUnattended
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null

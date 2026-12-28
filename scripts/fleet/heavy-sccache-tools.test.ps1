@@ -20,9 +20,72 @@ try {
     # A full path names sccache by its file name, any case.
     $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'C:\Users\x\.cargo\bin\SCCACHE.EXE' } @($fakeCargo, 'build')
     Check ($r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $noWrapper) 'the switch drops a wrapper given as a full path to SCCACHE.EXE' (Format-Case $r)
-    # A wrapper that names an sccache that isn't there: no probe, no line, the setting left as it is.
-    $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeCargo, 'build')
-    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[C:\nowhere\sccache.exe] CARGO_BUILD_RUSTC_WRAPPER=[]') 'sccache not installed: no probe, no line' (Format-Case $r)
+    # (#3189) A wrapper that names an sccache that isn't there: no probe, dropped for this run, one line says so,
+    # and the job's own exit code. (The fake sccache.bat on PATH is not put in its place.)
+    $droppedLine = { param($n, $v) "heavy: $n='$v' is not installed; running without it." }
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\sccache.exe'; MAILCRANE_FAKE_CARGO_EXIT = '7' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 7 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper) 'sccache not installed (a full path): no probe, cargo runs without it, its exit code' (Format-Case $r)
+    Check (@($r.Out -split "`n" | Where-Object { $_ -match 'RUSTC_WRAPPER' }).Count -eq 1 -and $r.Out.Contains((& $droppedLine 'RUSTC_WRAPPER' 'C:\nowhere\sccache.exe'))) 'sccache not installed: exactly one line names the variable' (Format-Case $r)
+    # A bare `sccache` with none on PATH (the fakes' folder left off it). Skipped where a real sccache is installed.
+    $emptyDir = Join-Path $dir 'empty path'
+    New-Item -ItemType Directory -Force $emptyDir | Out-Null
+    if (Get-Command sccache -CommandType Application -ErrorAction SilentlyContinue) {
+        Write-Host 'skip the bare-sccache case: sccache is installed on this machine'
+    } else {
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'check') -PathDir $emptyDir
+        Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out.Contains((& $droppedLine 'RUSTC_WRAPPER' 'sccache'))) 'a bare sccache not on PATH: dropped, one line' (Format-Case $r)
+    }
+    $r = Invoke-Case @{ CARGO_BUILD_RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq $noWrapper -and $r.Out.Contains((& $droppedLine 'CARGO_BUILD_RUSTC_WRAPPER' 'C:\nowhere\sccache.exe'))) 'CARGO_BUILD_RUSTC_WRAPPER not installed: dropped, one line' (Format-Case $r)
+    # Both set, one missing: only that one goes.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'ccache'; CARGO_BUILD_RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[ccache] CARGO_BUILD_RUSTC_WRAPPER=[]' -and @($r.Out -split "`n" | Where-Object { $_ -match 'is not installed' }).Count -eq 1) 'both set, CARGO_BUILD_RUSTC_WRAPPER missing: only it is dropped' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\x.exe'; CARGO_BUILD_RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[] CARGO_BUILD_RUSTC_WRAPPER=[sccache]' -and $r.Out.Contains((& $droppedLine 'RUSTC_WRAPPER' 'C:\nowhere\x.exe')) -and $r.Out -notmatch 'CARGO_BUILD_RUSTC_WRAPPER=') 'both set, RUSTC_WRAPPER missing: only it is dropped, the installed sccache is kept' (Format-Case $r)
+    # Installed wrappers are kept, with no line: a full path to a file, and ccache (no sccache probe).
+    $sccFile = Join-Path $dir 'wrappers\mywrap.exe'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $sccFile) | Out-Null
+    Set-Content -Encoding ascii -LiteralPath $sccFile 'x'
+    $r = Invoke-Case @{ RUSTC_WRAPPER = $sccFile } @($fakeCargo, 'test')
+    Check ($r.Cargo[0] -eq "RUSTC_WRAPPER=[$sccFile] CARGO_BUILD_RUSTC_WRAPPER=[]" -and $r.Out -notmatch 'is not installed') 'a wrapper given as a full path to a file that exists: kept, no line' (Format-Case $r)
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'ccache' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[ccache] CARGO_BUILD_RUSTC_WRAPPER=[]' -and $r.Out -notmatch 'is not installed') 'cargo, another installed wrapper: kept, no probe, no line' (Format-Case $r)
+    # Tricky values. Whitespace only: unset, no line. A quoted path with spaces and arguments: checked by its program.
+    # A folder named sccache: not a program. A control character or an ANSI escape: not printed as it is.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = '   ' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Out -notmatch 'is not installed') 'a whitespace-only wrapper: treated as unset, no line' (Format-Case $r)
+    $spaced = Join-Path $dir 'Program Files\x\wrap.exe'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $spaced) | Out-Null
+    Set-Content -Encoding ascii -LiteralPath $spaced 'x'
+    $bracket = Join-Path $dir 'wrappers\wrap[1].exe'
+    [IO.File]::WriteAllText($bracket, 'x')
+    foreach ($v in "`"$spaced`" --foo", $spaced, 'ccache --foo', $bracket) {
+        $r = Invoke-Case @{ RUSTC_WRAPPER = $v } @($fakeCargo, 'test')
+        Check ($r.Out -notmatch 'is not installed' -and $r.Cargo[0] -eq "RUSTC_WRAPPER=[$v] CARGO_BUILD_RUSTC_WRAPPER=[]") "an installed program with spaces, arguments or brackets is kept: $v" (Format-Case $r)
+    }
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\sccache.exe --foo' } @($fakeCargo, 'build')
+    Check ($r.Cargo[0] -eq $noWrapper -and $r.Out -match 'is not installed') 'a missing program with arguments: dropped' (Format-Case $r)
+    $folder = Join-Path $dir 'folder\sccache'
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $r = Invoke-Case @{ RUSTC_WRAPPER = $folder } @($fakeCargo, 'build')
+    Check ($r.Cargo[0] -eq $noWrapper -and $r.Out.Contains((& $droppedLine 'RUSTC_WRAPPER' $folder)) -and $r.Sccache.Count -eq 0) 'a folder named sccache: not installed, dropped' (Format-Case $r)
+    $esc = [string][char]27
+    $r = Invoke-Case @{ RUSTC_WRAPPER = "C:\nowhere\$esc[31mred`a.exe" } @($fakeGradle, 'help')
+    Check ($r.Out -notmatch "$esc|`a" -and $r.Out.Contains((& $droppedLine 'RUSTC_WRAPPER' 'C:\nowhere\?[31mred?.exe'))) 'an ANSI escape and a bell in the value: printed as ?' (Format-Case $r)
+    # The switch prints its own line, not the new one, for a missing sccache.
+    $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeCargo, 'build')
+    Check ($r.Cargo[0] -eq $noWrapper -and $r.Out -match 'without sccache \(MAILCRANE_HEAVY_NO_SCCACHE=1\)' -and $r.Out -notmatch 'is not installed') 'the switch with a missing sccache: its own line only' (Format-Case $r)
+    # A command that is neither cargo nor Gradle: nothing new said, nothing dropped.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\x.exe' } @('cmd.exe', '/c', 'exit 0')
+    Check ($r.Code -eq 0 -and $r.Out -notmatch 'is not installed') 'a non-cargo command: no line for a missing wrapper' (Format-Case $r)
+    # Nothing is kept: the caller's environment is unchanged, and a wrapper installed after one run is kept by the next.
+    $later = Join-Path $dir 'later\wrap.exe'
+    $r = Invoke-Case @{ RUSTC_WRAPPER = $later } @($fakeCargo, 'build')
+    Check ($r.Cargo[0] -eq $noWrapper -and $env:RUSTC_WRAPPER -eq $later) 'the caller''s RUSTC_WRAPPER is unchanged after a run that dropped it' (Format-Case $r)
+    New-Item -ItemType Directory -Force (Split-Path -Parent $later) | Out-Null
+    Set-Content -Encoding ascii -LiteralPath $later 'x'
+    $r = Invoke-Case @{ RUSTC_WRAPPER = $later } @($fakeCargo, 'build')
+    Check ($r.Out -notmatch 'is not installed' -and $r.Cargo[0] -eq "RUSTC_WRAPPER=[$later] CARGO_BUILD_RUSTC_WRAPPER=[]") 'installed after an earlier run: the next run does not drop it' (Format-Case $r)
 
     # 9. (#1850) Gradle: the same probe, restart and skip as cargo. Its cargoNdkBuild compiles through the
     # inherited wrapper. (`cargo xtask ci`, which runs Gradle through cargo, is cargo: the cases above.)
@@ -44,13 +107,15 @@ try {
 
     # (Gradle takes both slots, so it never starts beside another job: the busy-slot rule is the cargo case above.)
 
-    # No sccache, or another wrapper: no probe, no line, the setting kept.
+    # No sccache: no probe, the setting dropped with one line (#3189). Another installed wrapper: kept, no line.
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeGradle, 'help')
-    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[1] -eq 'RUSTC_WRAPPER=[C:\nowhere\sccache.exe] CARGO_BUILD_RUSTC_WRAPPER=[]') 'Gradle, sccache not installed: no probe, no line' (Format-Case $r)
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Cargo[1] -eq $noWrapper -and $r.Out.Contains((& $droppedLine 'RUSTC_WRAPPER' 'C:\nowhere\sccache.exe')) -and @($r.Out -split "`n" | Where-Object { $_ -match 'RUSTC_WRAPPER' }).Count -eq 1) 'Gradle, sccache not installed: no probe, dropped, one line' (Format-Case $r)
+    $r = Invoke-Case @{ CARGO_BUILD_RUSTC_WRAPPER = 'C:\nowhere\sccache.exe' } @($fakeGradle, 'help')
+    Check ($r.Code -eq 0 -and $r.Cargo[1] -eq $noWrapper -and $r.Out.Contains((& $droppedLine 'CARGO_BUILD_RUSTC_WRAPPER' 'C:\nowhere\sccache.exe'))) 'Gradle, CARGO_BUILD_RUSTC_WRAPPER not installed: dropped, one line' (Format-Case $r)
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'ccache' } @($fakeGradle, 'help')
     Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[1] -eq 'RUSTC_WRAPPER=[ccache] CARGO_BUILD_RUSTC_WRAPPER=[]') 'Gradle, another wrapper: no probe, no line, kept' (Format-Case $r)
     $r = Invoke-Case @{} @($fakeGradle, 'help')
-    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[1] -eq $noWrapper) 'Gradle, no wrapper at all: unchanged' (Format-Case $r)
+    Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache|is not installed' -and $r.Cargo[1] -eq $noWrapper) 'Gradle, no wrapper at all: unchanged' (Format-Case $r)
 
     # 10. (#1850) The server's log: set before the server starts when the seat hasn't, kept when it has.
     $defaultLog = Join-Path $cacheDir 'sccache-server.log'
