@@ -75,6 +75,7 @@ elseif ($j -eq 'shell am kill app.mailcrane.debug') {
     # FAKE_KILL_FIRST_NOOP: the first kill does nothing (the activity had not stopped yet), a second one works.
     if (-not $env:FAKE_KILL_FAILS -and -not ($env:FAKE_KILL_FIRST_NOOP -and $n -eq 0)) { Set-Content $c 'dead' }
 }
+elseif ($j -eq 'shell run-as app.mailcrane.debug kill -9 4242') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if ($env:FAKE_RUNAS_FAILS) { 'run-as: package not debuggable: app.mailcrane.debug'; exit 1 } else { Set-Content $c 'dead' } }
 elseif ($j -like 'shell monkey -p app.mailcrane.debug*') { $c = Join-Path (Split-Path $env:FAKE_LOG) 'app.txt'; if (-not $env:FAKE_LAUNCH_FAILS) { Set-Content $c 'running' } }
 elseif ($j -eq 'shell dumpsys window') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'rot.txt'
@@ -106,7 +107,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'FAKE_DIALOG', 'FAKE_PIDOF_ERR', 'FAKE_KILL_FIRST_NOOP', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S', 'FAKE_FONT0', 'FAKE_FONT_PUT_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME', 'FAKE_ROT_STUCK', 'FAKE_ROT_FORMAT', 'FAKE_ACCEL_NULL', 'QA_FLOW_ROTATE_S', 'FAKE_APP', 'FAKE_FOCUS_STUCK', 'FAKE_KILL_FAILS', 'FAKE_LAUNCH_FAILS', 'FAKE_DIALOG', 'FAKE_PIDOF_ERR', 'FAKE_KILL_FIRST_NOOP', 'FAKE_RUNAS_FAILS', 'QA_FLOW_KILL_S', 'QA_FLOW_LAUNCH_S', 'FAKE_FONT0', 'FAKE_FONT_PUT_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -368,9 +369,16 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'qa-flow: ok, 2 steps') "kill-app 
 $h = $r.Log.IndexOf('keyevent KEYCODE_HOME'); $k = $r.Log.IndexOf('am kill app.mailcrane.debug'); $m = $r.Log.IndexOf('monkey -p app.mailcrane.debug')
 Check ($h -ge 0 -and $k -gt $h -and $m -gt $k) 'HOME comes before am kill, and the relaunch after it'
 Check ($r.Log -match 'pidof app.mailcrane.debug' -and ([regex]::Matches($r.Log, 'am kill')).Count -eq 1) 'pidof confirms the process is gone; am kill runs once'
+Check ($r.Log -notmatch 'run-as') 'run-as is not used when am kill worked'
 Check (@($r.Log -split "`n" | Where-Object { $_ -match '\bam kill' -and $_ -notmatch 'am kill app\.mailcrane\.debug\s*$' }).Count -eq 0) 'am kill only ever names the debug package'
-$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '1' }
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds the process') 'a process pidof still finds after am kill fails the step'
+$r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; FAKE_RUNAS_FAILS = '1'; QA_FLOW_KILL_S = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(kill-app\): timeout after 1 s: pidof still finds the process') 'a process pidof still finds after am kill and run-as fails the step'
+# The window is 1 s and every fake adb call takes longer: run-as is still sent after the deadline and pidof is read once more (#3149 review).
+Check ($r.Log -match 'run-as app\.mailcrane\.debug kill -9 4242' -and $r.Out -match 'run-as kill failed \(run-as: package not debuggable' -and $r.Out -notmatch 'SIGKILL was sent') 'a run-as the deadline overtook is still sent, and a refused one is reported as failed, not as a kill'
+# #3053: am kill spares a foreground-service process: the step kills it by pid with run-as, says so, and passes.
+$r = Run "kill-app`nrelaunch" @{ FAKE_APP = 'running'; FAKE_KILL_FAILS = '1'; QA_FLOW_KILL_S = '10' }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'SIGKILL was sent by pid with run-as' -and $r.Log -match 'run-as app\.mailcrane\.debug kill -9 4242' -and $r.Log -notmatch 'force-stop') 'a process am kill spares is killed by pid with run-as, never force-stopped'
+Check (([regex]::Matches($r.Log, 'run-as')).Count -eq 1) 'run-as kill runs once'
 $r = Run "kill-app" @{ FAKE_APP = 'running'; FAKE_FOCUS_STUCK = '1'; QA_FLOW_KILL_S = '1' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still has the focus after HOME' -and $r.Log -notmatch 'am kill') 'an app that keeps the focus after HOME is never killed'
 $r = Run "kill-app" @{ FAKE_APP = 'dead' }
