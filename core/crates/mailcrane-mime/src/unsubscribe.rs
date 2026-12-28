@@ -11,6 +11,9 @@
 /// Longest URI accepted from the header.
 const MAX_URI: usize = 2048;
 
+/// The schemes a bare (unbracketed) token may start with, lower-case.
+const BARE_SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
+
 /// A `mailto:` unsubscribe target (RFC 6068).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailtoTarget {
@@ -103,14 +106,34 @@ pub fn parse_list_unsubscribe_with(
         }
     } else {
         // No brackets at all, a common sender error (#3160): each
-        // comma-separated token that is one URI (`take` keeps only the known
-        // schemes). Prose, or a URI followed by a comment, has whitespace and
-        // is skipped.
-        for token in header.split(',').map(str::trim) {
-            if !token.contains(char::is_whitespace) {
-                take(token);
+        // comma-separated token that is one URI. A piece right after a comma
+        // that doesn't start with a known scheme belongs to the URI before it
+        // (a comma in its query or path, or more `mailto:` addresses) and is
+        // glued back on. One after `, ` or with no URI before it is not part
+        // of a URI and is skipped. Prose, or a URI followed by a comment, has
+        // whitespace and is skipped.
+        let mut token: Option<String> = None;
+        let mut flush = |token: Option<String>| {
+            if let Some(t) = token {
+                let t = t.trim();
+                if !t.contains(char::is_whitespace) {
+                    take(t);
+                }
+            }
+        };
+        for piece in header.split(',') {
+            let start = piece.trim_start();
+            let lower = start.get(..8).unwrap_or(start).to_ascii_lowercase();
+            if BARE_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+                flush(token.replace(start.to_owned()));
+            } else if piece.is_empty() || piece.starts_with(char::is_whitespace) {
+                flush(token.take());
+            } else if let Some(t) = token.as_mut() {
+                t.push(',');
+                t.push_str(piece);
             }
         }
+        flush(token);
     }
     let post_ok = post.is_some_and(|p| {
         p.split(',').any(|value| {

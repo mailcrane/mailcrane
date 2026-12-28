@@ -453,6 +453,31 @@ fn loosely_written_headers_are_offered() {
     assert_eq!(o.web.as_deref(), Some("https://example.org/u"));
 }
 
+/// #3160 self-review: with several List-Unsubscribe lines, the DKIM pass may cover another line
+/// than the one holding the URI (a relay can add one above the signed one, RFC 6376 §5.4.2), so
+/// one-click isn't offered; the page and the email still are.
+#[test]
+fn several_list_unsubscribe_lines_offer_no_one_click() {
+    let ok = Some("mx.example.org; dkim=pass header.d=example.net");
+    let added = "<https://evil.example/x>\r\nList-Unsubscribe: <https://example.net/u/1>";
+    let o = options_from_raw(&raw(ok, "news@example.net", added, POST)).expect("options");
+    assert_eq!(o.one_click, None);
+    assert_eq!(o.web.as_deref(), Some("https://evil.example/x"));
+    // One line with the same aligned pass: one-click, as before.
+    let o = options_from_raw(&raw(
+        ok,
+        "news@example.net",
+        "<https://example.net/u/1>",
+        POST,
+    ))
+    .expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+    // An empty second line doesn't count.
+    let empty = "<https://example.net/u/1>\r\nList-Unsubscribe:";
+    let o = options_from_raw(&raw(ok, "news@example.net", empty, POST)).expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+}
+
 /// #3160: the fixture's only way is a plain http page, offered as the page (the literal URL in its
 /// header), never one-click.
 #[test]

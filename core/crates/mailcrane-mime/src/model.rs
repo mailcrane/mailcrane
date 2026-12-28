@@ -112,6 +112,10 @@ pub struct ParsedMessage {
     /// List-Unsubscribe-Post as written (RFC 8058), cleaned; several lines
     /// joined with `, ` in header order.
     pub list_unsubscribe_post: Option<String>,
+    /// How many non-empty List-Unsubscribe lines the message has (#3160).
+    /// With more than one, DKIM covers only some of them (RFC 6376 §5.4.2
+    /// signs the last instance), so one-click isn't offered.
+    pub list_unsubscribe_lines: usize,
     /// The id part of List-Id (RFC 2919), lower-case: `list.example.org`
     /// from `Name <list.example.org>`.
     pub list_id: Option<String>,

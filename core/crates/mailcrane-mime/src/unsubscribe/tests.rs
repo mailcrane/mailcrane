@@ -167,6 +167,32 @@ fn loosely_written_headers_keep_their_ways() {
             vec![mailto("leave@example.com", None, None)],
             false,
         ),
+        // A comma inside a bare URI stays in it; more bare mailto addresses too.
+        (
+            "https://example.org/u?id=7,list=news",
+            None,
+            vec!["https://example.org/u?id=7,list=news"],
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            "mailto:bad..x@example.org,b@example.org, http://example.org/u",
+            None,
+            vec![],
+            vec!["http://example.org/u"],
+            vec![mailto("b@example.org", None, None)],
+            false,
+        ),
+        // A stray piece after `, ` is not part of the URI before it.
+        (
+            "https://example.org/u, junk",
+            None,
+            vec!["https://example.org/u"],
+            vec![],
+            vec![],
+            false,
+        ),
         // Prose, or a URI with a comment after it, gives nothing: no guessing.
         (
             "see https://example.net/u",
@@ -529,6 +555,7 @@ fn every_unsubscribe_header_line_is_read() {
         m.list_unsubscribe.as_deref(),
         Some("<mailto:u@example.org>, <https://example.org/u>")
     );
+    assert_eq!(m.list_unsubscribe_lines, 2);
     let got = parse_list_unsubscribe(
         m.list_unsubscribe.as_deref().unwrap_or_default(),
         m.list_unsubscribe_post.as_deref(),

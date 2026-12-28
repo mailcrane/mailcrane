@@ -270,15 +270,17 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         hdrs.get(name)
             .and_then(|h| headers::raw_value(h.raw_value()))
     };
-    // Every line, joined with `, ` in header order: `get` gives only the last
-    // one, and a sender may split its unsubscribe ways over several (#3160).
+    // Every non-empty line, joined with `, ` in header order, and how many
+    // there are: `get` gives only the last one, and a sender may split its
+    // unsubscribe ways over several (#3160).
     let all_lines = |name: &str| {
         let lines: Vec<String> = hdrs
             .all(name)
             .filter_map(|h| headers::raw_value(h.raw_value()))
             .collect();
-        (!lines.is_empty()).then(|| lines.join(", "))
+        ((!lines.is_empty()).then(|| lines.join(", ")), lines.len())
     };
+    let (list_unsubscribe, list_unsubscribe_lines) = all_lines("List-Unsubscribe");
 
     let snippet = from_html.unwrap_or_else(|| match text_plain.as_deref() {
         Some(t) if plain_holds_html => snippet::html_snippet(t),
@@ -303,8 +305,9 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             .references()
             .map(|l| headers::clean_list(l.iter()))
             .unwrap_or_default(),
-        list_unsubscribe: all_lines("List-Unsubscribe"),
-        list_unsubscribe_post: all_lines("List-Unsubscribe-Post"),
+        list_unsubscribe,
+        list_unsubscribe_post: all_lines("List-Unsubscribe-Post").0,
+        list_unsubscribe_lines,
         list_id: raw_header("List-Id").and_then(|v| list_id_of(&v)),
         priority: headers::priority(
             raw_header("X-Priority").as_deref(),

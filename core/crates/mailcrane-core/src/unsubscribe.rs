@@ -99,7 +99,9 @@ pub fn options_from_raw_with(
 /// [`options_from_raw_with`] for an account that may be Gmail (#441): the
 /// trusted header is chosen by `crate::phishing::trusted_header`. The web page
 /// is the first `https:` URI, else the first `http:` one (#3160); one-click
-/// only ever names an `https:` one (RFC 8058 §3.1).
+/// only ever names an `https:` one (RFC 8058 §3.1), and only when the message
+/// has one `List-Unsubscribe` line: with several, the DKIM pass may cover
+/// another line than the one holding the URI.
 pub fn options_from_raw_for(
     raw: &[u8],
     provider_authserv_id: Option<&str>,
@@ -137,7 +139,7 @@ pub fn options_from_raw_for(
     let web = first_https.clone().or_else(|| parses(&list.http));
     let options = UnsubscribeOptions {
         sender,
-        one_click: if list.one_click && authenticated {
+        one_click: if list.one_click && authenticated && parsed.list_unsubscribe_lines == 1 {
             first_https.clone()
         } else {
             None
