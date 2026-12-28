@@ -240,7 +240,11 @@ async fn a_provider_without_an_endpoint_or_no_refresh_token_sends_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_or_down_provider_never_holds_up_removal() {
     let server = FakeTokenEndpoint::start().await.expect("server");
-    // The revocation is held: removal returns at once all the same.
+    // The revocation is held: removal returns all the same. The proof is
+    // the fake's state, not the clock (#3195): the provider never answers
+    // until `release` below, and the revocation's own timeout is
+    // `HANG_GUARD`, so a removal that waited for it could only return once
+    // the revoke had timed out, and "still held" would fail.
     let dir = tempfile::tempdir().expect("tempdir");
     let secrets = MemorySecretStore::new();
     let (path, id, refresh) = signed_in_account(&server, &dir, &secrets).await;
@@ -249,16 +253,24 @@ async fn a_slow_or_down_provider_never_holds_up_removal() {
     let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, true))
         .expect("removed")
         .expect("revoking");
+    // A hang guard only: the revoke is held for up to `HANG_GUARD` (60 s),
+    // so a removal that waited for it shows as 30 s or more on any machine.
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "removal waited {:?}",
+        started.elapsed() < HANG_GUARD / 2,
+        "removal waited for the held revocation: {:?}",
         started.elapsed()
     );
+    // Removal is done while the provider hasn't answered: everything local
+    // is gone, the revocation reached the provider (before or after removal
+    // returned, either way), and it is still held there.
     assert_gone(&path, &secrets, id);
     tokio::time::timeout(HANG_GUARD, hold.reached())
         .await
         .expect("the revocation arrived");
-    assert!(!handle.is_finished(), "still held");
+    assert!(
+        !handle.is_finished(),
+        "still held: the revocation ended before the provider answered"
+    );
     hold.release();
     finished(handle).await;
     assert_eq!(server.revoked(), [refresh]);
