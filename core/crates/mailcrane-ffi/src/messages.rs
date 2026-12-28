@@ -116,6 +116,11 @@ pub struct MessageSummary {
     /// one the read took in from the older end.
     #[uniffi(default = 0)]
     pub arrival: i64,
+    /// A placeholder for a message whose headers couldn't be read (#3214):
+    /// no sender or subject. The app shows its own words in the subject's
+    /// place.
+    #[uniffi(default = false)]
+    pub unreadable: bool,
 }
 
 /// Colours for account markers.
@@ -323,6 +328,7 @@ impl From<MessageHeader> for MessageSummary {
                 d.keywords_json.clone(),
                 m.local_keywords_json.clone(),
             ]),
+            unreadable: m.unreadable,
         }
     }
 }

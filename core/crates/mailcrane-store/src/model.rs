@@ -349,6 +349,9 @@ pub struct MessageHeader {
     pub local_keywords_json: String,
     /// The sender's priority (#264), set at header sync.
     pub priority: Priority,
+    /// A placeholder for a message whose headers couldn't be read (#3214):
+    /// no sender, subject or thread. A later read of the message replaces it.
+    pub unreadable: bool,
 }
 
 /// How much of a conversation [`crate::Store::thread_messages`] reads

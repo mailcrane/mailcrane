@@ -39,6 +39,8 @@ fn every_table_and_index_exists() -> R {
             "folders",
             // What deleted messages were, for a day (#2940).
             "gone_copies",
+            // Headers a sync couldn't read, owed a re-read (#3214).
+            "headers_owed",
             "held_syncs",
             // Rows an IMAP server search stored (#3116).
             "imap_search_rows",

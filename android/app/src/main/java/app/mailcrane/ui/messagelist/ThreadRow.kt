@@ -35,6 +35,8 @@ internal fun threadAsSummary(
         hasAttachments = thread.hasAttachments,
         // Its messages' colour flags here, each once (#262).
         colourFlags = thread.colourFlags,
+        // A placeholder (#3214) is never threaded, so it is a row of its own: it shows as one.
+        unreadable = thread.messageCount == 1u && newest?.unreadable == true,
     )
 
 @Composable

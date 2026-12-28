@@ -121,7 +121,13 @@ fun MessageRow(
     val comfortable = LocalMailboxDensity.current == MailboxDensity.COMFORTABLE
     val resources = LocalResources.current
     val sender = senderLabel(message, resources)
-    val subject = message.subject.ifBlank { stringResource(R.string.message_no_subject) }
+    // A placeholder for a message whose headers couldn't be read (#3214) has no subject of its own: it says so.
+    val subject =
+        if (message.unreadable) {
+            stringResource(R.string.message_unreadable_subject)
+        } else {
+            message.subject.ifBlank { stringResource(R.string.message_no_subject) }
+        }
     val account = remember(accountLabel, showAccount) { shownAccount(accountLabel, showAccount) }
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
     val date =

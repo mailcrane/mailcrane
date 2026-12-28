@@ -1,0 +1,185 @@
+//! Messages whose headers a sync couldn't read, owed a re-read (#3214): a
+//! completed header FETCH that gave no row for a UID (an envelope or header
+//! block the parser skipped, missing fields, or a UID the server left out).
+//! The folder's `UIDNEXT` still moves on, so each later sync reads them
+//! again, a few at a time, and after the last attempt a placeholder row takes
+//! the message's place. See `migrations/0090_headers_owed.sql`.
+
+use super::narrow;
+use crate::{FolderId, Store, StoreError};
+use rusqlite::params;
+
+/// A UID owed a header read (#3214).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwedHeader {
+    /// Its UID in the folder.
+    pub uid: u32,
+    /// Completed reads that gave no row so far.
+    pub attempts: u32,
+    /// Owed by a server search's matches only: its row is stored as a search
+    /// row (#3116).
+    pub by_search: bool,
+}
+
+impl Store {
+    /// A completed header read of `folder` gave no row for these UIDs: each
+    /// is owed a read on the next syncs, with one attempt counted. A UID
+    /// owed already keeps its count (two paths can owe it in one sync), and
+    /// is a search row's only while every path that owed it was a search. A
+    /// UID with a row already (a placeholder) isn't owed: it is shown.
+    pub fn owe_headers(
+        &self,
+        folder: FolderId,
+        uids: &[u32],
+        by_search: bool,
+    ) -> Result<(), StoreError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO headers_owed (folder_id, uid, attempts, by_search) \
+                 SELECT ?1, ?2, 1, ?3 \
+                 WHERE NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2) \
+                 ON CONFLICT (folder_id, uid) DO UPDATE SET \
+                   by_search = headers_owed.by_search AND excluded.by_search",
+            )?;
+            for uid in uids {
+                insert.execute(params![folder.0, uid, by_search])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Up to `limit` of `folder`'s owed UIDs, newest first.
+    pub fn headers_owed(
+        &self,
+        folder: FolderId,
+        limit: usize,
+    ) -> Result<Vec<OwedHeader>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT uid, attempts, by_search FROM headers_owed WHERE folder_id = ?1 \
+             ORDER BY uid DESC LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![folder.0, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (uid, attempts, by_search) = row?;
+            out.push(OwedHeader {
+                uid: narrow(uid, "uid")?,
+                attempts: narrow(attempts, "attempts")?,
+                by_search,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Another completed read gave no row for these owed UIDs: one more
+    /// attempt each. Returns each one still owed with its new count.
+    pub fn headers_still_unreadable(
+        &self,
+        folder: FolderId,
+        uids: &[u32],
+    ) -> Result<Vec<(u32, u32)>, StoreError> {
+        let tx = self.write_tx()?;
+        let mut out = Vec::with_capacity(uids.len());
+        {
+            let mut bump = tx.prepare(
+                "UPDATE headers_owed SET attempts = attempts + 1 \
+                 WHERE folder_id = ?1 AND uid = ?2 RETURNING attempts",
+            )?;
+            for uid in uids {
+                let mut rows = bump.query(params![folder.0, uid])?;
+                if let Some(r) = rows.next()? {
+                    out.push((*uid, narrow(r.get::<_, i64>(0)?, "attempts")?));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// These UIDs aren't owed any more: the server no longer lists them.
+    pub fn drop_headers_owed(&self, folder: FolderId, uids: &[u32]) -> Result<(), StoreError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        {
+            let mut delete =
+                tx.prepare("DELETE FROM headers_owed WHERE folder_id = ?1 AND uid = ?2")?;
+            for uid in uids {
+                delete.execute(params![folder.0, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The owed `uids` had their last attempt: each gets a placeholder row
+    /// (`unreadable`), with no sender, subject or thread, and isn't owed any
+    /// more, in one transaction. A UID that has a row by now keeps it. The
+    /// placeholder takes the dates of the nearest row below it by UID (else
+    /// above it; else `now`), so it sorts where the message arrived rather
+    /// than at 1970; it counts as read until the server's flags say
+    /// otherwise. One owed by a search only is a search row (#3116). Returns
+    /// how many placeholders were stored.
+    pub fn store_unreadable_placeholders(
+        &self,
+        folder: FolderId,
+        uids: &[u32],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.write_tx()?;
+        let mut stored = 0usize;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO messages (folder_id, uid, subject, date, internal_date, size, seen, \
+                 unreadable) \
+                 SELECT ?1, ?2, '', COALESCE(below.date, above.date, ?3), \
+                   COALESCE(below.internal_date, above.internal_date, ?3), 0, 1, 1 \
+                 FROM (SELECT 1) \
+                 LEFT JOIN (SELECT date, internal_date FROM messages \
+                   WHERE folder_id = ?1 AND uid < ?2 AND unreadable = 0 \
+                   ORDER BY uid DESC LIMIT 1) below \
+                 LEFT JOIN (SELECT date, internal_date FROM messages \
+                   WHERE folder_id = ?1 AND uid > ?2 AND unreadable = 0 \
+                   ORDER BY uid LIMIT 1) above \
+                 WHERE NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2) \
+                 RETURNING id",
+            )?;
+            let mut search = tx.prepare(
+                "INSERT OR IGNORE INTO imap_search_rows (message_id) \
+                 SELECT ?3 FROM headers_owed \
+                 WHERE folder_id = ?1 AND uid = ?2 AND by_search = 1",
+            )?;
+            let mut delete =
+                tx.prepare("DELETE FROM headers_owed WHERE folder_id = ?1 AND uid = ?2")?;
+            for uid in uids {
+                let id: Option<i64> = {
+                    let mut rows = insert.query(params![folder.0, uid, now])?;
+                    rows.next()?.map(|r| r.get(0)).transpose()?
+                };
+                if let Some(id) = id {
+                    search.execute(params![folder.0, uid, id])?;
+                    stored = stored.saturating_add(1);
+                }
+                delete.execute(params![folder.0, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(stored)
+    }
+}

@@ -189,6 +189,7 @@ mod tests {
             body_state: BodyState::None,
             local_keywords_json: "[]".into(),
             priority: Default::default(),
+            unreadable: false,
         }
     }
 

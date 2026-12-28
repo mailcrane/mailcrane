@@ -251,6 +251,17 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// What one header fetch read ([`FolderSyncer::fetch_header_batch`], #3214).
+pub(super) struct HeaderRead {
+    /// UIDs whose rows were stored.
+    pub(super) stored: Vec<u32>,
+    /// UIDs the server answered for, read or not.
+    pub(super) answered: HashSet<u32>,
+    /// Whether every answer carried its UID: without one, a UID missing from
+    /// `answered` may still be on the server.
+    pub(super) complete: bool,
+}
+
 /// Syncs the folders of one account over one connection. Holding the
 /// session mutably means only one folder syncs at a time.
 pub struct FolderSyncer<'a> {
@@ -582,9 +593,17 @@ impl<'a> FolderSyncer<'a> {
             )
             .await?;
         let stored: HashSet<u32> = self.store.list_uids(folder)?.into_iter().collect();
+        // A UID owed a header read is read by the sync's retry, which counts
+        // its attempts (#3214); read here too, it would be read twice a sync.
+        let owed: HashSet<u32> = self
+            .store
+            .headers_owed(folder, usize::MAX)?
+            .into_iter()
+            .map(|o| o.uid)
+            .collect();
         let wanted: Vec<u32> = newest
             .into_iter()
-            .filter(|uid| !stored.contains(uid))
+            .filter(|uid| !stored.contains(uid) && !owed.contains(uid))
             .collect();
         self.fetch_batches(folder, &wanted).await
     }
@@ -697,64 +716,107 @@ impl<'a> FolderSyncer<'a> {
         self.check_selected(folder)?;
         let mut total = 0usize;
         for batch in uids.chunks(self.config.batch_size.max(1)) {
-            let fetched = self.session.uid_fetch_headers(batch).await?;
-            for uid in &fetched.skipped {
-                // Only the UID is logged, never what the server sent.
-                tracing::warn!(uid = ?uid, "skipped a message with an unreadable envelope or structure");
-            }
-            let mut rows = Vec::with_capacity(fetched.messages.len());
-            for data in &fetched.messages {
-                match header_row(folder, data) {
-                    Some(row) => rows.push(row),
-                    None => {
-                        tracing::warn!(
-                            uid = ?data.uid,
-                            "skipped a message with missing fields; the next refresh fetches it again if it is among the newest"
-                        )
-                    }
-                }
-            }
-            // Oldest first within the batch, so that of two messages with the
-            // same date the newer one gets the higher row id and sorts first.
-            rows.sort_by_key(|r| r.uid);
-            if rows.is_empty() {
-                continue;
-            }
-            // List-Id, for rules (M4-09), and the sender's priority (#264), from the header
-            // lines fetched with the list: each block parsed once. Written with the rows in
-            // one transaction (#1326): a row stored without its List-Id would never be
-            // fetched again, and a List-Id rule would miss it for good.
-            let mut list_ids: Vec<(u32, String)> = Vec::new();
-            let mut priorities: Vec<(u32, mailcrane_store::Priority)> = Vec::new();
-            for d in &fetched.messages {
-                let Some(uid) = d.uid else { continue };
-                let Some(parsed) = d
-                    .header_fields
-                    .as_deref()
-                    .and_then(|h| mailcrane_mime::parse_message(h).ok())
-                else {
-                    continue;
-                };
-                if let Some(l) = parsed.list_id {
-                    list_ids.push((uid, l));
-                }
-                match crate::convert_priority(parsed.priority) {
-                    mailcrane_store::Priority::Normal => {}
-                    p => priorities.push((uid, p)),
-                }
-            }
-            if by_search {
-                self.store
-                    .store_search_header_batch(folder, &rows, &list_ids, &priorities)?;
-            } else {
-                self.store
-                    .store_header_batch(folder, &rows, &list_ids, &priorities)?;
-            }
-            total = total.saturating_add(rows.len());
-            self.listener
-                .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+            let read = self.fetch_header_batch(folder, batch, by_search).await?;
+            total = total.saturating_add(read.stored.len());
+            // A completed read that gave no row: the UID is owed another
+            // read on the next syncs (#3214), or the message, below the
+            // folder's UIDNEXT by now, would never be listed.
+            let stored: HashSet<u32> = read.stored.iter().copied().collect();
+            let owed: Vec<u32> = batch
+                .iter()
+                .copied()
+                .filter(|uid| !stored.contains(uid))
+                .collect();
+            self.store.owe_headers(folder, &owed, by_search)?;
         }
         Ok(total)
+    }
+
+    /// Fetches the headers of `batch` (one batch) and stores the rows that
+    /// could be read. An `Err` is the read failing as a whole; anything the
+    /// server answered is in the [`HeaderRead`].
+    pub(super) async fn fetch_header_batch(
+        &mut self,
+        folder: FolderId,
+        batch: &[u32],
+        by_search: bool,
+    ) -> Result<HeaderRead, SyncError> {
+        let fetched = self.session.uid_fetch_headers(batch).await?;
+        let mut answered: HashSet<u32> = HashSet::new();
+        let mut complete = true;
+        for uid in &fetched.skipped {
+            // Only the UID is logged, never what the server sent.
+            tracing::warn!(uid = ?uid, "skipped a message with an unreadable envelope or structure");
+            match uid {
+                Some(uid) => {
+                    answered.insert(*uid);
+                }
+                None => complete = false,
+            }
+        }
+        let mut rows = Vec::with_capacity(fetched.messages.len());
+        for data in &fetched.messages {
+            if let Some(uid) = data.uid {
+                answered.insert(uid);
+            }
+            match header_row(folder, data) {
+                Some(row) => rows.push(row),
+                None => {
+                    tracing::warn!(
+                        uid = ?data.uid,
+                        "skipped a message with missing fields; the next syncs read it again"
+                    )
+                }
+            }
+        }
+        // Oldest first within the batch, so that of two messages with the
+        // same date the newer one gets the higher row id and sorts first.
+        rows.sort_by_key(|r| r.uid);
+        let stored: Vec<u32> = rows.iter().map(|r| r.uid).collect();
+        if rows.is_empty() {
+            return Ok(HeaderRead {
+                stored,
+                answered,
+                complete,
+            });
+        }
+        // List-Id, for rules (M4-09), and the sender's priority (#264), from the header
+        // lines fetched with the list: each block parsed once. Written with the rows in
+        // one transaction (#1326): a row stored without its List-Id would never be
+        // fetched again, and a List-Id rule would miss it for good.
+        let mut list_ids: Vec<(u32, String)> = Vec::new();
+        let mut priorities: Vec<(u32, mailcrane_store::Priority)> = Vec::new();
+        for d in &fetched.messages {
+            let Some(uid) = d.uid else { continue };
+            let Some(parsed) = d
+                .header_fields
+                .as_deref()
+                .and_then(|h| mailcrane_mime::parse_message(h).ok())
+            else {
+                continue;
+            };
+            if let Some(l) = parsed.list_id {
+                list_ids.push((uid, l));
+            }
+            match crate::convert_priority(parsed.priority) {
+                mailcrane_store::Priority::Normal => {}
+                p => priorities.push((uid, p)),
+            }
+        }
+        if by_search {
+            self.store
+                .store_search_header_batch(folder, &rows, &list_ids, &priorities)?;
+        } else {
+            self.store
+                .store_header_batch(folder, &rows, &list_ids, &priorities)?;
+        }
+        self.listener
+            .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        Ok(HeaderRead {
+            stored,
+            answered,
+            complete,
+        })
     }
 
     async fn fetch_body_inner(&mut self, message: MessageId) -> Result<(), SyncError> {
