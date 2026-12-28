@@ -305,6 +305,7 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         list_unsubscribe: all_lines("List-Unsubscribe"),
         list_unsubscribe_post: (!list_unsubscribe_post.is_empty())
             .then(|| list_unsubscribe_post.join(", ")),
+        dkim_signatures: all_lines("DKIM-Signature"),
         list_id: raw_header("List-Id").and_then(|v| list_id_of(&v)),
         priority: headers::priority(
             raw_header("X-Priority").as_deref(),

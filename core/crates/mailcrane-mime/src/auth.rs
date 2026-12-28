@@ -428,6 +428,54 @@ pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     !d.is_empty() && d == f && !is_public_suffix(&d)
 }
 
+/// Whether the `DKIM-Signature` values `signatures` (RFC 6376 §3.5) hold at
+/// least one with `d=` `domain` and every one with that `d=` signs each header
+/// field in `fields` (named in its `h=` tag, case-insensitively, §3.5 and
+/// §5.4). The provider's `Authentication-Results` says that a signature for
+/// `domain` passed but not which one when there are several, and anyone who
+/// relays the message can add one above it, so all of them must sign the
+/// fields (#3185, RFC 8058 §4). A signature without exactly one `d=` and one
+/// `h=` tag is invalid (§3.2, §3.5) and can't be the one that passed: it is
+/// skipped. Tag names are case-sensitive (§3.2).
+pub fn dkim_signs(signatures: &[String], domain: &str, fields: &[&str]) -> bool {
+    let domain = domain.trim_end_matches('.').to_lowercase();
+    let mut theirs = signatures
+        .iter()
+        .filter_map(|s| signature_d_h(s))
+        .filter(|(d, _)| *d == domain)
+        .peekable();
+    theirs.peek().is_some()
+        && theirs.all(|(_, h)| {
+            fields
+                .iter()
+                .all(|f| h.iter().any(|n| n.eq_ignore_ascii_case(f)))
+        })
+}
+
+/// The `d=` (lowercase, without a trailing dot) and the `h=` header names of
+/// one `DKIM-Signature` value, with folding whitespace taken out (RFC 6376
+/// §3.2). `None` when either tag is missing or given twice.
+fn signature_d_h(value: &str) -> Option<(String, Vec<String>)> {
+    let (mut d, mut h) = (None, None);
+    for tag in value.split(';') {
+        let Some((name, val)) = tag.split_once('=') else {
+            continue;
+        };
+        let slot = match name.trim() {
+            "d" => &mut d,
+            "h" => &mut h,
+            _ => continue,
+        };
+        let val: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+        if slot.replace(val).is_some() {
+            return None;
+        }
+    }
+    let d = d?.trim_end_matches('.').to_lowercase();
+    let h = h?.split(':').map(str::to_owned).collect();
+    Some((d, h))
+}
+
 /// The `by` host of a Received header value (RFC 5321 §4.4), lowercase.
 pub fn received_by(received: &str) -> Option<String> {
     let text = strip_comments(received);

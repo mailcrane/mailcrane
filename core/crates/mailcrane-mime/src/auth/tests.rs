@@ -1230,3 +1230,25 @@ fn tenants_of_a_dynamic_dns_suffix_are_separate_organisations() {
     let other = "mx.mallory.duckdns.org; dmarc=pass header.from=example.net";
     assert_eq!(trusted_results_with(&[ar(other), rcv(handoff)], None), None);
 }
+
+/// #3185: every DKIM-Signature is kept, folded lines unfolded, in header order, and
+/// [`dkim_signs`] reads the `d=` and `h=` of those for the passing domain.
+#[test]
+fn dkim_signatures_are_kept_and_their_h_tag_read() {
+    let m = crate::parse_message(
+        b"DKIM-Signature: v=1; d=esp.example; s=s2;\r\n\th=from:subject; b=X\r\n\
+          DKIM-Signature: v=1; a=rsa-sha256; d=example.net; s=s1;\r\n\
+          \th=From:List-Unsubscribe:\r\n\tList-Unsubscribe-Post; bh=Y=; b=Z==\r\n\
+          From: news@example.net\r\nSubject: x\r\n\r\nbody\r\n",
+    )
+    .expect("parses");
+    assert_eq!(m.dkim_signatures.len(), 2);
+    assert!(m.dkim_signatures[0].contains("d=esp.example"));
+    let both = ["list-unsubscribe", "list-unsubscribe-post"];
+    assert!(dkim_signs(&m.dkim_signatures, "example.net", &both));
+    assert!(dkim_signs(&m.dkim_signatures, "EXAMPLE.net.", &both));
+    assert!(!dkim_signs(&m.dkim_signatures, "esp.example", &both));
+    assert!(dkim_signs(&m.dkim_signatures, "esp.example", &["subject"]));
+    // No signature for the domain: nothing is signed.
+    assert!(!dkim_signs(&m.dkim_signatures, "other.example", &[]));
+}

@@ -114,6 +114,13 @@ pub struct ParsedMessage {
     /// List-Unsubscribe-Post as written (RFC 8058), cleaned; several lines
     /// joined with `, ` in header order.
     pub list_unsubscribe_post: Option<String>,
+    /// Every `DKIM-Signature` value (RFC 6376 §3.5), cleaned, in header
+    /// order (#3185). None is verified here: the provider's
+    /// `Authentication-Results` says which domain passed, and
+    /// [`crate::auth::dkim_signs`] reads what that domain's signatures cover.
+    /// Not capped: dropping one would let a signature added above it stand
+    /// in for it.
+    pub dkim_signatures: Vec<String>,
     /// The id part of List-Id (RFC 2919), lower-case: `list.example.org`
     /// from `Name <list.example.org>`.
     pub list_id: Option<String>,

@@ -5,8 +5,10 @@
 //! with an `https:` URI **and** the `Authentication-Results` header the
 //! user's own provider added (the topmost one whose authserv-id belongs to
 //! the same organisation as the `by` host of the topmost `Received`
-//! header) shows `dkim=pass` for a domain aligned with the From domain; otherwise the app falls back to a prepared
-//! email or the sender's web page. Nothing is sent without the user
+//! header) shows `dkim=pass` for a domain aligned with the From domain, and
+//! that domain's `DKIM-Signature` covers both `List-Unsubscribe` and
+//! `List-Unsubscribe-Post` (RFC 8058 §4, #3185); otherwise the app falls back
+//! to a prepared email or the sender's web page. Nothing is sent without the user
 //! confirming: [`one_click_unsubscribe`] is only called after that, and the
 //! `mailto:` and web fallbacks are carried out by the user in the app.
 
@@ -15,7 +17,9 @@ mod http;
 pub use mailcrane_mime::unsubscribe::MailtoTarget;
 
 use mailcrane_mime::parse_message;
-use mailcrane_mime::unsubscribe::{dkim_aligned, dkim_pass_domains, parse_list_unsubscribe_with};
+use mailcrane_mime::unsubscribe::{
+    dkim_aligned, dkim_pass_domains, dkim_signs, parse_list_unsubscribe_with,
+};
 use mailcrane_store::{MessageId, Store, StoreError};
 
 /// Why unsubscribing didn't work.
@@ -151,11 +155,21 @@ pub fn options_from_raw_for(
         .map(|a| a.email.clone())
         .unwrap_or_default();
     let from_domain = sender.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
+    // RFC 8058 §4: a valid DKIM signature that covers both unsubscribe fields. The provider says
+    // which domain passed; that domain's signatures must sign both, or the one-click target is one
+    // the signer never vouched for (#3185).
     let authenticated = crate::phishing::trusted_header(&parsed.trace, provider_authserv_id, gmail)
         .map(dkim_pass_domains)
         .unwrap_or_default()
         .iter()
-        .any(|d| dkim_aligned(d, from_domain));
+        .any(|d| {
+            dkim_aligned(d, from_domain)
+                && dkim_signs(
+                    &parsed.dkim_signatures,
+                    d,
+                    &["list-unsubscribe", "list-unsubscribe-post"],
+                )
+        });
     // Only a URI the url crate parses (#2582 review): one it rejects, such as a host with a
     // full-width solidus, can be neither posted to nor named by `check_link`, so offering it would
     // leave a confirmation with nothing to confirm and hide the mailto behind it.

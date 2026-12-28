@@ -84,10 +84,17 @@ link is one line.
 
 `unsubscribe-oneclick.eml` and `unsubscribe-oneclick-only.eml` offer
 one-click unsubscribe (#3161), with a DKIM pass for the From domain above
-their own `Received`, so the app trusts it once they are APPENDed. Their link's
+their own `Received`, so the app trusts it once they are APPENDed, and a
+`DKIM-Signature` for that domain whose `h=` covers `List-Unsubscribe` and
+`List-Unsubscribe-Post` (RFC 8058 §4, #3185). Their link's
 host is under `.invalid` (RFC 6761 §6.4), so every one-click request fails to
 connect: QA uses them for the network-failure cases on a device. The first
 also offers a mailto to fall back to; the second offers nothing else.
+
+`unsubscribe-oneclick-unsigned-fields.eml` is the first with a signature
+whose `h=` leaves out both unsubscribe fields (#3185): the DKIM pass is
+aligned with From, but the app offers the mailto and the page, never
+one-click.
 
 `unsubscribe-http-only.eml` offers only a plain `http:` unsubscribe page,
 `<http://lists.example.org/u?id=1>`, with `List-Unsubscribe-Post:
