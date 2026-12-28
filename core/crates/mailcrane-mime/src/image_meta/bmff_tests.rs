@@ -585,19 +585,98 @@ fn image_meta_bmff_a_sample_table_with_two_of_a_box_is_unreadable() {
     }
 }
 
+/// A movie (ISO/IEC 14496-12 §8.3 to §8.5) of one track whose handler is
+/// `handler`, with `table` as its sample table's children.
+fn movie_of(handler: &[u8; 4], table: &[u8]) -> Vec<u8> {
+    let mut hdlr = vec![0; 4];
+    hdlr.extend_from_slice(handler);
+    hdlr.extend_from_slice(&[0; 13]);
+    let mut mdia = full(b"hdlr", 0, &hdlr);
+    mdia.extend(bx(b"minf", &bx(b"stbl", table)));
+    let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
+    bytes.extend(bx(b"moov", &bx(b"trak", &bx(b"mdia", &mdia))));
+    bytes
+}
+
 #[test]
 fn image_meta_bmff_a_table_with_no_chunk_offsets_reads_its_other_boxes() {
     // One stsz and no chunk offset box: nothing in mdat to follow.
     let stsz = full(b"stsz", 0, &[0; 8]);
-    let file = |table: &[u8]| {
-        let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
-        bytes.extend(bx(b"moov", &bx(b"trak", &bx(b"stbl", table))));
-        bytes
-    };
-    assert_eq!(strip_photo_details(&file(&stsz)), Stripped::Clean);
+    assert_eq!(
+        strip_photo_details(&movie_of(b"pict", &stsz)),
+        Stripped::Clean
+    );
     let mut two = stsz.clone();
     two.extend_from_slice(&stsz);
-    unreadable(&file(&two), "two stsz and no stco");
+    unreadable(&movie_of(b"pict", &two), "two stsz and no stco");
+    // A timed metadata track is refused even with nothing in mdat.
+    unreadable(&movie_of(b"meta", &stsz), "a metadata track");
+}
+
+#[test]
+fn image_meta_bmff_sample_tables_only_where_the_standard_puts_them() {
+    // ISO/IEC 14496-12 §8.3.1 to §8.5.1: moov, trak, mdia, minf, stbl and
+    // nothing else. A table reached any other way would skip the handler
+    // check in mdia, and its chunk offsets would be written again without
+    // being counted.
+    let stsz = full(b"stsz", 0, &[0; 8]);
+    let stbl = bx(b"stbl", &stsz);
+    let mut hdlr = vec![0; 4];
+    hdlr.extend_from_slice(b"meta");
+    hdlr.extend_from_slice(&[0; 13]);
+    let hdlr = full(b"hdlr", 0, &hdlr);
+    let mdia_with = |inner: &[u8]| {
+        let mut mdia = hdlr.clone();
+        mdia.extend_from_slice(inner);
+        bx(b"mdia", &mdia)
+    };
+    let file = |moov: &[u8]| {
+        let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
+        bytes.extend(bx(b"moov", moov));
+        bytes
+    };
+    for (what, moov) in [
+        ("moov/stbl", stbl.clone()),
+        ("moov/trak/stbl", bx(b"trak", &stbl)),
+        ("moov/trak/minf/stbl", bx(b"trak", &bx(b"minf", &stbl))),
+        ("moov/minf/stbl", bx(b"minf", &stbl)),
+        ("moov/mdia/minf/stbl", mdia_with(&bx(b"minf", &stbl))),
+        ("moov/trak/mdia/stbl", bx(b"trak", &mdia_with(&stbl))),
+        ("moov/trak/trak", bx(b"trak", &bx(b"trak", &[]))),
+        (
+            "moov/trak/mdia/minf/stbl/stbl",
+            bx(b"trak", &mdia_with(&bx(b"minf", &bx(b"stbl", &stbl)))),
+        ),
+        (
+            "moov/trak/mdia/minf/stbl/trak",
+            bx(
+                b"trak",
+                &mdia_with(&bx(b"minf", &bx(b"stbl", &bx(b"trak", &[])))),
+            ),
+        ),
+    ] {
+        unreadable(&file(&moov), what);
+    }
+}
+
+#[test]
+fn image_meta_bmff_chunk_offsets_outside_a_sample_table_are_unreadable() {
+    // A stco anywhere but in a stbl was written again without being read
+    // or counted: with millions of entries, the stripper hung (#3182).
+    let original = fixture("sequence.heic");
+    let (trak, mdia, minf, stbl) = track_boxes(&original, 0);
+    let stco = one(&walk(&original, stbl.payload, stbl.end), b"stco");
+    let stray = original[stco.start..stco.end].to_vec();
+    let moov = one(&top(&original), b"moov");
+    // with_box keeps moov's size: its udta gives up the bytes.
+    for (what, parents, at) in [
+        ("a stco in moov", vec![], moov.payload),
+        ("a stco in trak", vec![trak], trak.end),
+        ("a stco in mdia", vec![trak, mdia], mdia.end),
+        ("a stco in minf", vec![trak, mdia, minf], minf.end),
+    ] {
+        unreadable(&with_box(&original, &parents, at, &stray), what);
+    }
 }
 
 #[test]
@@ -794,15 +873,17 @@ fn full(kind: &[u8; 4], version: u8, payload: &[u8]) -> Vec<u8> {
 const FTYP_HEIC: &[u8] = b"\0\0\0\x14ftypheic\0\0\0\0mif1";
 
 #[test]
-fn image_meta_bmff_nesting_is_read_8_boxes_deep() {
-    for (traks, expected) in [(7, Stripped::Clean), (8, Stripped::Unreadable)] {
+fn image_meta_bmff_tracks_inside_tracks_are_unreadable() {
+    // The movie is read along moov/trak/mdia/minf/stbl only, so a track
+    // inside a track is refused however deep it goes.
+    for traks in [2, 7, 8] {
         let mut inner = full(b"stco", 0, &[0; 4]);
         for _ in 0..traks {
             inner = bx(b"trak", &inner);
         }
         let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
         bytes.extend(bx(b"moov", &inner));
-        assert_eq!(strip_photo_details(&bytes), expected, "{traks} tracks deep");
+        unreadable(&bytes, &format!("{traks} tracks deep"));
     }
 }
 
@@ -927,25 +1008,37 @@ fn image_meta_bmff_reads_at_most_4096_chunks() {
 }
 
 #[test]
-fn image_meta_bmff_empty_and_nested_chunks_count_towards_4096() {
-    // Every offset is moved, so a chunk of no samples counts as well, and
-    // so does a table inside another table.
-    for nested in [false, true] {
-        let what = |tables: &[(u32, u32)]| format!("{tables:?}, nested {nested}");
-        for tables in [&[(1, 1), (4095, 0)][..], &[(2048, 1), (2048, 1)]] {
-            let out = removed(&burst_of(tables, nested, false, b"pict"));
-            assert_no_details(&out);
-            let offsets = chunk_offsets(&out);
-            assert_eq!(offsets.len(), 4096, "{}", what(tables));
-            assert!(
-                offsets.iter().all(|&at| out[at] == b'S'),
-                "{}",
-                what(tables)
-            );
-        }
-        for tables in [&[(1, 1), (4096, 0)][..], &[(2048, 1), (2049, 1)]] {
-            unreadable(&burst_of(tables, nested, false, b"pict"), &what(tables));
-        }
+fn image_meta_bmff_empty_chunks_count_towards_4096() {
+    // Every offset is moved, so a chunk of no samples counts as well.
+    for tables in [&[(1, 1), (4095, 0)][..], &[(2048, 1), (2048, 1)]] {
+        let out = removed(&burst_of(tables, false, false, b"pict"));
+        assert_no_details(&out);
+        let offsets = chunk_offsets(&out);
+        assert_eq!(offsets.len(), 4096, "{tables:?}");
+        assert!(offsets.iter().all(|&at| out[at] == b'S'), "{tables:?}");
+    }
+    for tables in [&[(1, 1), (4096, 0)][..], &[(2048, 1), (2049, 1)]] {
+        unreadable(
+            &burst_of(tables, false, false, b"pict"),
+            &format!("{tables:?}"),
+        );
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_table_inside_a_table_is_unreadable() {
+    // ISO/IEC 14496-12 §8.5.1 puts stbl only in minf: a table inside
+    // another is refused, under the chunk cap or over it.
+    for tables in [
+        &[(1, 1), (1, 1)][..],
+        &[(1, 1), (4095, 0)],
+        &[(2048, 1), (2048, 1)],
+        &[(2048, 1), (2049, 1)],
+    ] {
+        unreadable(
+            &burst_of(tables, true, false, b"pict"),
+            &format!("{tables:?}, nested"),
+        );
     }
 }
 

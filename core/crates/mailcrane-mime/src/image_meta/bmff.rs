@@ -28,9 +28,6 @@ use std::collections::BTreeSet;
 
 use super::{u32_at, HEIF_BRANDS};
 
-/// How deep the boxes this reads may nest, from a top-level box down.
-const MAX_DEPTH: usize = 8;
-
 /// The most items, extents, references and boxes in one container this
 /// reads: a phone's photo has a few dozen at most (a grid of tiles).
 const MAX_ITEMS: usize = 4096;
@@ -226,7 +223,7 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
     // can't be told apart from the picture, so they'd go out as they are.
     if let Some(moov) = moov {
         let mut chunks = Vec::new();
-        track_chunks(bytes, moov, 1, &mut chunks, &mut 0)?;
+        track_chunks(bytes, moov, &mut chunks, &mut 0)?;
         for (start, end) in chunks {
             mdats
                 .iter_mut()
@@ -249,7 +246,7 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
         match &b.kind {
             b"ftyp" => put_box(&mut out, b.kind, b.payload(bytes)?)?,
             b"meta" => out.extend_from_slice(&meta.as_ref()?.write(bytes, &map)?),
-            b"moov" => out.extend_from_slice(&movie(bytes, *b, 1, &map)?),
+            b"moov" => out.extend_from_slice(&movie(bytes, *b, &map)?),
             b"mdat" => {
                 let mdat = mdats.iter().find(|m| m.at.payload == b.payload)?;
                 put_box(&mut out, b.kind, &mdat.kept(bytes)?)?;
@@ -372,7 +369,7 @@ impl Layout {
             let size = match &b.kind {
                 b"ftyp" => box_len(b.end.checked_sub(b.payload)?)?,
                 b"meta" => meta?.write(bytes, &same)?.len(),
-                b"moov" => movie(bytes, *b, 1, &same)?.len(),
+                b"moov" => movie(bytes, *b, &same)?.len(),
                 b"mdat" => {
                     let mdat = mdats.iter_mut().find(|m| m.at.payload == b.payload)?;
                     let removed = mdat
@@ -1110,17 +1107,10 @@ impl Iloc {
 /// containers on the way to the sample tables read, the creation and
 /// modification times set to 0, and each chunk offset (`stco`, `co64`)
 /// moved with `map`. A track that isn't pictures or sound, fragments
-/// (`mvex`), sample auxiliary offsets (`saio`) and any box not in
-/// [`KNOWN_MOVIE`] are not followed.
-fn movie(
-    bytes: &[u8],
-    at: BoxAt,
-    depth: usize,
-    map: &dyn Fn(usize) -> Option<usize>,
-) -> Option<Vec<u8>> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
+/// (`mvex`), sample auxiliary offsets (`saio`), any box not in
+/// [`KNOWN_MOVIE`] and a container or chunk offset box off the path
+/// [`on_the_way`] follows are not followed.
+fn movie(bytes: &[u8], at: BoxAt, map: &dyn Fn(usize) -> Option<usize>) -> Option<Vec<u8>> {
     let children = boxes(bytes, at.payload, at.end)?;
     if &at.kind == b"stbl" {
         for (start, end) in chunk_ranges(bytes, &children)?.1 {
@@ -1151,11 +1141,13 @@ fn movie(
                 put_box(&mut payload, child.kind, data)?;
             }
             b"trak" | b"mdia" | b"minf" | b"stbl" => {
-                payload.extend_from_slice(&movie(bytes, child, depth.checked_add(1)?, map)?);
+                on_the_way(&at.kind, &child.kind)?;
+                payload.extend_from_slice(&movie(bytes, child, map)?);
             }
             kind if DROPPED_MOVIE.contains(&kind) => {}
             b"mvhd" | b"tkhd" | b"mdhd" => put_box(&mut payload, child.kind, &undated(data)?)?,
             b"stco" | b"co64" => {
+                on_the_way(&at.kind, &child.kind)?;
                 put_box(
                     &mut payload,
                     child.kind,
@@ -1187,21 +1179,36 @@ fn undated(payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `Some` when `child`, a container on the way to a sample table or a
+/// chunk offset box, is where ISO/IEC 14496-12 puts it: `moov`, `trak`
+/// (§8.3.1), `mdia` (§8.4.1), `minf` (§8.4.4), `stbl` (§8.5.1) and the
+/// `stco` or `co64` in it (§8.7.5), one inside the next. Anywhere else, a
+/// table would skip the handler check in `mdia`, and an offset box would be
+/// written again without being read or counted.
+fn on_the_way(parent: &[u8; 4], child: &[u8; 4]) -> Option<()> {
+    let expected: &[u8; 4] = match child {
+        b"trak" => b"moov",
+        b"mdia" => b"trak",
+        b"minf" => b"mdia",
+        b"stbl" => b"minf",
+        b"stco" | b"co64" => b"stbl",
+        _ => return None,
+    };
+    (parent == expected).then_some(())
+}
+
 /// Every track chunk's bytes (absolute, from its offset to its end) in a
 /// movie box, read down to the sample tables through the same boxes as
-/// [`movie`], a table inside a table too. `seen` counts the chunks read so
-/// far, empty ones included (each offset is still moved): more than
-/// [`MAX_ITEMS`] over every table together makes it `None`.
+/// [`movie`]. `seen` counts the chunks read so far, empty ones included
+/// (each offset is still moved): more than [`MAX_ITEMS`] over every table
+/// together makes it `None`, and so does a container or chunk offset box
+/// off the path [`on_the_way`] follows.
 fn track_chunks(
     bytes: &[u8],
     at: BoxAt,
-    depth: usize,
     out: &mut Vec<(usize, usize)>,
     seen: &mut usize,
 ) -> Option<()> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
     let children = boxes(bytes, at.payload, at.end)?;
     if &at.kind == b"stbl" {
         let (count, ranges) = chunk_ranges(bytes, &children)?;
@@ -1212,8 +1219,13 @@ fn track_chunks(
         out.extend(ranges);
     }
     for child in children {
-        if matches!(&child.kind, b"trak" | b"mdia" | b"minf" | b"stbl") {
-            track_chunks(bytes, child, depth.checked_add(1)?, out, seen)?;
+        match &child.kind {
+            b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                on_the_way(&at.kind, &child.kind)?;
+                track_chunks(bytes, child, out, seen)?;
+            }
+            b"stco" | b"co64" => on_the_way(&at.kind, &child.kind)?,
+            _ => {}
         }
     }
     Some(())
