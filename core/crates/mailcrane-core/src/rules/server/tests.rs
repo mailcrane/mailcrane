@@ -29,8 +29,8 @@ fn folder(account: AccountId, remote: &str, role: Option<FolderRole>) -> NewFold
     }
 }
 
-fn fixture() -> Fixture {
-    let store = Store::open_in_memory().expect("store");
+/// An account with only an INBOX.
+fn fixture_account(store: &Store) -> AccountId {
     let account = store
         .insert_account(&NewAccount {
             display_name: "Alice".into(),
@@ -47,6 +47,12 @@ fn fixture() -> Fixture {
     store
         .upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))
         .expect("inbox");
+    account
+}
+
+fn fixture() -> Fixture {
+    let store = Store::open_in_memory().expect("store");
+    let account = fixture_account(&store);
     store
         .upsert_folder(&folder(account, "Trash", Some(FolderRole::Trash)))
         .expect("trash");
@@ -164,6 +170,101 @@ fn a_move_to_an_unusable_folder_stays_local() {
         [id, archive],
         "a \\Noselect folder, and no Archive folder"
     );
+}
+
+/// #3192: a folder name that isn't valid modified UTF-7 (RFC 3501 §5.1.3) has no UTF-8 form to
+/// hand Sieve (RFC 5228 §2.7.2: the server encodes it, so `Caf&` would become `Caf&-`, another
+/// folder). The rule stays on the device, which moves by the raw name, and so do the rules after it.
+#[test]
+fn a_move_to_a_folder_whose_name_cant_be_decoded_stays_local() {
+    for bad in ["Caf&", "&", "&AOc", "&!!!-", "&AEE-", "&2D0-"] {
+        let f = fixture();
+        let odd = f
+            .store
+            .upsert_folder(&folder(f.account, bad, None))
+            .expect("folder");
+        let to_odd = f
+            .store
+            .insert_rule(&rule(
+                vec![RuleCondition::Subject("x".into())],
+                vec![RuleAction::Move(odd)],
+            ))
+            .expect("rule");
+        let later = f
+            .store
+            .insert_rule(&rule(
+                vec![RuleCondition::Subject("Invoice".into())],
+                vec![RuleAction::Move(f.bills)],
+            ))
+            .expect("rule");
+        let p = plan(&f.store, f.account, &ALL).expect("plan");
+        assert_eq!(p.device, [to_odd, later], "{bad}");
+        assert!(p.server.is_empty(), "{bad}");
+        let script = p.script(&ALL).expect("script");
+        assert!(!script.contains("Caf&"), "{bad}: {script}");
+        assert!(!script.contains(&format!("\"{bad}")), "{bad}: {script}");
+    }
+}
+
+/// #3192: an Archive folder whose name can't be decoded: an Archive rule stays on the device.
+#[test]
+fn an_archive_rule_to_an_undecodable_archive_folder_stays_local() {
+    let f = fixture();
+    f.store
+        .upsert_folder(&folder(f.account, "Caf&", Some(FolderRole::Archive)))
+        .expect("archive");
+    let archive = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("y".into())],
+            vec![RuleAction::Archive],
+        ))
+        .expect("rule");
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    assert_eq!(p.device, [archive]);
+    assert!(!p.script(&ALL).expect("script").contains("Caf&"));
+}
+
+/// #3192: a Trash folder that can't be named in Sieve isn't "no Trash": a delete rule must not
+/// become `discard`, which would destroy mail the device moves to Trash. It stays on the device,
+/// and no block-list rule is built (it files into Trash too). With no Trash folder at all,
+/// delete still compiles to `discard`, as the device deletes for good then.
+#[test]
+fn a_delete_rule_with_an_unusable_trash_folder_stays_local() {
+    // "Bad\u{7}" has a control character, skipped before #3192 too.
+    for bad in ["Caf&", "Bad\u{7}"] {
+        let store = Store::open_in_memory().expect("store");
+        let account = fixture_account(&store);
+        store
+            .upsert_folder(&folder(account, bad, Some(FolderRole::Trash)))
+            .expect("trash");
+        store
+            .block_sender(account, BlockKind::Address, "spam@example.net", NOW)
+            .expect("block");
+        let delete = store
+            .insert_rule(&rule(
+                vec![RuleCondition::Subject("z".into())],
+                vec![RuleAction::Delete],
+            ))
+            .expect("rule");
+        let p = plan(&store, account, &ALL).expect("plan");
+        assert_eq!(p.device, [delete], "{bad:?}");
+        assert!(p.trash.is_empty() && p.blocked.is_empty(), "{bad:?}");
+        let script = p.script(&ALL).expect("script");
+        assert!(!script.contains("discard"), "{bad:?}: {script}");
+    }
+    // No Trash folder at all: discard, as today.
+    let store = Store::open_in_memory().expect("store");
+    let account = fixture_account(&store);
+    store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("z".into())],
+            vec![RuleAction::Delete],
+        ))
+        .expect("rule");
+    let p = plan(&store, account, &ALL).expect("plan");
+    assert_eq!(p.server.len(), 1);
+    assert!(p.script(&ALL).expect("script").contains("discard"));
 }
 
 #[test]
@@ -312,6 +413,24 @@ fn folder_names_are_decoded_and_escaped() {
         "{script}"
     );
     assert!(script.contains(r#""Ünïcode \"quoted\"""#), "{script}");
+    // #3192: `&-` is a literal `&` (RFC 3501 §5.1.3), valid and still used.
+    for (raw, sieve) in [("&-", r#"fileinto "&";"#), ("A&-B", r#"fileinto "A&B";"#)] {
+        let id = f
+            .store
+            .upsert_folder(&folder(f.account, raw, None))
+            .expect("folder");
+        f.store
+            .insert_rule(&rule(
+                vec![RuleCondition::Subject(raw.into())],
+                vec![RuleAction::Move(id)],
+            ))
+            .expect("rule");
+        let script = plan(&f.store, f.account, &ALL)
+            .expect("plan")
+            .script(&ALL)
+            .expect("script");
+        assert!(script.contains(sieve), "{raw}: {script}");
+    }
 }
 
 #[test]

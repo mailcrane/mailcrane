@@ -91,6 +91,9 @@ struct Folders {
     names: HashMap<i64, String>,
     archive: Option<String>,
     trash: Option<String>,
+    /// A Trash folder exists but can't be named in Sieve (#3192): a delete
+    /// rule then stays on the device rather than becoming `discard`.
+    trash_unusable: bool,
     /// Virtual folders (#390), such as Starred: a rule's move into one is
     /// skipped, here as on the device.
     virtual_ids: HashSet<i64>,
@@ -101,6 +104,7 @@ impl Folders {
         let mut names = HashMap::new();
         let mut archive = None;
         let mut trash = None;
+        let mut trash_unusable = false;
         let mut virtual_ids = HashSet::new();
         for f in store.list_folders(account)? {
             // A virtual folder (#390) takes no moves: a rule's move into one
@@ -112,11 +116,23 @@ impl Folders {
             if !f.details.selectable {
                 continue;
             }
-            let name = mailcrane_imap::mutf7::decode(&f.details.remote_name)
-                .unwrap_or_else(|_| f.details.remote_name.clone());
-            if name.chars().any(char::is_control) {
-                continue;
-            }
+            // A name that isn't valid modified UTF-7 (RFC 3501 §5.1.3) has no
+            // UTF-8 form, and the raw one would be encoded again by the server
+            // (RFC 5228 §2.7.2: `Caf&` becomes `Caf&-`, another folder), so the
+            // folder gets no `fileinto` and its rules stay on the device (#3192).
+            let name = match mailcrane_imap::mutf7::decode(&f.details.remote_name) {
+                Ok(name) if !name.chars().any(char::is_control) => name,
+                Ok(_) | Err(_) => {
+                    tracing::warn!(
+                        role = ?f.details.role,
+                        "a folder name Sieve can't take: its rules stay on the device"
+                    );
+                    if f.details.role == Some(FolderRole::Trash) {
+                        trash_unusable = true;
+                    }
+                    continue;
+                }
+            };
             match f.details.role {
                 Some(FolderRole::Archive) => archive = Some(name.clone()),
                 Some(FolderRole::Trash) => trash = Some(name.clone()),
@@ -128,6 +144,7 @@ impl Folders {
             names,
             archive,
             trash,
+            trash_unusable,
             virtual_ids,
         })
     }
@@ -167,10 +184,12 @@ fn to_script_rule(rule: &NewRule, folders: &Folders) -> Option<ScriptRule> {
                 moving = Some(Moving::FileInto(folders.names.get(&f.0)?.clone()))
             }
             RuleAction::Archive => moving = Some(Moving::FileInto(folders.archive.clone()?)),
-            // Locally: to Trash, or deleted for good when there is none.
+            // Locally: to Trash, or deleted for good when there is none. A
+            // Trash folder Sieve can't name is not "none" (#3192).
             RuleAction::Delete => {
                 moving = Some(match &folders.trash {
                     Some(t) => Moving::FileInto(t.clone()),
+                    None if folders.trash_unusable => return None,
                     None => Moving::Discard,
                 });
             }
