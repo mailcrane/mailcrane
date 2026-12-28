@@ -9,7 +9,9 @@ import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.message.MessageEffect
+import app.mailcrane.ui.message.OneClickOutcome
 import app.mailcrane.ui.message.followLink
+import app.mailcrane.ui.message.unsubscribeNoticeText
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -206,10 +208,57 @@ class ConversationMailLinkTest {
                 app.getString(R.string.attachment_cant_open),
                 cardDoes(MessageEffect.AttachmentCantOpen).snackbar,
             )
-            assertEquals(app.getString(R.string.unsubscribe_done), cardDoes(MessageEffect.Unsubscribed(true)).snackbar)
             assertEquals(
-                app.getString(R.string.unsubscribe_failed),
-                cardDoes(MessageEffect.Unsubscribed(false)).snackbar,
+                app.getString(R.string.unsubscribe_done),
+                cardDoes(MessageEffect.Unsubscribed(OneClickOutcome.Confirmed)).snackbar,
+            )
+            // #3161: a redirect says the request went but wasn't confirmed, and points to the other way left.
+            assertEquals(
+                "Unsubscribe request sent. The sender didn't confirm it; if their mail keeps coming, tap Unsubscribe " +
+                    "again. Tap Unsubscribe to try another way.",
+                cardDoes(MessageEffect.Unsubscribed(OneClickOutcome.Redirected, hasOtherWay = true)).snackbar,
             )
         }
+
+    /**
+     * #3161: what each one-click outcome says, shared by the reader and the cards. No connection and no answer
+     * point to trying again, never to another way; a refusal or a bad certificate adds the other way only when
+     * there is one.
+     */
+    @Test
+    fun eachOneClickOutcomeIsSaidPlainly() {
+        val res = app.resources
+        val another = " Tap Unsubscribe to try another way."
+        val cases =
+            listOf(
+                Triple(OneClickOutcome.Confirmed, true, "Unsubscribed"),
+                Triple(
+                    OneClickOutcome.Network,
+                    true,
+                    "Couldn't reach the sender's server. Check your connection and try again.",
+                ),
+                Triple(OneClickOutcome.Timeout, true, "The sender's server didn't answer in time. Try again later."),
+                Triple(
+                    OneClickOutcome.Certificate,
+                    true,
+                    "The sender's server isn't secure, so Mailcrane didn't send the request.$another",
+                ),
+                Triple(OneClickOutcome.Refused(404), false, "The sender says this unsubscribe link no longer works."),
+                Triple(
+                    OneClickOutcome.Refused(410),
+                    true,
+                    "The sender says this unsubscribe link no longer works.$another",
+                ),
+                Triple(OneClickOutcome.Refused(500), false, "The sender's server refused the request (error 500)."),
+                Triple(
+                    OneClickOutcome.Redirected,
+                    false,
+                    "Unsubscribe request sent. The sender didn't confirm it; if their mail keeps coming, tap " +
+                        "Unsubscribe again.",
+                ),
+            )
+        for ((outcome, otherWay, text) in cases) {
+            assertEquals("$outcome", text, res.unsubscribeNoticeText(outcome, otherWay))
+        }
+    }
 }

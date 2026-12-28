@@ -20,6 +20,15 @@ internal fun knownAccountOf(
 ): AccountSummary? = message.accountId.takeIf { it > 0 }?.let { id -> accounts.firstOrNull { it.id == id } }
 
 /**
+ * Whether [message]'s own account can send its unsubscribe email (#3162): false for one that can't send (a
+ * device-only account), whose sender's page is then offered first; true when the account isn't known, as before.
+ */
+internal fun canEmailUnsubscribe(
+    message: MessageDetail,
+    accounts: List<AccountSummary>,
+): Boolean = knownAccountOf(message, accounts)?.canSend ?: true
+
+/**
  * An unsubscribe email the dialog can send with one tap (#1057): from [accountId], whose address is [from], with
  * [prefill], which Edit opens in compose with that account as From.
  */

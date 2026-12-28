@@ -36,15 +36,20 @@ class UnsubscribeSendViewModel
         /** Messages whose unsubscribe email went to the outbox or out. */
         val sent: StateFlow<Set<Long>> = results.sent
 
+        /** Messages whose unsubscribe email wasn't sent (#3162). */
+        val failed: StateFlow<Set<Long>> = results.failed
+
         /**
          * Sends [prefill] from [accountId] for message [messageId]; the outcome goes to [UnsubscribeResults], which
          * outlives the screen (#1089 review). One per message at a time, so the list gets one email; another
-         * message's send isn't held up by it.
+         * message's send isn't held up by it. [webPage]: the message also offers a web page (#3162), which a failure
+         * points to.
          */
         fun send(
             messageId: Long,
             accountId: Long,
             prefill: ComposePrefill,
+            webPage: Boolean = false,
         ) {
             if (!results.start(messageId)) return
             viewModelScope.launch {
@@ -52,7 +57,7 @@ class UnsubscribeSendViewModel
                 try {
                     outcome = sendNow(accountId, prefill)
                 } finally {
-                    results.finish(messageId, outcome)
+                    results.finish(messageId, outcome, webPage)
                 }
             }
         }

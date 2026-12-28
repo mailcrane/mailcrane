@@ -11,6 +11,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.UnsubscribeMailto
 import app.mailcrane.ui.compose.ComposePrefill
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -83,6 +84,18 @@ class MessageAccountTest {
         // A device-only account's message: compose opens instead, and offers an account that can send.
         val deviceOnly = AccountSummary(3, "fixtures@example.org", "Fixtures", canSend = false)
         assertNull(directUnsubscribeFor(message(accountId = 3, folderId = 30), mailto, listOf(ann, deviceOnly)))
+    }
+
+    /** #3162: whether the message's own account can send its unsubscribe email; an unknown one is assumed to. */
+    @Test
+    fun canEmailIsTheMessagesOwnAccounts() {
+        val deviceOnly = AccountSummary(3, "fixtures@example.org", "Fixtures", canSend = false)
+        val all = listOf(ann, deviceOnly)
+        assertFalse(canEmailUnsubscribe(message(accountId = 3, folderId = 30), all))
+        assertTrue(canEmailUnsubscribe(message(accountId = 1, folderId = 10), all))
+        // Not known: no account yet, or one removed while it was open.
+        assertTrue(canEmailUnsubscribe(message(accountId = 0, folderId = 10), all))
+        assertTrue(canEmailUnsubscribe(message(accountId = 9, folderId = 90), all))
     }
 
     @Test

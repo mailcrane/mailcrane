@@ -17,6 +17,7 @@ import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.OneClickResult
 import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.SenderTrustChanges
 import app.mailcrane.core.SnoozeFailure
@@ -123,9 +124,13 @@ sealed interface MessageEffect {
         val url: String,
     ) : MessageEffect
 
-    /** The one-click unsubscribe request finished. */
+    /**
+     * The one-click unsubscribe request finished with [outcome] (#3161). [hasOtherWay]: the message still offers an
+     * email or a web page, which the next tap on Unsubscribe uses.
+     */
     data class Unsubscribed(
-        val success: Boolean,
+        val outcome: OneClickOutcome,
+        val hasOtherWay: Boolean = false,
     ) : MessageEffect
 
     /** Open the saved attachment [file] in another app: it needed no check, or the user said Open (#1264). */
@@ -303,13 +308,58 @@ enum class UnsubscribeMethod {
     WEB,
 }
 
-/** The method used for [info], or null if it offers nothing. */
-fun unsubscribeMethod(info: UnsubscribeInfo): UnsubscribeMethod? =
+/**
+ * The method used for [info], or null if it offers nothing. [canEmail]: the message's account can send (#3162); when
+ * it can't, the sender's page is used if there is one, else the email is prepared in compose as before.
+ */
+fun unsubscribeMethod(
+    info: UnsubscribeInfo,
+    canEmail: Boolean = true,
+): UnsubscribeMethod? =
     when {
         info.oneClick -> UnsubscribeMethod.ONE_CLICK
-        info.mailto != null -> UnsubscribeMethod.EMAIL
+        info.mailto != null && (canEmail || info.webUrl == null) -> UnsubscribeMethod.EMAIL
         info.webUrl != null -> UnsubscribeMethod.WEB
         else -> null
+    }
+
+/** How a one-click unsubscribe request ended (#3161), as the screen says it. */
+sealed interface OneClickOutcome {
+    /** The sender's server confirmed it (a 2xx). */
+    data object Confirmed : OneClickOutcome
+
+    /** The sender's server answered with a redirect, not followed: sent, but not confirmed. */
+    data object Redirected : OneClickOutcome
+
+    /** No connection to the sender's server: one-click is offered again. */
+    data object Network : OneClickOutcome
+
+    /** The sender's server didn't answer in time: one-click is offered again. */
+    data object Timeout : OneClickOutcome
+
+    /** The sender's server's certificate wasn't trusted, so nothing was sent. */
+    data object Certificate : OneClickOutcome
+
+    /** The sender's server refused it with this HTTP status. */
+    data class Refused(
+        val status: Int,
+    ) : OneClickOutcome
+
+    /** Nothing was sent: one-click isn't offered any more, or the message couldn't be read. */
+    data object Failed : OneClickOutcome
+
+    /** One-click is offered again on the next tap: the failure may pass. */
+    val retries: Boolean get() = this == Network || this == Timeout
+}
+
+/** What [failure] means for the screen. */
+internal fun oneClickOutcomeOf(failure: UnsubscribeFailure): OneClickOutcome =
+    when (failure) {
+        is UnsubscribeFailure.Network -> OneClickOutcome.Network
+        is UnsubscribeFailure.Timeout -> OneClickOutcome.Timeout
+        is UnsubscribeFailure.Certificate -> OneClickOutcome.Certificate
+        is UnsubscribeFailure.Refused -> OneClickOutcome.Refused(failure.status.toInt())
+        is UnsubscribeFailure.NotOffered, is UnsubscribeFailure.Storage -> OneClickOutcome.Failed
     }
 
 /** Why an action couldn't be applied, in terms the screen can explain. */
@@ -730,6 +780,9 @@ class MessageViewModel
 
         /** This message's unsubscribe email was sent (#1057): its action isn't offered again. */
         private var unsubscribeEmailSent = false
+
+        /** This message's unsubscribe email couldn't be sent (#3162): its web page is offered instead, if it has one. */
+        private var unsubscribeEmailFailed = false
 
         private val _confirmForGood = MutableStateFlow<Long?>(null)
 
@@ -1363,30 +1416,41 @@ class MessageViewModel
         }
 
         /**
-         * Unsubscribes the way [unsubscribeMethod] says. Call only after the user confirmed: one-click
-         * sends the request now; the email and web methods hand over to compose or the browser.
+         * Unsubscribes the way [unsubscribeMethod] says, with [canEmail] (#3162): the message's account can send. Call
+         * only after the user confirmed: one-click sends the request now; the email and web methods hand over to
+         * compose or the browser.
          */
-        fun unsubscribe() {
+        fun unsubscribe(canEmail: Boolean = true) {
             val ready = _state.value as? MessageState.Ready ?: return
             val info = ready.unsubscribe ?: return
             if (ready.unsubscribing) return
-            when (unsubscribeMethod(info)) {
+            when (unsubscribeMethod(info, canEmail)) {
                 UnsubscribeMethod.ONE_CLICK -> {
                     _state.value = ready.copy(unsubscribing = true)
                     viewModelScope.launch {
-                        val ok =
+                        val outcome =
                             try {
-                                core.oneClickUnsubscribe(messageId)
-                                true
-                            } catch (_: UnsubscribeFailure) {
-                                false
+                                when (core.oneClickUnsubscribe(messageId)) {
+                                    OneClickResult.CONFIRMED -> OneClickOutcome.Confirmed
+                                    OneClickResult.REDIRECTED -> OneClickOutcome.Redirected
+                                }
+                            } catch (failure: UnsubscribeFailure) {
+                                oneClickOutcomeOf(failure)
                             }
+                        var left: UnsubscribeInfo? = null
                         (_state.value as? MessageState.Ready)?.let {
-                            // Done: no button any more. Failed: fall back to the other methods.
-                            val left = if (ok) null else it.unsubscribe?.copy(oneClick = false)
+                            // Confirmed: no button any more. No connection or no answer: one-click is tried again on
+                            // the next tap. Anything else, a redirect included: the other methods (#3161).
+                            left =
+                                when {
+                                    outcome == OneClickOutcome.Confirmed -> null
+                                    outcome.retries -> it.unsubscribe
+                                    else -> it.unsubscribe?.copy(oneClick = false)
+                                }
                             _state.value = it.copy(unsubscribing = false, unsubscribe = left)
                         }
-                        effects.post(MessageEffect.Unsubscribed(ok))
+                        val otherWay = left?.let { l -> l.mailto != null || l.webUrl != null } == true
+                        effects.post(MessageEffect.Unsubscribed(outcome, otherWay))
                     }
                 }
                 UnsubscribeMethod.EMAIL -> {
@@ -1422,8 +1486,27 @@ class MessageViewModel
             (_state.value as? MessageState.Ready)?.let { _state.value = it.copy(unsubscribe = null) }
         }
 
-        /** The unsubscribe options to show: none once its email was sent, even after a refresh (#1089 review). */
-        private suspend fun unsubscribeOffer() = if (unsubscribeEmailSent) null else core.unsubscribeOptions(messageId)
+        /**
+         * The unsubscribe email couldn't be sent (#3162): when the message has a web page, its email isn't offered
+         * again, so the next tap opens the page.
+         */
+        fun emailUnsubscribeFailed() {
+            unsubscribeEmailFailed = true
+            (_state.value as? MessageState.Ready)?.let { ready ->
+                ready.unsubscribe?.let { _state.value = ready.copy(unsubscribe = withoutFailedEmail(it)) }
+            }
+        }
+
+        /** [info] without its email once that failed, when it has a web page to use instead (#3162). */
+        private fun withoutFailedEmail(info: UnsubscribeInfo): UnsubscribeInfo =
+            if (unsubscribeEmailFailed && info.webUrl != null) info.copy(mailto = null) else info
+
+        /**
+         * The unsubscribe options to show: none once its email was sent, even after a refresh (#1089 review); its web
+         * page in place of an email that failed, also after a refresh (#3162).
+         */
+        private suspend fun unsubscribeOffer() =
+            if (unsubscribeEmailSent) null else core.unsubscribeOptions(messageId)?.let(::withoutFailedEmail)
 
         /** Snoozes the message until [wakeAt] (Unix seconds) and closes it: it leaves this folder. */
         fun snooze(wakeAt: Long) =

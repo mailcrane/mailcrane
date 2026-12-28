@@ -53,6 +53,8 @@ data class UnsubscribeEmail(
 @Composable
 internal fun UnsubscribeAction(
     info: UnsubscribeInfo,
+    /** How the confirm will unsubscribe: the caller's [unsubscribeMethod], with what the account can do (#3162). */
+    method: UnsubscribeMethod?,
     busy: Boolean,
     onConfirm: () -> Unit,
     email: UnsubscribeEmail? = null,
@@ -61,7 +63,7 @@ internal fun UnsubscribeAction(
     /** Where the unsubscribe page really goes (#2582); the core's check, faked in tests. */
     linkCheck: (String) -> LinkCheck = ::checkUrl,
 ) {
-    val method = unsubscribeMethod(info) ?: return
+    method ?: return
     var asking by rememberSaveable { mutableStateOf(false) }
     Row(
         verticalAlignment = Alignment.CenterVertically,

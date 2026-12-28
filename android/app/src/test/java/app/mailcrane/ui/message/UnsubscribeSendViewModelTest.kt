@@ -184,6 +184,37 @@ class UnsubscribeSendViewModelTest {
         assertEquals(2L, outcome?.messageId)
         assertNull("nothing sent", outcome?.result)
         assertEquals("the action stays", emptySet<Long>(), results.sent.value)
+        assertEquals("#3162: said as failed", setOf(2L), vm.failed.value)
+    }
+
+    /**
+     * #3162: a failed send is kept per message, says whether a web page is there to use instead, and a later send
+     * that goes through takes it off; an Undo send or a queued send isn't a failure.
+     */
+    @Test
+    fun aFailedSendIsKeptUntilOneGoesThrough() {
+        val core = FakeSendCore().apply { refuse = true }
+        val results = UnsubscribeResults()
+        val vm =
+            UnsubscribeSendViewModel(
+                core,
+                FakeAppSettings(undoSendSeconds = 0),
+                UndoClock { 0L },
+                results,
+            )
+        vm.send(messageId = 1, accountId = 4, prefill = prefill, webPage = true)
+        assertEquals(true, results.latest.value?.webPage)
+        vm.send(messageId = 3, accountId = 4, prefill = prefill)
+        assertEquals(false, results.latest.value?.webPage)
+        assertEquals(setOf(1L, 3L), vm.failed.value)
+        core.refuse = false
+        vm.send(messageId = 1, accountId = 4, prefill = prefill, webPage = true)
+        assertEquals("message 3 is untouched", setOf(3L), vm.failed.value)
+        assertEquals(setOf(1L), vm.sent.value)
+        // Undo send on, and an Undoable or Queued result: never a failure.
+        results.finish(5, ComposeResult.Undoable(55, 10, 0L))
+        results.finish(6, ComposeResult.Queued)
+        assertEquals(setOf(3L), vm.failed.value)
     }
 
     @Test

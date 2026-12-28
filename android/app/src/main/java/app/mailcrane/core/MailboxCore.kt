@@ -962,9 +962,8 @@ class UniffiMailboxCore(
             }
         }
 
-    override suspend fun oneClickUnsubscribe(messageId: Long) {
+    override suspend fun oneClickUnsubscribe(messageId: Long): OneClickResult =
         withContext(io) { oneClickUnsubscribe(dbPath, messageId) }
-    }
 
     override suspend fun saveAttachment(
         messageId: Long,

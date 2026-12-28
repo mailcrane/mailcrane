@@ -55,7 +55,13 @@ class UnsubscribeDialogTest {
         var confirmed = 0
         compose.setContent {
             MailcraneTheme {
-                UnsubscribeAction(info, busy = false, onConfirm = { confirmed++ }, linkCheck = plainCheck)
+                UnsubscribeAction(
+                    info,
+                    unsubscribeMethod(info),
+                    busy = false,
+                    onConfirm = { confirmed++ },
+                    linkCheck = plainCheck,
+                )
             }
         }
         compose.onNodeWithText("Unsubscribe").performClick()
@@ -165,6 +171,48 @@ class UnsubscribeDialogTest {
 
     @Test
     fun aUrlWithNoHostDoesNotCrash() = assertNoHostShown("https:///x")
+
+    /**
+     * #3162: the action asks with the method its caller chose: for a message with an email and a web page whose
+     * account can't send, the web page, and its confirm is what the screen then acts on.
+     */
+    @Test
+    fun anAccountThatCantSendIsAskedAboutTheWebPage() {
+        val both = info.copy(oneClick = false)
+        var confirmed = 0
+        compose.setContent {
+            MailcraneTheme {
+                UnsubscribeAction(
+                    both,
+                    unsubscribeMethod(both, canEmail = false),
+                    busy = false,
+                    onConfirm = { confirmed++ },
+                    linkCheck = plainCheck,
+                )
+            }
+        }
+        compose.onNodeWithText("Unsubscribe").performClick()
+        compose
+            .onNodeWithText("opens \u2066lists.example.net\u2069 in your browser", substring = true)
+            .assertIsDisplayed()
+        compose.onAllNodesWithText("prepare an email", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("Unsubscribe")[1].performClick()
+        assertEquals(1, confirmed)
+    }
+
+    /** #3162: the web page chosen for an account that can't send still says when it's too long to open. */
+    @Test
+    fun aTooLongWebPageForAnAccountThatCantSendStillWarns() {
+        val both = info.copy(oneClick = false, webUrl = "https://lists.example.net/" + "a".repeat(MAX_WEB_LINK_CHARS))
+        compose.setContent {
+            MailcraneTheme {
+                UnsubscribeAction(both, unsubscribeMethod(both, canEmail = false), false, {}, linkCheck = plainCheck)
+            }
+        }
+        compose.onNodeWithText("Unsubscribe").performClick()
+        compose.onNodeWithText("This link is too long to open safely.").assertIsDisplayed()
+        compose.onAllNodesWithText("prepare an email", substring = true).assertCountEquals(0)
+    }
 
     /** #3127: a browser page over the cap can't be opened, so there's nothing to confirm, and the reason is shown. */
     @Test
