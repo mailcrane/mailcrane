@@ -93,6 +93,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0085_one_time_fixup_failures.sql"),
     include_str!("../migrations/0086_gone_copies.sql"),
     include_str!("../migrations/0087_recipient_checks.sql"),
+    include_str!("../migrations/0088_copied_uid.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -421,7 +422,7 @@ mod tests {
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
         // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668), 0076's (#2492),
-        // 0077's (#2804), 0079's (#2124), 0081's (#3013), 0087's (#3020).
+        // 0077's (#2804), 0079's (#2124), 0081's (#3013), 0087's (#3020), 0088's (#2995).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
@@ -528,7 +529,8 @@ mod tests {
                  CHECK (outside_note_enabled IN (0, 1)), reply_all_threshold INTEGER NOT NULL \
                  DEFAULT 10 CHECK (reply_all_threshold BETWEEN 0 AND 1000)",
                 "",
-            );
+            )
+            .replace(", copied_uid INTEGER", "");
         for name in [
             "messages",
             "folders",
@@ -1666,6 +1668,44 @@ mod tests {
         assert!(conn
             .execute("UPDATE accounts SET pgp_require_screen_lock = 2", [])
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_moves_keep_their_messages_with_no_copy_found_yet() -> R {
+        // #2995: an op's messages queued before v88 keep their rows, with no
+        // destination copy recorded; one can be recorded and read back.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v88")?)?;
+        let at = user_version(&conn)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name) \
+             VALUES (1, 1, 'INBOX', 'Inbox'), (2, 1, 'Archive', 'Archive'); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size) \
+             VALUES (10, 1, 7, 's', 1, 1, 1); \
+             INSERT INTO pending_ops (id, account_id, kind, folder_id, dest_folder_id, \
+             next_attempt_at, created_at, target_uidvalidity, target_uidnext) \
+             VALUES (5, 1, 'move', 1, 2, 0, 0, 3, 40); \
+             INSERT INTO pending_op_messages (op_id, message_id, uid) VALUES (5, 10, 7);",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, at + 1);
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let row: (i64, i64, i64, Option<i64>) = conn.query_row(
+            "SELECT op_id, message_id, uid, copied_uid FROM pending_op_messages",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(row, (5, 10, 7, None));
+        conn.execute("UPDATE pending_op_messages SET copied_uid = 41", [])?;
+        let copied: Option<i64> =
+            conn.query_row("SELECT copied_uid FROM pending_op_messages", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(copied, Some(41));
         Ok(())
     }
 

@@ -168,6 +168,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
              ALTER TABLE accounts DROP COLUMN own_domains;
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
+             ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TABLE blocked_senders;
              PRAGMA user_version = 75;",
         )?;
@@ -178,7 +179,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 87);
+    assert_eq!(store.schema_version()?, 88);
     let chosen = |id| -> Result<bool, Box<dyn std::error::Error>> {
         Ok(store.get_draft(id)?.ok_or("draft")?.fields.security.chosen)
     };

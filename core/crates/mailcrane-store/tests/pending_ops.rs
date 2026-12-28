@@ -269,7 +269,7 @@ fn a_moves_target_floor_is_kept_once_per_uidvalidity() -> R {
         message_id: a.message_id,
         uid: 99,
     };
-    let ids = f.store.op_message_ids(f.inbox, &[a, other])?;
+    let ids = f.store.op_message_ids(op, f.inbox, &[a, other])?;
     let read: Vec<_> = ids
         .iter()
         .map(|m| (m.message_id_header.as_deref(), m.size.is_some()))
@@ -662,6 +662,88 @@ fn a_move_not_yet_copied_is_listed_only_with_its_destination_recorded() -> R {
         f.store.half_done_ops(f.inbox)?.is_empty(),
         "gone with the reset"
     );
+    Ok(())
+}
+
+#[test]
+fn a_copy_found_for_a_message_is_kept_until_its_action_ends_or_the_folder_renumbers() -> R {
+    // #2995: the destination UID found for a message is read back with the
+    // half-done action, counts as taken for every move into that folder at
+    // that UIDVALIDITY, follows a split, and goes with the action or a new
+    // UIDVALIDITY.
+    let f = fixture(Store::open_in_memory()?)?;
+    let (a, b, c) = (f.messages[0], f.messages[1], f.messages[2]);
+    let target = mailcrane_store::OpTarget {
+        uidvalidity: 7,
+        uidnext: 40,
+    };
+    let queue = |m: OpMessage| -> Result<OpId, Box<dyn std::error::Error>> {
+        let op = f
+            .store
+            .queue_op(f.account, OpKind::Move, f.inbox, Some(f.archive), &[m], 100)?
+            .ok_or("queued")?;
+        f.store.set_op_target(op, target)?;
+        Ok(op)
+    };
+    let first = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[a, b],
+            100,
+        )?
+        .ok_or("queued")?;
+    f.store.set_op_target(first, target)?;
+    let second = queue(c)?;
+    f.store.record_copied_uids(&[
+        (first, a.message_id, Some(41)),
+        (first, c.message_id, Some(9)),
+        (second, c.message_id, Some(44)),
+    ])?;
+    let copied = |op: OpId| -> Result<Vec<Option<u32>>, Box<dyn std::error::Error>> {
+        let half = f.store.half_done_ops(f.inbox)?;
+        let op = half.iter().find(|h| h.id == op).ok_or("listed")?;
+        Ok(op.messages.iter().map(|m| m.copied_uid).collect())
+    };
+    assert_eq!(copied(first)?, [Some(41), None], "c isn't in this action");
+    let read = f.store.op_message_ids(first, f.inbox, &[a, b])?;
+    assert_eq!(read[0].copied_uid, Some(41));
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [41, 44]);
+    assert!(f.store.claimed_copies(f.archive, 8)?.is_empty());
+    assert!(f.store.claimed_copies(f.inbox, 7)?.is_empty());
+
+    // The same UIDVALIDITY again keeps it; a split takes it along.
+    f.store.set_op_target(first, target)?;
+    let split = f
+        .store
+        .split_op_messages(first, &[a.message_id], 1)?
+        .ok_or("split")?;
+    assert_eq!(copied(split)?, [Some(41)]);
+    assert_eq!(copied(first)?, [None]);
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [41, 44]);
+
+    // Gone with the message dropped from its action, and with the action.
+    f.store.drop_op_messages(split, &[a.message_id])?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [44]);
+    f.store
+        .record_copied_uids(&[(first, b.message_id, Some(42))])?;
+    f.store.complete_op(first, false)?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [44]);
+
+    // Cleared by a new UIDVALIDITY.
+    f.store.set_op_target(
+        second,
+        mailcrane_store::OpTarget {
+            uidvalidity: 8,
+            uidnext: 3,
+        },
+    )?;
+    assert!(f.store.claimed_copies(f.archive, 7)?.is_empty());
+    assert!(f.store.claimed_copies(f.archive, 8)?.is_empty());
+    assert_eq!(copied(second)?, [None]);
     Ok(())
 }
 
@@ -1619,6 +1701,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE accounts DROP COLUMN own_domains;
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
+             ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;

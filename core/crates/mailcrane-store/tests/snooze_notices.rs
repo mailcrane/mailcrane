@@ -877,6 +877,7 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
              ALTER TABLE accounts DROP COLUMN own_domains;
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
+             ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;
@@ -1242,6 +1243,7 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
              ALTER TABLE accounts DROP COLUMN own_domains;
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
+             ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
          DROP TABLE draft_upload_leftovers;
@@ -1345,7 +1347,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 87);
+    assert_eq!(store.schema_version()?, 88);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

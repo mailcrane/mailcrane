@@ -268,12 +268,13 @@ fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
          ALTER TABLE accounts DROP COLUMN own_domains;
          ALTER TABLE accounts DROP COLUMN outside_note_enabled;
          ALTER TABLE accounts DROP COLUMN reply_all_threshold;
+         ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
          PRAGMA user_version = 84;",
     )?;
     assert!(holds_needle(&path)?, "the setup left no password to find");
 
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 87);
+    assert_eq!(store.schema_version()?, 88);
     drop(store);
 
     assert!(!holds_needle(&path)?);
