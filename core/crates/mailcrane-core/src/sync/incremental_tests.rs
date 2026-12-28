@@ -3750,3 +3750,45 @@ async fn a_fetch_with_a_uid_but_no_flags_keeps_the_message() {
         );
     }
 }
+
+/// #3193: a QRESYNC SELECT whose answer holds a `* VANISHED` line that can't
+/// be read (a UID of 0, RFC 9051 §9 `nz-number`; a range ending in 0) leaves
+/// the session usable, and the sync falls back to comparing UIDs, which
+/// removes what the server expunged, applies its flag change and stores its
+/// mod-sequence. A readable line next to it (`5`, still on the server) is not
+/// applied on its own. The sync after that uses QRESYNC again. On `main`
+/// the line failed the SELECT with a parse error.
+#[tokio::test]
+async fn an_unreadable_vanished_line_falls_back_to_one_compare() {
+    for lines in [
+        "* VANISHED (EARLIER) 0\r\n",
+        "* VANISHED (EARLIER) 5\r\n* VANISHED (EARLIER) 7:0\r\n",
+    ] {
+        let imap = fake(10, None, &[Fault::QresyncSelectLinesOnce(lines.into())]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+
+        imap.mailbox().expunge(INBOX, 3).await;
+        imap.mailbox().add_flag(INBOX, 2, "\\Answered").await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+
+        assert_eq!(report.strategy, Strategy::Compare, "{lines:?}");
+        assert!(!session.is_poisoned(), "{lines:?}");
+        let state = store_state(&store, folder);
+        assert_eq!(state, server_state(&imap).await, "{lines:?}");
+        assert!(!state.iter().any(|r| r.uid == 3), "{lines:?}");
+        assert!(state.iter().any(|r| r.uid == 5), "{lines:?}");
+        assert_eq!(
+            stored_modseq(&store, folder),
+            imap.mailbox()
+                .highest_modseq(INBOX)
+                .await
+                .and_then(|m| i64::try_from(m).ok()),
+            "{lines:?}"
+        );
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Qresync, "{lines:?}");
+    }
+}

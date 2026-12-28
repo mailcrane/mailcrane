@@ -56,6 +56,10 @@ pub struct QresyncSelect {
     /// UIDs expunged since `modseq`, as inclusive ranges (`VANISHED
     /// (EARLIER)`, RFC 7162 §3.2.5.1). Can include UIDs we never had.
     pub vanished: Vec<(u32, u32)>,
+    /// A `VANISHED` line for this folder couldn't be read (#3193), so
+    /// `vanished` may be missing UIDs: the answer can't be trusted and the
+    /// caller compares the whole folder instead of applying it.
+    pub vanished_unreadable: bool,
     /// Messages whose flags changed since `modseq`.
     pub changed: FetchedFlags,
 }
@@ -323,15 +327,22 @@ impl Session {
             .saturating_sub(crate::fetch::after_closed(&untagged).len());
         let untagged = untagged.split_off(old);
         let mut vanished = Vec::new();
+        let mut vanished_unreadable = false;
         for u in &untagged {
-            if let Untagged::Vanished { uids, .. } = u {
-                vanished.extend_from_slice(uids);
+            match u {
+                Untagged::Vanished { uids, .. } => vanished.extend_from_slice(uids),
+                Untagged::Other { name } if name == "VANISHED" => vanished_unreadable = true,
+                _ => {}
             }
+        }
+        if vanished_unreadable {
+            tracing::warn!("a QRESYNC answer held a VANISHED line that can't be read");
         }
         let changed = collect_flags(untagged, |_| true);
         Ok(QresyncSelect {
             info,
             vanished,
+            vanished_unreadable,
             changed,
         })
     }

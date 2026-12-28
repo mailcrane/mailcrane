@@ -93,6 +93,13 @@ pub enum Fault {
     /// (with different lines) fire in the order given, one per closing
     /// SELECT (#1624).
     BeforeClosedOnce(String),
+    /// IMAP: the first successful SELECT or EXAMINE (on any connection) with
+    /// QRESYNC parameters (RFC 7162 §3.2.5) sends these raw lines (each
+    /// ending in CRLF) as part of the folder's own answer, just before the
+    /// tagged `OK`, as a server whose QRESYNC answer holds a line the client
+    /// can't read (#3193). The mailbox itself is unchanged. Only once per
+    /// server.
+    QresyncSelectLinesOnce(String),
     /// IMAP: LOGOUT is answered with the untagged `* BYE` only (RFC 9051
     /// §6.1.3), and the connection then closes before the tagged `OK` (#1625).
     CloseAfterLogoutBye,

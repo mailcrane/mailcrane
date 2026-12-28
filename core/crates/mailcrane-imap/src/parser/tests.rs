@@ -1050,15 +1050,67 @@ fn vanished_is_read_as_ranges() {
             uids: vec![(1, u32::MAX)],
         }
     );
-    for bad in [
+    // Case doesn't matter for the keyword or the tag (RFC 9051 §9).
+    assert_eq!(
+        fetch("* vanished (earlier) 7\r\n"),
+        Untagged::Vanished {
+            earlier: true,
+            uids: vec![(7, 7)],
+        }
+    );
+}
+
+/// #3193: a VANISHED line that can't be read is `Other`, never a parse error
+/// that drops the connection. RFC 7162 §3.2.10 and §7: `known-uids` is a
+/// `sequence-set` of `nz-number`s (RFC 9051 §9), with no `*`, so a 0, a
+/// number over `u32`, `*`, an empty set or a tag other than `EARLIER` is
+/// not a VANISHED the client can act on.
+#[test]
+fn vanished_that_cant_be_read_is_other() {
+    let long = format!("* VANISHED {}0\r\n", "5,".repeat(2_000));
+    let mut bad: Vec<String> = [
         "* VANISHED\r\n",
+        "* VANISHED \r\n",
         "* VANISHED 0\r\n",
-        "* VANISHED 1:*\r\n",
-        "* VANISHED (LATER) 1\r\n",
+        "* VANISHED 00\r\n",
+        "* VANISHED 1:0\r\n",
+        "* VANISHED 0:5\r\n",
         "* VANISHED 4294967296\r\n",
+        "* VANISHED 18446744073709551616\r\n",
+        "* VANISHED 1:*\r\n",
+        "* VANISHED 5:\r\n",
+        "* VANISHED :5\r\n",
+        "* VANISHED +5\r\n",
+        "* VANISHED 5 \r\n",
         "* VANISHED 1,,2\r\n",
-    ] {
-        assert!(parse_response(bad.as_bytes()).is_err(), "{bad}");
+        "* VANISHED (LATER) 1\r\n",
+        "* VANISHED (EARLIER) 0\r\n",
+        "* VANISHED (EARLIER)\r\n",
+        "* VANISHED (EARLIER) \r\n",
+        "* VANISHED (EARLIER 5\r\n",
+        "* VANISHED () 5\r\n",
+        "* vanished 0\r\n",
+    ]
+    .map(String::from)
+    .into();
+    bad.push(long);
+    for line in &bad {
+        assert_eq!(
+            fetch(line),
+            Untagged::Other {
+                name: "VANISHED".into()
+            },
+            "{line}"
+        );
+        // The next line is still read.
+        let input = format!("{line}* 5 EXISTS\r\n");
+        let (_, used) = parse_response(input.as_bytes()).expect("parses");
+        assert_eq!(used, line.len(), "{line}");
+        assert_eq!(
+            parse(input.as_bytes().get(used..).expect("rest")),
+            Response::Untagged(Untagged::Exists(5)),
+            "{line}"
+        );
     }
 }
 

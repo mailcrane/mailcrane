@@ -350,8 +350,11 @@ impl Connection {
             // How many of the UIDs were still in the folder is unknown.
             // `(EARLIER)` reports ones gone before the count was given.
             Untagged::Vanished { earlier: false, .. } => self.known_exists = None,
-            // A count that doesn't parse (#1496): the count is unknown.
-            Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => {
+            // A count that doesn't parse (#1496), or a VANISHED line that
+            // doesn't (#3193): the count is unknown.
+            Untagged::Other { name }
+                if name == "EXISTS" || name == "EXPUNGE" || name == "VANISHED" =>
+            {
                 self.known_exists = None;
             }
             _ => {}

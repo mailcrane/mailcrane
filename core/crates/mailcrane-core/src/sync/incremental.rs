@@ -596,6 +596,12 @@ impl FolderSyncer<'_> {
         {
             return self.initial(folder, &answer.info).await;
         }
+        // A VANISHED line that couldn't be read (#3193): some UIDs went, but
+        // not which, so even the readable lines are not the whole list.
+        // Applying them alone would keep expunged mail; compare everything.
+        if answer.vanished_unreadable {
+            return self.compare(folder, cached, &answer.info).await;
+        }
         let highest = match answer.info.highestmodseq {
             Some(highest) if highest >= modseq => highest,
             // §3.1.2.2 NOMODSEQ, or the server's mod-sequences went back:

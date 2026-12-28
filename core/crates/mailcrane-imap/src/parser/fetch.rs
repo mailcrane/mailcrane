@@ -1194,23 +1194,37 @@ impl Cursor<'_> {
 
 impl Cursor<'_> {
     /// `* VANISHED [(EARLIER)] <known-uids>` (RFC 7162 §3.2.10 and §7,
-    /// `expunged-resp`), after the keyword.
-    pub(super) fn vanished_response(&mut self) -> Result<Untagged, ParseError> {
-        self.expect(b' ')?;
+    /// `expunged-resp`), after the keyword. Never an error (#3193): a line
+    /// that can't be read (a UID of 0 or over `u32`, `*`, an empty set, an
+    /// unknown tag) is [`Untagged::Other`], so the connection stays usable
+    /// and the caller learns that something vanished without knowing what.
+    pub(super) fn vanished_response(&mut self) -> Untagged {
+        self.vanished_items().unwrap_or_else(|| {
+            self.skip_to_end();
+            Untagged::Other {
+                name: "VANISHED".into(),
+            }
+        })
+    }
+
+    fn vanished_items(&mut self) -> Option<Untagged> {
+        if !self.eat(b' ') {
+            return None;
+        }
         let mut earlier = false;
         if self.eat(b'(') {
-            if !self.atom()?.eq_ignore_ascii_case("EARLIER") {
-                return Err(self.err());
+            if !self.atom().ok()?.eq_ignore_ascii_case("EARLIER") {
+                return None;
             }
-            self.expect(b')')?;
-            self.expect(b' ')?;
+            if !(self.eat(b')') && self.eat(b' ')) {
+                return None;
+            }
             earlier = true;
         }
         let set = self.take_while(|b| b.is_ascii_digit() || b == b':' || b == b',');
-        let uids = parse_uid_ranges(set);
-        let uids = uids.ok_or_else(|| self.err())?;
-        self.crlf()?;
-        Ok(Untagged::Vanished { earlier, uids })
+        let uids = parse_uid_ranges(set)?;
+        self.crlf().ok()?;
+        Some(Untagged::Vanished { earlier, uids })
     }
 }
 

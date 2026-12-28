@@ -1714,7 +1714,8 @@ async fn exchange_counted(
 const MAX_LOST_NEWS: usize = 10_000;
 
 /// How much news `u` is (#1915): 1 for an `EXISTS` or `EXPUNGE` (a count
-/// that doesn't parse too, as in `idle.rs`, #1496), 1 plus 1 a range for
+/// that doesn't parse too, as in `idle.rs`, #1496) and for a `VANISHED`
+/// line that can't be read (#3193), 1 plus 1 a range for
 /// a `VANISHED`, as [`items`] counts it, and 0 for anything else, such as
 /// an `EXISTS` that repeats `known_exists`, the count the session already
 /// has (#2341 review).
@@ -1723,7 +1724,9 @@ fn news_items(u: &Untagged, known_exists: Option<u32>) -> usize {
         Untagged::Exists(n) if Some(*n) == known_exists => 0,
         Untagged::Exists(_) | Untagged::Expunge(_) => 1,
         Untagged::Vanished { uids, .. } => uids.len().saturating_add(1),
-        Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => 1,
+        Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" || name == "VANISHED" => {
+            1
+        }
         _ => 0,
     }
 }

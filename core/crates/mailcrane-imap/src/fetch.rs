@@ -603,6 +603,9 @@ impl Session {
             let done = self.run_command("UID", &args).await?;
             expect_ok(&done)?;
 
+            // A VANISHED line that can't be read (#3193) lowered the count by
+            // an unknown amount, so the numbers below this window are unknown.
+            let mut count_unknown = false;
             for untagged in &done.untagged {
                 match untagged {
                     // RFC 9051 §7.4.1: the count only drops through
@@ -610,6 +613,7 @@ impl Session {
                     // cut the scan short (#1496). A higher one only
                     // re-scans; `seen` drops the duplicates.
                     Untagged::Exists(n) => exists = exists.max(*n),
+                    Untagged::Other { name } if name == "VANISHED" => count_unknown = true,
                     Untagged::Expunge(_) => exists = exists.saturating_sub(1),
                     Untagged::Vanished {
                         earlier: false,
@@ -631,7 +635,13 @@ impl Session {
             // it is unknown. The count is read after this reply's EXPUNGE
             // and VANISHED, above: a window they emptied can be empty.
             let must_hold = keys.is_empty() && bottom <= exists;
-            let Some(mut window) = done.search_answer(self.capabilities(), must_hold).hits() else {
+            let answer = if count_unknown {
+                tracing::warn!("a UID SEARCH answer held a VANISHED line that can't be read");
+                None
+            } else {
+                done.search_answer(self.capabilities(), must_hold).hits()
+            };
+            let Some(mut window) = answer else {
                 found.sort_unstable_by(|a, b| b.cmp(a));
                 return Ok(UidScan {
                     uids: found,
@@ -1035,6 +1045,9 @@ impl Session {
                     answered = None;
                     malformed = false;
                 }
+                // A VANISHED line that can't be read (#3193) may or may not
+                // name this UID: an answered message stays answered, so the
+                // caller gets `NoBody` and asks again, never "gone".
                 _ => {}
             }
         }

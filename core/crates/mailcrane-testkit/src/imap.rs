@@ -40,7 +40,7 @@ struct Shared {
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
     /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`,
-    /// `SelectUidnextOnce`, `BeforeClosedOnce`,
+    /// `SelectUidnextOnce`, `BeforeClosedOnce`, `QresyncSelectLinesOnce`,
     /// `FloodBeforeTaggedOnce`, `SearchWithoutAnswerOnce` and `EsearchUnreadableOnce` faults
     /// that have fired.
     fired: std::sync::Mutex<Vec<String>>,
@@ -1100,9 +1100,15 @@ async fn handle_imap_command(
                 let closing = state.qresync && state.selected.is_some();
                 state.selected = Some(folder.to_string());
                 state.view = Some(snapshot(mailbox, folder).await);
+                let with_qresync = qresync.is_some();
                 let reply = select_response(mailbox, quirks, folder, qresync, tag, &command).await;
                 let reply = select_exists_fault(shared, faults, reply);
                 let reply = select_uidnext_fault(shared, faults, reply);
+                let reply = if with_qresync {
+                    qresync_select_lines_fault(shared, faults, reply)
+                } else {
+                    reply
+                };
                 if closing {
                     format!(
                         "{}* OK [CLOSED] Previous mailbox closed\r\n{reply}",
@@ -1614,6 +1620,26 @@ fn select_uidnext_fault(shared: &Shared, faults: &[Fault], reply: String) -> Str
         _ => return reply,
     }
     format!("{}{value}{}", &reply[..at], &reply[at + len..])
+}
+
+/// Applies [`Fault::QresyncSelectLinesOnce`] to a successful QRESYNC
+/// SELECT's `reply`: its lines go just before the tagged line, the last one.
+fn qresync_select_lines_fault(shared: &Shared, faults: &[Fault], reply: String) -> String {
+    let Some(Fault::QresyncSelectLinesOnce(lines)) = faults
+        .iter()
+        .find(|f| matches!(f, Fault::QresyncSelectLinesOnce(_)))
+    else {
+        return reply;
+    };
+    let body = reply.strip_suffix("\r\n").unwrap_or(&reply);
+    let at = body.rfind("\r\n").map_or(0, |at| at + 2);
+    // A key no command text can match (the other once-faults record theirs).
+    let key = "\0qresync-select-lines".to_string();
+    match shared.fired.lock() {
+        Ok(mut fired) if !fired.contains(&key) => fired.push(key),
+        _ => return reply,
+    }
+    format!("{}{lines}{}", &reply[..at], &reply[at..])
 }
 
 /// The lines of [`Fault::BeforeClosedOnce`] the first time a SELECT closes
