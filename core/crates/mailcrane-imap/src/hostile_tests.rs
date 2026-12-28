@@ -3937,3 +3937,58 @@ async fn a_keyword_ending_exactly_where_the_cut_falls_is_kept() {
     assert!(info.custom_keywords);
     assert_eq!(info.permanent_labels, [false, true, false, false, false]);
 }
+
+// ---- #3193: a `* VANISHED` line that can't be read ---------------------
+
+/// #3193: a `* VANISHED` line with a UID of 0 (RFC 9051 §9, `nz-number`)
+/// lowered the count by an unknown amount, so the scan's window numbers are
+/// unknown: the scan says it went unanswered and asks nothing more. Before
+/// the fix the line failed the command with a parse error.
+#[tokio::test]
+async fn a_scan_with_an_unreadable_vanished_line_is_unanswered() {
+    for first in [
+        "* VANISHED 0\r\n* SEARCH 9000 8999\r\n",
+        "* SEARCH 9000 8999\r\n* VANISHED 1:0\r\n",
+    ] {
+        let (mut session, written) = scan_script(&[first, "* SEARCH 5\r\n", ""]);
+        let scan = session
+            .uid_search_newest_scan(9_000, 1, 10_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert!(scan.unanswered, "{first:?}");
+        assert!(scan.uids.is_empty(), "{first:?}: {:?}", scan.uids);
+        assert_eq!(sent(&written).lines().count(), 1, "{first:?}");
+        assert!(!session.is_poisoned(), "{first:?}");
+    }
+}
+
+/// #3193: the session forgets the count it knew, so the next scan doesn't
+/// start from it, and the connection stays usable.
+#[tokio::test]
+async fn an_unreadable_vanished_line_forgets_the_count() {
+    let (mut session, _) = Script::new()
+        .text("* VANISHED 0\r\n")
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    session.conn.known_exists = Some(4096);
+    session.noop().await.expect("the command runs");
+    assert_eq!(session.conn.known_exists, None);
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+/// #3193: a body fetch answered for its UID, beside a `VANISHED` line that
+/// can't be read, is `NoBody` (ask again), never "gone".
+#[tokio::test]
+async fn a_body_fetch_with_an_unreadable_vanished_line_is_no_body() {
+    let (mut session, _) = Script::new()
+        .text("* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n* VANISHED 7:0\r\n")
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_body(7).await;
+    assert!(matches!(result, Err(ImapError::NoBody)), "{result:?}");
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}

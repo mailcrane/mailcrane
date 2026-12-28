@@ -271,4 +271,56 @@ mod condstore {
         assert_eq!(session.selected_folder(), Some("A"));
         assert_eq!(session.selected_info().expect("A selected").exists, 12);
     }
+
+    /// #3193: B's QRESYNC answer holds `* VANISHED` lines, after `OK
+    /// [CLOSED]`, read and unread. The SELECT still works, and the answer
+    /// says one couldn't be read, so the caller compares UIDs. An unreadable
+    /// line before `[CLOSED]` is A's, not B's, and is ignored as the rest of
+    /// A's answers are. Before the fix each case failed with a parse error.
+    #[tokio::test]
+    async fn select_qresync_says_when_a_vanished_line_cant_be_read() {
+        for (before, lines, unreadable) in [
+            ("", "* VANISHED (EARLIER) 0\r\n", true),
+            (
+                "",
+                "* VANISHED (EARLIER) 5\r\n* VANISHED (EARLIER) 7:0\r\n",
+                true,
+            ),
+            ("* VANISHED 0\r\n", "", false),
+        ] {
+            let mut builder = FakeImap::builder()
+                .user(USER, PASSWORD)
+                .folder("A", raws(12))
+                .folder("B", raws(10));
+            if !before.is_empty() {
+                builder = builder.fault(Fault::BeforeClosedOnce(before.to_string()));
+            }
+            if !lines.is_empty() {
+                builder = builder.fault(Fault::QresyncSelectLinesOnce(lines.to_string()));
+            }
+            let imap = builder.start().await.expect("fake imap starts");
+            let modseq = imap.mailbox().highest_modseq("B").await.expect("modseq");
+            let mut session = connect(&imap).await;
+            assert!(session.enable_qresync().await.expect("enable"));
+            session.select("A").await.expect("select A");
+            let answer = session
+                .select_qresync(
+                    "B",
+                    QresyncParams {
+                        uidvalidity: 1,
+                        modseq,
+                        known_uids: None,
+                    },
+                )
+                .await
+                .expect("select qresync");
+            assert_eq!(
+                answer.vanished_unreadable, unreadable,
+                "{before:?} {lines:?}"
+            );
+            assert_eq!(answer.info.exists, 10, "{before:?} {lines:?}");
+            assert!(!session.is_poisoned(), "{before:?} {lines:?}");
+            session.noop().await.expect("the next command runs");
+        }
+    }
 }

@@ -175,7 +175,9 @@ pub enum Untagged {
     },
     /// `* VANISHED [(EARLIER)] <uids>` (RFC 7162 §3.2.10): UIDs that were
     /// expunged, as inclusive ranges `(low, high)` with `low <= high`. Kept
-    /// as ranges so a hostile `1:4294967295` costs nothing.
+    /// as ranges so a hostile `1:4294967295` costs nothing. A line that
+    /// can't be read is [`Untagged::Other`] named `VANISHED` (#3193): some
+    /// UIDs vanished, but which is unknown.
     Vanished {
         /// `(EARLIER)`: an answer to QRESYNC rather than a new expunge.
         earlier: bool,
@@ -573,7 +575,7 @@ impl Cursor<'_> {
             // RFC 9051 §7.3.4
             "ESEARCH" => Ok(self.esearch_response()),
             // RFC 7162 §3.2.10
-            "VANISHED" => self.vanished_response(),
+            "VANISHED" => Ok(self.vanished_response()),
             // RFC 2342 §5
             "NAMESPACE" => self.namespace_response(),
             // RFC 9051 §7.3.1

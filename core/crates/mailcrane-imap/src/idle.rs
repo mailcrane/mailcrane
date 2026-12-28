@@ -43,9 +43,12 @@ fn is_change(untagged: &Untagged) -> Result<bool, ImapError> {
         | Untagged::Expunge(_)
         | Untagged::Fetch(_)
         | Untagged::FetchMalformed { .. } => true,
-        // An EXISTS or EXPUNGE whose number can't be read (#1496): the
-        // count changed somehow, so sync and let it find out.
-        Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => true,
+        // An EXISTS or EXPUNGE whose number can't be read (#1496), or a
+        // VANISHED line that can't be (#3193): something changed, so sync
+        // and let it find out.
+        Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" || name == "VANISHED" => {
+            true
+        }
         // RFC 7162 §3.2.10: with QRESYNC enabled, VANISHED replaces EXPUNGE.
         Untagged::Vanished { earlier, .. } => !earlier,
         // `* OK still here`, `* n RECENT` and the like change nothing.
