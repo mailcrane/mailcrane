@@ -47,6 +47,19 @@ fn client_config(extra_roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>, Unsubscri
     Ok(Arc::new(config))
 }
 
+/// A failed handshake is `Tls` only when TLS itself said no (a certificate
+/// the verifier refused, an alert); a connection that dropped or reset
+/// mid-handshake is `Network`, so one-click stays for another try.
+fn handshake_error(e: &std::io::Error) -> UnsubscribeError {
+    if e.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some())
+    {
+        UnsubscribeError::Tls
+    } else {
+        UnsubscribeError::Network
+    }
+}
+
 /// The request bytes for `url` (already checked to be `https`).
 pub(crate) fn request(url: &url::Url) -> Option<String> {
     let host = url.host_str()?;
@@ -103,30 +116,44 @@ async fn post_inner(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<u16, Unsu
     let mut tls = connector
         .connect(name, tcp)
         .await
-        .map_err(|_| UnsubscribeError::Tls)?;
+        .map_err(|e| handshake_error(&e))?;
     tls.write_all(request.as_bytes())
         .await
         .map_err(|_| UnsubscribeError::Network)?;
     tls.flush().await.map_err(|_| UnsubscribeError::Network)?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
-    while !buf.windows(2).any(|w| w == b"\r\n") {
+    // The status line ends at a CRLF, or a bare LF some servers send (RFC 9112
+    // §2.2 lets a recipient take LF alone as a line end).
+    while !buf.contains(&b'\n') {
         let n = tls
             .read(&mut chunk)
             .await
             .map_err(|_| UnsubscribeError::Network)?;
-        if n == 0 || buf.len() > MAX_STATUS_LINE {
+        if n == 0 {
             return Err(UnsubscribeError::Network);
         }
         buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        // Checked once the bytes are in, so a server that stops after an
+        // over-long line is cut off here rather than at the timeout.
+        if !buf.contains(&b'\n') && buf.len() > MAX_STATUS_LINE {
+            return Err(UnsubscribeError::Network);
+        }
     }
     parse_status(&buf).ok_or(UnsubscribeError::Network)
 }
 
-/// The status code from `HTTP/1.x <code> ...`.
+/// The status code from `HTTP/1.x <code> ...`, the line up to its CRLF or
+/// bare LF.
 pub(crate) fn parse_status(response: &[u8]) -> Option<u16> {
-    let text = std::str::from_utf8(response.get(..response.len().min(MAX_STATUS_LINE))?).ok()?;
-    let line = text.split("\r\n").next()?;
+    let response = response.get(..response.len().min(MAX_STATUS_LINE))?;
+    let end = response
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(response.len());
+    let line = response.get(..end)?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.split(' ');
     let version = parts.next()?;
     if !version.starts_with("HTTP/1.") {

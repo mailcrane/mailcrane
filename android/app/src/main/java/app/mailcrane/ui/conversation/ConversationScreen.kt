@@ -136,6 +136,7 @@ import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
 import app.mailcrane.ui.message.rememberSaveAs
 import app.mailcrane.ui.message.removeDocument
+import app.mailcrane.ui.message.unsubscribeNoticeText
 import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
@@ -1915,9 +1916,7 @@ internal suspend fun cardEffect(
         is MessageEffect.ActionRefused ->
             notify(resources.getString(actionRefusalText(effect.reason)))
         is MessageEffect.Unsubscribed ->
-            notify(
-                resources.getString(if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed),
-            )
+            notify(resources.unsubscribeNoticeText(effect.outcome, effect.hasOtherWay))
         is MessageEffect.OpenAttachment ->
             if (!openAttachment(context, effect.file, effect.mimeType)) {
                 notify(resources.getString(R.string.attachment_cant_open))

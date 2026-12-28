@@ -510,7 +510,6 @@
     <string name="unsubscribe_how_email">Mailcrane will prepare an email to %1$s for you to check and send.</string>
     <string name="unsubscribe_how_web">This opens %1$s in your browser, where you can finish unsubscribing.</string>
     <string name="unsubscribe_done">Unsubscribed</string>
-    <string name="unsubscribe_failed">Couldn’t unsubscribe automatically. Try again to use another way.</string>
     <string name="action_no_archive_folder">This account has no Archive folder</string>
     <string name="action_not_applied">Couldn’t change this message</string>
 

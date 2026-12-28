@@ -58,10 +58,11 @@ interface MessageCore {
     suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? = null
 
     /**
-     * Sends the one-click unsubscribe request. Call only after the user confirmed.
+     * Sends the one-click unsubscribe request. Call only after the user confirmed. Says whether the sender
+     * confirmed it or answered with a redirect, which isn't followed (#3161).
      * @throws UnsubscribeFailure
      */
-    suspend fun oneClickUnsubscribe(messageId: Long): Unit = throw UnsubscribeFailure.NotOffered()
+    suspend fun oneClickUnsubscribe(messageId: Long): OneClickResult = throw UnsubscribeFailure.NotOffered()
 
     /**
      * Snoozes the message until [wakeAt] (Unix seconds): it leaves its folder at once and moves to the

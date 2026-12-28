@@ -238,6 +238,7 @@ fun MessageScreen(
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
     val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
     val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
+    val unsubscribeFailed by unsubscriber.failed.collectAsStateWithLifecycle()
     val composeTo by rememberUpdatedState(onComposeTo)
     val open = state as? MessageState.Ready
     // Share and Print need the body (#1407).
@@ -252,6 +253,12 @@ fun MessageScreen(
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
         open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
     }
+    // Not sent (#3162): the sender's page is offered instead, when there is one, even after a reload.
+    LaunchedEffect(open?.message?.id, unsubscribeFailed) {
+        open?.message?.id?.let { if (it in unsubscribeFailed) viewModel.emailUnsubscribeFailed() }
+    }
+    // An account that can't send has its sender's page offered before an email (#3162); an unknown one can.
+    val unsubscribeCanEmail = open?.let { canEmailUnsubscribe(it.message, accounts) } ?: true
     val unsubscribeEmail =
         open?.let { ready ->
             val mailto = ready.unsubscribe?.mailto ?: return@let null
@@ -260,7 +267,10 @@ fun MessageScreen(
                 from = direct.from,
                 subject = direct.prefill.subject,
                 body = direct.prefill.body,
-                onSend = { unsubscriber.send(ready.message.id, direct.accountId, direct.prefill) },
+                onSend = {
+                    val webPage = ready.unsubscribe?.webUrl != null
+                    unsubscriber.send(ready.message.id, direct.accountId, direct.prefill, webPage)
+                },
                 onEdit = { composeTo(direct.prefill) },
             )
         }
@@ -352,11 +362,7 @@ fun MessageScreen(
                     snackbar.showSnackbar(resources.getString(R.string.link_cant_open))
                 }
             is MessageEffect.Unsubscribed ->
-                snackbar.showSnackbar(
-                    resources.getString(
-                        if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed,
-                    ),
-                )
+                snackbar.showSnackbar(resources.unsubscribeNoticeText(effect.outcome, effect.hasOtherWay))
             is MessageEffect.Share ->
                 if (!shareMessage(
                         context,
@@ -509,8 +515,9 @@ fun MessageScreen(
                         }
                     },
             ),
-        onUnsubscribe = viewModel::unsubscribe,
+        onUnsubscribe = { viewModel.unsubscribe(unsubscribeCanEmail) },
         unsubscribeEmail = unsubscribeEmail,
+        unsubscribeCanEmail = unsubscribeCanEmail,
         unsubscribeSending = open?.message?.id in unsubscribeSending,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
@@ -537,6 +544,8 @@ fun MessageContent(
     onReply: (ReplyKind) -> Unit = {},
     onUnsubscribe: () -> Unit = {},
     unsubscribeEmail: UnsubscribeEmail? = null,
+    /** The message's account can send its unsubscribe email (#3162); else its web page is offered first. */
+    unsubscribeCanEmail: Boolean = true,
     unsubscribeSending: Boolean = false,
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
@@ -674,6 +683,7 @@ fun MessageContent(
                         onTrustImages,
                         invite,
                         receipt,
+                        unsubscribeCanEmail = unsubscribeCanEmail,
                         plainShown = shownPlain,
                         onShowMorePlain = showMorePlain,
                         onUnlockBody = onUnlockBody,
@@ -702,6 +712,7 @@ private fun Message(
     onTrustImages: (TrustKind) -> Unit = {},
     invite: InviteAnswering? = null,
     receipt: ReceiptAnswering? = null,
+    unsubscribeCanEmail: Boolean = true,
     plainShown: PlainShown? = null,
     onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
     /** The crypto banner's Unlock (#2764): null offers none. */
@@ -726,6 +737,7 @@ private fun Message(
             onTrustImages,
             invite,
             receipt,
+            unsubscribeCanEmail = unsubscribeCanEmail,
             plainShown = plainShown,
             onShowMorePlain = onShowMorePlain,
             onUnlockBody = onUnlockBody,
@@ -772,6 +784,8 @@ internal fun MessageBodyContent(
      * the quoted part is open, its page's height counts too.
      */
     onBodyLaidOut: (LaidOut) -> Unit = {},
+    /** The message's account can send its unsubscribe email (#3162); else its web page is offered first. */
+    unsubscribeCanEmail: Boolean = true,
     /**
      * How much of a huge plain body is shown, and its "Show the rest" (#2250 QA), held by the reader; null holds it
      * in the body itself, as a conversation's card does.
@@ -789,7 +803,14 @@ internal fun MessageBodyContent(
     message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     receipt?.let { answering -> message.receiptRequest?.let { ReadReceiptBanner(it, answering) } }
     state.unsubscribe?.let {
-        UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
+        UnsubscribeAction(
+            it,
+            unsubscribeMethod(it, unsubscribeCanEmail),
+            state.unsubscribing,
+            onUnsubscribe,
+            unsubscribeEmail,
+            unsubscribeSending,
+        )
     }
     state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
     val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
@@ -2218,6 +2239,37 @@ internal fun attachmentNoticeText(effect: MessageEffect): Int =
             }
         else -> error("Not an attachment notice: $effect")
     }
+
+/**
+ * What a one-click unsubscribe's [outcome] says (#3161), in the reader and a conversation's cards. [hasOtherWay]:
+ * one-click was dropped and the message still offers an email or a web page, which the next tap uses, so the text
+ * says so; else it asks for no tap, except "try again" while one-click is kept after no connection or no answer
+ * (#3181 review).
+ */
+internal fun Resources.unsubscribeNoticeText(
+    outcome: OneClickOutcome,
+    hasOtherWay: Boolean,
+): String {
+    // One-click kept for the next tap after no connection or no answer: try again, nothing else.
+    if (!hasOtherWay && outcome == OneClickOutcome.Network) return getString(R.string.unsubscribe_network)
+    if (!hasOtherWay && outcome == OneClickOutcome.Timeout) return getString(R.string.unsubscribe_timeout)
+    val text =
+        when (outcome) {
+            OneClickOutcome.Confirmed -> return getString(R.string.unsubscribe_done)
+            OneClickOutcome.Network -> getString(R.string.unsubscribe_network_no_retry)
+            OneClickOutcome.Timeout -> getString(R.string.unsubscribe_timeout_no_retry)
+            OneClickOutcome.Redirected -> getString(R.string.unsubscribe_redirected)
+            OneClickOutcome.Certificate -> getString(R.string.unsubscribe_certificate)
+            OneClickOutcome.Failed -> getString(R.string.unsubscribe_one_click_failed)
+            is OneClickOutcome.Refused ->
+                if (outcome.status == 404 || outcome.status == 410) {
+                    getString(R.string.unsubscribe_link_gone)
+                } else {
+                    getString(R.string.unsubscribe_refused, outcome.status)
+                }
+        }
+    return if (hasOtherWay) text + " " + getString(R.string.unsubscribe_try_another_way) else text
+}
 
 /** What a refused action says (#1383: the reader and a conversation's expanded messages). */
 internal fun actionRefusalText(reason: ActionRefusal): Int =

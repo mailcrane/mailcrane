@@ -229,7 +229,13 @@ fun MailHome(
     LaunchedEffect(unsubscribed) {
         val outcome = unsubscribed ?: return@LaunchedEffect
         val result = outcome.result
-        if (result != null) showResult(result) else notice = resources.getString(R.string.unsubscribe_send_failed)
+        if (result != null) {
+            showResult(result)
+        } else {
+            // With a web page, the next tap opens it instead (#3162).
+            val text = if (outcome.webPage) R.string.unsubscribe_send_failed_web else R.string.unsubscribe_send_failed
+            notice = resources.getString(text)
+        }
         unsubscribes.results.shown(outcome)
     }
     // The outcome of a message whose Compose screen left without closing it (#1997): an account switch or the app

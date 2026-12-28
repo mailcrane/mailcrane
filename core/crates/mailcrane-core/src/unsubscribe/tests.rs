@@ -159,6 +159,19 @@ fn status_lines() {
     assert_eq!(http::parse_status(b"garbage\r\n"), None);
     assert_eq!(http::parse_status(b"HTTP/1.1 99 x\r\n"), None);
     assert_eq!(http::parse_status(b"HTTP/1.1 abc x\r\n"), None);
+    // #3161: a bare LF ends the line too (RFC 9112 §2.2), and only that line is read.
+    assert_eq!(http::parse_status(b"HTTP/1.1 200 OK\n\n"), Some(200));
+    assert_eq!(
+        http::parse_status(b"HTTP/1.1 302\nLocation: x\n"),
+        Some(302)
+    );
+    assert_eq!(http::parse_status(b"HTTP/1.0 200 OK\n"), Some(200));
+    assert_eq!(http::parse_status(b"HTTP/2 200\n"), None);
+    // What follows the line can't spoil it: bytes that aren't UTF-8 in the headers or body.
+    assert_eq!(
+        http::parse_status(b"HTTP/1.1 204 No Content\r\nX: \xff\xfe\r\n"),
+        Some(204)
+    );
 }
 
 #[test]
@@ -553,4 +566,35 @@ fn the_http_only_fixture_offers_its_page() {
     let o = options_from_raw(&raw).expect("options");
     assert_eq!(o.web.as_deref(), Some("http://lists.example.org/u?id=1"));
     assert_eq!((o.one_click, o.mailto), (None, None));
+}
+
+/// #3161 QA: the device fixtures offer one-click (a trusted, aligned DKIM pass
+/// above their own `Received`, as dev-mail stores an APPEND) to a host under
+/// `.invalid`, so every tap fails to connect; one also offers a mailto to fall
+/// back to, the other nothing else.
+#[test]
+fn the_one_click_qa_fixtures_offer_one_click() {
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    for (name, url, mailto) in [
+        (
+            "unsubscribe-oneclick.eml",
+            "https://unsubscribe.example.invalid/u/1",
+            Some("unsub@example.net"),
+        ),
+        (
+            "unsubscribe-oneclick-only.eml",
+            "https://unsubscribe.example.invalid/u/2",
+            None,
+        ),
+    ] {
+        let o = options_from_raw(&fixture(name)).unwrap_or_else(|| panic!("{name}: options"));
+        assert_eq!(o.one_click.as_deref(), Some(url), "{name}");
+        assert_eq!(o.mailto.map(|m| m.address).as_deref(), mailto, "{name}");
+    }
 }

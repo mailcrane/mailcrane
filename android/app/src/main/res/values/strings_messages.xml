@@ -34,6 +34,28 @@
     <string name="unsubscribe_edit_first">Edit first</string>
     <!-- The core refused to send the unsubscribe email. -->
     <string name="unsubscribe_send_failed">Couldn\'t send the unsubscribe email</string>
+    <!-- The unsubscribe email failed, and the message also offers a web page, which the next tap opens (#3162). -->
+    <string name="unsubscribe_send_failed_web">Couldn\'t send the unsubscribe email. Tap Unsubscribe again to use the sender\'s page instead.</string>
+    <!-- How a one-click unsubscribe request ended (#3161). The sender's server answered with a redirect, which
+         Mailcrane doesn't follow: the request was sent, but not confirmed. -->
+    <string name="unsubscribe_redirected">Unsubscribe request sent. The sender didn\'t confirm it.</string>
+    <!-- No connection: the next tap tries the same way again. -->
+    <string name="unsubscribe_network">Couldn\'t reach the sender\'s server. Check your connection and try again.</string>
+    <string name="unsubscribe_timeout">The sender\'s server didn\'t answer in time. Try again later.</string>
+    <!-- No connection or no answer again, so the next tap uses the message's other way instead: followed by
+         unsubscribe_try_another_way (#3181 review). -->
+    <string name="unsubscribe_network_no_retry">Couldn\'t reach the sender\'s server.</string>
+    <string name="unsubscribe_timeout_no_retry">The sender\'s server didn\'t answer in time.</string>
+    <!-- The server's certificate wasn't trusted: nothing was sent. -->
+    <string name="unsubscribe_certificate">The sender\'s server isn\'t secure, so Mailcrane didn\'t send the request.</string>
+    <!-- The server answered 404 or 410. -->
+    <string name="unsubscribe_link_gone">The sender says this unsubscribe link no longer works.</string>
+    <!-- The server refused the request. %1$d: its error code, such as 500. -->
+    <string name="unsubscribe_refused">The sender\'s server refused the request (error %1$d).</string>
+    <!-- One-click couldn't be tried: the message couldn't be read again. -->
+    <string name="unsubscribe_one_click_failed">Couldn\'t unsubscribe automatically.</string>
+    <!-- Added after a failed or unconfirmed unsubscribe when the message also offers an email or a web page. -->
+    <string name="unsubscribe_try_another_way">Tap Unsubscribe to try another way.</string>
     <!-- Delete on an open message that is in Trash already (#1068). -->
     <string name="message_delete_forever_title">Delete this message for good?</string>
     <string name="message_delete_forever_text">It\'s in Trash, so it will be deleted for good. This can\'t be undone.</string>

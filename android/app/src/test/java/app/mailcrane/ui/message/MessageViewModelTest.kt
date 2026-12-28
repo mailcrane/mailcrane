@@ -23,6 +23,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.OneClickResult
 import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.Priority
 import app.mailcrane.core.SenderCheck
@@ -438,12 +439,21 @@ private class FakeMessageCore(
     var actionFailure: ActionFailure? = null
     var unsubscribe: UnsubscribeInfo? = null
     var unsubscribeFailure: UnsubscribeFailure? = null
+    var oneClickResult = OneClickResult.CONFIRMED
 
     override suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? = unsubscribe
 
-    override suspend fun oneClickUnsubscribe(messageId: Long) {
+    /** The next one-click request waits for this before it ends (#3181 self-review). */
+    var holdOneClick: CompletableDeferred<Unit>? = null
+
+    override suspend fun oneClickUnsubscribe(messageId: Long): OneClickResult {
         calls += "oneClick"
+        holdOneClick?.let {
+            holdOneClick = null
+            it.await()
+        }
         unsubscribeFailure?.let { throw it }
+        return oneClickResult
     }
 
     var snoozeInfo: SnoozeInfo? = null
@@ -2573,7 +2583,7 @@ class MessageViewModelTest {
             assertEquals(info, ready(vm).unsubscribe)
             assertFalse("nothing before the user confirms", core.calls.contains("oneClick"))
             vm.unsubscribe()
-            assertEquals(MessageEffect.Unsubscribed(true), vm.effects.first())
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Confirmed), vm.effects.first())
             assertTrue(core.calls.contains("oneClick"))
             assertNull(ready(vm).unsubscribe)
         }
@@ -2585,17 +2595,226 @@ class MessageViewModelTest {
             val core =
                 FakeMessageCore().apply {
                     unsubscribe = info
-                    unsubscribeFailure = UnsubscribeFailure.Refused(302u)
+                    unsubscribeFailure = UnsubscribeFailure.Refused(500u)
                 }
             val vm = messageViewModel(core)
             vm.unsubscribe()
-            assertEquals(MessageEffect.Unsubscribed(false), vm.effects.first())
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Refused(500), true), vm.effects.first())
             assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
             vm.unsubscribe()
             assertEquals(
                 MessageEffect.ComposeUnsubscribe(ComposePrefill("unsub@example.net", "stop", "")),
                 vm.effects.first(),
             )
+        }
+
+    /**
+     * #3161: each way a one-click request ends, what the effect says and what the next tap does. A redirect isn't
+     * a failure but isn't confirmed either, so the other ways stay; no connection and no answer try one-click again.
+     */
+    @Test
+    fun eachOneClickOutcomeLeavesTheRightNextTap() =
+        runTest {
+            val info = UnsubscribeInfo("news@example.net", true, mailto, "https://example.net/u")
+            val cases =
+                listOf(
+                    Triple(null, OneClickOutcome.Redirected, UnsubscribeMethod.EMAIL),
+                    Triple(UnsubscribeFailure.Refused(404u), OneClickOutcome.Refused(404), UnsubscribeMethod.EMAIL),
+                    Triple(UnsubscribeFailure.Certificate(), OneClickOutcome.Certificate, UnsubscribeMethod.EMAIL),
+                    Triple(UnsubscribeFailure.Storage(), OneClickOutcome.Failed, UnsubscribeMethod.EMAIL),
+                    Triple(UnsubscribeFailure.Network(), OneClickOutcome.Network, UnsubscribeMethod.ONE_CLICK),
+                    Triple(UnsubscribeFailure.Timeout(), OneClickOutcome.Timeout, UnsubscribeMethod.ONE_CLICK),
+                )
+            for ((failure, outcome, next) in cases) {
+                val core =
+                    FakeMessageCore().apply {
+                        unsubscribe = info
+                        unsubscribeFailure = failure
+                        oneClickResult = OneClickResult.REDIRECTED
+                    }
+                val vm = messageViewModel(core)
+                vm.unsubscribe()
+                // One-click kept: the next tap tries it again, so no other way is pointed to.
+                val otherWay = next != UnsubscribeMethod.ONE_CLICK
+                assertEquals("$outcome", MessageEffect.Unsubscribed(outcome, otherWay), vm.effects.first())
+                assertEquals("$outcome", next, unsubscribeMethod(ready(vm).unsubscribe!!))
+                assertFalse("$outcome", ready(vm).unsubscribing)
+                vm.unsubscribe()
+                if (next == UnsubscribeMethod.ONE_CLICK) {
+                    vm.effects.first()
+                    assertEquals("$outcome: tried again", 2, core.calls.count { it == "oneClick" })
+                } else {
+                    val compose = MessageEffect.ComposeUnsubscribe(ComposePrefill("unsub@example.net", "stop", ""))
+                    assertEquals("$outcome", compose, vm.effects.first())
+                    assertEquals("$outcome: not again", 1, core.calls.count { it == "oneClick" })
+                }
+            }
+        }
+
+    /**
+     * #3181 review: no connection or no answer twice in a row drops one-click when the message has another way, so
+     * a host that's gone for good doesn't keep the working email out of reach; a reload keeps it dropped.
+     */
+    @Test
+    fun twoNetworkFailuresInARowFallBackToTheEmail() =
+        runTest {
+            val info = UnsubscribeInfo("news@example.net", true, mailto, "https://example.net/u")
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = info
+                    unsubscribeFailure = UnsubscribeFailure.Network()
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            vm.unsubscribe()
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Network, false), vm.effects.first())
+            assertEquals(UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(ready(vm).unsubscribe!!))
+            core.unsubscribeFailure = UnsubscribeFailure.Timeout()
+            vm.unsubscribe()
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Timeout, true), vm.effects.first())
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.load()
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.unsubscribe()
+            assertEquals(
+                MessageEffect.ComposeUnsubscribe(ComposePrefill("unsub@example.net", "stop", "")),
+                vm.effects.first(),
+            )
+            assertEquals(2, core.calls.count { it == "oneClick" })
+        }
+
+    /**
+     * #3181 self-review: a reload while the request runs doesn't lose the drop. The redirect ends while the screen
+     * is loading; the reloaded options leave one-click out, and the notice points to the email.
+     */
+    @Test
+    fun aReloadDuringTheRequestKeepsOneClickDropped() =
+        runTest {
+            val requestGate = CompletableDeferred<Unit>()
+            val loadGate = CompletableDeferred<Unit>()
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = UnsubscribeInfo("news@example.net", true, mailto, null)
+                    oneClickResult = OneClickResult.REDIRECTED
+                    holdOneClick = requestGate
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            vm.unsubscribe()
+            core.holdGet = loadGate
+            vm.load()
+            requestGate.complete(Unit)
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Redirected, true), vm.effects.first())
+            loadGate.complete(Unit)
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+        }
+
+    /**
+     * #3181 self-review: a drop is kept across a reload only when there is another way to use, and never for a
+     * failure on this side (the message couldn't be read): a reload offers one-click again then, as before.
+     */
+    @Test
+    fun aDropWithNothingToUseInsteadEndsWithAReload() =
+        runTest {
+            val cases =
+                listOf(
+                    UnsubscribeInfo("news@example.net", true, null, null) to UnsubscribeFailure.Refused(503u),
+                    UnsubscribeInfo("news@example.net", true, mailto, null) to UnsubscribeFailure.Storage(),
+                )
+            for ((info, failure) in cases) {
+                val core =
+                    FakeMessageCore().apply {
+                        unsubscribe = info
+                        unsubscribeFailure = failure
+                    }
+                val vm = messageViewModel(core)
+                ready(vm)
+                vm.unsubscribe()
+                vm.effects.first()
+                assertFalse("$failure", ready(vm).unsubscribe!!.oneClick)
+                vm.load()
+                assertEquals("$failure", UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(ready(vm).unsubscribe!!))
+            }
+        }
+
+    /** #3181 review: with no other way, one-click is kept after any number of connection failures: nothing else. */
+    @Test
+    fun networkFailuresWithNoOtherWayKeepOneClick() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = UnsubscribeInfo("news@example.net", true, null, null)
+                    unsubscribeFailure = UnsubscribeFailure.Network()
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            repeat(3) {
+                vm.unsubscribe()
+                assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Network, false), vm.effects.first())
+                assertEquals(UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(ready(vm).unsubscribe!!))
+            }
+        }
+
+    /** #3161: a redirect on a message with no other way says so: nothing to add about another way. */
+    @Test
+    fun aRedirectWithNoOtherWayLeavesNoButton() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = UnsubscribeInfo("news@example.net", true, null, null)
+                    oneClickResult = OneClickResult.REDIRECTED
+                }
+            val vm = messageViewModel(core)
+            vm.unsubscribe()
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Redirected, false), vm.effects.first())
+            assertNull(unsubscribeMethod(ready(vm).unsubscribe!!))
+        }
+
+    /** #3162: an account that can't send has the sender's page used before an email; one that can, the email. */
+    @Test
+    fun anAccountThatCantSendUsesTheWebPage() =
+        runTest {
+            val both = UnsubscribeInfo("news@example.net", false, mailto, "https://example.net/u")
+            assertEquals(UnsubscribeMethod.WEB, unsubscribeMethod(both, canEmail = false))
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(both, canEmail = true))
+            // Only an email: prepared in compose as before.
+            val emailOnly = both.copy(webUrl = null)
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(emailOnly, canEmail = false))
+            // One-click still comes first.
+            assertEquals(UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(both.copy(oneClick = true), canEmail = false))
+            val vm = messageViewModel(FakeMessageCore().apply { unsubscribe = both })
+            ready(vm)
+            vm.unsubscribe(canEmail = false)
+            assertEquals(MessageEffect.OpenUnsubscribePage("https://example.net/u"), vm.effects.first())
+        }
+
+    /** #3162: once the unsubscribe email failed, the sender's page is used instead, also after a reload. */
+    @Test
+    fun aFailedEmailLeavesTheWebPage() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = UnsubscribeInfo("news@example.net", false, mailto, "https://example.net/u")
+                }
+            val vm = messageViewModel(core)
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.emailUnsubscribeFailed()
+            assertEquals(UnsubscribeMethod.WEB, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.load()
+            assertEquals(UnsubscribeMethod.WEB, unsubscribeMethod(ready(vm).unsubscribe!!))
+            vm.unsubscribe()
+            assertEquals(MessageEffect.OpenUnsubscribePage("https://example.net/u"), vm.effects.first())
+        }
+
+    /** #3162: with no web page, a failed email is offered again: there is no other way. */
+    @Test
+    fun aFailedEmailWithNoWebPageStays() =
+        runTest {
+            val info = UnsubscribeInfo("news@example.net", false, mailto, null)
+            val vm = messageViewModel(FakeMessageCore().apply { unsubscribe = info })
+            ready(vm)
+            vm.emailUnsubscribeFailed()
+            assertEquals(info, ready(vm).unsubscribe)
         }
 
     @Test

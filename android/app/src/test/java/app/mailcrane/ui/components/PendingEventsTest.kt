@@ -2,6 +2,7 @@ package app.mailcrane.ui.components
 
 import app.mailcrane.ui.message.ActionRefusal
 import app.mailcrane.ui.message.MessageEffect
+import app.mailcrane.ui.message.OneClickOutcome
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -64,7 +65,7 @@ class PendingEventsTest {
     fun onlySnackbarEffectsMayBeShownTwice() {
         // A snackbar cut short is shown again; anything that navigates or opens another app runs exactly once.
         assertFalse(MessageEffect.ActionRefused(ActionRefusal.WAKING).onlyOnce)
-        assertFalse(MessageEffect.Unsubscribed(success = true).onlyOnce)
+        assertFalse(MessageEffect.Unsubscribed(OneClickOutcome.Confirmed).onlyOnce)
         assertTrue(MessageEffect.Close.onlyOnce)
         assertTrue(MessageEffect.Left(1).onlyOnce)
         assertTrue(MessageEffect.OpenLink("https://example.com").onlyOnce)
