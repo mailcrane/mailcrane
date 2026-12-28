@@ -4059,3 +4059,20 @@ async fn an_unreadable_vanished_line_falls_back_to_one_compare() {
         assert_eq!(report.strategy, Strategy::Qresync, "{lines:?}");
     }
 }
+
+#[tokio::test]
+async fn a_message_unreadable_once_is_read_on_the_next_sync() {
+    // #3214 proof on main: the skipped UID is never asked for again.
+    let imap = fake(5, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 3).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    syncer.sync_folder(folder).await.expect("first sync");
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
+    imap.mailbox().repair_envelope(INBOX, 3).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3, 4, 5]);
+    assert_eq!(report.new, 1);
+}
