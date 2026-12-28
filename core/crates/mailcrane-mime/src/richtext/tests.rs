@@ -96,6 +96,112 @@ fn the_sanitiser_leaves_our_html_unchanged() {
     assert_eq!(clean.html, html);
 }
 
+/// #1860: every paragraph and list says `dir="auto"` (HTML Living
+/// Standard §3.2.6.4, "The dir attribute": `auto` takes the direction from
+/// the element's own first strong character), so an Arabic or Hebrew
+/// paragraph beside an English one reads right to left in any client. The
+/// items carry no `dir`: each takes its list's, so its marker sits on the
+/// side of the list's indent (#3169 review). Expected strings by hand; each
+/// survives the sanitiser.
+#[test]
+fn each_paragraph_and_list_item_takes_its_own_direction() {
+    let arabic = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}";
+    let hebrew = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+    let cases: Vec<(RichDoc, String)> = vec![
+        (
+            RichDoc {
+                blocks: vec![
+                    Block::Paragraph(vec![span(arabic)]),
+                    Block::Paragraph(vec![span("Hello")]),
+                    Block::BulletList(vec![vec![span("one")], vec![span(hebrew)]]),
+                ],
+            },
+            format!(
+                "<p dir=\"auto\">{arabic}</p>\n<p dir=\"auto\">Hello</p>\n\
+                 <ul dir=\"auto\"><li>one</li><li>{hebrew}</li></ul>\n"
+            ),
+        ),
+        // An empty paragraph, one of only a link, one of only an emoji, and
+        // one that starts with digits then Arabic.
+        (
+            RichDoc {
+                blocks: vec![
+                    Block::Paragraph(Vec::new()),
+                    Block::Paragraph(vec![link("https://example.org", "https://example.org")]),
+                    Block::Paragraph(vec![span("\u{1F600}")]),
+                    Block::Paragraph(vec![span(&format!("42 {arabic}"))]),
+                ],
+            },
+            format!(
+                "<p dir=\"auto\"></p>\n<p dir=\"auto\"><a href=\"https://example.org\" \
+                 rel=\"noopener noreferrer\">https://example.org</a></p>\n\
+                 <p dir=\"auto\">\u{1F600}</p>\n<p dir=\"auto\">42 {arabic}</p>\n"
+            ),
+        ),
+        // A numbered list with formatting, and a bidi control kept as typed:
+        // the change adds none.
+        (
+            RichDoc {
+                blocks: vec![Block::NumberedList(vec![
+                    vec![Span {
+                        text: "first".into(),
+                        bold: true,
+                        ..Span::default()
+                    }],
+                    vec![span(&format!("\u{202B}{hebrew}"))],
+                ])],
+            },
+            format!(
+                "<ol dir=\"auto\"><li><b>first</b></li>\
+                 <li>\u{202B}{hebrew}</li></ol>\n"
+            ),
+        ),
+        // A right-to-left list, and a mixed one whose first item has no
+        // strong character: one direction each, from the list's first strong
+        // character (the Arabic item's, then every item right to left).
+        (
+            RichDoc {
+                blocks: vec![
+                    Block::BulletList(vec![vec![span(arabic)], vec![span(hebrew)]]),
+                    Block::NumberedList(vec![
+                        vec![span("\u{1F600} 42")],
+                        vec![span(arabic)],
+                        vec![span("Hello")],
+                    ]),
+                ],
+            },
+            format!(
+                "<ul dir=\"auto\"><li>{arabic}</li><li>{hebrew}</li></ul>\n\
+                 <ol dir=\"auto\"><li>\u{1F600} 42</li><li>{arabic}</li><li>Hello</li></ol>\n"
+            ),
+        ),
+    ];
+    for (doc, want) in cases {
+        let html = to_html(&doc);
+        assert_eq!(html, want);
+        assert!(!html.contains("<p>"), "{html}");
+        // A list's items carry no `dir` of their own, or `auto` on the list
+        // would skip them and the list would always be left to right
+        // (§3.2.6.4, "contained text auto directionality").
+        assert!(!html.contains("<li dir"), "{html}");
+        assert!(!html.contains("<ul>") && !html.contains("<ol>"), "{html}");
+        // The sanitiser keeps every `dir="auto"` (`dir` is a generic attribute).
+        let clean = sanitize_html(
+            &UnsanitisedHtml::new(html.clone()),
+            &SanitizeOptions {
+                allow_remote_content: false,
+                cid_url: |id| format!("mailcrane-cid://part/{id}"),
+            },
+        );
+        assert_eq!(
+            clean.html.matches(" dir=\"auto\"").count(),
+            html.matches(" dir=\"auto\"").count(),
+            "{}",
+            clean.html
+        );
+    }
+}
+
 #[test]
 fn plain_text_table() {
     let cases: Vec<(RichDoc, &str)> = vec![

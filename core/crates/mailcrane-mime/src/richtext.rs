@@ -91,12 +91,29 @@ fn spans_html(spans: &[Span], out: &mut String) {
 }
 
 /// The HTML body (no `<html>`/`<body>` wrapper).
+///
+/// Each paragraph and list is `dir="auto"` (#1860), so it takes its
+/// direction from its own first strong character in any reader, not only
+/// ours: an Arabic or Hebrew line reads right to left beside an English one
+/// (HTML Living Standard §3.2.6.4, "The `dir` attribute", `auto` state).
+///
+/// The direction is on the `<ul>`/`<ol>`, not on each `<li>`: a list's
+/// indent (`padding-inline-start`) and its items' markers must sit on the
+/// same side, or a marker of an item in the other direction hangs outside
+/// the list where there is no room for it (#3169 review). The items carry
+/// no `dir`, so they inherit the list's; one with its own would also be
+/// skipped when `auto` looks for the list's first strong character (§3.2.6.4,
+/// "contained text auto directionality"). So a list whose items are in mixed
+/// directions takes the direction of its first item with a strong character,
+/// and every item is laid out that way: marker and alignment on that side,
+/// while the Unicode Bidirectional Algorithm still orders the words within
+/// each item.
 pub fn to_html(doc: &RichDoc) -> String {
     let mut out = String::new();
     for block in &doc.blocks {
         match block {
             Block::Paragraph(spans) => {
-                out.push_str("<p>");
+                out.push_str("<p dir=\"auto\">");
                 spans_html(spans, &mut out);
                 out.push_str("</p>");
             }
@@ -106,7 +123,7 @@ pub fn to_html(doc: &RichDoc) -> String {
                 } else {
                     "ol"
                 };
-                out.push_str(&format!("<{tag}>"));
+                out.push_str(&format!("<{tag} dir=\"auto\">"));
                 for item in items {
                     out.push_str("<li>");
                     spans_html(item, &mut out);

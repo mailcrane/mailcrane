@@ -1,0 +1,14 @@
+From: Ann Example <ann@example.org>
+To: Ben <ben@example.com>
+Subject: Body dir ltr
+Date: Mon, 28 Dec 2026 10:00:00 +0000
+Message-ID: <body-dir-ltr@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html>
+<html dir="rtl"><head><meta charset="utf-8"></head>
+<body dir="LTR">
+<p>An English message, its body set left to right.</p>
+<p>مرحبا</p>
+</body></html>
