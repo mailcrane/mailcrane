@@ -106,9 +106,11 @@ pub struct ParsedMessage {
     pub in_reply_to: Vec<String>,
     /// References ids without angle brackets.
     pub references: Vec<String>,
-    /// List-Unsubscribe as written (RFC 2369), cleaned of CR, LF and NUL.
+    /// List-Unsubscribe as written (RFC 2369), cleaned of CR, LF and NUL;
+    /// several lines joined with `, ` in header order.
     pub list_unsubscribe: Option<String>,
-    /// List-Unsubscribe-Post as written (RFC 8058), cleaned.
+    /// List-Unsubscribe-Post as written (RFC 8058), cleaned; several lines
+    /// joined with `, ` in header order.
     pub list_unsubscribe_post: Option<String>,
     /// The id part of List-Id (RFC 2919), lower-case: `list.example.org`
     /// from `Name <list.example.org>`.

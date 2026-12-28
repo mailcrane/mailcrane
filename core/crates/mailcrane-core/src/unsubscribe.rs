@@ -97,7 +97,9 @@ pub fn options_from_raw_with(
 }
 
 /// [`options_from_raw_with`] for an account that may be Gmail (#441): the
-/// trusted header is chosen by `crate::phishing::trusted_header`.
+/// trusted header is chosen by `crate::phishing::trusted_header`. The web page
+/// is the first `https:` URI, else the first `http:` one (#3160); one-click
+/// only ever names an `https:` one (RFC 8058 §3.1).
 pub fn options_from_raw_for(
     raw: &[u8],
     provider_authserv_id: Option<&str>,
@@ -127,11 +129,12 @@ pub fn options_from_raw_for(
     // Only a URI the url crate parses (#2582 review): one it rejects, such as a host with a
     // full-width solidus, can be neither posted to nor named by `check_link`, so offering it would
     // leave a confirmation with nothing to confirm and hide the mailto behind it.
-    let first_https = list
-        .https
-        .iter()
-        .find(|u| url::Url::parse(u).is_ok())
-        .cloned();
+    let parses = |uris: &[String]| uris.iter().find(|u| url::Url::parse(u).is_ok()).cloned();
+    let first_https = parses(&list.https);
+    // The browser page: the first https one, else the first http one (#3160), which the
+    // confirmation names with its "Not secure" warning. One-click stays https only (RFC 8058
+    // §3.1): an http page is never posted to.
+    let web = first_https.clone().or_else(|| parses(&list.http));
     let options = UnsubscribeOptions {
         sender,
         one_click: if list.one_click && authenticated {
@@ -140,7 +143,7 @@ pub fn options_from_raw_for(
             None
         },
         mailto: list.mailto.first().cloned(),
-        web: first_https,
+        web,
     };
     (!options.is_empty()).then_some(options)
 }

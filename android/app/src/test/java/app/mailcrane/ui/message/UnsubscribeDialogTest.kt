@@ -197,4 +197,17 @@ class UnsubscribeDialogTest {
         assertTrue(texts.isNotEmpty())
         assertTrue(texts.all { it.length < LINK_PREVIEW_SHOWN_CHARS + 200 })
     }
+
+    /** #3160: a list that offers only an http: page gets it, with the "Not secure" warning, and can still be confirmed. */
+    @Test
+    fun anHttpPageIsOfferedWithTheNotSecureWarning() {
+        showWeb("http://lists.example.org/u?id=1", UnsubscribeMethod.WEB) { url ->
+            LinkCheck(url.substringAfter("://").substringBefore('/'), "", false, listOf(LinkWarning.Http))
+        }
+        compose
+            .onNodeWithText("opens \u2066lists.example.org\u2069 in your browser", substring = true)
+            .assertIsDisplayed()
+        compose.onNodeWithText("Not secure", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Unsubscribe").assertIsDisplayed()
+    }
 }
