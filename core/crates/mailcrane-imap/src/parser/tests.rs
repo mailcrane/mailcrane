@@ -835,6 +835,69 @@ fn search_lists_uids() {
         Untagged::Search(vec![1, 20, 300])
     );
     assert_eq!(fetch("* SEARCH\r\n"), Untagged::Search(Vec::new()));
+    // Digits only: leading zeros are still the number.
+    assert_eq!(fetch("* SEARCH 007\r\n"), Untagged::Search(vec![7]));
+    // A space before the line end, as some servers send.
+    assert_eq!(fetch("* SEARCH 3 \r\n"), Untagged::Search(vec![3]));
+    assert_eq!(fetch("* search 4\r\n"), Untagged::Search(vec![4]));
+    assert_eq!(
+        fetch("* SEARCH 4294967295\r\n"),
+        Untagged::Search(vec![u32::MAX])
+    );
+}
+
+/// #2734: every hit is an `nz-number` (RFC 9051 §9, `mailbox-data =/
+/// "SEARCH" *(SP nz-number)`). A line with one that isn't is read as a
+/// whole as `Other`, never as an error (that would poison the connection)
+/// and never as the other hits without it.
+#[test]
+fn search_with_a_hit_that_is_not_a_uid_is_other() {
+    let long = format!("* SEARCH {} 0\r\n", "12345 ".repeat(2000).trim_end());
+    for line in [
+        "* SEARCH 0\r\n",
+        "* SEARCH 3 0 5\r\n",
+        "* SEARCH 0 3\r\n",
+        "* SEARCH 3 0\r\n",
+        "* SEARCH 3 00\r\n",
+        "* SEARCH 000\r\n",
+        "* SEARCH +5\r\n",
+        "* SEARCH -1\r\n",
+        "* SEARCH 5x\r\n",
+        "* SEARCH 0x5\r\n",
+        "* SEARCH 4294967296\r\n",
+        "* SEARCH 12345678901234567890\r\n",
+        "* SEARCH 3  5\r\n",
+        "* SEARCH 3(\r\n",
+        "* search 0\r\n",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            fetch(line),
+            Untagged::Other {
+                name: "SEARCH".into()
+            },
+            "{line:?}"
+        );
+    }
+}
+
+/// #2734: an unreadable `* SEARCH` ends at its own line; the next response
+/// is read as usual.
+#[test]
+fn search_that_is_other_leaves_the_next_line() {
+    let input = b"* SEARCH 3 0 5\r\n* 5 EXISTS\r\n";
+    let (first, used) = parse_response(input).expect("parses");
+    assert_eq!(
+        first,
+        Response::Untagged(Untagged::Other {
+            name: "SEARCH".into()
+        })
+    );
+    assert_eq!(used, "* SEARCH 3 0 5\r\n".len());
+    assert_eq!(
+        parse(input.get(used..).expect("rest")),
+        Response::Untagged(Untagged::Exists(5))
+    );
 }
 
 #[test]

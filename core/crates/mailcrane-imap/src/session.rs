@@ -457,7 +457,11 @@ impl Done {
     }
 
     /// What a `UID SEARCH` answered, the one rule for every caller (#1923,
-    /// #1924). The hits of [`Done::search_hits`] when there are any (a
+    /// #1924). A `* SEARCH` line that can't be read, such as one with a hit
+    /// of 0 (#2734), makes the whole answer [`SearchAnswer::Unknown`],
+    /// whatever else came: a server may spread its hits over several
+    /// `* SEARCH` lines, and the ones on that line would be lost for good
+    /// (#2734 self-review). Otherwise the hits of [`Done::search_hits`] when there are any (a
     /// `* SEARCH` beside an ESEARCH that can't be read still answers). With
     /// neither a `* SEARCH` nor this command's UID `* ESEARCH`, the answer
     /// is [`SearchAnswer::Unknown`] when any of these holds:
@@ -484,6 +488,14 @@ impl Done {
     /// as unknown would stall every sparse folder, replay and Sent copy on
     /// them.
     pub(crate) fn search_answer(&self, caps: &[String], must_hold: bool) -> SearchAnswer {
+        let bad_search = self
+            .untagged
+            .iter()
+            .any(|u| matches!(u, Untagged::Other { name } if name == "SEARCH"));
+        if bad_search {
+            tracing::warn!("a UID SEARCH answer held a hit that is not a UID");
+            return SearchAnswer::Unknown;
+        }
         if let Some(hits) = self.search_hits() {
             if must_hold && hits.is_empty() {
                 tracing::warn!("a UID SEARCH of a set that holds mail matched nothing");
@@ -2203,6 +2215,51 @@ mod search_answer_tests {
                 want,
                 "{name}"
             );
+        }
+    }
+
+    fn bad_search() -> Untagged {
+        Untagged::Other {
+            name: "SEARCH".to_owned(),
+        }
+    }
+
+    /// #2734: a `* SEARCH` line the parser couldn't read (a hit of 0, say)
+    /// is no answer, never "nothing matched", whatever came beside it: a
+    /// server may spread its hits over several lines, and the ones on that
+    /// line are lost (#2734 self-review).
+    #[test]
+    fn a_search_line_that_cant_be_read_is_no_answer() {
+        let rev1 = caps(&["IMAP4rev1"]);
+        let rev2 = caps(&["IMAP4rev2"]);
+        let none: Vec<String> = Vec::new();
+        for caps in [&rev1, &rev2, &none] {
+            for must_hold in [true, false] {
+                let case = format!("{caps:?} must_hold={must_hold}");
+                assert_eq!(
+                    done(vec![bad_search()]).search_answer(caps, must_hold),
+                    SearchAnswer::Unknown,
+                    "alone, {case}"
+                );
+                assert_eq!(
+                    done(vec![Untagged::Search(vec![3]), bad_search()])
+                        .search_answer(caps, must_hold),
+                    SearchAnswer::Unknown,
+                    "beside hits, {case}"
+                );
+                assert_eq!(
+                    done(vec![bad_search(), Untagged::Search(Vec::new())])
+                        .search_answer(caps, must_hold),
+                    SearchAnswer::Unknown,
+                    "beside an empty answer, {case}"
+                );
+                assert_eq!(
+                    done(vec![bad_search(), esearch(Some("A0001"), true, &[(4, 5)])])
+                        .search_answer(caps, must_hold),
+                    SearchAnswer::Unknown,
+                    "beside our esearch, {case}"
+                );
+            }
         }
     }
 }

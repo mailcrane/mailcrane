@@ -2040,6 +2040,74 @@ async fn an_empty_search_of_a_window_below_exists_is_unanswered() {
     assert!(scan.uids.is_empty());
 }
 
+/// #2734: a hit of 0 isn't a UID (RFC 9051 §9, `nz-number`). Before the
+/// fix it was read as one, below the range asked about, so the scan
+/// stopped as answered and complete and older mail in range never synced.
+/// Now the line is no answer: the scan says it went unanswered, and
+/// claims nothing about the windows below.
+#[tokio::test]
+async fn a_search_hit_of_zero_does_not_end_the_scan_as_complete() {
+    for first in [
+        "* SEARCH 0\r\n",
+        "* SEARCH 9000 0\r\n",
+        "* SEARCH 0 9000\r\n",
+    ] {
+        // 9,000 messages: windows 4905:*, 809:4904 and 1:808.
+        let (mut session, written) = scan_script(&[first, "* SEARCH 5\r\n", "* SEARCH 1\r\n"]);
+        let scan = session
+            .uid_search_newest_scan(9_000, 1, 10_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert!(scan.unanswered, "{first:?}");
+        assert!(!scan.capped, "{first:?}");
+        assert!(scan.uids.is_empty(), "{first:?}: {:?}", scan.uids);
+        assert_eq!(sent(&written).lines().count(), 1, "{first:?}");
+    }
+}
+
+/// #2734 self-review: a server may spread one answer over several
+/// `* SEARCH` lines. When one of them holds a 0, the hits on it are lost,
+/// so the window is unanswered even with good hits on the other line.
+#[tokio::test]
+async fn a_search_hit_of_zero_beside_good_hits_is_unanswered() {
+    let answer = "* SEARCH 9000 8999\r\n* SEARCH 8000 7999 0\r\n";
+    let (mut session, _) = scan_script(&[answer, "* SEARCH 5\r\n", "* SEARCH 1\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(9_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered);
+    assert!(scan.uids.is_empty(), "{:?}", scan.uids);
+}
+
+/// #2734: by UID (no `EXISTS`), a hit of 0 was dropped by the range filter
+/// and the rest read as "nothing matched"; now it is no answer.
+#[tokio::test]
+async fn a_search_hit_of_zero_by_uid_is_unanswered() {
+    let (mut session, _) = scan_script(&["* SEARCH 0\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 100, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered);
+    assert!(scan.uids.is_empty());
+}
+
+/// #2734: a `* SEARCH` line with a hit that isn't a UID doesn't poison the
+/// connection: the next command on the session still works.
+#[tokio::test]
+async fn a_search_hit_that_is_not_a_uid_keeps_the_session() {
+    for bad in ["* SEARCH 3 0 5\r\n", "* SEARCH 3 5x\r\n", "* SEARCH +5\r\n"] {
+        let (mut session, _) = scan_script(&[bad, ""]);
+        let scan = session
+            .uid_search_newest_scan(0, 1, 100, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert!(scan.unanswered, "{bad:?}");
+        session.noop().await.expect("the session still works");
+    }
+}
+
 /// #2681: a hostile `EXISTS` of 4,294,967,295, with every window answered
 /// by a UID above the range, costs a bounded number of round trips, not a
 /// million: the scan stops at the window cap and says the rest is unread.
