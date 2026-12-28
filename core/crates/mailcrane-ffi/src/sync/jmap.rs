@@ -29,6 +29,35 @@ pub(crate) enum JmapAccess {
     Lookup,
 }
 
+/// A JMAP job's future whose error is the job's own (#3218): an import's
+/// stop, a folder change's failure, which carry more than its kind.
+pub(crate) type JobFuture<'a, T, E> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + 'a>>;
+
+/// A JMAP job's own error, as [`SyncEngine::run_jmap_user_job`] reads it.
+pub(crate) trait JobError {
+    /// Whether it is the server's rejection of the password: a JMAP 401
+    /// (`SignInAgain`), which [`record_rejection`] records.
+    fn rejects_password(&self) -> bool;
+}
+
+impl JobError for CoreSyncError {
+    fn rejects_password(&self) -> bool {
+        self.kind() == events::SyncErrorKind::SignInAgain
+    }
+}
+
+/// How a JMAP job ended in its own error.
+pub(crate) struct JobStop<E> {
+    /// The job's error, as it returned it.
+    pub(crate) error: E,
+    /// For a rejected password, the kind to report: `SignInAgain` once the
+    /// sign-out is recorded, or [`stored::REPLACED_CREDENTIAL`] when the
+    /// password was replaced since it was read (#1820). `None` for any
+    /// other error, which keeps its own kind.
+    pub(crate) rejection: Option<events::SyncErrorKind>,
+}
+
 impl SyncEngine {
     /// Runs `job` for a JMAP account under its writer lock and threads what
     /// it stored; `None` if the account speaks IMAP (the caller then does the
@@ -53,6 +82,29 @@ impl SyncEngine {
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
         self.run_jmap_as(account, JmapAccess::Writer, Bound::LockWait, job)
+    }
+
+    /// [`Self::run_jmap_user`] for a job with an error of its own (an
+    /// import's stop, a folder change's failure, #3218), handed back whole
+    /// in the inner `Err`. A rejected password in it is recorded, and the
+    /// app told to sign in, as for any other JMAP call: only here, where
+    /// the epoch was read before the password (#1820).
+    pub(crate) fn run_jmap_user_job<T: Send, E: JobError + Send>(
+        &self,
+        account: AccountId,
+        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> JobFuture<'a, T, E> + Send,
+    ) -> Option<Result<Result<T, JobStop<E>>, SyncFailure>> {
+        let ran = self.run_job_as(account, JmapAccess::Writer, Bound::LockWait, job);
+        if let Some(Ok(Err(JobStop {
+            rejection: Some(events::SyncErrorKind::SignInAgain),
+            ..
+        }))) = &ran
+        {
+            // The job's own error isn't reported by the job: the syncer's
+            // sync calls report theirs, an import's upload doesn't.
+            let _ = self.report(account, events::SyncErrorKind::SignInAgain);
+        }
+        ran
     }
 
     /// [`Self::run_jmap`] for a call the user waits for, server search
@@ -92,6 +144,21 @@ impl SyncEngine {
         bounded: Bound,
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
+        self.run_job_as(account, access, bounded, job).map(|ran| {
+            ran?.map_err(|stop| failed(stop.rejection.unwrap_or_else(|| stop.error.kind())))
+        })
+    }
+
+    /// [`Self::run_jmap_as`] keeping the job's own error apart, in the
+    /// inner `Err`, from a failure around it (the lock, the password, the
+    /// session, a silent server), which is reported already.
+    fn run_job_as<T: Send, E: JobError + Send>(
+        &self,
+        account: AccountId,
+        access: JmapAccess,
+        bounded: Bound,
+        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> JobFuture<'a, T, E> + Send,
+    ) -> Option<Result<Result<T, JobStop<E>>, SyncFailure>> {
         let session_url = {
             let store = match self.open_store() {
                 Ok(store) => store,
@@ -109,15 +176,15 @@ impl SyncEngine {
         }))
     }
 
-    fn jmap_inner<T>(
+    fn jmap_inner<T, E: JobError>(
         &self,
         store: &Store,
         account: AccountId,
         session_url: &str,
         access: JmapAccess,
         bounded: Bound,
-        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T>,
-    ) -> Result<T, SyncFailure> {
+        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> JobFuture<'a, T, E>,
+    ) -> Result<Result<T, JobStop<E>>, SyncFailure> {
         let report = |kind| {
             if access == JmapAccess::Lookup {
                 failed(kind)
@@ -194,12 +261,13 @@ impl SyncEngine {
             if access == JmapAccess::Writer {
                 mailcrane_core::threading::assign_new_and_announce(store, account, &listener);
             }
-            result.map_err(|e| {
-                if access != JmapAccess::Lookup {
-                    return failed(record_rejection(store, account, e.kind(), epoch));
-                }
-                SyncFailure::from(e)
-            })
+            Ok(result.map_err(|error| {
+                let rejection =
+                    (access != JmapAccess::Lookup && error.rejects_password()).then(|| {
+                        record_rejection(store, account, events::SyncErrorKind::SignInAgain, epoch)
+                    });
+                JobStop { error, rejection }
+            }))
         };
         let work = mailcrane_jmap::counting_reads(received.clone(), work);
         // A wait for the lock alone is bounded (#2386): the job after it

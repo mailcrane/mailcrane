@@ -3,6 +3,7 @@
 //! connect, make the change on the server, then store it. Local-only
 //! accounts change only the store. JMAP accounts aren't supported yet.
 
+use super::jmap::{JobError, JobFuture};
 use super::*;
 use mailcrane_core::folder_admin::{self as admin, FolderAdminError, FolderNameError};
 use mailcrane_store::Protocol;
@@ -76,6 +77,16 @@ pub enum FolderFailure {
     /// The local database failed.
     #[error("storage failure")]
     Storage,
+}
+
+impl JobError for FolderAdminError {
+    fn rejects_password(&self) -> bool {
+        match self {
+            FolderAdminError::Jmap(e) => CoreSyncError::Jmap(e.clone()).rejects_password(),
+            // Not the JMAP server's answer to the password.
+            _ => false,
+        }
+    }
 }
 
 impl From<FolderAdminError> for FolderFailure {
@@ -162,7 +173,7 @@ impl SyncEngine {
             Kind::Jmap => {
                 let (target, parent) = (plan.clone(), parent_id.map(FolderId));
                 self.jmap_admin(account, move |s| {
-                    Box::pin(async move { Ok(s.create_folder(&target, parent).await) })
+                    Box::pin(async move { s.create_folder(&target, parent).await })
                 })?
             }
             Kind::Imap => {
@@ -206,7 +217,7 @@ impl SyncEngine {
             Kind::Jmap => {
                 let target = folder.clone();
                 self.jmap_admin(account, move |s| {
-                    Box::pin(async move { Ok(s.delete_folder(&target).await) })
+                    Box::pin(async move { s.delete_folder(&target).await })
                 })?;
                 Vec::new()
             }
@@ -250,7 +261,7 @@ impl SyncEngine {
             Kind::Jmap => {
                 let target = p.clone();
                 self.jmap_admin(account, move |s| {
-                    Box::pin(async move { Ok(s.rename_folder(id, &target).await) })
+                    Box::pin(async move { s.rename_folder(id, &target).await })
                 })?;
             }
             Kind::Imap => {
@@ -274,17 +285,28 @@ impl SyncEngine {
     }
 
     /// Runs a folder change on a JMAP account (M4-26) through the sync
-    /// engine's JMAP session. The job stores what it changed.
+    /// engine's JMAP session. The job stores what it changed. Its failure
+    /// is the job's error, so a rejected password is recorded as for any
+    /// other JMAP call (#3218).
     fn jmap_admin<T: Send>(
         &self,
         account: AccountId,
         job: impl for<'a> FnOnce(
                 &'a mut mailcrane_core::sync::JmapSyncer<'_>,
-            ) -> SyncFuture<'a, Result<T, FolderAdminError>>
+            ) -> JobFuture<'a, T, FolderAdminError>
             + Send,
     ) -> Result<T, FolderFailure> {
-        match self.run_jmap_user(account, job) {
-            Some(Ok(result)) => Ok(result?),
+        match self.run_jmap_user_job(account, job) {
+            Some(Ok(Ok(result))) => Ok(result),
+            Some(Ok(Err(stop))) => {
+                let mut failure = FolderFailure::from(stop.error);
+                if let (Some(rejection), FolderFailure::Sync { kind }) =
+                    (stop.rejection, &mut failure)
+                {
+                    *kind = rejection.into();
+                }
+                Err(failure)
+            }
             Some(Err(SyncFailure::Failed { kind })) => Err(FolderFailure::Sync { kind }),
             None => Err(FolderFailure::Unsupported),
         }
