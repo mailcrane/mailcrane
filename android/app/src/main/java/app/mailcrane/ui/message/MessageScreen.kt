@@ -1472,7 +1472,18 @@ private const val SPOKEN_EXTENSION_MAX = 10
 private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
 
 /** Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. */
-private val BIDI_CONTROLS = Regex("[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+private val BIDI_CONTROLS = Regex("[$LINK_STOP_CHARS\\u200C\\u200D]")
+
+/**
+ * The bidi controls and invisible marks that end a plain-text link and that the link preview drops (#1964), as the
+ * inside of a character class. [BIDI_CONTROLS] adds the zero-width non-joiner and joiner (U+200C, U+200D): they
+ * reorder nothing and are ordinary parts of words in Persian, Indic scripts and emoji, so a link keeps them (#1964
+ * review).
+ */
+private const val LINK_STOP_CHARS = "\\u061C\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF"
+
+/** [LINK_STOP_CHARS] as a pattern, for the link preview. */
+internal val LINK_STOPS = Regex("[$LINK_STOP_CHARS]")
 
 /** [name] on one line, as it is shown and read: "invoice\u202Etxt.exe" can't pass for "invoiceexe.txt". */
 internal fun oneLine(name: String): String = name.replace(BIDI_CONTROLS, "").replace(LINE_BREAKERS, " ").trim()
@@ -1779,7 +1790,7 @@ internal fun formatFullDate(
 // wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """\b(?i:https?://|www\.)[^\s<>"]+""" +
+        """\b(?i:https?://|www\.)[^\s<>"$LINK_STOP_CHARS]+""" +
             """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
             """\.[A-Za-z]{2,}\b""",
     ).toPattern()
@@ -1809,6 +1820,87 @@ private fun domainTooLong(
 
 private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
+/**
+ * Walks [text] forward, keeping the explicit bidi embeddings, overrides and isolates (UAX #9 §3.3.2) still open,
+ * so [linkify] leaves unlinked a link that one opened before it would draw out of order: after an RLO (U+202E),
+ * "https://evil.example/moc.lapyap.www//:sptth" shows as a paypal.com address and opens evil.example (#1964
+ * review). A link can't hold a control ([LINK_STOP_CHARS]), so what is open where it starts holds for all of it.
+ * Its text is shown in stored order when nothing is open, or when the innermost open one is LRE, LRO or LRI: each
+ * sets left to right and ends an outer override for what it holds. RLE, RLO, RLI and FSI (whose direction the
+ * text picks) don't link. Each '\n' starts a new paragraph, which closes them all; other paragraph separators are
+ * left open, which only links less. Past [MAX_OPEN] open at once nothing more links until the next '\n': UAX #9
+ * ignores an initiator past depth 125, so an LRE there wouldn't end an outer RLO, and the stack stays small on a
+ * hostile body.
+ */
+private class BidiScope(
+    private val text: String,
+) {
+    /** The initiators still open, innermost last. */
+    private val open = CharArray(MAX_OPEN)
+
+    /** How many of [open] are in use. */
+    private var depth = 0
+
+    /** How many of the open ones are isolates, so a PDI with none to close is ignored, as UAX #9 does. */
+    private var isolates = 0
+
+    /** Whether more than [MAX_OPEN] were open at once in this paragraph. */
+    private var tooDeep = false
+
+    /** The next index of [text] not walked yet. */
+    private var at = 0
+
+    /** Whether text starting at [index], at or after the last one asked, is shown in stored order. */
+    fun inOrderAt(index: Int): Boolean {
+        while (at < index) step(text[at++])
+        return !tooDeep && (depth == 0 || open[depth - 1] in LTR_INITIATORS)
+    }
+
+    private fun step(c: Char) {
+        when (c) {
+            '\n' -> {
+                depth = 0
+                isolates = 0
+                tooDeep = false
+            }
+            '\u202A', '\u202B', '\u202D', '\u202E' -> push(c)
+            // A PDF closes an embedding or override, never past an open isolate.
+            '\u202C' -> if (depth > 0 && open[depth - 1] !in ISOLATES) depth--
+            '\u2066', '\u2067', '\u2068' -> if (push(c)) isolates++
+            // A PDI closes the innermost open isolate and everything opened inside it.
+            '\u2069' ->
+                if (isolates > 0) {
+                    while (open[--depth] !in ISOLATES) Unit
+                    isolates--
+                }
+        }
+    }
+
+    /** Opens [c], or gives up on the paragraph when that's one too many. */
+    private fun push(c: Char): Boolean {
+        if (tooDeep) return false
+        if (depth == MAX_OPEN) {
+            tooDeep = true
+            return false
+        }
+        open[depth++] = c
+        return true
+    }
+
+    private companion object {
+        /**
+         * Each initiator raises the level by one or two, so this many stay under UAX #9's depth of 125 and none is
+         * ignored where this counts it.
+         */
+        const val MAX_OPEN = 60
+
+        const val ISOLATES = "\u2066\u2067\u2068"
+
+        /** LRE, LRO and LRI. */
+        const val LTR_INITIATORS = "\u202A\u202D\u2066"
+    }
+}
+
 /** Punctuation that usually ends a sentence rather than a link. */
 private const val TRAILING = ".,;:!?)]}'\""
 
@@ -1825,8 +1917,11 @@ internal fun linkify(
         append(text)
         // One matcher for every find, so `\G` is where the previous match ended.
         val matcher = LINK.matcher(text)
+        val scope = BidiScope(text)
         while (matcher.find()) {
             val start = matcher.start()
+            // An override or embedding opened before the link could draw it out of order (#1964 review).
+            if (!scope.inOrderAt(start)) continue
             var end = matcher.end()
             while (end > start && text[end - 1] in TRAILING) end--
             if (end <= start) continue
