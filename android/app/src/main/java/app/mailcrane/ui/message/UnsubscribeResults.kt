@@ -66,17 +66,21 @@ class UnsubscribeResults
             return started
         }
 
-        /** [messageId]'s send ended with [result] (null: nothing sent); [webPage]: it offers a web page too. */
+        /**
+         * [messageId]'s send ended with [result] (null: nothing sent); [webPage]: it offers a web page too; [failed]
+         * false: cut off with the screen, so not kept as a failed send.
+         */
         fun finish(
             messageId: Long,
             result: ComposeResult?,
             webPage: Boolean = false,
+            failed: Boolean = true,
         ) {
             _sending.update { it - messageId }
             if (result != null) {
                 _failed.update { it - messageId }
                 _sent.update { it + messageId }
-            } else {
+            } else if (failed) {
                 _failed.update { it + messageId }
             }
             _latest.value = UnsubscribeOutcome(messageId, result, ++seq, webPage)

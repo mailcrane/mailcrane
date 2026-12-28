@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
@@ -23,6 +24,7 @@ import app.mailcrane.ui.compose.ComposeResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -185,6 +187,29 @@ class UnsubscribeSendViewModelTest {
         assertNull("nothing sent", outcome?.result)
         assertEquals("the action stays", emptySet<Long>(), results.sent.value)
         assertEquals("#3162: said as failed", setOf(2L), vm.failed.value)
+    }
+
+    /**
+     * #3162 review: a send cut off by the screen going away isn't a failed send; the email may still have gone, so
+     * the email way stays offered and nothing points at the web page.
+     */
+    @Test
+    fun aSendCutOffByTheScreenGoingIsNotAFailure() {
+        val slow = CompletableDeferred<Unit>()
+        val core = FakeSendCore().apply { hold = slow }
+        val results = UnsubscribeResults()
+        val vm =
+            UnsubscribeSendViewModel(
+                core,
+                FakeAppSettings(undoSendSeconds = 10),
+                UndoClock { 0L },
+                results,
+            )
+        vm.send(messageId = 6, accountId = 4, prefill = prefill, webPage = true)
+        vm.viewModelScope.cancel()
+        assertEquals(emptySet<Long>(), results.sending.value)
+        assertEquals("not a failure", emptySet<Long>(), vm.failed.value)
+        assertEquals(false, results.latest.value?.webPage)
     }
 
     /**

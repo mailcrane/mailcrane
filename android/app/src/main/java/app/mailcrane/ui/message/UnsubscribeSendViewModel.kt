@@ -54,10 +54,15 @@ class UnsubscribeSendViewModel
             if (!results.start(messageId)) return
             viewModelScope.launch {
                 var outcome: ComposeResult? = null
+                var cutOff = false
                 try {
                     outcome = sendNow(accountId, prefill)
+                } catch (e: CancellationException) {
+                    // The screen went mid-send: the email may still have gone, so not a failed send (#3162 review).
+                    cutOff = true
+                    throw e
                 } finally {
-                    results.finish(messageId, outcome, webPage)
+                    results.finish(messageId, outcome, webPage && !cutOff, failed = !cutOff)
                 }
             }
         }
