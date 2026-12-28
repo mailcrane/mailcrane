@@ -896,6 +896,26 @@ pub async fn get_text_bodies_on(
     config: &ClientConfig,
     ids: &[String],
 ) -> Result<Vec<EmailText>, JmapError> {
+    get_text_bodies_capped_on(conn, session, auth, config, ids, TEXT_VALUE_MAX_BYTES).await
+}
+
+/// The size [`get_text_bodies_capped_on`] asks for when an email's answer
+/// was over the call cap at [`TEXT_VALUE_MAX_BYTES`] (#2454): a part longer
+/// than this comes back cut (`isTruncated`), so an email with many large
+/// parts fits the cap again.
+pub const TEXT_VALUE_RETRY_BYTES: usize = 16 * 1024;
+
+/// [`get_text_bodies_on`] asking the server for at most `max_value_bytes`
+/// of each value (`maxBodyValueBytes`, RFC 8621 §4.2), at most
+/// [`TEXT_VALUE_MAX_BYTES`] whatever is passed.
+pub async fn get_text_bodies_capped_on(
+    conn: &JmapConn,
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: &[String],
+    max_value_bytes: usize,
+) -> Result<Vec<EmailText>, JmapError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -910,7 +930,7 @@ pub async fn get_text_bodies_on(
             "properties": TEXT_PROPERTIES,
             "bodyProperties": ["partId", "type", "subParts"],
             "fetchTextBodyValues": true,
-            "maxBodyValueBytes": TEXT_VALUE_MAX_BYTES,
+            "maxBodyValueBytes": max_value_bytes.min(TEXT_VALUE_MAX_BYTES),
         }),
         id: "t0".into(),
     }];

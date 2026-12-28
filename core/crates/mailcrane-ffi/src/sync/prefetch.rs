@@ -811,7 +811,9 @@ impl Link<'_> {
     }
 
     /// Indexes one batch's text (#2052): the text parts over IMAP, the
-    /// `textBody` values over JMAP. Blocking, as [`Self::batch`].
+    /// `textBody` values over JMAP. Blocking, as [`Self::batch`]. An email
+    /// over [`mailcrane_core::sync::TEXT_DOWNLOAD_MAX_BYTES`] is never
+    /// downloaded for its text (#2454): its own cap, not `max_size`.
     fn text_batch(
         &mut self,
         runtime: &tokio::runtime::Runtime,
@@ -829,7 +831,11 @@ impl Link<'_> {
             Link::Jmap(syncer, _) => {
                 return runtime.block_on(mailcrane_jmap::counting_reads(
                     received.clone(),
-                    syncer.text_batch_between(batch, between),
+                    syncer.text_batch_between(
+                        batch,
+                        mailcrane_core::sync::TEXT_DOWNLOAD_MAX_BYTES,
+                        between,
+                    ),
                 ));
             }
         };
