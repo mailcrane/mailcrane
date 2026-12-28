@@ -988,9 +988,9 @@ if ($sweepHelpers) {
         $why = Get-AgentKeepReason $path -Cheap
         if ($why) { Add-Kept $path $why } else { $toCheck += $wt }
     }
-    # Never checked by a capped -Apply run first, then the longest since checked, then least recently active, so
-    # the cap leaves the newest (most likely still in use) for later and dirty or open-PR ones can't hold it for
-    # good. .worktrees\.disk-sweep-helpers-checked holds "<name><TAB><UTC ticks>" for each one a capped run checked.
+    # The longest since checked by a capped -Apply run first, then the least recently active, so the cap leaves the
+    # newest (most likely still in use) for later and dirty or open-PR ones can't hold it for good.
+    # .worktrees\.disk-sweep-helpers-checked holds "<name><TAB><UTC ticks>" for each one a capped run checked.
     $orderFile = Join-Path $worktrees '.disk-sweep-helpers-checked'
     $lastChecked = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($l in @(Get-Content -LiteralPath $orderFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
@@ -998,7 +998,10 @@ if ($sweepHelpers) {
         [long] $ticks = 0
         if ($parts.Count -eq 2 -and $parts[0].Trim() -and [long]::TryParse($parts[1].Trim(), [ref] $ticks)) { $lastChecked[$parts[0].Trim()] = $ticks }
     }
-    $toCheck = @($toCheck | Sort-Object @{ Expression = { if ($lastChecked.ContainsKey($_.Name)) { $lastChecked[$_.Name] } else { [long]0 } } }, @{ Expression = { Get-AdminWrite $_.FullName } }, Name)
+    # One a capped run never checked counts as checked when it was last active: an old idle one goes ahead of
+    # those checked since, and a new one (still in use, most likely) goes behind them, not ahead of every turn.
+    $toCheck = @($toCheck | ForEach-Object { $_ | Add-Member -NotePropertyName adminWrite -NotePropertyValue (Get-AdminWrite $_.FullName) -Force -PassThru })
+    $toCheck = @($toCheck | Sort-Object @{ Expression = { if ($lastChecked.ContainsKey($_.Name)) { $lastChecked[$_.Name] } else { $_.adminWrite.Ticks } } }, @{ Expression = { $_.adminWrite } }, Name)
     $cap = [Math]::Max(0, $HelperWorktreeCap)
     $waiting = [Math]::Max(0, $toCheck.Count - $cap)
     if ($waiting -gt 0) {
@@ -1007,16 +1010,6 @@ if ($sweepHelpers) {
         $plans.Add("$waiting of $($toCheck.Count) helper worktrees not checked this run (cap $HelperWorktreeCap, -HelperWorktreeCap)$next")
         $all = $toCheck
         $toCheck = @($toCheck | Select-Object -First $cap)
-    }
-    if ($Apply) {
-        # Kept only while the cap leaves some waiting; a run that checks them all starts the turns afresh. Merged,
-        # not replaced, and only for helpers still there.
-        if ($waiting -gt 0) {
-            $nowTicks = [datetime]::UtcNow.Ticks
-            foreach ($wt in $toCheck) { $lastChecked[$wt.Name] = $nowTicks }
-            $lines = @($all | Where-Object { $lastChecked.ContainsKey($_.Name) } | ForEach-Object { "$($_.Name)`t$($lastChecked[$_.Name])" })
-            [IO.File]::WriteAllLines($orderFile, [string[]]$lines)
-        } elseif (Test-Path -LiteralPath $orderFile -PathType Leaf) { Remove-Item -LiteralPath $orderFile -Force -ErrorAction SilentlyContinue }
     }
     $helperCutoff = [datetime]::UtcNow.AddHours(-$AgentIdleHours)
     foreach ($wt in $toCheck) {
@@ -1039,6 +1032,18 @@ if ($sweepHelpers) {
             }
         }
         $removable += [pscustomobject]@{ path = $path; category = 'helper worktrees'; target = $target }
+    }
+    # Check times are written once the checks are done, and not in a run where gh failed: a helper kept as
+    # "PR state unknown" had no real check, so it keeps its turn.
+    if ($Apply -and -not $script:ghDown) {
+        # Kept only while the cap leaves some waiting; a run that checks them all starts the turns afresh. Merged,
+        # not replaced, and only for helpers still there.
+        if ($waiting -gt 0) {
+            $nowTicks = [datetime]::UtcNow.Ticks
+            foreach ($wt in $toCheck) { $lastChecked[$wt.Name] = $nowTicks }
+            $lines = @($all | Where-Object { $lastChecked.ContainsKey($_.Name) } | ForEach-Object { "$($_.Name)`t$($lastChecked[$_.Name])" })
+            [IO.File]::WriteAllLines($orderFile, [string[]]$lines)
+        } elseif (Test-Path -LiteralPath $orderFile -PathType Leaf) { Remove-Item -LiteralPath $orderFile -Force -ErrorAction SilentlyContinue }
     }
 }
 # gh failing for one branch means it may fail for any: no agent or helper worktree is removed this run.

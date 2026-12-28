@@ -706,6 +706,13 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     }
     Assert-Equal 14 @($seen | Select-Object -Unique).Count "case 3h: seven capped runs check all 14, the newest included (got: $($seen -join ', '))"
     Assert-Equal $true ($seen -contains 'helper-young') 'case 3h: the most recently active helper is reached'
+    # A capped run where gh fails gave no real check: the turns stay as they were.
+    $orderBefore = [IO.File]::ReadAllText($hOrder)
+    $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
+    $ot = & $capRun
+    Remove-Item Env:DISK_SWEEP_FAKE_GH_FAIL
+    Assert-Equal $true ($ot -match 'PR state unknown \(gh failed\)') "case 3h: the capped gh-failing run met gh failing (got: $ot)"
+    Assert-Equal $orderBefore ([IO.File]::ReadAllText($hOrder)) 'case 3h: a capped run where gh failed writes no check times'
     foreach ($n in $hAll) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h, capped busy runs: $n kept" }
 
     # A process naming a helper or its target that starts mid-run keeps it.
