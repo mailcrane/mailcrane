@@ -9,8 +9,6 @@ import android.net.Uri
 import android.os.Build
 import android.text.format.Formatter
 import androidx.activity.compose.LocalActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -137,7 +135,6 @@ import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.TrustKind
-import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.security.CryptoUi
 import app.mailcrane.security.DeviceAuth
 import app.mailcrane.security.PROMPT_SHOWS_WITHIN_MS
@@ -2055,29 +2052,29 @@ internal class AttachmentHandlers(
 /**
  * The attachment handling of [viewModel]'s message, shared by the reader and a conversation's expanded messages
  * (#1383): the save-as picker, the "Open this file?" dialog for risky types, and the screen-lock prompt for an
- * encrypted part (#2764), which this composes.
+ * encrypted part (#2764), which this composes. A conversation passes its own [save], whose picker outlives the card
+ * (#1871 review).
  */
 @Composable
-internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): AttachmentHandlers {
+internal fun rememberAttachmentHandlers(
+    viewModel: MessageViewModel,
+    save: ((AttachmentInfo) -> Unit)? = null,
+): AttachmentHandlers {
     val context = LocalContext.current
-    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
     val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
-    val createDocument =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val a = saving
-            saving = null
-            if (uri != null && a != null) {
-                // The view model writes and copies it, asking for the screen lock first if its key needs it, and
-                // removes the picked document when nothing was written (#2764).
-                viewModel.saveAttachment(
-                    a,
-                    attachmentCacheDir(context),
-                    DocumentTarget(context.applicationContext, uri),
-                )
-            }
-        }
+    // The application's context: the copy may outlast this activity.
+    val app = context.applicationContext
+    val saveHere =
+        save ?: rememberSaveAs(
+            viewModel.waitingSave,
+            onUnclaimed = { uri -> viewModel.removeDocument(DocumentTarget(app, uri)) },
+        ) { pending, uri ->
+            // The view model writes and copies it, asking for the screen lock first if its key needs it, and
+            // removes the picked document when nothing was written (#2764).
+            viewModel.saveAttachment(pending.attachment, attachmentCacheDir(app), DocumentTarget(app, uri))
+        }.let { pick -> { a: AttachmentInfo -> pick(PendingSave(READER_SAVE, a)) } }
     UnlockPrompt(viewModel)
     // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
     val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
@@ -2111,13 +2108,13 @@ internal fun rememberAttachmentHandlers(viewModel: MessageViewModel): Attachment
     }
     return AttachmentHandlers(
         open = openChecked,
-        save = { a ->
-            saving = a
-            createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
-        },
+        save = saveHere,
         unlockBody = viewModel::unlockBody,
     )
 }
+
+/** The reader's [PendingSave.messageId]: its view model knows its message. */
+private const val READER_SAVE = 0L
 
 /**
  * The system's screen-lock prompt for [viewModel]'s [unlock][MessageViewModel.unlock] (#2764), as the key settings
