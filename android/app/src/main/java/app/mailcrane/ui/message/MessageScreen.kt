@@ -1512,11 +1512,14 @@ private const val LINK_STOP_CHARS =
         "\\x{E01F0}-\\x{E0FFF}"
 
 /**
- * An emoji tag sequence (UTS #51 ED-14a): the black flag U+1F3F4, tag characters (U+E0020-U+E007E) and the cancel tag
- * U+E007F, as the flags of England, Scotland and Wales are written. Its tags are part of a visible flag, not hidden, so
- * a link, the preview and a file name keep the sequence whole; a tag anywhere else is still hidden (#3159 review).
+ * The three emoji tag sequences Unicode recommends (UTS #51 ED-14a, RGI): the black flag U+1F3F4, the tag characters
+ * "gbeng", "gbsct" or "gbwls", and the cancel tag U+E007F, the flags of England, Scotland and Wales. Their tags draw a
+ * flag, so a link, the preview and a file name keep the sequence whole. Any other run of tags draws as the plain black
+ * flag, and could spell text the reader never sees, so it stays hidden (#3159 review).
  */
-private const val EMOJI_TAG_SEQUENCE = "\\x{1F3F4}[\\x{E0020}-\\x{E007E}]+\\x{E007F}"
+private const val EMOJI_TAG_SEQUENCE =
+    "\\x{1F3F4}\\x{E0067}\\x{E0062}" +
+        "(?:\\x{E0065}\\x{E006E}\\x{E0067}|\\x{E0073}\\x{E0063}\\x{E0074}|\\x{E0077}\\x{E006C}\\x{E0073})\\x{E007F}"
 
 /** [LINK_STOP_CHARS] as a pattern, for the link preview; a flag's tag sequence is group 1, so it can be kept. */
 private val LINK_STOPS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS]")
@@ -1854,7 +1857,7 @@ private const val MAX_DOMAIN = 253
 private const val LINK_CHAR = """[^\s<>"$LINK_STOP_CHARS\x{1F3F4}]"""
 
 /**
- * The most black flags (U+1F3F4), with or without their tags ([EMOJI_TAG_SEQUENCE]), one plain-text link takes; the
+ * The most black flags (U+1F3F4), alone or as one of [EMOJI_TAG_SEQUENCE]'s flags, one plain-text link takes; the
  * link ends before the next one. The bound keeps the JVM regex engine, which recurses once per repeat of a group, off
  * a deep stack (#2250).
  */

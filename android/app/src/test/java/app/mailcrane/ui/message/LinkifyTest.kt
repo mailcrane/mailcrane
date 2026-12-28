@@ -343,6 +343,18 @@ class LinkifyTest {
     }
 
     @Test
+    fun a_tag_run_that_is_no_recommended_flag_stays_hidden() {
+        // "login" in tags draws as the plain black flag: the text it spells would be hidden (#3159 review).
+        val spelt =
+            "\uD83C\uDFF4" + "login".map { String(Character.toChars(0xE0000 + it.code)) }.joinToString("") +
+                String(Character.toChars(0xE007F))
+        assertEquals(whole("https://example.org/\uD83C\uDFF4"), links("https://example.org/$spelt/x"))
+        assertEquals("https://example.org/\uD83C\uDFF4/x", shownLinkUrl("https://example.org/$spelt/x"))
+        assertTrue(holdsLinkStops("https://example.org/$spelt"))
+        assertEquals("\uD83C\uDFF4.pdf", oneLine("$spelt.pdf"))
+    }
+
+    @Test
     fun a_flag_tag_sequence_is_kept_in_a_file_name_and_the_preview() {
         assertEquals("$scotland.pdf", oneLine("$scotland.pdf"))
         assertEquals("https://example.org/$scotland", shownLinkUrl("https://example.org/$scotland"))
