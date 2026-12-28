@@ -6,15 +6,20 @@
 //! again fetches only what is missing.
 
 use super::convert::header_row;
-use super::incremental::Strategy;
+use super::incremental::{log_skipped, Strategy};
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
-use mailcrane_imap::{ImapError, SelectInfo, Session};
+use mailcrane_imap::{ImapError, SelectInfo, Session, MAX_UID_WINDOWS, SEARCH_WINDOW};
 use mailcrane_mime::Disposition;
 use mailcrane_store::{
     BodyFiles, BodyState, FetchedBody, MessageId, NewAttachment, RowIdentity, Store, StoreError,
 };
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The most `UID FETCH` windows [`FolderSyncer::fetched_newest`] sends: as
+/// many as the newest-first UID scan's four rounds of [`MAX_UID_WINDOWS`]
+/// (#1932).
+const MAX_FETCH_WINDOWS: u32 = MAX_UID_WINDOWS * 4;
 
 /// How much to fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,11 +667,64 @@ impl<'a> FolderSyncer<'a> {
         // found there is no progress: an error, so the sync is tried again.
         // A scan stopped at its round cap was answered: nothing is there. One
         // stopped at the sequence window cap wasn't (#2694 review).
+        // So the UIDs are read with `UID FETCH` instead (#1932): a server that
+        // never answers the search (an IMAP4rev2 one that leaves out an empty
+        // `* ESEARCH`) would otherwise never get a first sync.
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
-            tracing::warn!("newest-mail search got no answer");
-            return Err(SyncError::SearchUnanswered);
+            return self.fetched_newest(high, want).await;
         }
         Ok(scan.uids)
+    }
+
+    /// The newest `want` UIDs from `high` down to 1, newest first, read with
+    /// `UID FETCH <a:b> (UID FLAGS)` (RFC 9051 §6.4.5) after the search of
+    /// them got no answer (#1932). An OK `UID FETCH` reply is authoritative
+    /// (RFC 9051 §6.4.9): a UID it does not list is not on the server. The
+    /// windows are the UID scan's, [`SEARCH_WINDOW`] UIDs each from `high`
+    /// down, so no reply is over-long (#282), and at most
+    /// [`MAX_FETCH_WINDOWS`] of them, so a hostile `UIDNEXT` can't buy a
+    /// million round trips. A UID outside the window asked is dropped. As
+    /// in the new-mail fallback ([`Self::fetched_uids`]), a response that
+    /// could not be read but has its UID counts, and one without a UID fails
+    /// the sync, as a FETCH that fails does; so does reaching the window cap
+    /// with nothing found, which is no progress: the sync is tried again.
+    async fn fetched_newest(&mut self, high: u32, want: usize) -> Result<Vec<u32>, SyncError> {
+        tracing::warn!("newest-mail search got no answer; reading the UIDs with FETCH");
+        let mut found: Vec<u32> = Vec::new();
+        let mut top = high;
+        let mut windows = 0u32;
+        while top > 0 && found.len() < want {
+            if windows >= MAX_FETCH_WINDOWS {
+                tracing::warn!(windows, "stopped the newest-mail FETCH at the window cap");
+                if found.is_empty() {
+                    return Err(SyncError::SearchUnanswered);
+                }
+                break;
+            }
+            windows += 1;
+            let bottom = top.saturating_sub(SEARCH_WINDOW.saturating_sub(1)).max(1);
+            let fetched = self.session.uid_fetch_flags(bottom, top, None).await?;
+            log_skipped(&fetched);
+            if fetched.skipped.contains(&None) {
+                return Err(SyncError::SearchUnanswered);
+            }
+            let mut window: Vec<u32> = fetched
+                .updates
+                .iter()
+                .map(|u| u.uid)
+                .chain(fetched.skipped.iter().flatten().copied())
+                .filter(|uid| (bottom..=top).contains(uid))
+                .collect();
+            // Out of order or repeated in the reply: newest first, once.
+            window.sort_unstable_by(|a, b| b.cmp(a));
+            window.dedup();
+            // The windows go down without overlapping, so `found` stays
+            // newest first.
+            found.extend(window);
+            top = bottom.saturating_sub(1);
+        }
+        found.truncate(want);
+        Ok(found)
     }
 
     /// Fetches and stores `uids` one batch at a time, in the order given.
