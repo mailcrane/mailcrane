@@ -3646,7 +3646,11 @@ async fn a_first_sync_behind_an_unanswered_search_is_read_with_fetch() {
             expected.collect::<Vec<u32>>(),
             "{initial_count}"
         );
-        assert_eq!(flag_fetches_after(&silent, skip).await, 1, "{initial_count}");
+        assert_eq!(
+            flag_fetches_after(&silent, skip).await,
+            1,
+            "{initial_count}"
+        );
         assert_eq!(stored_uidnext(&store, folder), Some(11), "{initial_count}");
         let report = syncer.sync_changes(folder).await.expect("next sync");
         assert_ne!(report.strategy, Strategy::Initial, "{initial_count}");
@@ -3782,7 +3786,10 @@ async fn an_unreadable_fetch_behind_an_unanswered_first_sync_stores_nothing() {
                 "{failed:?}"
             );
         }
-        assert!(store.list_uids(folder).expect("uids").is_empty(), "{refused}");
+        assert!(
+            store.list_uids(folder).expect("uids").is_empty(),
+            "{refused}"
+        );
         // Not marked synced: the next sync is a first sync again. (The
         // SELECT already recorded `UIDNEXT` with the new `UIDVALIDITY`, as
         // before #1932; with nothing stored that is still a first sync.)
