@@ -221,9 +221,10 @@ class FolderDrawerTest {
         val header = compose.onNodeWithText("Folders").fetchSemanticsNode().boundsInRoot
         val inbox = compose.onNodeWithContentDescription("\u2068Inbox\u2069, 3 unread")
         inbox.assertIsDisplayed().assertIsSelected()
-        val inboxBounds = inbox.fetchSemanticsNode().boundsInRoot
-        assert(inboxBounds.top >= header.bottom) { "Inbox is under the Folders header" }
-        assert(inboxBounds.height > 0f) { "Inbox has room" }
+        // Unclipped: a row scrolled partly under the header is clipped at the list's top, which is the header's bottom.
+        val inboxNode = inbox.fetchSemanticsNode()
+        assert(inboxNode.positionInRoot.y >= header.bottom) { "Inbox is under the Folders header" }
+        assert(inbox.fetchSemanticsNode().boundsInRoot.height > 0f) { "Inbox has room" }
         compose.onNodeWithTag("drawer-list").performScrollToNode(hasText("Settings"))
         compose.onNodeWithText("Settings").assertIsDisplayed()
     }

@@ -1779,6 +1779,10 @@ pub struct HalfDoneMessage {
     pub message_id_header: Option<String>,
     /// Its `RFC822.SIZE`, likewise.
     pub size: Option<i64>,
+    /// The UID of its copy in the action's destination, at the recorded
+    /// [`OpTarget::uidvalidity`], once a replay found it there (#2995; see
+    /// [`Store::record_copied_uids`]); `None` until then.
+    pub copied_uid: Option<u32>,
 }
 
 impl DroppedOp {
@@ -1913,6 +1917,45 @@ fn load_messages(tx: &rusqlite::Connection, op: OpId) -> Result<Vec<OpMessage>, 
         out.push(OpMessage {
             message_id: MessageId(r.get(0)?),
             uid: narrow(r.get(1)?, "uid")?,
+        });
+    }
+    Ok(out)
+}
+
+/// [`HalfDoneMessage`]s of `messages` of `op`: the `Message-ID` and size
+/// from each local row only while it is still that message in `folder`
+/// (#503), and the destination copy recorded with it (#2995).
+fn half_done_messages(
+    conn: &rusqlite::Connection,
+    op: OpId,
+    folder: FolderId,
+    messages: &[OpMessage],
+) -> Result<Vec<HalfDoneMessage>, StoreError> {
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let row: Option<(Option<String>, i64)> = conn
+            .query_row(
+                &format!("SELECT message_id_header, size FROM messages {SAME_MESSAGE}"),
+                params![m.message_id.0, folder.0, m.uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let copied: Option<i64> = conn
+            .query_row(
+                "SELECT copied_uid FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
+                params![op.0, m.message_id.0],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        out.push(HalfDoneMessage {
+            message_id: m.message_id,
+            message_id_header: row
+                .as_ref()
+                .and_then(|(h, _)| h.clone())
+                .filter(|h| !h.is_empty()),
+            size: row.map(|(_, size)| size),
+            copied_uid: copied.map(|uid| narrow(uid, "copied_uid")).transpose()?,
         });
     }
     Ok(out)
@@ -2339,26 +2382,8 @@ impl Store {
         };
         let mut out = Vec::with_capacity(ops.len());
         for (id, kind, step, dest, attempts, target_uidvalidity, target_uidnext) in ops {
-            let mut messages = Vec::new();
-            for m in load_messages(&self.conn, OpId(id))? {
-                // Only from the row that is still that message (#503).
-                let row: Option<(Option<String>, i64)> = self
-                    .conn
-                    .query_row(
-                        &format!("SELECT message_id_header, size FROM messages {SAME_MESSAGE}"),
-                        params![m.message_id.0, folder.0, m.uid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                messages.push(HalfDoneMessage {
-                    message_id: m.message_id,
-                    message_id_header: row
-                        .as_ref()
-                        .and_then(|(h, _)| h.clone())
-                        .filter(|h| !h.is_empty()),
-                    size: row.map(|(_, size)| size),
-                });
-            }
+            let loaded = load_messages(&self.conn, OpId(id))?;
+            let messages = half_done_messages(&self.conn, OpId(id), folder, &loaded)?;
             out.push(HalfDoneOp {
                 id: OpId(id),
                 kind: OpKind::parse(&kind)?,
@@ -2514,12 +2539,24 @@ impl Store {
     /// `UIDVALIDITY`: a later attempt never moves the floor up past a copy
     /// an earlier COPY may have made. A new `UIDVALIDITY` replaces it, as
     /// the old floor names nothing in the renumbered folder.
+    ///
+    /// The copies recorded for its messages ([`Store::record_copied_uids`])
+    /// are cleared with a new `UIDVALIDITY` (#2995): their UIDs name nothing
+    /// in the renumbered folder.
     pub fn set_op_target(&self, op: OpId, target: OpTarget) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
             "UPDATE pending_ops SET target_uidvalidity = ?2, target_uidnext = ?3 \
              WHERE id = ?1 AND (target_uidnext IS NULL OR target_uidvalidity IS NOT ?2)",
             params![op.0, target.uidvalidity, target.uidnext],
         )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE pending_op_messages SET copied_uid = NULL WHERE op_id = ?1",
+                params![op.0],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2530,27 +2567,56 @@ impl Store {
     /// `None` for one without (#2197).
     pub fn op_message_ids(
         &self,
+        op: OpId,
         folder: FolderId,
         messages: &[OpMessage],
     ) -> Result<Vec<HalfDoneMessage>, StoreError> {
-        let mut out = Vec::with_capacity(messages.len());
-        for m in messages {
-            let row: Option<(Option<String>, i64)> = self
-                .conn
-                .query_row(
-                    &format!("SELECT message_id_header, size FROM messages {SAME_MESSAGE}"),
-                    params![m.message_id.0, folder.0, m.uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            out.push(HalfDoneMessage {
-                message_id: m.message_id,
-                message_id_header: row
-                    .as_ref()
-                    .and_then(|(h, _)| h.clone())
-                    .filter(|h| !h.is_empty()),
-                size: row.map(|(_, size)| size),
-            });
+        half_done_messages(&self.conn, op, folder, messages)
+    }
+
+    /// Records, for each (action, message), the UID of the copy a replay
+    /// found in the action's destination (#2995), or clears it (`None`), all in one
+    /// transaction: a later pass checks that UID rather than search by
+    /// `Message-ID` again, and no other message of a move into the same
+    /// folder takes it for its own copy ([`Store::claimed_copies`]). A
+    /// message no longer in `op` (finished or dropped meanwhile) is skipped.
+    /// The record goes with the message's row when the action finishes or
+    /// is dropped, and [`Store::set_op_target`] clears it with a new
+    /// `UIDVALIDITY`.
+    pub fn record_copied_uids(
+        &self,
+        copies: &[(OpId, MessageId, Option<u32>)],
+    ) -> Result<(), StoreError> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        for (op, message, uid) in copies {
+            tx.execute(
+                "UPDATE pending_op_messages SET copied_uid = ?3 \
+                 WHERE op_id = ?1 AND message_id = ?2",
+                params![op.0, message.0, uid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The destination UIDs recorded as copies ([`Store::record_copied_uids`])
+    /// by any queued move into `dest` whose recorded destination is at
+    /// `uidvalidity` (#2995), sorted: each already belongs to one message,
+    /// so no other takes it for its own copy.
+    pub fn claimed_copies(&self, dest: FolderId, uidvalidity: u32) -> Result<Vec<u32>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT pm.copied_uid FROM pending_op_messages pm \
+             JOIN pending_ops o ON o.id = pm.op_id \
+             WHERE o.dest_folder_id = ?1 AND o.target_uidvalidity = ?2 \
+             AND pm.copied_uid IS NOT NULL ORDER BY pm.copied_uid",
+        )?;
+        let rows = stmt.query_map(params![dest.0, uidvalidity], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for uid in rows {
+            out.push(narrow(uid?, "copied_uid")?);
         }
         Ok(out)
     }

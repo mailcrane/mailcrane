@@ -1454,6 +1454,16 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
     let any = |account_id: Option<i64>, query: &str| {
         engine.indexing_text_for_query(account_id, query.into())
     };
+    // Dropping a held run wakes its thread, but the run counts until that
+    // thread has ended: wait it out before a check it could flip (#3186).
+    let wait_run_ended = |what: &str, account_id: i64| {
+        wait_while_progressing(
+            what,
+            Duration::from_millis(10),
+            || 0,
+            || !engine.downloading_in_background(Some(account_id)),
+        );
+    };
 
     // Nothing runs: never "Still indexing.".
     assert!(!any(Some(ann.0), "lunch"));
@@ -1482,15 +1492,13 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
     let ben_run = engine.prefetch.hold_for_test(ben, ben_inbox);
     assert!(any(Some(ben.0), "lunch"));
     drop(archive_run);
-    wait_while_progressing(
-        "the archive run ending",
-        Duration::from_millis(10),
-        || 0,
-        || !engine.downloading_in_background(Some(ann.0)),
-    );
+    wait_run_ended("the archive run ending", ann.0);
     assert!(!any(Some(ann.0), "lunch"), "a run that ended says nothing");
     assert!(any(None, "lunch"), "the other account's run still counts");
     drop(ben_run);
+    // Keyed on ben's own account: with `None` it would pass while another
+    // account's run still counts.
+    wait_run_ended("ben's run ending", ben.0);
 
     // The inbox copy of a message whose Archive copy is searched is no
     // unsearched text: the run for that inbox has nothing to index for the
@@ -1499,6 +1507,7 @@ fn indexing_text_for_query_follows_the_folder_the_run_covers() {
     assert!(!any(Some(cy.0), "lunch"), "the Archive copy is searched");
     assert!(!any(None, "lunch"));
     drop(cy_run);
+    wait_run_ended("cy's run ending", cy.0);
 
     // A dropped text is unsearched, but no run brings it while the budget
     // is full: the line says nothing about getting it (#2890).

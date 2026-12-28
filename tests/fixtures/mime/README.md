@@ -88,3 +88,9 @@ their own `Received`, so the app trusts it once they are APPENDed. Their link's
 host is under `.invalid` (RFC 6761 §6.4), so every one-click request fails to
 connect: QA uses them for the network-failure cases on a device. The first
 also offers a mailto to fall back to; the second offers nothing else.
+
+`unsubscribe-http-only.eml` offers only a plain `http:` unsubscribe page,
+`<http://lists.example.org/u?id=1>`, with `List-Unsubscribe-Post:
+List-Unsubscribe=One-Click` (#3160). The app offers the page in the browser
+after a confirmation with the "Not secure" warning, and never one-click: RFC
+8058 §3.1 posts only to `https:`.

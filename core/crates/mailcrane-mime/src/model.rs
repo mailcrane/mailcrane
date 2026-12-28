@@ -106,9 +106,13 @@ pub struct ParsedMessage {
     pub in_reply_to: Vec<String>,
     /// References ids without angle brackets.
     pub references: Vec<String>,
-    /// List-Unsubscribe as written (RFC 2369), cleaned of CR, LF and NUL.
-    pub list_unsubscribe: Option<String>,
-    /// List-Unsubscribe-Post as written (RFC 8058), cleaned.
+    /// Every non-empty List-Unsubscribe line as written (RFC 2369), cleaned
+    /// of CR, LF and NUL, in header order (#3160). Each line is a header of
+    /// its own and is parsed on its own. The last one is the instance a DKIM
+    /// signature covers (RFC 6376 §5.4.2); a relay adds lines above it.
+    pub list_unsubscribe: Vec<String>,
+    /// List-Unsubscribe-Post as written (RFC 8058), cleaned; several lines
+    /// joined with `, ` in header order.
     pub list_unsubscribe_post: Option<String>,
     /// The id part of List-Id (RFC 2919), lower-case: `list.example.org`
     /// from `Name <list.example.org>`.
