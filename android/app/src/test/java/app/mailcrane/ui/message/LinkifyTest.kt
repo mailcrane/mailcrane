@@ -4,6 +4,7 @@ import androidx.compose.ui.text.LinkAnnotation
 import app.mailcrane.ui.compose.MailtoResult
 import app.mailcrane.ui.compose.parseMailto
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneOffset
@@ -310,6 +311,46 @@ class LinkifyTest {
         // VARIATION SELECTOR-16 is part of how emoji are written, as ZWJ is; it hides nothing.
         val flag = "https://example.org/\uD83C\uDFF3\uFE0F\u200D\uD83C\uDF08"
         assertEquals(listOf(flag to flag), links(flag))
+    }
+
+    /** The flag of Scotland: U+1F3F4, the tags "gbsct" and the cancel tag (UTS #51 ED-14a). */
+    private val scotland =
+        "\uD83C\uDFF4" + "gbsct".map { String(Character.toChars(0xE0000 + it.code)) }.joinToString("") +
+            String(Character.toChars(0xE007F))
+
+    /** [url] linked whole, to itself. */
+    private fun whole(url: String) = listOf(url to url)
+
+    @Test
+    fun a_flag_tag_sequence_keeps_a_link_whole() {
+        // Its tags draw the flag, so they hide nothing (#3159 review); the link goes on after it.
+        val link = "https://example.org/teams/$scotland/x"
+        assertEquals(whole(link), links("see $link now"))
+        assertEquals(whole(link), links(link))
+        val two = "https://example.org/$scotland$scotland"
+        assertEquals(whole(two), links(two))
+        // A black flag with no tags is an ordinary character in a link.
+        assertEquals(whole("https://example.org/\uD83C\uDFF4/x"), links("https://example.org/\uD83C\uDFF4/x"))
+    }
+
+    @Test
+    fun a_tag_outside_a_flag_still_ends_the_link() {
+        val tag = String(Character.toChars(0xE0067))
+        // After the flag, or with no flag before it, or a flag with no cancel tag: hidden.
+        assertEquals(whole("https://example.org/$scotland"), links("https://example.org/$scotland${tag}b"))
+        assertEquals(whole("https://example.org/a"), links("https://example.org/a${tag}b"))
+        assertEquals(whole("https://example.org/\uD83C\uDFF4"), links("https://example.org/\uD83C\uDFF4${tag}b"))
+    }
+
+    @Test
+    fun a_flag_tag_sequence_is_kept_in_a_file_name_and_the_preview() {
+        assertEquals("$scotland.pdf", oneLine("$scotland.pdf"))
+        assertEquals("https://example.org/$scotland", shownLinkUrl("https://example.org/$scotland"))
+        assertFalse(holdsLinkStops("https://example.org/$scotland"))
+        // A stray tag next to the flag is still dropped, and still counts.
+        val stray = "https://example.org/$scotland" + String(Character.toChars(0xE0041))
+        assertEquals("https://example.org/$scotland", shownLinkUrl(stray))
+        assertTrue(holdsLinkStops(stray))
     }
 
     @Test

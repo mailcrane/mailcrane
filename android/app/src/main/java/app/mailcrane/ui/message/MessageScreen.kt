@@ -1489,8 +1489,11 @@ private const val SPOKEN_EXTENSION_MAX = 10
 /** Line breaks, tabs and other control characters, which [oneLine] turns into a space. */
 private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
 
-/** Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. */
-private val BIDI_CONTROLS = Regex("[$LINK_STOP_CHARS\\u200C\\u200D]")
+/**
+ * Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. A flag's tag
+ * sequence ([EMOJI_TAG_SEQUENCE], group 1) is matched first so it can be kept whole.
+ */
+private val BIDI_CONTROLS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS\\u200C\\u200D]")
 
 /**
  * The bidi controls and invisible characters that end a plain-text link and that the link preview drops (#1964), as
@@ -1500,18 +1503,33 @@ private val BIDI_CONTROLS = Regex("[$LINK_STOP_CHARS\\u200C\\u200D]")
  * non-joiner and joiner (U+200C, U+200D): they reorder nothing and are ordinary parts of words in Persian, Indic
  * scripts and emoji, so a link keeps them (#1964 review). Also left out, for the same reason: the variation selectors
  * (U+180B-U+180D and U+180F in Mongolian, U+FE00-U+FE0F after an emoji, U+E0100-U+E01EF in CJK). The class is read
- * by code point (`\\x{...}`), so a tag character (U+E0000-U+E007F) ends a link whole rather than half a surrogate pair.
+ * by code point (`\\x{...}`), so a tag character (U+E0000-U+E007F) ends a link whole rather than half a surrogate pair;
+ * the tags of a flag ([EMOJI_TAG_SEQUENCE]) are kept.
  */
 private const val LINK_STOP_CHARS =
     "\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180E\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2060-\\u206F" +
         "\\u3164\\uFEFF\\uFFA0\\uFFF0-\\uFFF8\\x{1BCA0}-\\x{1BCA3}\\x{1D173}-\\x{1D17A}\\x{E0000}-\\x{E00FF}" +
         "\\x{E01F0}-\\x{E0FFF}"
 
-/** [LINK_STOP_CHARS] as a pattern, for the link preview. */
-internal val LINK_STOPS = Regex("[$LINK_STOP_CHARS]")
+/**
+ * An emoji tag sequence (UTS #51 ED-14a): the black flag U+1F3F4, tag characters (U+E0020-U+E007E) and the cancel tag
+ * U+E007F, as the flags of England, Scotland and Wales are written. Its tags are part of a visible flag, not hidden, so
+ * a link, the preview and a file name keep the sequence whole; a tag anywhere else is still hidden (#3159 review).
+ */
+private const val EMOJI_TAG_SEQUENCE = "\\x{1F3F4}[\\x{E0020}-\\x{E007E}]+\\x{E007F}"
+
+/** [LINK_STOP_CHARS] as a pattern, for the link preview; a flag's tag sequence is group 1, so it can be kept. */
+private val LINK_STOPS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS]")
+
+/** [url] without the characters [LINK_STOP_CHARS] lists, a flag's tag sequence kept whole. */
+internal fun dropLinkStops(url: String): String = url.replace(LINK_STOPS) { it.groupValues[1] }
+
+/** Whether [url] holds a character [dropLinkStops] drops. */
+internal fun holdsLinkStops(url: String): Boolean = LINK_STOPS.findAll(url).any { it.groups[1] == null }
 
 /** [name] on one line, as it is shown and read: "invoice\u202Etxt.exe" can't pass for "invoiceexe.txt". */
-internal fun oneLine(name: String): String = name.replace(BIDI_CONTROLS, "").replace(LINE_BREAKERS, " ").trim()
+internal fun oneLine(name: String): String =
+    name.replace(BIDI_CONTROLS) { it.groupValues[1] }.replace(LINE_BREAKERS, " ").trim()
 
 /**
  * A file name as TalkBack reads it: whole up to [SPOKEN_FILE_NAME_MAX] characters, else its start and its
@@ -1815,7 +1833,8 @@ internal fun formatFullDate(
 // wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """(?:\b|(?<=[$LINK_STOP_CHARS]))(?i:https?://|www\.)[^\s<>"$LINK_STOP_CHARS]+""" +
+        """(?:\b|(?<=[$LINK_STOP_CHARS]))(?i:https?://|www\.)$LINK_CHAR+""" +
+            """(?:(?:$EMOJI_TAG_SEQUENCE|\x{1F3F4})$LINK_CHAR*){0,$MAX_LINK_FLAGS}""" +
             """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
             """\.[A-Za-z]{2,}\b""",
     ).toPattern()
@@ -1827,6 +1846,19 @@ private val LINK =
  * one shown (#2250 review).
  */
 private const val MAX_DOMAIN = 253
+
+/**
+ * A character a web link takes, other than the black flag U+1F3F4: [LINK] takes that on its own or with its tags
+ * ([EMOJI_TAG_SEQUENCE]), so the tags aren't left to end the link.
+ */
+private const val LINK_CHAR = """[^\s<>"$LINK_STOP_CHARS\x{1F3F4}]"""
+
+/**
+ * The most black flags (U+1F3F4), with or without their tags ([EMOJI_TAG_SEQUENCE]), one plain-text link takes; the
+ * link ends before the next one. The bound keeps the JVM regex engine, which recurses once per repeat of a group, off
+ * a deep stack (#2250).
+ */
+private const val MAX_LINK_FLAGS = 16
 
 /**
  * Whether the run of domain characters (letters, digits, "." and "-") after the "@" at [at] in

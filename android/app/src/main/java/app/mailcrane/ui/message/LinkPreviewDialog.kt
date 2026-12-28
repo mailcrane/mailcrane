@@ -24,7 +24,7 @@ import app.mailcrane.core.LinkWarning
 import app.mailcrane.ui.text.ltrIsolate
 
 /** [url] as the dialog shows it: no bidi control or zero-width character reorders or hides part of it (#1964). */
-internal fun shownLinkUrl(url: String): String = url.replace(LINK_STOPS, "")
+internal fun shownLinkUrl(url: String): String = dropLinkStops(url)
 
 /**
  * Shows where a link goes before it opens (M5-07). Everything shown, the host and each warning,
