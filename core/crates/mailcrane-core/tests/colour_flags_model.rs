@@ -245,10 +245,21 @@ fn db_path(dir: &Path) -> PathBuf {
     dir.join("m.db")
 }
 
+/// The client's wait for each IMAP command (#3174). The fake server is local, so a command
+/// answers in milliseconds; 2 s was tripped on a loaded Windows runner, the case failed, and
+/// every shrink step tripped it again until nextest's 600 s limit. 15 s leaves load no room to
+/// fail a case, while a real hang still fails in 15 s. It is a client-side wait only:
+/// [`Step::AdvanceTime`] moves the model's clock and calls the server's autologout directly.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The most time proptest spends shrinking a failing case (#3174): past it, the smallest case
+/// found so far is reported with its seed, well inside nextest's 600 s limit.
+const MAX_SHRINK_TIME_MS: u32 = 120_000;
+
 async fn connect(imap: &FakeImap) -> Session {
     let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
         .with_extra_root_cert(imap.root_cert_der().to_vec());
-    config.command_timeout = Duration::from_millis(2000);
+    config.command_timeout = COMMAND_TIMEOUT;
     Session::connect(&config, USER, &Secret::new(PASSWORD))
         .await
         .expect("connects")
@@ -1004,7 +1015,12 @@ fn cases() -> u32 {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: cases(), max_shrink_iters: 4096, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig {
+        cases: cases(),
+        max_shrink_iters: 4096,
+        max_shrink_time: MAX_SHRINK_TIME_MS,
+        ..ProptestConfig::default()
+    })]
     #[test]
     fn colour_flags_hold_their_invariants(case in case()) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");

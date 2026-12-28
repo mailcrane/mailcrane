@@ -76,6 +76,16 @@ async fn connect(imap: &FakeImap) -> Session {
     connect_within(imap, Duration::from_millis(500)).await
 }
 
+/// The command timeout of the property tests' sessions (#3174). 500 ms is tight on a loaded
+/// runner: one late answer fails the case, and every shrink step can miss it again, so the
+/// run never ends. The fake server is local; 15 s leaves load no room to fail a case, while a
+/// real hang still fails in 15 s.
+const PROPERTY_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The most time proptest spends shrinking a failing case (#3174): past it, the smallest case
+/// found so far is reported with its seed, well inside nextest's 600 s limit.
+const MAX_SHRINK_TIME_MS: u32 = 120_000;
+
 /// [`connect`] with another command timeout: a flood of untagged responses
 /// takes longer than 500 ms to read in a debug build (#1510).
 async fn connect_within(imap: &FakeImap, command_timeout: Duration) -> Session {
@@ -539,7 +549,7 @@ async fn run_strategy(quirk: Option<Quirk>, rounds: &[Vec<Op>]) -> Vec<RemoteFla
     let imap = fake(START, quirk, &[]).await;
     let (store, account, folder) = setup();
     let events = Events::default();
-    let mut session = connect(&imap).await;
+    let mut session = connect_within(&imap, PROPERTY_COMMAND_TIMEOUT).await;
     synced(&store, &mut session, &events, account, folder).await;
     let mut next = START;
     for ops in rounds {
@@ -557,7 +567,11 @@ async fn run_strategy(quirk: Option<Quirk>, rounds: &[Vec<Op>]) -> Vec<RemoteFla
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(8))]
+    #![proptest_config(ProptestConfig {
+        cases: 8,
+        max_shrink_time: MAX_SHRINK_TIME_MS,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn every_strategy_leaves_the_store_matching_the_server(
@@ -1350,7 +1364,7 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
     let imap = fake(START, quirk, &[]).await;
     let (store, account, folder) = setup();
     let events = Events::default();
-    let mut session = connect(&imap).await;
+    let mut session = connect_within(&imap, PROPERTY_COMMAND_TIMEOUT).await;
     synced(&store, &mut session, &events, account, folder).await;
     let mut next = START;
     let mut acted: Vec<mailcrane_store::MessageId> = Vec::new();
@@ -1574,7 +1588,11 @@ async fn a_skip_without_a_uid_keeps_the_old_modseq_and_asks_again() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(ProptestConfig {
+        cases: 16,
+        max_shrink_time: MAX_SHRINK_TIME_MS,
+        ..ProptestConfig::default()
+    })]
 
     /// #659 review's oracle: whatever the interleaving of local actions,
     /// undo, replay, remote changes, syncs and modseq resets, once nothing is
