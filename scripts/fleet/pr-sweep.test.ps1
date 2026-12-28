@@ -2472,6 +2472,166 @@ Check (-not (Merge-PrPages $prData2 { param($After) $null })) '#2859: no first p
 Check (-not (Merge-PrPages ([pscustomobject]@{ data = $null }) { param($After) [pscustomobject]@{ pageInfo = $null; nodes = @() } })) '#2859: an answer with no repository fails the read, not throws'
 Check ($oldShape -match 'first: 100' -and $oldShape -match 'files\(first: 100\)') '#2859: the old shape was built (it holds the 100 PRs and their files)'
 
+# MERGE-GROUP FAIL (#3191): the failing test of a failed merge-queue run, named from the job log, with one Flaky: issue.
+# The expected texts are literals from the captured #3186 log (run 52234089879, PR 3170, job windows (4/4)), not the parser's output.
+$mgLog = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures/merge-group-fail/windows-4-4.log'))
+$mgNow = [datetime]::Parse('2026-12-28T08:00:00Z').ToUniversalTime()
+$mgTest = 'mailcrane-ffi sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers'
+$mgSeg = 'indexing_text_for_query_follows_the_folder_the_run_covers'
+$mgLink = 'https://github.com/mailcrane/mailcrane/actions/runs/52234089879'
+$mgBranch = 'gh-readonly-queue/main/pr-3170-a974280bd2aaa670295dfd7c9150620c0a066b32'
+$mgRun = { param($id = 52234089879, $conclusion = 'cancelled', $branch = $mgBranch, $attempt = 1, $event = 'merge_group')
+    New-FlRun $id $conclusion $event ('a' * 40) '2026-12-28T05:50:00Z' $attempt $branch }
+# The real run's jobs: windows (4/4) failed in its nextest step, the others were cancelled, ci-ok failed.
+$mgJobs = @(
+    (New-FlJob 161529324608 'windows (4/4)'),
+    (New-FlJob 161529324606 'windows (1/4)' 'Run cargo xtask ci --strict --only test' 'cancelled'),
+    (New-FlJob 161539412126 'ci-ok' 'Every needed job passed'))
+function Invoke-Mg($Fix, $State = $null, $Now = $mgNow, $IoPatch = @{}) {
+    if (-not $State) { $State = Read-FlakyState '' }
+    $io = New-FlakyFixtureIo (ConvertTo-FlFixture $Fix)
+    foreach ($k in $IoPatch.Keys) { $io[$k] = $IoPatch[$k] }
+    $null = Get-FlakeTestRows $io $State $Now
+    $res = Get-MergeGroupFailRows $io $State $Now 'mailcrane/mailcrane'
+    $w = & $io.Writes
+    return [pscustomobject]@{ Rows = @($res.Rows); Notes = @($res.Notes); Writes = @($w); State = $State }
+}
+$mgBase = @{ flakyRuns = @((& $mgRun)); flakyJobs = @{ '52234089879/1' = $mgJobs }; flakyLogs = @{ '161529324608' = $mgLog }; flakyIssues = @{} }
+
+# (1) the real log: one row naming PR 3170, the job and the test; no issue yet, so one is opened.
+$mgNames = Get-FlakyTestNames $mgLog
+Check (($mgNames -join '|') -eq $mgTest) "MERGE-GROUP FAIL: the real nextest line with its ( 679/1378) counter names the test (got '$($mgNames -join '|')')"
+$mg1 = Invoke-Mg $mgBase
+Check ($mg1.Rows.Count -eq 1 -and $mg1.Rows[0].text -eq "MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  filed #900001 (opened)  $mgLink") "MERGE-GROUP FAIL: the real log gives one row and opens its issue (got '$(@($mg1.Rows).text -join ' | ')')"
+Check ($mg1.Writes.Count -eq 1 -and $mg1.Writes[0].Kind -eq 'open' -and $mg1.Writes[0].Title -eq "Flaky: ``$mgTest``" -and (@($mg1.Writes[0].Labels) -join ',') -eq 'bug,fleet' -and $mg1.Writes[0].Body.Contains($mgLink) -and $mg1.Writes[0].Body.Contains('PR 3170') -and $mg1.Writes[0].Body -notmatch '#3170') "MERGE-GROUP FAIL: one Flaky: issue opened, labels bug and fleet, with the run link and no PR link (got $(@($mg1.Writes) | ConvertTo-Json -Compress))"
+# Without writes allowed, the row is UNFILED and flagged.
+$savedMax = $FlakyMaxWrites; $FlakyMaxWrites = 0
+$mg1u = Invoke-Mg $mgBase
+$FlakyMaxWrites = $savedMax
+Check ($mg1u.Rows.Count -eq 1 -and $mg1u.Rows[0].text -eq "MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  UNFILED (issue not filed (limit))  $mgLink" -and $mg1u.Rows[0].flagged -and $mg1u.Writes.Count -eq 0) "MERGE-GROUP FAIL: over the write limit the row is UNFILED and flagged (got '$(@($mg1u.Rows).text)')"
+# Idempotent: the same state swept again (and 2 h later, the issue cache gone) writes nothing more.
+$mg1b = Invoke-Mg $mgBase $mg1.State $mgNow.AddMinutes(5)
+$mg1c = Invoke-Mg $mgBase $mg1.State $mgNow.AddHours(2)
+Check ($mg1b.Writes.Count -eq 0 -and $mg1c.Writes.Count -eq 0 -and $mg1b.Rows[0].text -eq "MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  filed #900001  $mgLink" -and $mg1c.Rows.Count -eq 1) "MERGE-GROUP FAIL: a second sweep of the same run writes nothing (got $($mg1b.Writes.Count)+$($mg1c.Writes.Count) writes, '$(@($mg1b.Rows).text)')"
+# Attempt 2 of the same run, failing the same way: the run was written already.
+$mgFix2 = @{ flakyRuns = @((& $mgRun 52234089879 'failure' $mgBranch 2)); flakyJobs = @{ '52234089879/2' = $mgJobs }; flakyLogs = @{ '161529324608' = $mgLog }; flakyIssues = @{} }
+$mg1d = Invoke-Mg $mgFix2 $mg1.State $mgNow.AddHours(3)
+Check ($mg1d.Writes.Count -eq 0 -and $mg1d.Rows.Count -eq 1 -and $mg1d.Rows[0].attempt -eq 2) 'MERGE-GROUP FAIL: a re-run attempt of the same run adds no second issue or comment'
+
+# (2) an open Flaky: issue by a member names the test: one comment with the run link, and only once.
+$mgOpen = @{ $mgSeg = @(@{ number = 3200; title = "Flaky: $mgSeg on Windows"; state = 'OPEN'; authorAssociation = 'MEMBER'; closedAt = $null }) }
+$mg2 = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen; flakyComments = @{ '3200' = @('first seen in run 1') } })
+Check ($mg2.Rows[0].text -eq "MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  filed #3200 (run link added)  $mgLink" -and -not $mg2.Rows[0].flagged) "MERGE-GROUP FAIL: an open issue gets the run link (got '$($mg2.Rows[0].text)')"
+Check ($mg2.Writes.Count -eq 1 -and $mg2.Writes[0].Kind -eq 'comment' -and $mg2.Writes[0].Number -eq 3200 -and $mg2.Writes[0].Body.Contains($mgLink)) 'MERGE-GROUP FAIL: one comment on the open issue, none opened'
+$mg2b = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen }) $mg2.State $mgNow.AddHours(2)
+Check ($mg2b.Writes.Count -eq 0 -and $mg2b.Rows[0].text -match 'filed #3200  ') 'MERGE-GROUP FAIL: the same run on the next sweep adds no second comment'
+$mg2c = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen; flakyComments = @{ '3200' = @("seen in $mgLink") } })
+Check ($mg2c.Writes.Count -eq 0 -and $mg2c.Rows[0].text -match 'filed #3200  ') 'MERGE-GROUP FAIL: a comment that already has the run link is not repeated (a lost cache)'
+# An issue by an outside author doesn't count: a new one is opened.
+$mg2d = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = @{ $mgSeg = @(@{ number = 3201; title = "Flaky: $mgSeg"; state = 'OPEN'; authorAssociation = 'NONE'; closedAt = $null }) } })
+Check ($mg2d.Writes.Count -eq 1 -and $mg2d.Writes[0].Kind -eq 'open') 'MERGE-GROUP FAIL: an outside author''s issue is not the one'
+
+# (3) a closed issue (closed before the run): a new one, linking it, never reopened.
+$mg3 = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = @{ $mgSeg = @(@{ number = 3100; title = "Flaky: $mgSeg"; state = 'CLOSED'; authorAssociation = 'OWNER'; closedAt = '2026-12-20T00:00:00Z' }) } })
+Check ($mg3.Writes.Count -eq 1 -and $mg3.Writes[0].Kind -eq 'open' -and $mg3.Writes[0].Body.Contains('#3100') -and $mg3.Rows[0].text -match 'filed #900001 \(opened\)') "MERGE-GROUP FAIL: a closed issue gets a new one that links it (got $(@($mg3.Writes) | ConvertTo-Json -Compress))"
+
+# (4) two tests in one job: two rows, two issues; one test in test and windows: two rows, one issue.
+$mgTwoLog = "        FAIL [   1.0s] a-bin sync::tests::one_a`n        FAIL [   2.0s] ( 2/9) a-bin sync::tests::one_b"
+$mg4 = Invoke-Mg @{ flakyRuns = @((& $mgRun 400)); flakyJobs = @{ '400/1' = @((New-FlJob 4001 'test')) }; flakyLogs = @{ '4001' = $mgTwoLog }; flakyIssues = @{} }
+Check ($mg4.Rows.Count -eq 2 -and @($mg4.Writes | Where-Object { $_.Kind -eq 'open' }).Count -eq 2 -and (@($mg4.Rows | ForEach-Object { $_.test }) -join '|') -eq 'a-bin sync::tests::one_a|a-bin sync::tests::one_b') "MERGE-GROUP FAIL: two failed tests in one job give two rows and two issues (got $($mg4.Rows.Count) rows, $($mg4.Writes.Count) writes)"
+$mgOneLog = '        FAIL [   1.0s] a-bin sync::tests::shared_one'
+$mg5 = Invoke-Mg @{ flakyRuns = @((& $mgRun 500)); flakyJobs = @{ '500/1' = @((New-FlJob 5001 'test'), (New-FlJob 5002 'windows (2/4)')) }; flakyLogs = @{ '5001' = $mgOneLog; '5002' = $mgOneLog }; flakyIssues = @{} }
+Check ($mg5.Rows.Count -eq 2 -and $mg5.Writes.Count -eq 1 -and (@($mg5.Rows | ForEach-Object { $_.job }) -join '|') -eq 'test|windows (2/4)' -and $mg5.Rows[1].text -match 'filed #900001  ') "MERGE-GROUP FAIL: one test failing in test and windows gives two rows and one issue (got $(@($mg5.Rows).text -join ' | '), $($mg5.Writes.Count) writes)"
+
+# -NoLedger (fixture, dry run): one issue within the sweep still, but nothing made up is kept in the cache.
+$mg5nState = Read-FlakyState ''
+$mg5nIo = New-FlakyFixtureIo (ConvertTo-FlFixture @{ flakyRuns = @((& $mgRun 500)); flakyJobs = @{ '500/1' = @((New-FlJob 5001 'test'), (New-FlJob 5002 'windows (2/4)')) }; flakyLogs = @{ '5001' = $mgOneLog; '5002' = $mgOneLog }; flakyIssues = @{} })
+$null = Get-FlakeTestRows $mg5nIo $mg5nState $mgNow
+$mg5n = Get-MergeGroupFailRows $mg5nIo $mg5nState $mgNow 'mailcrane/mailcrane' -NoLedger
+$mg5nW = & $mg5nIo.Writes
+Check (@($mg5n.Rows).Count -eq 2 -and @($mg5nW).Count -eq 1 -and $mg5nState.mgWritten.Count -eq 0 -and -not $mg5nState.issues['shared_one'].found) "MERGE-GROUP FAIL: -NoLedger writes once per test but keeps no write or made-up issue in the cache (got $(@($mg5nW).Count) writes, $($mg5nState.mgWritten.Count) ledger)"
+
+# (5) an Install toolchain failure, a run only cancelled, a successful one and a pull_request run: no row.
+$mg6 = Invoke-Mg @{ flakyRuns = @((& $mgRun 600 'failure'), (& $mgRun 601 'cancelled'), (& $mgRun 602 'success'), (& $mgRun 603 'failure' 'feature' 1 'pull_request'))
+    flakyJobs = @{ '600/1' = @((New-FlJob 6001 'test' 'Install toolchain')); '601/1' = @((New-FlJob 6011 'test' 'Run cargo xtask ci --strict --only test' 'cancelled')); '602/1' = @((New-FlJob 6021)); '603/1' = @((New-FlJob 6031)) }
+    flakyLogs = @{ '6001' = $mgOneLog; '6011' = $mgOneLog; '6021' = $mgOneLog; '6031' = $mgOneLog }; flakyIssues = @{} }
+Check ($mg6.Rows.Count -eq 0 -and $mg6.Writes.Count -eq 0) "MERGE-GROUP FAIL: a non-test step, a plain cancel, a pass and a PR run give no row (got '$(@($mg6.Rows).text -join ' | ')')"
+
+# (6) no test name in the log: a row that says so, no issue.
+$mg7 = Invoke-Mg @{ flakyRuns = @((& $mgRun 700 'failure')); flakyJobs = @{ '700/1' = @((New-FlJob 7001)) }; flakyLogs = @{ '7001' = 'error: could not compile' }; flakyIssues = @{} }
+Check ($mg7.Rows.Count -eq 1 -and $mg7.Rows[0].text -eq 'MERGE-GROUP FAIL PR #3170 test: (test not found in log)  no test name in the log  https://github.com/mailcrane/mailcrane/actions/runs/700' -and $mg7.Writes.Count -eq 0) "MERGE-GROUP FAIL: no test name gives a row and no issue (got '$(@($mg7.Rows).text)')"
+# A log that is gone (404): a note, no row, not cached.
+$mg7b = Invoke-Mg @{ flakyRuns = @((& $mgRun 701 'failure')); flakyJobs = @{ '701/1' = @((New-FlJob 7011)) }; flakyLogs = @{}; flakyIssues = @{} }
+Check ($mg7b.Rows.Count -eq 0 -and ($mg7b.Notes -join ' ') -match 'log of run 701 job test could not be read' -and -not $mg7b.State.logs.ContainsKey('701/1/7011')) "MERGE-GROUP FAIL: a gone log is a note, no row (got '$($mg7b.Notes -join ' | ')')"
+
+# (7) the sweep never touches the PR: every write is an issue open or a comment on a Flaky: issue.
+$allWrites = @($mg1.Writes) + @($mg2.Writes) + @($mg3.Writes) + @($mg4.Writes) + @($mg5.Writes)
+Check (@($allWrites | Where-Object { $_.Kind -notin 'open', 'comment' -or ($_.Kind -eq 'comment' -and $_.Number -eq 3170) -or ($_.Labels -and (@($_.Labels) | Where-Object { $_ -in 'agent-ready', 'needs-human' })) }).Count -eq 0) 'MERGE-GROUP FAIL: no write re-queues, labels or comments on the PR'
+
+# (8) gh failing on a read or a write: the row prints with "issue search failed", no throw, the other rows stay.
+$mg8 = Invoke-Mg $mgBase $null $mgNow @{ Issues = { param($n) $null } }
+Check ($mg8.Rows.Count -eq 1 -and $mg8.Rows[0].text -eq "MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  issue search failed  $mgLink" -and $mg8.Writes.Count -eq 0) "MERGE-GROUP FAIL: a failed search prints the row (got '$(@($mg8.Rows).text)')"
+$mg8b = Invoke-Mg (Merge-Fl $mgBase @{ flakyWriteFail = $true })
+Check ($mg8b.Rows.Count -eq 1 -and $mg8b.Rows[0].text -match 'issue search failed \(the issue could not be opened\)' -and $mg8b.State.mgWritten.Count -eq 0) "MERGE-GROUP FAIL: a failed write prints the row and is tried again next sweep (got '$(@($mg8b.Rows).text)')"
+Check ($mg8b.Rows[0].flagged) 'MERGE-GROUP FAIL: an issue that could not be opened flags the row (exit 1)'
+$mg8d = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen; flakyComments = @{ '3200' = @('x') }; flakyWriteFail = $true })
+Check ($mg8d.Rows.Count -eq 1 -and $mg8d.Rows[0].text -match 'the comment could not be written' -and $mg8d.Rows[0].flagged) "MERGE-GROUP FAIL: a comment that could not be written flags the row (got '$(@($mg8d.Rows).text)')"
+# Two tests that share a last segment are two writes in the ledger, not one.
+$mgSameSeg = "        FAIL [   1.0s] crate-a mod_x::it_parses`n        FAIL [   1.0s] crate-b mod_y::it_parses"
+$mg8e = Invoke-Mg (Merge-Fl $mgBase @{ flakyLogs = @{ '161529324608' = $mgSameSeg } })
+Check ($mg8e.Rows.Count -eq 2 -and $mg8e.Writes.Count -eq 2 -and $mg8e.State.mgWritten.Count -eq 2) "MERGE-GROUP FAIL: two tests with one last segment are written twice (got $($mg8e.Writes.Count) writes, $($mg8e.State.mgWritten.Count) ledger)"
+# An old run list (this sweep could not read one) writes nothing.
+$mg8fState = Read-FlakyState ''
+$mg8fState.listing = @{ at = $mgNow.AddDays(-8).ToString('o'); runs = @((& $mgRun)) }
+$mg8fIo = New-FlakyFixtureIo (ConvertTo-FlFixture $mgBase)
+$mg8fRes = Get-MergeGroupFailRows $mg8fIo $mg8fState $mgNow 'mailcrane/mailcrane'
+$mg8fW = & $mg8fIo.Writes
+Check (@($mg8fRes.Rows).Count -eq 0 -and @($mg8fW).Count -eq 0 -and (@($mg8fRes.Notes) -join ' ') -match 'run list could not be read') "MERGE-GROUP FAIL: an old run list gives no row and no write (got '$(@($mg8fRes.Notes) -join ' ')')"
+# A cache saved nested before #3191 (one job holding every id, a list in the name list) is dropped on read.
+$mgNestFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-mg-nest-$PID.json"
+try {
+    $nest = @{ jobs = @{ '1/1' = @{ at = $mgNow.ToString('o'); jobs = @(@{ Id = @('5001', '5002'); Name = @('a', 'b'); Step = @('s', 's') }) }; '2/1' = @{ at = $mgNow.ToString('o'); jobs = @(@{ Id = '7'; Name = 'test'; Step = 's' }) } }
+        logs = @{ '1/1/5' = @{ at = $mgNow.ToString('o'); names = @(, @('x y', 'x z')) }; '2/1/7' = @{ at = $mgNow.ToString('o'); names = @('x y') } } }
+    Set-Content -LiteralPath $mgNestFile -Encoding utf8 -Value ($nest | ConvertTo-Json -Depth 12)
+    $nestState = Read-FlakyState $mgNestFile
+    Check (-not $nestState.jobs.ContainsKey('1/1') -and $nestState.jobs.ContainsKey('2/1') -and -not $nestState.logs.ContainsKey('1/1/5') -and $nestState.logs.ContainsKey('2/1/7')) "MERGE-GROUP FAIL: nested cache entries from before the fix are dropped, others kept (jobs: $($nestState.jobs.Keys -join ','); logs: $($nestState.logs.Keys -join ','))"
+} finally { Remove-Item -LiteralPath $mgNestFile -ErrorAction SilentlyContinue }
+$mg8c = Invoke-Mg (Merge-Fl $mgBase @{ flakyIssues = $mgOpen }) $null $mgNow @{ Comments = { param($n) throw 'gh broke' } }
+Check ($mg8c.Rows.Count -eq 1 -and $mg8c.Rows[0].text -match 'issue search failed' -and $mg8c.Writes.Count -eq 0) 'MERGE-GROUP FAIL: a throwing comment read is a row, not an error'
+$mg8d = Invoke-Mg (Merge-Fl $mgBase @{ flakyRuns = @((& $mgRun), (& $mgRun 800 'failure')) }) $null $mgNow @{ Jobs = { param($id, $att) if ("$id" -eq '800') { throw 'boom' } else { , @($mgJobs) } } }
+Check ($mg8d.Rows.Count -eq 1 -and ($mg8d.Notes -join ' ') -match 'jobs of run 800') "MERGE-GROUP FAIL: a run whose jobs can't be read is a note; the other row stays (got $($mg8d.Rows.Count) rows)"
+
+# (9) a hostile test name: sanitised, capped at 200, and in code spans only.
+$mgEvil = "        FAIL [   1.0s] crate $esc[31mx::``@octocat``_#123_$('y' * 10000)"
+$mg9 = Invoke-Mg @{ flakyRuns = @((& $mgRun 900 'failure')); flakyJobs = @{ '900/1' = @((New-FlJob 9001)) }; flakyLogs = @{ '9001' = $mgEvil }; flakyIssues = @{} }
+$evilTitle = "$($mg9.Writes[0].Title)"
+Check ($mg9.Rows.Count -eq 1 -and $mg9.Rows[0].test.Length -le 200 -and $mg9.Rows[0].test -notmatch "\x1b" -and $evilTitle -match '^Flaky: `[^`]+`$' -and $evilTitle.Contains("'@octocat'") -and $mg9.Writes[0].Body -match '- Test: `[^`]+`') "MERGE-GROUP FAIL: a hostile name is sanitised, capped and kept in a code span (got '$evilTitle')"
+
+# (10) a branch not in the queue form: PR unknown, still a row; more than 5 failed tests: said in the row.
+$mg10 = Invoke-Mg @{ flakyRuns = @((& $mgRun 1000 'failure' 'gh-readonly-queue/main/not-a-pr')); flakyJobs = @{ '1000/1' = @((New-FlJob 10001)) }; flakyLogs = @{ '10001' = $mgOneLog }; flakyIssues = @{} }
+Check ($mg10.Rows.Count -eq 1 -and $mg10.Rows[0].text -match '^MERGE-GROUP FAIL PR unknown test: a-bin sync::tests::shared_one  ' -and $mg10.Writes[0].Body.Contains('- PR unknown')) "MERGE-GROUP FAIL: an odd branch is PR unknown (got '$(@($mg10.Rows).text)')"
+$mgSix = (1..6 | ForEach-Object { "        FAIL [   1.0s] a-bin t::many_$_" }) -join "`n"
+$mg11 = Invoke-Mg @{ flakyRuns = @((& $mgRun 1100 'failure')); flakyJobs = @{ '1100/1' = @((New-FlJob 11001)) }; flakyLogs = @{ '11001' = $mgSix }; flakyIssues = @{} }
+Check ($mg11.Rows.Count -eq 5 -and $mg11.Writes.Count -eq 5 -and $mg11.Rows[0].text -match '\(more than 5 tests failed; the first 5 are named\)$') "MERGE-GROUP FAIL: six failed tests give five rows that say there were more, and at most 5 writes (got $($mg11.Rows.Count) rows, $($mg11.Writes.Count) writes)"
+$mgSeven = @{ flakyRuns = @((& $mgRun 1100 'failure'), (& $mgRun 1101 'failure')); flakyJobs = @{ '1100/1' = @((New-FlJob 11001)); '1101/1' = @((New-FlJob 11011)) }; flakyLogs = @{ '11001' = $mgSix; '11011' = '        FAIL [   1.0s] a-bin t::seventh' }; flakyIssues = @{} }
+$mg12 = Invoke-Mg $mgSeven
+Check ($mg12.Writes.Count -eq 5 -and @($mg12.Rows | Where-Object { $_.text -match 'UNFILED \(issue not filed \(limit\)\)' }).Count -eq 1) "MERGE-GROUP FAIL: the sixth write in one sweep waits (got $($mg12.Writes.Count) writes)"
+
+# (11) the -Json fixture: the row prints and the issue write is recorded, not sent.
+$mgFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-mg-$PID.json"
+$mgStateFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-mg-state-$PID.json"
+try {
+    $mgData = $data | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    foreach ($k in $mgBase.Keys) { $mgData | Add-Member -NotePropertyName $k -NotePropertyValue $mgBase[$k] -Force }
+    $mgData | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $mgFile -Encoding utf8
+    $mgOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $mgFile -FlakyStateFile $mgStateFile -Now '2026-12-28T08:00:00Z') -join "`n"
+    Check ($mgOut.Contains("MERGE-GROUP FAIL PR #3170 windows (4/4): $mgTest  filed #900001 (opened)  $mgLink") -and $mgOut.Contains("pr-sweep: merge-group fail: recorded, not sent: open issue 'Flaky: ``$mgTest``'")) "MERGE-GROUP FAIL: -Json prints the row and the recorded write: $mgOut"
+    $mgJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $mgFile -Now '2026-12-28T08:00:00Z' -Out json) -join "`n" | ConvertFrom-Json
+    Check (@($mgJson.mergeGroupFail).Count -eq 1 -and $mgJson.mergeGroupFail[0].pr -eq '3170' -and @($mgJson.mergeGroupWrites).Count -eq 1) '-Out json carries mergeGroupFail and mergeGroupWrites'
+} finally {
+    Remove-Item -LiteralPath $mgFile, $mgStateFile -ErrorAction SilentlyContinue
+}
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
