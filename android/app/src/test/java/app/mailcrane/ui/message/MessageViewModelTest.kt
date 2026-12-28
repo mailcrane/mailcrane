@@ -443,8 +443,15 @@ private class FakeMessageCore(
 
     override suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? = unsubscribe
 
+    /** The next one-click request waits for this before it ends (#3181 self-review). */
+    var holdOneClick: CompletableDeferred<Unit>? = null
+
     override suspend fun oneClickUnsubscribe(messageId: Long): OneClickResult {
         calls += "oneClick"
+        holdOneClick?.let {
+            holdOneClick = null
+            it.await()
+        }
         unsubscribeFailure?.let { throw it }
         return oneClickResult
     }
@@ -2674,6 +2681,60 @@ class MessageViewModelTest {
                 vm.effects.first(),
             )
             assertEquals(2, core.calls.count { it == "oneClick" })
+        }
+
+    /**
+     * #3181 self-review: a reload while the request runs doesn't lose the drop. The redirect ends while the screen
+     * is loading; the reloaded options leave one-click out, and the notice points to the email.
+     */
+    @Test
+    fun aReloadDuringTheRequestKeepsOneClickDropped() =
+        runTest {
+            val requestGate = CompletableDeferred<Unit>()
+            val loadGate = CompletableDeferred<Unit>()
+            val core =
+                FakeMessageCore().apply {
+                    unsubscribe = UnsubscribeInfo("news@example.net", true, mailto, null)
+                    oneClickResult = OneClickResult.REDIRECTED
+                    holdOneClick = requestGate
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            vm.unsubscribe()
+            core.holdGet = loadGate
+            vm.load()
+            requestGate.complete(Unit)
+            assertEquals(MessageEffect.Unsubscribed(OneClickOutcome.Redirected, true), vm.effects.first())
+            loadGate.complete(Unit)
+            assertEquals(UnsubscribeMethod.EMAIL, unsubscribeMethod(ready(vm).unsubscribe!!))
+        }
+
+    /**
+     * #3181 self-review: a drop is kept across a reload only when there is another way to use, and never for a
+     * failure on this side (the message couldn't be read): a reload offers one-click again then, as before.
+     */
+    @Test
+    fun aDropWithNothingToUseInsteadEndsWithAReload() =
+        runTest {
+            val cases =
+                listOf(
+                    UnsubscribeInfo("news@example.net", true, null, null) to UnsubscribeFailure.Refused(503u),
+                    UnsubscribeInfo("news@example.net", true, mailto, null) to UnsubscribeFailure.Storage(),
+                )
+            for ((info, failure) in cases) {
+                val core =
+                    FakeMessageCore().apply {
+                        unsubscribe = info
+                        unsubscribeFailure = failure
+                    }
+                val vm = messageViewModel(core)
+                ready(vm)
+                vm.unsubscribe()
+                vm.effects.first()
+                assertFalse("$failure", ready(vm).unsubscribe!!.oneClick)
+                vm.load()
+                assertEquals("$failure", UnsubscribeMethod.ONE_CLICK, unsubscribeMethod(ready(vm).unsubscribe!!))
+            }
         }
 
     /** #3181 review: with no other way, one-click is kept after any number of connection failures: nothing else. */

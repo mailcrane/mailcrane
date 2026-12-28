@@ -797,12 +797,17 @@ class MessageViewModel
         /** This message's unsubscribe email couldn't be sent (#3162): its web page is offered instead, if it has one. */
         private var unsubscribeEmailFailed = false
 
-        /** One-click requests in a row that ended with no connection or no answer (#3181 review). */
+        /**
+         * One-click requests in a row that ended with no connection or no answer (#3181 review), for
+         * [oneClickUnreachedId]: a follow to the message's copy starts again.
+         */
         private var oneClickUnreached = 0
+        private var oneClickUnreachedId = 0L
 
         /**
          * One-click was dropped for the message's other ways (#3161): kept across a reload, so the next tap still
-         * uses them and the notice that pointed there stays true.
+         * uses them and the notice that pointed there stays true. Not set when there is nothing else to use, or for
+         * a failure on this side ([OneClickOutcome.Failed]): a reload offers one-click again then.
          */
         private var oneClickDropped = false
 
@@ -1449,6 +1454,7 @@ class MessageViewModel
             when (unsubscribeMethod(info, canEmail)) {
                 UnsubscribeMethod.ONE_CLICK -> {
                     _state.value = ready.copy(unsubscribing = true)
+                    val requestedId = messageId
                     viewModelScope.launch {
                         val outcome =
                             try {
@@ -1459,25 +1465,31 @@ class MessageViewModel
                             } catch (failure: UnsubscribeFailure) {
                                 oneClickOutcomeOf(failure)
                             }
+                        if (oneClickUnreachedId != requestedId) oneClickUnreached = 0
+                        oneClickUnreachedId = requestedId
                         oneClickUnreached = if (outcome.retries) oneClickUnreached + 1 else 0
-                        var left: UnsubscribeInfo? = null
-                        (_state.value as? MessageState.Ready)?.let {
-                            // Confirmed: no button any more. No connection or no answer: one-click is tried again on
-                            // the next tap, up to ONE_CLICK_TRIES in a row when there is another way (#3181 review).
-                            // Anything else, a redirect included: the other methods (#3161).
-                            val keep = outcome.retries && (oneClickUnreached < ONE_CLICK_TRIES || !hasOtherWay(info))
-                            left =
+                        // Decided on the options shown now, which a reload while the request ran may have replaced,
+                        // and kept whether or not the screen is loading (#3181 self-review). Confirmed: no button any
+                        // more. No connection or no answer: one-click is tried again on the next tap, up to
+                        // ONE_CLICK_TRIES in a row when there is another way (#3181 review). Anything else, a redirect
+                        // included: the other methods (#3161).
+                        val shown = (_state.value as? MessageState.Ready)
+                        val other = hasOtherWay(shown?.unsubscribe ?: info)
+                        val drop =
+                            outcome != OneClickOutcome.Confirmed &&
+                                !(outcome.retries && (oneClickUnreached < ONE_CLICK_TRIES || !other))
+                        if (drop && other && outcome != OneClickOutcome.Failed) oneClickDropped = true
+                        shown?.let {
+                            val left =
                                 when {
                                     outcome == OneClickOutcome.Confirmed -> null
-                                    keep -> it.unsubscribe
-                                    else -> {
-                                        oneClickDropped = true
-                                        it.unsubscribe?.copy(oneClick = false)
-                                    }
+                                    drop -> it.unsubscribe?.copy(oneClick = false)
+                                    else -> it.unsubscribe
                                 }
                             _state.value = it.copy(unsubscribing = false, unsubscribe = left)
                         }
-                        val otherWay = left?.let { l -> !l.oneClick && hasOtherWay(l) } == true
+                        // The next tap uses the other way: on the screen now, or on the reloaded one.
+                        val otherWay = drop && other && (shown != null || oneClickDropped)
                         effects.post(MessageEffect.Unsubscribed(outcome, otherWay))
                     }
                 }
