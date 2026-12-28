@@ -37,6 +37,7 @@ import app.mailcrane.core.WidgetSnapshot
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.widgetSnapshot
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.ui.messagelist.shownSubject
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -64,6 +65,18 @@ data class WidgetContent(
     val messages: List<WidgetMessage>,
     val hideContent: Boolean,
 )
+
+/** The subject line [m] shows: a placeholder's (#3214) says it couldn't be read (#3219 review). */
+internal fun widgetSubject(
+    m: WidgetMessage,
+    string: (Int) -> String,
+): String =
+    shownSubject(
+        m.subject,
+        m.unreadable,
+        noSubject = string(R.string.message_no_subject),
+        unreadableSubject = string(R.string.message_unreadable_subject),
+    )
 
 /** The widget's content from a snapshot; with [hideContent], messages are left out entirely. */
 fun widgetContent(
@@ -159,7 +172,7 @@ private fun WidgetBody(
                         maxLines = 1,
                     )
                     Text(
-                        text = m.subject.ifBlank { context.getString(R.string.message_no_subject) },
+                        text = widgetSubject(m, context::getString),
                         style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant),
                         maxLines = 1,
                     )

@@ -116,6 +116,11 @@ pub struct MessageSummary {
     /// one the read took in from the older end.
     #[uniffi(default = 0)]
     pub arrival: i64,
+    /// A placeholder for a message whose headers couldn't be read (#3214):
+    /// no sender or subject. The app shows its own words in the subject's
+    /// place.
+    #[uniffi(default = false)]
+    pub unreadable: bool,
 }
 
 /// Colours for account markers.
@@ -323,6 +328,7 @@ impl From<MessageHeader> for MessageSummary {
                 d.keywords_json.clone(),
                 m.local_keywords_json.clone(),
             ]),
+            unreadable: m.unreadable,
         }
     }
 }
@@ -619,6 +625,11 @@ pub struct MessageDetail {
     /// the app quotes the address instead.
     #[uniffi(default = "")]
     pub quote_name: String,
+    /// A placeholder for a message whose headers couldn't be read (#3214,
+    /// #3219 review): no sender or subject. The app shows its own words in
+    /// the subject's place.
+    #[uniffi(default = false)]
+    pub unreadable: bool,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -1082,6 +1093,7 @@ pub(crate) fn read_message(
         rule_sender: crate::sender::rule_addr(d.from_addr.as_deref().unwrap_or_default()),
         crypto_sender: crate::sender::crypto_addr(d.from_addr.as_deref().unwrap_or_default()),
         quote_name: String::new(),
+        unreadable: header.unreadable,
     };
     // A look-alike name stays only beside the banner that names it. With no
     // sender check (no body yet, or one that doesn't parse), or a check
@@ -1880,6 +1892,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_placeholder_row_is_listed_as_unreadable_in_its_place() {
+        // #3214: a message whose headers couldn't be read after the last
+        // attempt is listed, marked, between its neighbours, and counted read
+        // until its flags say otherwise.
+        let (_dir, path, folder) = setup();
+        let store = Store::open(&path).expect("store");
+        store
+            .upsert_message_headers(&[header(folder, 1, 1_000), header(folder, 3, 3_000)])
+            .expect("insert");
+        store.owe_headers(folder, &[2], false, 0).expect("owe");
+        store
+            .store_unreadable_placeholders(folder, &[2], 9_999)
+            .expect("placeholder");
+        drop(store);
+        let rows = list_messages(path.clone(), folder.0, 0, 10).expect("list");
+        assert_eq!(rows.len(), 3);
+        let placeholder = rows.iter().find(|r| r.unreadable).expect("placeholder");
+        assert_eq!(placeholder.subject, "");
+        assert_eq!(placeholder.from_addr, "");
+        assert_eq!(placeholder.date, 1_000);
+        assert!(placeholder.is_seen);
+        assert_eq!(rows.iter().filter(|r| r.unreadable).count(), 1);
+        // Opened, it is marked too, so the screen says what it is rather
+        // than showing an empty header (#3219 review).
+        let opened = get_message(path.clone(), placeholder.id, false).expect("message");
+        assert!(opened.unreadable);
+        assert_eq!(opened.subject, "");
+        let other = rows.iter().find(|r| !r.unreadable).expect("a real row");
+        assert!(
+            !get_message(path, other.id, false)
+                .expect("message")
+                .unreadable
+        );
+    }
+
+    #[test]
     fn names_never_carry_bidi_controls() {
         // "\u{202E}moc.elpmaxe@oec" would display as "ceo@example.com" (#314).
         let (_dir, path, folder) = setup();
@@ -2393,6 +2441,45 @@ Content-Type: text/html
         assert_eq!(m.to.len(), 1);
         assert_eq!(m.to[0].email, "bob@example.com");
         assert!(m.attachments.is_empty());
+    }
+
+    /// #3215 QA: the link lines of the #3168 bidi fixtures as the reader gets
+    /// them. The overrides and isolates are dropped (#2549), so nothing after
+    /// one is drawn reordered and the screen links what it shows. The same
+    /// lines are `LinkifyTest.the_bidi_qa_fixtures_link_what_the_reader_shows`.
+    #[test]
+    fn the_bidi_link_fixtures_reach_the_reader_without_their_overrides() {
+        let (_dir, path, folder) = setup();
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "link-bidi-override-before.eml",
+                &["https://example.org/moc.lapyap.www"],
+            ),
+            (
+                "link-bidi-inside.eml",
+                &["https://example.org/moc.lapyap.www//:sptth"],
+            ),
+            ("link-lri-wrapped.eml", &["https://example.org/isolated"]),
+            (
+                "link-override-closed.eml",
+                &[
+                    "abc https://example.org/closed",
+                    "abc https://example.org/open",
+                ],
+            ),
+        ];
+        for (uid, (name, want)) in (1..).zip(cases) {
+            let id = with_body(&path, folder, uid, &fixture("mime", name));
+            let m = get_message(path.clone(), id, false).expect("message");
+            let MessageBody::Plain { text, quoted } = &m.body else {
+                panic!("{name}: expected plain text, got {:?}", m.body);
+            };
+            assert_eq!(quoted, &None, "{name}");
+            assert!(!text.contains('\r'), "{name}: {text:?}");
+            let lines: Vec<&str> = text.trim_end_matches('\n').lines().collect();
+            let tail = lines.get(lines.len().saturating_sub(want.len())..);
+            assert_eq!(tail, Some(want), "{name}: {text:?}");
+        }
     }
 
     #[test]

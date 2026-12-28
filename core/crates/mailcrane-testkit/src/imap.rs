@@ -2496,8 +2496,11 @@ async fn handle_uid_text(
                 if changed_since.is_some_and(|m| message.modseq <= m) {
                     continue;
                 }
-                let mut line: Vec<u8> =
-                    format!("* {} FETCH (UID {}", index + 1, message.uid).into_bytes();
+                let mut line: Vec<u8> = format!("* {} FETCH (", index + 1).into_bytes();
+                let items_at = line.len();
+                if !message.uidless {
+                    line.extend_from_slice(format!("UID {}", message.uid).as_bytes());
+                }
                 // `BODY[...]` without `.PEEK` sets `\Seen` (RFC 9051 §6.4.5).
                 let marks_seen = items.contains("BODY[") || items.contains("RFC822 ");
                 if marks_seen {
@@ -2538,6 +2541,10 @@ async fn handle_uid_text(
                 if items.contains("BODYSTRUCTURE") {
                     line.push(b' ');
                     line.extend_from_slice(body_structure(&message.raw).as_bytes());
+                }
+                // Without its UID, the first item follows the parenthesis.
+                if line.get(items_at) == Some(&b' ') {
+                    line.remove(items_at);
                 }
                 out.extend_from_slice(&line);
                 if items.contains("HEADER.FIELDS") {

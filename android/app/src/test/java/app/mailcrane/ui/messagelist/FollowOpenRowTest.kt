@@ -10,9 +10,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -90,6 +92,12 @@ class FollowOpenRowTest {
 
     private var listContent by mutableStateOf(MessageListState(messages = messages, isLoading = false))
 
+    /** The core's answer to "which conversation is each open message in" (#2336), by message id. */
+    private var threadOf: Map<Long, Long> = emptyMap()
+
+    /** Open messages set directly, when the test opens more than one; else the one [shown]. */
+    private var openSet by mutableStateOf<Set<Long>?>(null)
+
     private fun showList(state: MessageListState = MessageListState(messages = messages, isLoading = false)) {
         listContent = state
         compose.setContent {
@@ -103,7 +111,8 @@ class FollowOpenRowTest {
                     onRefresh = {},
                     onLoadMore = {},
                     listState = listState,
-                    openMessageIds = markedMessages(layout, shown, shown),
+                    openMessageIds = openSet ?: markedMessages(layout, shown, shown),
+                    openThreadIdsOf = { ids -> ids.mapNotNull { threadOf[it] }.toSet() },
                 )
             }
         }
@@ -239,6 +248,98 @@ class FollowOpenRowTest {
         assertWholeInList("t1016")
         for (id in 15L downTo 1L) open(id)
         assertWholeInList("t1001")
+    }
+
+    /** The conversation of three (#2336): messages 20, 21 and 22, its newest 20; every other message alone. */
+    private val longThread = 2000L
+
+    private val longMembers = listOf(20L, 21L, 22L)
+
+    private fun mixedThreads(withLong: Boolean = true) =
+        messages.mapNotNull {
+            when {
+                it.id == 20L -> if (withLong) thread(20, count = 3u).copy(threadId = longThread) else null
+                it.id in longMembers -> null
+                else -> thread(it.id)
+            }
+        }
+
+    /** The thread each message is in, from the setup above, never from the lookup under test. */
+    private fun mixedThreadOf() = messages.associate { it.id to if (it.id in longMembers) longThread else 1000 + it.id }
+
+    private fun assertOneMarked() = compose.onAllNodes(isSelected()).assertCountEquals(1)
+
+    @Test
+    fun anOlderMessageOfALongerConversationMovesAndMarksItsRow() {
+        // #2336: J/K onto an older message of a conversation of three, off screen.
+        threadOf = mixedThreadOf()
+        showList(MessageListState(messages = messages, isLoading = false, grouped = true, threads = mixedThreads()))
+        row(1).assertIsSelected()
+        open(21)
+        assertWholeInList("t$longThread")
+        row(20).assertIsSelected()
+        assertOneMarked()
+        // J then K across single rows and the conversation: one mark at each step, on the open message's row.
+        for (id in listOf(19L, 20L, 21L, 22L, 23L, 22L, 21L, 20L, 19L)) {
+            open(id)
+            val key: Any = if (id in longMembers) "t$longThread" else "t${1000 + id}"
+            assertWholeInList(key)
+            row(if (id in longMembers) 20L else id).assertIsSelected()
+            assertOneMarked()
+        }
+    }
+
+    @Test
+    fun twoOpenMessagesMarkEachOnesConversation() {
+        threadOf = mixedThreadOf()
+        showList(MessageListState(messages = messages, isLoading = false, grouped = true, threads = mixedThreads()))
+        compose.runOnIdle { openSet = setOf(22L, 25L) }
+        compose.waitForIdle()
+        // The first in the list is the conversation's row: the list scrolls to it, and both rows are marked.
+        assertWholeInList("t$longThread")
+        // Brought to the top, so the second one's row is on screen too.
+        compose.runOnIdle {
+            val index =
+                listState.layoutInfo.visibleItemsInfo
+                    .first { it.key == "t$longThread" }
+                    .index
+            runBlocking { listState.scrollToItem(index) }
+        }
+        compose.waitForIdle()
+        row(20).assertIsSelected()
+        row(25).assertIsSelected()
+        compose.onAllNodes(isSelected()).assertCountEquals(2)
+    }
+
+    @Test
+    fun aMessageOfTheConversationInAnotherFolderMarksNoRow() {
+        // #2336 self-review: opened from search (or followed to another folder), not one this folder lists.
+        threadOf = mixedThreadOf() + (999L to longThread)
+        showList(MessageListState(messages = messages, isLoading = false, grouped = true, threads = mixedThreads()))
+        open(12)
+        val before = position()
+        open(999)
+        assertEquals(before, position())
+        compose.onAllNodes(isSelected()).assertCountEquals(0)
+    }
+
+    @Test
+    fun aConversationNotLoadedYetMarksNothingUntilItsRowArrives() {
+        threadOf = mixedThreadOf()
+        showList(
+            MessageListState(messages = messages, isLoading = false, grouped = true, threads = mixedThreads(false)),
+        )
+        open(12)
+        val before = position()
+        open(21)
+        assertEquals(before, position())
+        compose.onAllNodes(isSelected()).assertCountEquals(0)
+        // Its page loads: the row is found, marked and shown.
+        compose.runOnIdle { listContent = listContent.copy(threads = mixedThreads()) }
+        compose.waitForIdle()
+        assertWholeInList("t$longThread")
+        row(20).assertIsSelected()
+        assertOneMarked()
     }
 
     @Test

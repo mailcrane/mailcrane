@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -117,5 +118,47 @@ class LinkPreviewDialogTest {
         assertTrue(texts().none { '\u202E' in it })
         compose.onNodeWithText("Copy link").performClick()
         assertEquals("https://evil.example/\u202Emoc.lapyap.www//:sptth", copied)
+    }
+
+    private val hidden = "This link holds hidden characters."
+
+    @Test
+    fun aLinkWithAHiddenCharacterSaysSo() {
+        // #3159: "/log\u200Bin" shows as "/login", so the dialog says what it dropped. A hint: Open stays.
+        show("https://example.org/log\u200Bin")
+        assertTrue(texts().contains("https://example.org/login"))
+        compose.onNodeWithText(hidden).assertIsDisplayed()
+        compose.onNodeWithText("Open").assertIsDisplayed()
+        // Text TalkBack reads, not a button the URL is wrapped in.
+        compose.onNodeWithText(hidden).assertHasNoClickAction()
+        compose.onNodeWithText("https://example.org/login").assertHasNoClickAction()
+    }
+
+    @Test
+    fun aTagCharacterInTheLinkIsHiddenToo() {
+        show("https://example.org/a" + String(Character.toChars(0xE0041)) + "b")
+        assertTrue(texts().contains("https://example.org/ab"))
+        compose.onNodeWithText(hidden).assertIsDisplayed()
+    }
+
+    @Test
+    fun aLinkWithNoHiddenCharacterHasNoSuchLine() {
+        show("https://example.org/login")
+        compose.onAllNodesWithText(hidden).assertCountEquals(0)
+    }
+
+    @Test
+    fun aZeroWidthJoinerOrNonJoinerIsNotHidden() {
+        // Ordinary parts of Persian words and emoji (#1964 review).
+        val persian = "https://fa.wikipedia.org/wiki/\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645"
+        show("$persian/\uD83D\uDC69\u200D\uD83D\uDCBB")
+        compose.onAllNodesWithText(hidden).assertCountEquals(0)
+    }
+
+    @Test
+    fun aLinkOverTheCapWithAHiddenCharacterShowsBothWarnings() {
+        show("https://example.org/\u2060" + "a".repeat(600_000), warnings = listOf(LinkWarning.TooLong))
+        compose.onNodeWithText("This link is too long to open safely.").assertIsDisplayed()
+        compose.onNodeWithText(hidden).assertIsDisplayed()
     }
 }

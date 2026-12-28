@@ -139,6 +139,8 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
@@ -185,7 +187,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 90);
+    assert_eq!(store.schema_version()?, 91);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -222,6 +224,8 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
@@ -456,6 +460,8 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
          ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
          DROP TRIGGER copy_claims_release;
          DROP TABLE copy_claims;
+         DROP TABLE headers_owed;
+         ALTER TABLE messages DROP COLUMN unreadable;
          DROP TABLE meta;
          DROP TABLE blocked_senders;
          PRAGMA user_version = 76;",

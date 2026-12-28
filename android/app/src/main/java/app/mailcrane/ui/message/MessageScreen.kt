@@ -150,8 +150,10 @@ import app.mailcrane.ui.compose.parseMailto
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
+import app.mailcrane.ui.messagelist.shownSubject
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.drawsAsNothing
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.text.subjectDirection
@@ -912,7 +914,14 @@ internal fun Headers(
     ) {
         SelectionContainer {
             Text(
-                text = message.subject.ifBlank { stringResource(R.string.message_no_subject) },
+                // A placeholder (#3214) says what it is rather than "No subject" (#3219 review).
+                text =
+                    shownSubject(
+                        message.subject,
+                        message.unreadable,
+                        noSubject = stringResource(R.string.message_no_subject),
+                        unreadableSubject = stringResource(R.string.message_unreadable_subject),
+                    ),
                 // "Re: " doesn't set an Arabic or Hebrew subject's direction (#1868).
                 style =
                     MaterialTheme.typography.headlineSmall.let { style ->
@@ -1489,22 +1498,50 @@ private const val SPOKEN_EXTENSION_MAX = 10
 /** Line breaks, tabs and other control characters, which [oneLine] turns into a space. */
 private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
 
-/** Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. */
-private val BIDI_CONTROLS = Regex("[$LINK_STOP_CHARS\\u200C\\u200D]")
+/**
+ * Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. A flag's tag
+ * sequence ([EMOJI_TAG_SEQUENCE], group 1) is matched first so it can be kept whole.
+ */
+private val BIDI_CONTROLS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS\\u200C\\u200D]")
 
 /**
- * The bidi controls and invisible marks that end a plain-text link and that the link preview drops (#1964), as the
- * inside of a character class. [BIDI_CONTROLS] adds the zero-width non-joiner and joiner (U+200C, U+200D): they
- * reorder nothing and are ordinary parts of words in Persian, Indic scripts and emoji, so a link keeps them (#1964
- * review).
+ * The bidi controls and invisible characters that end a plain-text link and that the link preview drops (#1964), as
+ * the inside of a character class: Unicode's Default_Ignorable_Code_Point set (the same list as `DEFAULT_IGNORABLE` in
+ * `ui/text/Bidi.kt`) without the characters ordinary text needs; the Hangul fillers are in it too (#3159). Each is drawn as
+ * nothing, so a link carrying one would look like an address it isn't. [BIDI_CONTROLS] adds back the zero-width
+ * non-joiner and joiner (U+200C, U+200D): they reorder nothing and are ordinary parts of words in Persian, Indic
+ * scripts and emoji, so a link keeps them (#1964 review). Also left out, for the same reason: the variation selectors
+ * (U+180B-U+180D and U+180F in Mongolian, U+FE00-U+FE0F after an emoji, U+E0100-U+E01EF in CJK). The class is read
+ * by code point (`\\x{...}`), so a tag character (U+E0000-U+E007F) ends a link whole rather than half a surrogate pair;
+ * the tags of a flag ([EMOJI_TAG_SEQUENCE]) are kept.
  */
-private const val LINK_STOP_CHARS = "\\u061C\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF"
+private const val LINK_STOP_CHARS =
+    "\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180E\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2060-\\u206F" +
+        "\\u3164\\uFEFF\\uFFA0\\uFFF0-\\uFFF8\\x{1BCA0}-\\x{1BCA3}\\x{1D173}-\\x{1D17A}\\x{E0000}-\\x{E00FF}" +
+        "\\x{E01F0}-\\x{E0FFF}"
 
-/** [LINK_STOP_CHARS] as a pattern, for the link preview. */
-internal val LINK_STOPS = Regex("[$LINK_STOP_CHARS]")
+/**
+ * The three emoji tag sequences Unicode recommends (UTS #51 ED-14a, RGI): the black flag U+1F3F4, the tag characters
+ * "gbeng", "gbsct" or "gbwls", and the cancel tag U+E007F, the flags of England, Scotland and Wales. Their tags draw a
+ * flag, so a link, the preview and a file name keep the sequence whole. Any other run of tags draws as the plain black
+ * flag, and could spell text the reader never sees, so it stays hidden (#3159 review).
+ */
+private const val EMOJI_TAG_SEQUENCE =
+    "\\x{1F3F4}\\x{E0067}\\x{E0062}" +
+        "(?:\\x{E0065}\\x{E006E}\\x{E0067}|\\x{E0073}\\x{E0063}\\x{E0074}|\\x{E0077}\\x{E006C}\\x{E0073})\\x{E007F}"
+
+/** [LINK_STOP_CHARS] as a pattern, for the link preview; a flag's tag sequence is group 1, so it can be kept. */
+private val LINK_STOPS = Regex("($EMOJI_TAG_SEQUENCE)|[$LINK_STOP_CHARS]")
+
+/** [url] without the characters [LINK_STOP_CHARS] lists, a flag's tag sequence kept whole. */
+internal fun dropLinkStops(url: String): String = url.replace(LINK_STOPS) { it.groupValues[1] }
+
+/** Whether [url] holds a character [dropLinkStops] drops. */
+internal fun holdsLinkStops(url: String): Boolean = LINK_STOPS.findAll(url).any { it.groups[1] == null }
 
 /** [name] on one line, as it is shown and read: "invoice\u202Etxt.exe" can't pass for "invoiceexe.txt". */
-internal fun oneLine(name: String): String = name.replace(BIDI_CONTROLS, "").replace(LINE_BREAKERS, " ").trim()
+internal fun oneLine(name: String): String =
+    name.replace(BIDI_CONTROLS) { it.groupValues[1] }.replace(LINE_BREAKERS, " ").trim()
 
 /**
  * A file name as TalkBack reads it: whole up to [SPOKEN_FILE_NAME_MAX] characters, else its start and its
@@ -1808,7 +1845,8 @@ internal fun formatFullDate(
 // wouldn't count. The address classes spell out both cases, ASCII only, as it does (#2250).
 private val LINK =
     Regex(
-        """\b(?i:https?://|www\.)[^\s<>"$LINK_STOP_CHARS]+""" +
+        """(?:\b|(?<=[$LINK_STOP_CHARS]))(?i:https?://|www\.)(?=[^\s<>"$LINK_STOP_CHARS])$LINK_CHAR*""" +
+            """(?:(?:$EMOJI_TAG_SEQUENCE|\x{1F3F4})$LINK_CHAR*){0,$MAX_LINK_FLAGS}""" +
             """|(?:\G|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){0,125}""" +
             """\.[A-Za-z]{2,}\b""",
     ).toPattern()
@@ -1820,6 +1858,19 @@ private val LINK =
  * one shown (#2250 review).
  */
 private const val MAX_DOMAIN = 253
+
+/**
+ * A character a web link takes, other than the black flag U+1F3F4: [LINK] takes that on its own or with its tags
+ * ([EMOJI_TAG_SEQUENCE]), so the tags aren't left to end the link.
+ */
+private const val LINK_CHAR = """[^\s<>"$LINK_STOP_CHARS\x{1F3F4}]"""
+
+/**
+ * The most black flags (U+1F3F4), alone or as one of [EMOJI_TAG_SEQUENCE]'s flags, one plain-text link takes; the
+ * link ends before the next one. The bound keeps the JVM regex engine, which recurses once per repeat of a group, off
+ * a deep stack (#2250).
+ */
+private const val MAX_LINK_FLAGS = 16
 
 /**
  * Whether the run of domain characters (letters, digits, "." and "-") after the "@" at [at] in
@@ -1936,8 +1987,15 @@ internal fun linkify(
         // One matcher for every find, so `\G` is where the previous match ended.
         val matcher = LINK.matcher(text)
         val scope = BidiScope(text)
+        // Where the previous match ended: a link that starts after nothing but characters that draw as nothing
+        // ([drawsAsNothing]: stop characters, joiners, variation selectors, other format characters) would draw as part
+        // of it, one underline that opens two places, so it isn't linked (#3159, #3215 review).
+        var previousEnd = -1
         while (matcher.find()) {
             val start = matcher.start()
+            val joined = previousEnd in 0 until start && drawsAsNothing(text.subSequence(previousEnd, start))
+            previousEnd = matcher.end()
+            if (joined) continue
             // An override or embedding opened before the link could draw it out of order (#1964 review).
             if (!scope.inOrderAt(start)) continue
             var end = matcher.end()

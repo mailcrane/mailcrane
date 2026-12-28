@@ -168,6 +168,34 @@ fn new_mail_is_notified_once() -> R {
 }
 
 #[test]
+fn a_placeholder_for_an_unreadable_message_is_not_notified() -> R {
+    // #3219 review: it has no sender or subject, and its date is its
+    // neighbour's; unread on the server, it would notify a blank message.
+    let f = fixture()?;
+    assert!(f.take()?.is_empty()); // first look
+    f.store.owe_headers(f.inbox, &[5], false, 0)?;
+    assert_eq!(
+        f.store
+            .store_unreadable_placeholders(f.inbox, &[5], NOW - 30)?,
+        [5]
+    );
+    for (_, id) in f.store.message_ids_for_uids(f.inbox, &[5])? {
+        f.store.set_flags(id, Flags::default())?;
+    }
+    assert!(f.take()?.is_empty());
+    // Read at last, it is new mail like any other.
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        5,
+        Some("<e@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_eq!(subjects(&f.take()?), ["Message 5"]);
+    Ok(())
+}
+
+#[test]
 fn a_resync_with_new_rows_and_uids_does_not_notify_again() -> R {
     let f = fixture()?;
     assert!(f.take()?.is_empty());

@@ -11,6 +11,9 @@ pub struct Message {
     pub flags: Vec<String>,
     /// When set, the server sends an `ENVELOPE` that is not valid IMAP.
     pub corrupt_envelope: bool,
+    /// When set, the server leaves `UID` out of its FETCH answers for this
+    /// message, as a broken server can (#3219 review).
+    pub uidless: bool,
     /// When set, the server answers `BODY[]` for this message with `NIL`,
     /// as a server that can't read it just then does (#2466).
     pub nil_body: bool,
@@ -54,6 +57,7 @@ impl Folder {
                     raw,
                     flags: Vec::new(),
                     corrupt_envelope: false,
+                    uidless: false,
                     nil_body: false,
                     modseq: u64::from(n),
                     internal_date: unix_now(),
@@ -178,6 +182,7 @@ impl Mailbox {
             raw,
             flags: Vec::new(),
             corrupt_envelope: false,
+            uidless: false,
             nil_body: false,
             modseq,
             internal_date: unix_now(),
@@ -276,6 +281,19 @@ impl Mailbox {
             .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
         {
             message.corrupt_envelope = true;
+        }
+    }
+
+    /// Makes the server leave `UID` out of its FETCH answers for this
+    /// message (`on` true), or put it back (`on` false).
+    pub async fn set_uidless(&self, folder: &str, uid: u32, on: bool) {
+        let mut inner = self.inner.lock().await;
+        if let Some(message) = inner
+            .folders
+            .get_mut(folder)
+            .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
+        {
+            message.uidless = on;
         }
     }
 
@@ -854,6 +872,7 @@ impl Mailbox {
             raw,
             flags,
             corrupt_envelope: false,
+            uidless: false,
             nil_body: false,
             modseq,
             internal_date: internal_date.unwrap_or_else(unix_now),

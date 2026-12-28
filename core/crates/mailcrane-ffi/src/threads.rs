@@ -91,6 +91,44 @@ pub fn list_threads(
         .collect())
 }
 
+/// The conversation an open message is in (#2336).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ThreadOfMessage {
+    pub message_id: i64,
+    pub thread_id: i64,
+}
+
+/// Most ids [`thread_ids_of_messages`] reads: the app asks for its one or
+/// two open messages, so anything past this is left out.
+const MAX_THREAD_LOOKUPS: usize = 16;
+
+/// The conversation of each of `message_ids` (the open messages, #2336), so
+/// the threads view can find their rows: one pair per threaded id, in the
+/// order given, each id once, at most 16 ids read. A message not threaded
+/// yet, or an id with no row, gives no pair. Reads only the database and
+/// runs no threading pass.
+#[uniffi::export]
+pub fn thread_ids_of_messages(
+    db_path: String,
+    message_ids: Vec<i64>,
+) -> Result<Vec<ThreadOfMessage>, SyncFailure> {
+    let store = Store::open(&db_path).map_err(store_failure)?;
+    let ids: Vec<MessageId> = message_ids
+        .into_iter()
+        .take(MAX_THREAD_LOOKUPS)
+        .map(MessageId)
+        .collect();
+    Ok(store
+        .thread_ids_of(&ids)
+        .map_err(store_failure)?
+        .into_iter()
+        .map(|(message, thread)| ThreadOfMessage {
+            message_id: message.0,
+            thread_id: thread.0,
+        })
+        .collect())
+}
+
 /// Most messages a conversation read returns (#2905): any sender can grow a
 /// thread with the same `References`, so it is never read in whole.
 const MAX_THREAD_MESSAGES: u32 = 500;
@@ -983,5 +1021,85 @@ mod tests {
         marked.sort_unstable();
         assert_eq!(marked, ids);
         assert_eq!(row_unread(&path, inbox), 0);
+    }
+
+    /// #2336: the open message's conversation, for the threads view's row.
+    /// The expected threads are the ones the test assigns.
+    #[test]
+    fn thread_ids_of_messages_gives_each_open_messages_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let folder = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: None,
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let long = store.create_thread(account, "Plan", 1_003).expect("thread");
+        let single = store
+            .create_thread(account, "Other", 1_004)
+            .expect("thread");
+        let mut ids = Vec::new();
+        for uid in 1..=3 {
+            let id = store
+                .upsert_message_header(&header(folder, uid, &format!("m{uid}@x"), "[]", "Plan"))
+                .expect("m");
+            store
+                .set_message_thread(id, long, "Plan", 0, 1_000 + i64::from(uid))
+                .expect("thread it");
+            ids.push(id.0);
+        }
+        let lone = store
+            .upsert_message_header(&header(folder, 4, "m4@x", "[]", "Other"))
+            .expect("m");
+        store
+            .set_message_thread(lone, single, "Other", 0, 1_004)
+            .expect("thread it");
+        let unthreaded = store
+            .upsert_message_header(&header(folder, 5, "m5@x", "[]", "New"))
+            .expect("m");
+        drop(store);
+
+        let pairs = thread_ids_of_messages(path.clone(), vec![ids[1], lone.0, unthreaded.0, -7])
+            .expect("pairs");
+        assert_eq!(
+            pairs,
+            vec![
+                ThreadOfMessage {
+                    message_id: ids[1],
+                    thread_id: long.0
+                },
+                ThreadOfMessage {
+                    message_id: lone.0,
+                    thread_id: single.0
+                },
+            ]
+        );
+        // A read: no threading pass ran, so the new message is still alone.
+        let store = Store::open(&path).expect("store");
+        assert_eq!(store.unthreaded_messages(None).expect("read").len(), 1);
     }
 }

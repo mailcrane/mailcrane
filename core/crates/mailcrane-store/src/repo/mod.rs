@@ -8,6 +8,7 @@ mod contacts;
 mod drafts;
 mod flags_owed;
 mod folders;
+mod headers_owed;
 mod identities;
 mod invite_replies;
 mod jmap;
@@ -40,6 +41,7 @@ pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, DraftUploadFloor,
     DraftUploadLeftover, SecurityScheme, ServerCopy, DRAFT_PARKED, MAX_DRAFT_ATTACHMENT_BYTES,
 };
+pub use headers_owed::OwedHeader;
 pub use identities::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use jmap::{JmapMailboxesApplied, JmapPaging, JmapRow, JmapUpserted, Protocol};

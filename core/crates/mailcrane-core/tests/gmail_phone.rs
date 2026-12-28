@@ -237,6 +237,8 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;

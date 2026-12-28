@@ -171,6 +171,8 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              PRAGMA user_version = 75;",
@@ -182,7 +184,7 @@ fn migration_0076_marks_rows_with_sign_or_encrypt_on_as_chosen() -> R {
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 90);
+    assert_eq!(store.schema_version()?, 91);
     let chosen = |id| -> Result<bool, Box<dyn std::error::Error>> {
         Ok(store.get_draft(id)?.ok_or("draft")?.fields.security.chosen)
     };

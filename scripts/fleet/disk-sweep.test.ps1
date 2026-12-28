@@ -309,7 +309,9 @@ Add-Content -LiteralPath $env:DISK_SWEEP_FAKE_LOG -Value ('git ' + ($args -join 
 if ($env:GIT_OPTIONAL_LOCKS -ne '0') { Add-Content -LiteralPath $env:DISK_SWEEP_FAKE_LOG -Value 'optional locks on' -Encoding utf8 }
 $a = @($args)
 $dir = ''
-if ($a[0] -eq '-C') { $dir = $a[1]; $a = @($a[2..($a.Count - 1)]) }
+$longpaths = $false
+while ($a[0] -ceq '-c') { if ($a[1] -eq 'core.longpaths=true') { $longpaths = $true }; $a = @($a[2..($a.Count - 1)]) }
+if ($a[0] -ceq '-C') { $dir = $a[1]; $a = @($a[2..($a.Count - 1)]) }
 $w = $world.wt.(Split-Path -Leaf $dir)
 switch ($a[0]) {
     'status' { foreach ($l in @($w.status)) { if ($l) { $l } }; exit 0 }
@@ -326,6 +328,9 @@ switch ($a[0]) {
         }
         if ($a[1] -eq 'remove') {
             if ($a -contains '--force' -or $a -contains '-f') { 'fatal: --force is never expected'; exit 3 }
+            # (#3190) A path past 260 characters: fails without core.longpaths, or always.
+            $lp = "$($world.wt.(Split-Path -Leaf $a[-1]).longpath)"
+            if ($lp -eq 'always' -or ($lp -eq 'retry' -and -not $longpaths)) { "error: cannot remove '$($a[-1])\x': Filename too long"; exit 1 }
             Remove-Item -LiteralPath $a[-1] -Recurse -Force
         }
         exit 0
@@ -536,6 +541,239 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     Remove-Item Env:DISK_SWEEP_FAKE_LIST_FAIL
     Assert-Equal $true ($ol.text -match 'kept \.claude/worktrees/agent-nogit-listed: not a linked worktree \(no \.git file\)') "case 3, list failing: the old reason (got: $($ol.text))"
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-nogit-listed')) 'case 3, list failing: the folder is kept'
+    Remove-Item Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG
+
+    # 3h. Helper worktrees (#3190): .worktrees\helper-* and fixci-*, with the same checks as agent worktrees,
+    #     and their own target folder with them. Same git and gh stand-ins, its own world.
+    $rh = New-Roots 'case3h'
+    $hWorld = Join-Path $rh.base 'world.json'
+    $hLog = Join-Path $rh.base 'git.log'
+    function New-HelperWorktree([string] $Name, [double] $IdleHours, [string] $Locked) {
+        $wt = Join-Path $rh.wt $Name
+        $adm = Join-Path $rh.admin $Name
+        New-Item -ItemType Directory -Force $wt, (Join-Path $adm 'logs') | Out-Null
+        Set-Content -LiteralPath (Join-Path $wt 'file.txt') -Value ('x' * 1024) -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $wt '.git') -Value "gitdir: $($adm -replace '\\', '/')" -Encoding ascii
+        foreach ($f in 'HEAD', 'index', 'logs\HEAD') {
+            $p = Join-Path $adm $f
+            Set-Content -LiteralPath $p -Value 'x' -Encoding ascii
+            (Get-Item -LiteralPath $p).LastWriteTime = (Get-Date).AddHours(-$IdleHours)
+        }
+        if ($Locked) { Set-Content -LiteralPath (Join-Path $adm 'locked') -Value $Locked -Encoding ascii }
+    }
+    # A file of $Bytes bytes, allocated without writing it (so the GB figures in the report move).
+    function New-SizedFile([string] $Path, [long] $Bytes) {
+        $fs = [IO.File]::Create($Path)
+        try { $fs.SetLength($Bytes) } finally { $fs.Dispose() }
+    }
+    New-HelperWorktree 'helper-12-old' 3
+    New-HelperWorktree 'Fixci-merged' 3
+    New-HelperWorktree 'helper-locked' 3 'helper of mailbot.lead (pid 999998)'
+    New-HelperWorktree 'helper-dirty' 3
+    New-HelperWorktree 'helper-open' 3
+    New-HelperWorktree 'helper-after' 3
+    New-HelperWorktree 'helper-detached' 3
+    New-HelperWorktree 'helper-young' 1
+    New-HelperWorktree 'helper-tyoung' 3
+    New-HelperWorktree 'helper-named' 3
+    New-HelperWorktree 'helper-tnamed' 3
+    New-HelperWorktree 'helper-long' 3
+    New-HelperWorktree 'helper-longfail' 3
+    New-HelperWorktree 'helper-tjunc' 3
+    New-HelperWorktree 'helper-' 3
+    New-Item -ItemType Directory -Force (Join-Path $rh.wt 'helper-stale') | Out-Null
+    Set-Content -LiteralPath (Join-Path $rh.wt 'helper-stale\.git') -Value "gitdir: $($rh.admin)\helper-missing" -Encoding ascii
+    New-Item -ItemType Directory -Force (Join-Path $rh.wt 'fixci-nogit') | Out-Null
+    # Seat worktrees and the shared folders, all looking finished: never candidates.
+    foreach ($n in 'dev1', 'qa') { New-HelperWorktree $n 3 }
+    foreach ($n in 'qa-artifacts', 'sccache') { New-Item -ItemType Directory -Force (Join-Path $rh.wt $n) | Out-Null }
+    # A junction named like a helper, pointing outside the roots.
+    $hOutside = Join-Path $rh.base 'outside'
+    New-Item -ItemType Directory -Force $hOutside | Out-Null
+    Set-Content -LiteralPath (Join-Path $hOutside 'precious.txt') -Value 'keep' -Encoding ascii
+    New-Item -ItemType Junction -Path (Join-Path $rh.wt 'helper-junc') -Target $hOutside | Out-Null
+    # Target folders: helper-12-old's holds 0.2 GB in a stale unit (the cargo rules take it) and 0.3 GB in deps.
+    foreach ($t in 'helper-12-old', 'helper-tyoung', 'helper-tnamed', 'helper-orphan') { New-Target (Join-Path $rh.wt "target-$t") }
+    New-SizedFile (Join-Path $rh.wt ('target-helper-12-old\debug\build\mailcrane-r\{0:x16}\big' -f 700)) 200MB
+    (Get-Item -LiteralPath (Join-Path $rh.wt ('target-helper-12-old\debug\build\mailcrane-r\{0:x16}\big' -f 700))).LastWriteTime = (Get-Date).AddHours(-200)
+    (Get-Item -LiteralPath (Join-Path $rh.wt ('target-helper-12-old\debug\build\mailcrane-r\{0:x16}' -f 700))).LastWriteTime = (Get-Date).AddHours(-200)
+    $deps = Join-Path $rh.wt 'target-helper-12-old\debug\deps'
+    New-Item -ItemType Directory -Force $deps | Out-Null
+    New-SizedFile (Join-Path $deps 'big.rlib') 300MB
+    foreach ($d in (Get-Item -LiteralPath $deps), (Get-Item -LiteralPath (Join-Path $deps 'big.rlib')), (Get-Item -LiteralPath (Join-Path $rh.wt 'target-helper-12-old\debug'))) { $d.LastWriteTime = (Get-Date).AddHours(-48) }
+    (Get-Item -LiteralPath (Join-Path $rh.wt 'target-helper-tyoung\debug')).LastWriteTime = Get-Date
+    New-Item -ItemType Junction -Path (Join-Path $rh.wt 'target-helper-tjunc') -Target $hOutside | Out-Null
+    $fixBranch = "fix ci/$([char]0xFC)nicode"
+    $hData = [ordered]@{
+        wt = [ordered]@{
+            'helper-12-old' = @{ head = 'c1'; branch = '3001-old' }
+            'Fixci-merged' = @{ head = 'c2'; branch = $fixBranch }
+            'helper-locked' = @{ head = 'c3'; branch = 'locked-h' }
+            'helper-dirty' = @{ status = @(' M src/a.rs'); head = 'c4'; branch = 'dirty-h' }
+            'helper-open' = @{ head = 'c5'; branch = 'open-h' }
+            'helper-after' = @{ head = 'c6'; branch = 'after-h' }
+            'helper-detached' = @{ head = 'c7' }
+            'helper-young' = @{ head = 'c8'; branch = 'young-h' }
+            'helper-tyoung' = @{ head = 'c9'; branch = 'tyoung-h' }
+            'helper-named' = @{ head = 'ca'; branch = 'named-h' }
+            'helper-tnamed' = @{ head = 'cb'; branch = 'tnamed-h' }
+            'helper-long' = @{ head = 'cc'; branch = 'long-h'; longpath = 'retry' }
+            'helper-longfail' = @{ head = 'cd'; branch = 'longfail-h'; longpath = 'always' }
+            'helper-tjunc' = @{ head = 'ce'; branch = 'tjunc-h' }
+            'helper-' = @{ head = 'cf'; branch = 'bare-h' }
+            'dev1' = @{ head = 'd0'; branch = 'dev1-h' }
+            'qa' = @{ head = 'd1'; branch = 'qa-h' }
+        }
+        prs = [ordered]@{}
+        ancestors = @()
+        listed = @()
+    }
+    foreach ($b in '3001-old', $fixBranch, 'young-h', 'tyoung-h', 'named-h', 'tnamed-h', 'long-h', 'longfail-h', 'tjunc-h', 'bare-h', 'dev1-h', 'qa-h', 'locked-h', 'dirty-h') {
+        $head = @($hData.wt.Values | Where-Object { $_.branch -eq $b })[0].head
+        $hData.prs[$b] = '[{"number":21,"state":"MERGED","headRefOid":"' + $head + '"}]'
+    }
+    $hData.prs['open-h'] = '[{"number":22,"state":"OPEN","headRefOid":"c5"}]'
+    $hData.prs['after-h'] = '[{"number":23,"state":"CLOSED","headRefOid":"c6-old"}]'
+    $hData | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $hWorld -Encoding utf8
+    $env:DISK_SWEEP_GIT = $fakeGit
+    $env:DISK_SWEEP_GH = $fakeGh
+    $env:DISK_SWEEP_FAKE = $hWorld
+    $env:DISK_SWEEP_FAKE_LOG = $hLog
+    $wtSlash = $rh.wt -replace '\\', '/'
+    $ph = Join-Path $rh.base 'procs.json'
+    Save-Procs $ph @(
+        @{ ProcessId = 801; ParentProcessId = 1; Name = 'bash.exe'; CommandLine = "bash -c 'cd $wtSlash/helper-named && ls'" }
+        @{ ProcessId = 802; ParentProcessId = 1; Name = 'rustc.exe'; CommandLine = "rustc --out-dir $($rh.wt)\target-helper-tnamed\debug\deps" }
+    )
+    $hAll = 'helper-12-old', 'Fixci-merged', 'helper-locked', 'helper-dirty', 'helper-open', 'helper-after', 'helper-detached', 'helper-young', 'helper-tyoung', 'helper-named', 'helper-tnamed', 'helper-long', 'helper-longfail', 'helper-tjunc', 'helper-', 'helper-stale', 'fixci-nogit', 'dev1', 'qa', 'qa-artifacts', 'sccache', 'helper-junc', 'target-helper-12-old', 'target-helper-tyoung', 'target-helper-tnamed', 'target-helper-orphan', 'target-helper-tjunc'
+
+    $o = Invoke-Reach $rh $ph -Dry
+    # A dry run lists what it would remove, with sizes, counts each byte once, and removes nothing.
+    Assert-Equal $true ($o.text -match 'would remove \.worktrees/helper-12-old \([\d.,]+ GB\)') "case 3h, dry run: helper-12-old listed with its size (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'would remove target-helper-12-old with it \(0\.3 GB\)') "case 3h, dry run: its target, without the 0.2 GB the cargo rule counts (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'cargo build/\s+0\.2 GB') "case 3h, dry run: the cargo rule's part (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'total\s+0\.5 GB') "case 3h, dry run: each byte counted once (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'would remove \.worktrees/Fixci-merged \(') "case 3h, dry run: fixci-* too, any case (got: $($o.text))"
+    foreach ($n in $hAll) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h, dry run: $n kept" }
+    Remove-Item -LiteralPath $hLog -ErrorAction SilentlyContinue
+
+    # gh failing: every helper worktree kept, "PR state unknown".
+    $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
+    $o = Invoke-Reach $rh $ph
+    Remove-Item Env:DISK_SWEEP_FAKE_GH_FAIL
+    foreach ($n in $hAll) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h, gh failing: $n kept" }
+    Assert-Equal $true ($o.text -match 'kept \.worktrees/helper-12-old: PR state unknown \(gh failed\)') "case 3h, gh failing: the reason (got: $($o.text))"
+    # After the first refusal no more gh calls: each could only end "PR state unknown" and re-trip a rate limit (rule 128).
+    $ghCalls = @(Get-Content -LiteralPath $hLog -Encoding utf8 -ErrorAction SilentlyContinue | Where-Object { $_ -like 'gh *' })
+    Assert-Equal 1 $ghCalls.Count "case 3h, gh failing: one gh call, then none (got: $($ghCalls -join ' / '))"
+    Remove-Item -LiteralPath $hLog -ErrorAction SilentlyContinue
+
+    # -SkipAgentWorktrees (disk-watch's hourly run): no gh call, nothing removed.
+    $o = & powershell -NoProfile -File $sweep -WorktreesDir $rh.wt -AgentWorktreesDir $rh.cw -Crates 'mailcrane-r' -Targets none -CargoOnly -FreeGB 100 -TargetsGB 0 -ProcessesFile $ph -HeavyLockFile (Join-Path $rh.base 'none.lock') -SkipAgentWorktrees *>&1
+    Assert-Equal 0 @(Get-Content -LiteralPath $hLog -Encoding utf8 -ErrorAction SilentlyContinue | Where-Object { $_ -like 'gh *' }).Count 'case 3h: -SkipAgentWorktrees makes no gh call'
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt 'helper-12-old')) 'case 3h: -SkipAgentWorktrees removes nothing'
+    Remove-Item -LiteralPath $hLog -ErrorAction SilentlyContinue
+
+    # The cap: the file checks (junction, stale, no .git, locked) run on all and don't count; of the other 14 only
+    # the least recently active are checked; the report says how many waited.
+    $oc = & powershell -NoProfile -File $sweep -WorktreesDir $rh.wt -AgentWorktreesDir $rh.cw -Crates 'mailcrane-r' -Targets none -CargoOnly -FreeGB 100 -TargetsGB 0 -ProcessesFile $ph -HeavyLockFile (Join-Path $rh.base 'none.lock') -HelperWorktreeCap 2 *>&1
+    $oc = @($oc | ForEach-Object { "$_" }) -join "`n"
+    Assert-Equal $true ($oc -match '12 of 14 helper worktrees not checked this run \(cap 2, -HelperWorktreeCap\)') "case 3h: the cap is reported (got: $oc)"
+    Assert-Equal $false ($oc -match 'checks them first') "case 3h: a dry run changes no turn, so it promises none (got: $oc)"
+    Assert-Equal 6 @([regex]::Matches($oc, '(?m)^\s+(would remove|kept) \.worktrees/')).Count "case 3h: the four file-check keeps plus two checked under the cap (got: $oc)"
+    foreach ($n in 'helper-junc', 'helper-stale', 'fixci-nogit', 'helper-locked') {
+        Assert-Equal $true ($oc -match "kept \.worktrees/$n`: ") "case 3h: $n kept by the file checks, outside the cap (got: $oc)"
+    }
+    $hOrder = Join-Path $rh.wt '.disk-sweep-helpers-checked'
+    Assert-Equal $false (Test-Path -LiteralPath $hOrder) 'case 3h: a dry run remembers no order'
+
+    # Capped -Apply runs take turns: the next one checks the helpers the last one left (all busy here, so none goes).
+    $pBusy = Join-Path $rh.base 'procs-busy.json'
+    Save-Procs $pBusy @(
+        @{ ProcessId = 804; ParentProcessId = 1; Name = 'bash.exe'; CommandLine = 'bash -c "' + ((@($hAll | Where-Object { $_ -match '^(?i)(helper|fixci)-' }) | ForEach-Object { "ls $wtSlash/$_" }) -join '; ') + '"' }
+    )
+    $capRun = { @(& powershell -NoProfile -File $sweep -WorktreesDir $rh.wt -AgentWorktreesDir $rh.cw -Crates 'mailcrane-r' -Targets none -CargoOnly -FreeGB 100 -TargetsGB 0 -ProcessesFile $pBusy -HeavyLockFile (Join-Path $rh.base 'none.lock') -HelperWorktreeCap 2 -Apply *>&1 | ForEach-Object { "$_" }) -join "`n" }
+    # 14 helpers past the file checks, cap 2, all kept (busy): seven capped runs reach every one, newest included,
+    # rather than going back and forth between the oldest two pairs (review of #3208).
+    $seen = New-Object 'System.Collections.Generic.List[string]'
+    for ($i = 1; $i -le 7; $i++) {
+        $ot = & $capRun
+        $got = @([regex]::Matches($ot, '(?m)kept \.worktrees/(\S+?):') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notin 'helper-junc', 'helper-stale', 'fixci-nogit', 'helper-locked' })
+        Assert-Equal 2 $got.Count "case 3h, capped run $i checks two (got: $ot)"
+        Assert-Equal 0 @($got | Where-Object { $seen.Contains($_) }).Count "case 3h, capped run $i checks two not checked yet (run: $($got -join ', '); before: $($seen -join ', '))"
+        foreach ($g in $got) { $seen.Add($g) }
+        if ($i -eq 1) { Assert-Equal $true ($ot -match 'the next -Apply run checks them first') "case 3h: a capped -Apply run's plan line (got: $ot)" }
+    }
+    Assert-Equal 14 @($seen | Select-Object -Unique).Count "case 3h: seven capped runs check all 14, the newest included (got: $($seen -join ', '))"
+    Assert-Equal $true ($seen -contains 'helper-young') 'case 3h: the most recently active helper is reached'
+    # A capped run where gh fails gave no real check: the turns stay as they were.
+    $orderBefore = [IO.File]::ReadAllText($hOrder)
+    $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
+    $ot = & $capRun
+    Remove-Item Env:DISK_SWEEP_FAKE_GH_FAIL
+    Assert-Equal $true ($ot -match 'PR state unknown \(gh failed\)') "case 3h: the capped gh-failing run met gh failing (got: $ot)"
+    Assert-Equal $orderBefore ([IO.File]::ReadAllText($hOrder)) 'case 3h: a capped run where gh failed writes no check times'
+    foreach ($n in $hAll) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h, capped busy runs: $n kept" }
+
+    # A process naming a helper or its target that starts mid-run keeps it.
+    $p7h = Join-Path $rh.base 'procs7.json'
+    Save-Procs $p7h @()
+    Save-Procs "$p7h.2" @(
+        @{ ProcessId = 803; ParentProcessId = 1; Name = 'bash.exe'; CommandLine = "bash -c 'make -C $wtSlash/target-helper-12-old; make -C $wtSlash/Fixci-merged; make -C $wtSlash/helper-long; make -C $wtSlash/helper-longfail; make -C $wtSlash/helper-; make -C $wtSlash/helper-tjunc; make -C $wtSlash/helper-named; make -C $wtSlash/helper-tnamed'" }
+    )
+    $o = Invoke-Reach $rh $p7h
+    foreach ($n in 'helper-12-old', 'target-helper-12-old', 'Fixci-merged', 'helper-long', 'helper-') {
+        Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h: a process started mid-run keeps $n"
+    }
+    Assert-Equal $true ($o.text -match 'kept \.worktrees/helper-12-old: its target folder target-helper-12-old is busy') "case 3h: the target's process keeps the worktree (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'kept target-helper-12-old: busy \(bash pid 803\)') "case 3h: the target's reason (got: $($o.text))"
+    Remove-Item -LiteralPath $hLog -ErrorAction SilentlyContinue
+
+    # The gh-failing run took the stale unit; a new one, so the cargo rule and the target removal meet again.
+    $u700 = Join-Path $rh.wt ('target-helper-12-old\debug\build\mailcrane-r\{0:x16}' -f 700)
+    New-Item -ItemType Directory -Force $u700 | Out-Null
+    New-SizedFile (Join-Path $u700 'big') 200MB
+    (Get-Item -LiteralPath (Join-Path $u700 'big')).LastWriteTime = (Get-Date).AddHours(-200)
+    (Get-Item -LiteralPath $u700).LastWriteTime = (Get-Date).AddHours(-200)
+    $o = Invoke-Reach $rh $ph
+    Assert-Equal 0 $o.code 'case 3h: exit'
+    $hGone = 'helper-12-old', 'target-helper-12-old', 'Fixci-merged', 'helper-long', 'helper-', 'helper-tjunc'
+    foreach ($n in $hAll) {
+        Assert-Equal ($n -notin $hGone) (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h: $n $(if ($n -in $hGone) { 'removed' } else { 'kept' })"
+    }
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $hOutside 'precious.txt')) "case 3h: a junction's target is untouched"
+    Assert-Equal $true ($o.text -match 'removed \.worktrees/helper-12-old \([\d.,]+ GB\)') "case 3h: helper-12-old reported removed (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'removed target-helper-12-old with it \(0\.3 GB\)') "case 3h: its target reported removed, its remaining 0.3 GB (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'total\s+0\.5 GB') "case 3h: each byte counted once (got: $($o.text))"
+    Assert-Equal $true ($o.text -match 'removed \.worktrees/helper-long \(') "case 3h: a path past 260 characters, removed with core.longpaths (got: $($o.text))"
+    Assert-Equal $false (Test-Path -LiteralPath $hOrder) 'case 3h: an uncapped -Apply run forgets the order'
+    $hReasons = [ordered]@{
+        'helper-locked' = 'locked: helper of mailbot\.lead \(pid 999998\), pid 999998 not running'
+        'helper-dirty' = 'dirty \(1 files\)'
+        'helper-open' = 'PR #22 is open'
+        'helper-after' = "commits after PR #23's head"
+        'helper-detached' = 'unreachable commits \(a detached HEAD no ref holds\)'
+        'helper-young' = 'active 1\.0 h ago \(under 2 h\)'
+        'helper-tyoung' = 'active: its target folder target-helper-tyoung written 0\.0 h ago \(under 2 h\)'
+        'helper-named' = 'busy \(bash pid 801\)'
+        'helper-tnamed' = 'its target folder target-helper-tnamed is busy \(rustc pid 802\)'
+        'helper-longfail' = 'git worktree remove failed: error: .*Filename too long'
+        'helper-stale' = 'stale: its admin dir is missing'
+        'fixci-nogit' = 'not a linked worktree \(no \.git file\)'
+        'helper-junc' = 'a junction or symlink, or outside the roots'
+    }
+    foreach ($n in $hReasons.Keys) {
+        Assert-Equal $true ($o.text -match ("kept \.worktrees/$n`: " + $hReasons[$n])) "case 3h: $n's reason (got: $($o.text))"
+    }
+    $hGit = @(Get-Content -LiteralPath $hLog -Encoding utf8)
+    $hRemoves = @($hGit | Where-Object { $_ -match '\|worktree\|remove\|' })
+    Assert-Equal 0 @($hRemoves | Where-Object { $_ -match '\|--force|\|-f(\||$)' }).Count 'case 3h: never --force'
+    Assert-Equal 0 @($hRemoves | Where-Object { $_ -notmatch '^git -c\|core\.longpaths=true\|-C\|' }).Count "case 3h: every worktree remove sets core.longpaths (log: $($hRemoves -join ' / '))"
+    Assert-Equal 1 @($hRemoves | Where-Object { $_ -match '\|worktree\|remove\|.*helper-long$' }).Count "case 3h: one remove for helper-long (log: $($hRemoves -join ' / '))"
+    Assert-Equal 1 @($hRemoves | Where-Object { $_ -match '\|worktree\|remove\|.*helper-longfail$' }).Count 'case 3h: one remove for helper-longfail, then kept'
+    Assert-Equal 0 @($hGit | Where-Object { $_ -match '\|branch\|-[dD]\|' }).Count 'case 3h: no branch is deleted'
+    Assert-Equal 0 @($hGit | Where-Object { $_ -match '[\\/](dev1|qa|qa-artifacts|sccache)(\||$)' }).Count 'case 3h: no git call on a seat worktree or shared folder'
+    Assert-Equal 0 @($hGit | Where-Object { $_ -match '\|worktree\|prune(\||$)' -and $_ -notmatch '--dry-run' }).Count 'case 3h: never a prune'
     Remove-Item Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG
 
     # 4. A junction inside a target pointing outside the roots: not followed, not deleted.

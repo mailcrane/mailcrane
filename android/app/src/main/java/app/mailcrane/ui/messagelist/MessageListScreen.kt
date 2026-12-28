@@ -322,6 +322,7 @@ fun MessageListScreen(
         selection = selection,
         accountLabels = accountLabels,
         openMessageIds = openMessageIds,
+        openThreadIdsOf = viewModel::openThreadIds,
     )
 }
 
@@ -358,6 +359,8 @@ fun MessageListContent(
     accountLabels: Map<Long, String> = emptyMap(),
     /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
     openMessageIds: Set<Long> = emptySet(),
+    /** The conversations of these open messages (#2336), to find their rows in the threads view. */
+    openThreadIdsOf: suspend (List<Long>) -> Set<Long> = { emptySet() },
 ) {
     // Back ends selection before it leaves the screen (M4-14).
     BackHandler(enabled = state.selecting) { selection.onClear() }
@@ -473,6 +476,7 @@ fun MessageListContent(
                             endPadding = listEndPadding,
                             accountLabels = accountLabels,
                             openMessageIds = openMessageIds,
+                            openThreadIdsOf = openThreadIdsOf,
                         )
                 }
             }
@@ -510,6 +514,8 @@ private fun Messages(
     accountLabels: Map<Long, String> = emptyMap(),
     /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
     openMessageIds: Set<Long> = emptySet(),
+    /** The conversations of these open messages (#2336), to find their rows in the threads view. */
+    openThreadIdsOf: suspend (List<Long>) -> Set<Long> = { emptySet() },
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -570,14 +576,17 @@ private fun Messages(
                 state.messages.associate { it.id as Any to RowTarget.Message(it.id) }
             }
         }
+    val openThreadIds = rememberOpenThreadIds(showThreads, openMessageIds, byId, state.threads, openThreadIdsOf)
     // The open message's row, by its place in the list: each entry, a date header too, is one item (#2324). In the
-    // threads view, the conversation whose newest message is open, however long (#2324 review); an older message of
-    // one has no row the list can find, as [ThreadSummary] carries only its newest message's id (#2336).
+    // threads view, the row of the open message's conversation, whichever of its messages is open ([isCurrentThread],
+    // #2336); the first in the list when two are open.
     val openIndex =
         when {
             openMessageIds.isEmpty() -> -1
             showThreads ->
-                threadEntries.indexOfFirst { it is ListEntry.Row && it.item.newestMessageId in openMessageIds }
+                threadEntries.indexOfFirst {
+                    it is ListEntry.Row && isCurrentThread(it.item, openMessageIds, openThreadIds)
+                }
             else -> messageEntries.indexOfFirst { it is ListEntry.Row && it.item.id in openMessageIds }
         }.takeIf { it >= 0 }
     FollowOpenRow(listState, openMessageIds, openIndex)
@@ -619,6 +628,7 @@ private fun Messages(
                                     selection,
                                     accountLabels,
                                     openMessageIds,
+                                    openThreadIds,
                                 )
                             }
                         }
@@ -692,6 +702,7 @@ private fun ThreadItem(
     selection: SelectionHandlers,
     accountLabels: Map<Long, String>,
     openMessageIds: Set<Long>,
+    openThreadIds: Set<Long>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
     // The conversation's count and newest message when it was swiped: one swiped away as a single message that
@@ -726,7 +737,8 @@ private fun ThreadItem(
                 selected = single.id in state.selectedMessages,
                 onAvatarClick = { selection.onToggleMessage(single.id) },
                 accountLabel = accountLabels[single.accountId],
-                current = single.id in openMessageIds,
+                // By its conversation too, as the list finds the row to follow (#2336 self-review).
+                current = isCurrentThread(thread, openMessageIds, openThreadIds),
             )
         } else {
             ThreadRow(
@@ -751,7 +763,7 @@ private fun ThreadItem(
                 selecting = state.selecting,
                 selected = thread.threadId in state.selectedThreads,
                 onAvatarClick = { selection.onToggleThread(thread.threadId) },
-                current = isCurrentThread(thread, openMessageIds),
+                current = isCurrentThread(thread, openMessageIds, openThreadIds),
             )
         }
     }

@@ -579,6 +579,8 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;

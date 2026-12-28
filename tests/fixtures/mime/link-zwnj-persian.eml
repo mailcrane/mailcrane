@@ -1,0 +1,14 @@
+From: Ann <ann@example.org>
+To: bob@example.com
+Date: Mon, 28 Dec 2026 10:04:00 +0000
+Subject: 3168 link 5: ZWNJ in a Persian address
+Message-ID: <link-zwnj-persian@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+A Persian word with a zero-width non-joiner (U+200C) in the path.
+QA: the link is underlined whole, the Persian word included.
+
+https://example.org/wiki/=D9=85=DB=8C=E2=80=8C=D8=AE=D9=88=D8=A7=D9=87=D9=
+=85

@@ -21,6 +21,10 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha" -and $r.O
 # #2884 review: ten runs with no APK (fleet and docs merges) don't hide an older run that has one; a schedule run counts.
 $r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm8')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_SKIP = '12' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha \(run 777\)") 'install-main.ps1 looks past 12 runs without an APK'
+# #3212: the list names the older run 777 first and the newer 779 after it; the newest by createdAt is installed.
+$newer = 'f' * 40
+$r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm11')) @{ FAKE_RUN_SHA = $sha; FAKE_NEWER_SHA = $newer; FAKE_MAIN = $newer }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $newer \(run 779\)") 'install-main.ps1 takes the run with the newest createdAt, not the first row listed'
 $r = Run 'install-main.ps1' @('-Serial', $S, '-ApkDir', (Join-Path $dir 'apkm9')) @{ FAKE_RUN_SHA = $sha; FAKE_MAIN = $sha; FAKE_EVENT = 'schedule' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "installed main at $sha") 'install-main.ps1 accepts the daily schedule run on main'
 # An older main-<sha7> folder is removed after an install, the newest stays.

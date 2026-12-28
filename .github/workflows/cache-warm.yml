@@ -16,7 +16,9 @@
 # Home entry per Android job, and older Rust entries stay after a Cargo.lock change, until GitHub's
 # eviction. It keeps the newest Gradle User Home entry per job, the newest Rust entry per job,
 # runner and toolchain, and the Gradle build-cache and dependencies entries a job still restores (every job saves its
-# own, so they are kept by last read and age, never by count: #2895); scripts/ci/prune_caches.py picks them. It also
+# own, so they are kept by last read and age, never by count: #2895); scripts/ci/prune_caches.py picks them. If what stays
+# is still over 8 GiB, it drops more build-cache entries, oldest first, keeping the newest and any used in the last hour
+# (#3198), so three 3 GB entries don't push the dependencies and home entries out under GitHub's 10 GB limit. It also
 # runs after each CI run on main (workflow_run), so the 10 GB limit doesn't evict the dependencies
 # entries between two scheduled runs. It never touches another branch's caches or another kind of key.
 #

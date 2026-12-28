@@ -101,9 +101,11 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     '{"headRefOid":"' + $head + '",' + $(if ($env:FAKE_CROSS -eq 'MISSING') { '' } elseif ($env:FAKE_CROSS) { '"isCrossRepository":' + $env:FAKE_CROSS + ',' } else { '"isCrossRepository":' + $(if ($env:FAKE_FORK) { 'true' } else { 'false' }) + ',' }) + '"state":"OPEN"}'
 }
 elseif ($args[0] -eq 'run' -and $args[1] -eq 'list') {
-    $skip = if ($env:FAKE_SKIP) { (1..[int]$env:FAKE_SKIP | ForEach-Object { '{"databaseId":' + (800 + $_) + ',"headSha":"' + ('c' * 40) + '","event":"push","headBranch":"main"},' }) -join '' } else { '' }
-    $two = if ($env:FAKE_TWO) { ',{"databaseId":778,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"pull_request","headBranch":"x"}' } else { '' }
-    '[' + $skip + '{"databaseId":777,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"' + $(if ($env:FAKE_EVENT) { $env:FAKE_EVENT } else { 'push' }) + '","headBranch":"' + $(if ($env:FAKE_BRANCH) { $env:FAKE_BRANCH } else { 'main' }) + '"}' + $two + ']'
+    $skip = if ($env:FAKE_SKIP) { (1..[int]$env:FAKE_SKIP | ForEach-Object { '{"databaseId":' + (800 + $_) + ',"headSha":"' + ('c' * 40) + '","event":"push","headBranch":"main","createdAt":"2026-12-20T10:00:00Z"},' }) -join '' } else { '' }
+    $two = if ($env:FAKE_TWO) { ',{"databaseId":778,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"pull_request","headBranch":"x","createdAt":"2026-12-19T00:00:00Z"}' } else { '' }
+    # FAKE_NEWER_SHA: a newer push run (779) that the list names after 777, so only the createdAt sort finds it first (#3212).
+    $newer = if ($env:FAKE_NEWER_SHA) { ',{"databaseId":779,"headSha":"' + $env:FAKE_NEWER_SHA + '","event":"push","headBranch":"main","createdAt":"2026-12-19T12:00:00Z"}' } else { '' }
+    '[' + $skip + '{"databaseId":777,"headSha":"' + $env:FAKE_RUN_SHA + '","event":"' + $(if ($env:FAKE_EVENT) { $env:FAKE_EVENT } else { 'push' }) + '","headBranch":"' + $(if ($env:FAKE_BRANCH) { $env:FAKE_BRANCH } else { 'main' }) + '","createdAt":"2026-12-19T00:00:00Z"}' + $two + $newer + ']'
 }
 elseif ($args[0] -eq 'api' -and "$args" -match 'commits/main') { if (-not $env:FAKE_MAIN_FAIL) { $env:FAKE_MAIN } }
 elseif ($args[0] -eq 'api' -and "$args" -match '--jq') { if (-not $env:FAKE_NOAPK -and ("$args" -match 'runs/777/' -or -not $env:FAKE_SKIP)) { 'android-debug-apk' } }
@@ -160,7 +162,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_VERIFY', 'FAKE_CLEAR_NOPIN', 'FAKE_OLD_ERR0', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_CROSS', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO', 'FAKE_ART_NAMES') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_NEWER_SHA', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_VERIFY', 'FAKE_CLEAR_NOPIN', 'FAKE_OLD_ERR0', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_CROSS', 'FAKE_RUN_SHA', 'FAKE_NOAPK', 'FAKE_EVENT', 'FAKE_BRANCH', 'FAKE_MAIN', 'FAKE_MAIN_FAIL', 'FAKE_SKIP', 'FAKE_NOAPK_IDS', 'FAKE_ART_SHA', 'FAKE_ART_EXPIRED', 'FAKE_RUN_BODY', 'FAKE_RUN_404', 'FAKE_RUN_REPO', 'FAKE_RUN_HEADREPO', 'FAKE_RUN_EVENT', 'FAKE_RUN_EVENT_778', 'FAKE_RUN_PATH', 'FAKE_RUN_STATUS', 'FAKE_RUN_CONCL', 'FAKE_TWO', 'FAKE_ART_NAMES') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }

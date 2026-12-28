@@ -163,8 +163,9 @@ class CurrentRowTest {
     }
 
     @Test
-    fun aThreadOfOneIsMarkedButALongerOneNever() {
-        // Thread 20's one message isn't loaded, so it shows as a conversation row.
+    fun aConversationRowIsMarkedWhenItsNewestMessageIsOpenWhateverItsLength() {
+        // #2336: the row is marked whichever of its messages is open, so a longer conversation is marked too (before,
+        // only a thread of one was). Thread 20's one message isn't loaded, so it shows as a conversation row.
         state =
             state.copy(
                 grouped = true,
@@ -172,10 +173,12 @@ class CurrentRowTest {
             )
         shown = 2
         showList()
-        thread(10).assertNotMarked()
+        thread(10).assertIsSelected()
+        thread(20).assertNotMarked()
         shown = 7
         compose.waitForIdle()
         thread(20).assertIsSelected()
+        thread(10).assertNotMarked()
     }
 
     @Test
@@ -260,7 +263,10 @@ class CurrentRowTest {
         val one = ThreadSummary(4, "Hi", listOf("Ana"), 1u, 1u, 1_000, false, false, 4)
         assertTrue(isCurrentThread(one, setOf(4L)))
         assertTrue(isCurrentThread(one.copy(messageCount = 0u), setOf(4L)))
-        assertFalse(isCurrentThread(one.copy(messageCount = 2u), setOf(4L)))
+        // #2336: a longer conversation is marked too, by its newest message or by the thread an older one is in.
+        assertTrue(isCurrentThread(one.copy(messageCount = 2u), setOf(4L)))
+        assertTrue(isCurrentThread(one.copy(messageCount = 3u), setOf(2L), setOf(4L)))
+        assertFalse(isCurrentThread(one.copy(messageCount = 3u), setOf(2L), setOf(9L)))
         assertFalse(isCurrentThread(one, setOf(5L)))
     }
 

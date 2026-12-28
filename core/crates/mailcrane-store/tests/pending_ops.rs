@@ -1831,6 +1831,8 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
