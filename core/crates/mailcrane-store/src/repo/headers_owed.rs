@@ -130,20 +130,20 @@ impl Store {
     /// more, in one transaction. A UID that has a row by now keeps it. The
     /// placeholder takes the dates of the nearest row below it by UID (else
     /// above it; else `now`), so it sorts where the message arrived rather
-    /// than at 1970; it counts as read until the server's flags say
-    /// otherwise. One owed by a search only is a search row (#3116). Returns
-    /// how many placeholders were stored.
+    /// than at 1970; it counts as read until its flags are read (the caller
+    /// reads them next). One owed by a search only is a search row (#3116).
+    /// Returns the UIDs whose placeholders were stored.
     pub fn store_unreadable_placeholders(
         &self,
         folder: FolderId,
         uids: &[u32],
         now: i64,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<Vec<u32>, StoreError> {
         if uids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let tx = self.write_tx()?;
-        let mut stored = 0usize;
+        let mut stored = Vec::new();
         {
             let mut insert = tx.prepare(
                 "INSERT INTO messages (folder_id, uid, subject, date, internal_date, size, seen, \
@@ -174,7 +174,7 @@ impl Store {
                 };
                 if let Some(id) = id {
                     search.execute(params![folder.0, uid, id])?;
-                    stored = stored.saturating_add(1);
+                    stored.push(*uid);
                 }
                 delete.execute(params![folder.0, uid])?;
             }

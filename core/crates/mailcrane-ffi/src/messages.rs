@@ -1886,6 +1886,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_placeholder_row_is_listed_as_unreadable_in_its_place() {
+        // #3214: a message whose headers couldn't be read after the last
+        // attempt is listed, marked, between its neighbours, and counted read
+        // until its flags say otherwise.
+        let (_dir, path, folder) = setup();
+        let store = Store::open(&path).expect("store");
+        store
+            .upsert_message_headers(&[header(folder, 1, 1_000), header(folder, 3, 3_000)])
+            .expect("insert");
+        store.owe_headers(folder, &[2], false).expect("owe");
+        store
+            .store_unreadable_placeholders(folder, &[2], 9_999)
+            .expect("placeholder");
+        drop(store);
+        let rows = list_messages(path, folder.0, 0, 10).expect("list");
+        assert_eq!(rows.len(), 3);
+        let placeholder = rows.iter().find(|r| r.unreadable).expect("placeholder");
+        assert_eq!(placeholder.subject, "");
+        assert_eq!(placeholder.from_addr, "");
+        assert_eq!(placeholder.date, 1_000);
+        assert!(placeholder.is_seen);
+        assert_eq!(rows.iter().filter(|r| r.unreadable).count(), 1);
+    }
+
+    #[test]
     fn names_never_carry_bidi_controls() {
         // "\u{202E}moc.elpmaxe@oec" would display as "ceo@example.com" (#314).
         let (_dir, path, folder) = setup();

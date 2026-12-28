@@ -404,8 +404,21 @@ impl FolderSyncer<'_> {
                 let placed = self
                     .store
                     .store_unreadable_placeholders(folder, &last, unix_now())?;
-                if placed > 0 {
-                    stored = stored.saturating_add(placed);
+                if !placed.is_empty() {
+                    stored = stored.saturating_add(placed.len());
+                    // Its flags are read like a search row's: unread only if
+                    // the server says so. A failed read owes them, so the
+                    // next sync reads them whatever its strategy.
+                    if let Err(e) = self.refresh_flags_of(folder, &placed).await {
+                        tracing::warn!(folder = folder.0, error = %e, "placeholder flags not read yet");
+                        let ids: Vec<_> = self
+                            .store
+                            .message_ids_for_uids(folder, &placed)?
+                            .into_iter()
+                            .map(|(_, id)| id)
+                            .collect();
+                        self.store.owe_flags(&ids)?;
+                    }
                     self.listener
                         .on_event(CoreEvent::MessagesChanged { folder_id: folder });
                 }

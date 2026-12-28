@@ -3792,3 +3792,161 @@ async fn an_unreadable_vanished_line_falls_back_to_one_compare() {
         assert_eq!(report.strategy, Strategy::Qresync, "{lines:?}");
     }
 }
+
+/// The UIDs `folder` owes a header read (#3214), newest first.
+fn owed(store: &Store, folder: FolderId) -> Vec<u32> {
+    store
+        .headers_owed(folder, usize::MAX)
+        .expect("owed")
+        .into_iter()
+        .map(|o| o.uid)
+        .collect()
+}
+
+/// The stored row of `uid`.
+fn row_of(store: &Store, folder: FolderId, uid: u32) -> Option<mailcrane_store::MessageHeader> {
+    store
+        .list_messages(folder, 10_000, 0)
+        .expect("messages")
+        .into_iter()
+        .find(|m| m.details.uid == uid)
+}
+
+#[tokio::test]
+async fn a_message_unreadable_once_is_read_on_the_next_sync() {
+    // #3214: the first read skips UID 3; UIDNEXT moves past it all the same,
+    // so before the fix no later sync ever asked for it again.
+    let imap = fake(5, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 3).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    syncer.sync_folder(folder).await.expect("first sync");
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
+    assert_eq!(owed(&store, folder), [3]);
+
+    imap.mailbox().repair_envelope(INBOX, 3).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 1);
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3, 4, 5]);
+    assert!(owed(&store, folder).is_empty());
+    let row = row_of(&store, folder, 3).expect("row 3");
+    assert!(!row.unreadable);
+    assert_eq!(row.details.subject, "Message 3");
+}
+
+#[tokio::test]
+async fn a_message_unreadable_three_times_gets_a_placeholder_row() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        imap.mailbox().corrupt_envelope(INBOX, 3).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        let mut syncer =
+            FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+        syncer.sync_folder(folder).await.expect("first sync");
+        // The first sync is the first attempt, this the second.
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5], "{quirk:?}");
+        let attempts: Vec<u32> = store
+            .headers_owed(folder, 10)
+            .expect("owed")
+            .iter()
+            .map(|o| o.attempts)
+            .collect();
+        assert_eq!(attempts, [2], "{quirk:?}");
+
+        // The third: a placeholder lists it.
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.new, 1, "{quirk:?}");
+        assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3, 4, 5], "{quirk:?}");
+        assert!(owed(&store, folder).is_empty(), "{quirk:?}");
+        let placeholder = row_of(&store, folder, 3).expect("placeholder");
+        let below = row_of(&store, folder, 2).expect("row 2");
+        assert!(placeholder.unreadable, "{quirk:?}");
+        assert_eq!(placeholder.details.subject, "", "{quirk:?}");
+        assert_eq!(placeholder.details.thread_id, None, "{quirk:?}");
+        // Dated as its neighbour below, never 1970.
+        assert_eq!(placeholder.details.date, below.details.date, "{quirk:?}");
+        assert_eq!(placeholder.details.internal_date, below.details.internal_date, "{quirk:?}");
+        // Unread only as the server says: its flags are read with it.
+        assert!(!placeholder.details.flags.seen, "{quirk:?}");
+        // Nothing more to try: a later sync leaves it as it is.
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.new, 0, "{quirk:?}");
+        assert!(row_of(&store, folder, 3).expect("placeholder").unreadable, "{quirk:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_owed_message_older_than_the_newest_window_is_still_read() {
+    // Newest 3 only: once 5 more arrive, UID 2 is far below the window the
+    // first sync fills, and only the owed re-read can reach it.
+    let imap = fake(3, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 2).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let config = SyncConfig {
+        initial_count: 3,
+        ..SyncConfig::default()
+    };
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, config);
+    syncer.sync_folder(folder).await.expect("first sync");
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 3]);
+    for n in 4..=8 {
+        imap.mailbox().deliver(INBOX, raw(n)).await;
+    }
+    imap.mailbox().repair_envelope(INBOX, 2).await;
+    FolderSyncer::new(&store, &mut session, &events, account, config)
+        .sync_changes(folder)
+        .await
+        .expect("syncs changes");
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        [1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    assert!(owed(&store, folder).is_empty());
+}
+
+#[tokio::test]
+async fn a_uidvalidity_reset_clears_what_was_owed() {
+    let imap = fake(5, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 3).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    syncer.sync_folder(folder).await.expect("first sync");
+    assert_eq!(owed(&store, folder), [3]);
+
+    imap.mailbox().set_uidvalidity(2);
+    imap.mailbox().replace_folder(INBOX, raws(2)).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Initial);
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2]);
+    assert!(owed(&store, folder).is_empty());
+}
+
+#[tokio::test]
+async fn an_owed_message_expunged_before_the_retry_is_dropped_without_a_placeholder() {
+    let imap = fake(5, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 3).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    syncer.sync_folder(folder).await.expect("first sync");
+    assert_eq!(owed(&store, folder), [3]);
+
+    imap.mailbox().expunge(INBOX, 3).await;
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    assert!(owed(&store, folder).is_empty());
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
+    // Nor a third sync either.
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
+}
