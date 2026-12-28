@@ -1,0 +1,13 @@
+From: Ann <ann@example.org>
+To: bob@example.com
+Date: Mon, 28 Dec 2026 10:02:00 +0000
+Subject: 3168 link 3: link wrapped in LRI and PDI
+Message-ID: <link-lri-wrapped@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+The link is wrapped in a left-to-right isolate (U+2066 ... U+2069).
+QA: https://example.org/isolated is underlined whole, in stored order.
+
+=E2=81=A6https://example.org/isolated=E2=81=A9

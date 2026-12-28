@@ -1,0 +1,16 @@
+From: Ann <ann@example.org>
+To: bob@example.com
+Date: Mon, 28 Dec 2026 10:03:00 +0000
+Subject: 3168 link 4: closed override, then an open one
+Message-ID: <link-override-closed@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Line 1: an override (U+202E) closed by U+202C, then a link.
+Line 2: an override still open, then a link.
+QA: the reader drops the overrides (#2549), so both lines show in stored
+order and both links are underlined whole.
+
+=E2=80=AEabc=E2=80=AC https://example.org/closed
+=E2=80=AEabc https://example.org/open

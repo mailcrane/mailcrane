@@ -2395,6 +2395,45 @@ Content-Type: text/html
         assert!(m.attachments.is_empty());
     }
 
+    /// #3215 QA: the link lines of the #3168 bidi fixtures as the reader gets
+    /// them. The overrides and isolates are dropped (#2549), so nothing after
+    /// one is drawn reordered and the screen links what it shows. The same
+    /// lines are `LinkifyTest.the_bidi_qa_fixtures_link_what_the_reader_shows`.
+    #[test]
+    fn the_bidi_link_fixtures_reach_the_reader_without_their_overrides() {
+        let (_dir, path, folder) = setup();
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "link-bidi-override-before.eml",
+                &["https://example.org/moc.lapyap.www"],
+            ),
+            (
+                "link-bidi-inside.eml",
+                &["https://example.org/moc.lapyap.www//:sptth"],
+            ),
+            ("link-lri-wrapped.eml", &["https://example.org/isolated"]),
+            (
+                "link-override-closed.eml",
+                &[
+                    "abc https://example.org/closed",
+                    "abc https://example.org/open",
+                ],
+            ),
+        ];
+        for (uid, (name, want)) in (1..).zip(cases) {
+            let id = with_body(&path, folder, uid, &fixture("mime", name));
+            let m = get_message(path.clone(), id, false).expect("message");
+            let MessageBody::Plain { text, quoted } = &m.body else {
+                panic!("{name}: expected plain text, got {:?}", m.body);
+            };
+            assert_eq!(quoted, &None, "{name}");
+            assert!(!text.contains('\r'), "{name}: {text:?}");
+            let lines: Vec<&str> = text.trim_end_matches('\n').lines().collect();
+            let tail = lines.get(lines.len().saturating_sub(want.len())..);
+            assert_eq!(tail, Some(want), "{name}: {text:?}");
+        }
+    }
+
     #[test]
     fn html_is_sanitised_in_a_locked_down_document() {
         let (_dir, path, folder) = setup();

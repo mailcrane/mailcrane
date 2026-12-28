@@ -14,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -24,7 +25,13 @@ import app.mailcrane.core.LinkWarning
 import app.mailcrane.ui.text.ltrIsolate
 
 /** [url] as the dialog shows it: no bidi control or zero-width character reorders or hides part of it (#1964). */
-internal fun shownLinkUrl(url: String): String = url.replace(LINK_STOPS, "")
+internal fun shownLinkUrl(url: String): String = dropLinkStops(url)
+
+/**
+ * [url] as the dialog's URL line shows it: [shownLinkUrl], cut ([shownLink], #3127). The cut is cleaned again: it can
+ * split a flag's tag sequence and leave tags that draw as nothing (#3159 review).
+ */
+internal fun shownPreviewUrl(url: String): String = shownLinkUrl(shownLink(shownLinkUrl(url)))
 
 /**
  * Shows where a link goes before it opens (M5-07). Everything shown, the host and each warning,
@@ -44,8 +51,8 @@ fun LinkPreviewDialog(
     val context = LocalContext.current
     // Both cut (#3127): a sender's link, and so its host, can be of any length.
     val host = shownLink(preview.check.displayHost)
-    // No bidi control or zero-width character reorders or hides part of the URL shown (#1964).
-    val shown = shownLink(shownLinkUrl(preview.url))
+    // Worked out once for each link, which can be of any length.
+    val shown = remember(preview.url) { shownPreviewUrl(preview.url) }
     // Over the cap, the app's own warning replaces the core's milder "very long" one (#3127).
     val warnings = if (preview.tooLong) preview.check.warnings - LinkWarning.TooLong else preview.check.warnings
     AlertDialog(
@@ -73,6 +80,15 @@ fun LinkPreviewDialog(
                     style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     modifier = Modifier.padding(top = 8.dp),
                 )
+                // What the line above dropped, so "/log\u200Bin" isn't taken for "/login" (#3159).
+                if (preview.hiddenChars) {
+                    Text(
+                        stringResource(R.string.link_warning_hidden_characters),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
                 for (warning in warnings) {
                     Text(
                         warningText(warning, host),

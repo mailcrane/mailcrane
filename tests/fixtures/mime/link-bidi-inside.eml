@@ -1,0 +1,14 @@
+From: Ann <ann@example.org>
+To: bob@example.com
+Date: Mon, 28 Dec 2026 10:01:00 +0000
+Subject: 3168 link 2: override inside the link
+Message-ID: <link-bidi-inside@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+An override (U+202E) sits inside the link.
+QA: the reader drops the override (#2549), so the whole line shows in
+stored order as one link, underlined whole; a tap opens it as shown.
+
+https://example.org/=E2=80=AEmoc.lapyap.www//:sptth
