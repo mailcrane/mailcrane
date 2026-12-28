@@ -1,0 +1,1 @@
+The website's features and home pages now show what merged since mid-December: calendar invites, read receipts, checks before you send, photos sent without hidden details, quick rules from a message, inline conversations and searching every account's server, with templates, blocking and import marked as coming. The alpha page now matches the tester guide on main.
