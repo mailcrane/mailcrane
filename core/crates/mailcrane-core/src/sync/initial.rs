@@ -6,15 +6,20 @@
 //! again fetches only what is missing.
 
 use super::convert::header_row;
-use super::incremental::Strategy;
+use super::incremental::{log_skipped, Strategy};
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
-use mailcrane_imap::{ImapError, SelectInfo, Session};
+use mailcrane_imap::{ImapError, SelectInfo, Session, MAX_UID_WINDOWS, SEARCH_WINDOW};
 use mailcrane_mime::Disposition;
 use mailcrane_store::{
     BodyFiles, BodyState, FetchedBody, MessageId, NewAttachment, RowIdentity, Store, StoreError,
 };
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The most `UID FETCH` windows [`FolderSyncer::fetched_newest`] sends: as
+/// many as the newest-first UID scan's four rounds of [`MAX_UID_WINDOWS`]
+/// (#1932).
+const MAX_FETCH_WINDOWS: u32 = MAX_UID_WINDOWS * 4;
 
 /// How much to fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,6 +584,7 @@ impl<'a> FolderSyncer<'a> {
                 info.uidnext.saturating_sub(1),
                 self.config.initial_count,
                 0,
+                0,
             )
             .await?;
         let stored: HashSet<u32> = self.store.list_uids(folder)?.into_iter().collect();
@@ -611,8 +617,12 @@ impl<'a> FolderSyncer<'a> {
         };
         // The scan passes over the stored mail above `below` first, so the
         // window cap grows by the UIDs it spans (#2681, #2694 review).
-        let span = uid_span(&self.store.list_uids(folder)?);
-        let mut wanted = self.newest_uids(&info, below, count, span).await?;
+        let stored_uids = self.store.list_uids(folder)?;
+        let span = uid_span(&stored_uids);
+        // The stored mail above the floor is part of `EXISTS`, so it is
+        // taken off what the FETCH fallback can find below it (#1932 review).
+        let above = stored_uids.iter().filter(|uid| **uid > below).count();
+        let mut wanted = self.newest_uids(&info, below, count, span, above).await?;
         // Below the floor, a stored row is one a server search stored. It is
         // taken off the search's list, not fetched again: a fetch would write
         // over flags a queued change holds back and drop its thread (#3116
@@ -640,13 +650,15 @@ impl<'a> FolderSyncer<'a> {
     /// The newest `want` UIDs from `high` down to 1 that exist, newest
     /// first. Searched in windows, so a big folder never sends one
     /// over-long answer (issue #282). `span` is how many UIDs the stored
-    /// mail the scan passes over above `high` spans ([`uid_span`], #2681).
+    /// mail the scan passes over above `high` spans ([`uid_span`], #2681),
+    /// and `above` how many stored messages lie above `high`.
     async fn newest_uids(
         &mut self,
         info: &SelectInfo,
         high: u32,
         want: usize,
         span: usize,
+        above: usize,
     ) -> Result<Vec<u32>, SyncError> {
         // `* 0 EXISTS` is an empty folder: nothing to search (#1506).
         if info.is_empty() {
@@ -662,11 +674,91 @@ impl<'a> FolderSyncer<'a> {
         // found there is no progress: an error, so the sync is tried again.
         // A scan stopped at its round cap was answered: nothing is there. One
         // stopped at the sequence window cap wasn't (#2694 review).
+        // So the UIDs are read with `UID FETCH` instead (#1932): a server that
+        // never answers the search (an IMAP4rev2 one that leaves out an empty
+        // `* ESEARCH`) would otherwise never get a first sync.
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
-            tracing::warn!("newest-mail search got no answer");
-            return Err(SyncError::SearchUnanswered);
+            return self.fetched_newest(info, high, want, above).await;
         }
         Ok(scan.uids)
+    }
+
+    /// The newest `want` UIDs from `high` down to 1, newest first, read with
+    /// `UID FETCH <a:b> (UID FLAGS)` (RFC 9051 §6.4.5) after the search of
+    /// them got no answer (#1932). An OK `UID FETCH` reply is authoritative
+    /// (RFC 9051 §6.4.9): a UID it does not list is not on the server. The
+    /// windows are the UID scan's, [`SEARCH_WINDOW`] UIDs each from `high`
+    /// down, so no reply is over-long (#282), and at most
+    /// [`MAX_FETCH_WINDOWS`] of them, so a hostile `UIDNEXT` can't buy a
+    /// million round trips. A UID outside the window asked is dropped. As
+    /// in the new-mail fallback ([`Self::fetched_uids`]), a response that
+    /// could not be read but has its UID counts, and one without a UID fails
+    /// the sync, as a FETCH that fails does, so the sync is tried again.
+    ///
+    /// With a known `EXISTS` (#1932 review), at most `EXISTS` less the
+    /// `above` stored messages above `high` can be at or below it: once that
+    /// many are found the rest holds none, so the walk stops there instead
+    /// of going on down to UID 1 on every refresh of a sparse folder. And
+    /// at the window cap with nothing found while some can still be there,
+    /// the mail is below the cap: that is no answer (`SearchUnanswered`),
+    /// never an empty folder that a first sync would mark synced.
+    async fn fetched_newest(
+        &mut self,
+        info: &SelectInfo,
+        high: u32,
+        want: usize,
+        above: usize,
+    ) -> Result<Vec<u32>, SyncError> {
+        tracing::warn!("newest-mail search got no answer; reading the UIDs with FETCH");
+        // How many can be at or below `high`, when SELECT said; a stored row
+        // the server expunged since only makes this lower, which stops a
+        // `load_older` page early, and the next page goes on below it.
+        let held = info
+            .exists_known
+            .then(|| usize::try_from(info.exists).unwrap_or(usize::MAX))
+            .map(|exists| exists.saturating_sub(above))
+            .filter(|held| *held > 0);
+        let mut found: Vec<u32> = Vec::new();
+        let mut top = high;
+        let mut windows = 0u32;
+        while top > 0 && found.len() < want {
+            if held.is_some_and(|held| found.len() >= held) {
+                break;
+            }
+            if windows >= MAX_FETCH_WINDOWS {
+                tracing::warn!(windows, "stopped the newest-mail FETCH at the window cap");
+                if found.is_empty() && held.is_some() {
+                    return Err(SyncError::SearchUnanswered);
+                }
+                // Every window was answered: with no count, nothing is
+                // there among the newer UIDs, as for the UID scan stopped at
+                // its round cap.
+                break;
+            }
+            windows += 1;
+            let bottom = top.saturating_sub(SEARCH_WINDOW.saturating_sub(1)).max(1);
+            let fetched = self.session.uid_fetch_flags(bottom, top, None).await?;
+            log_skipped(&fetched);
+            if fetched.skipped.contains(&None) {
+                return Err(SyncError::SearchUnanswered);
+            }
+            let mut window: Vec<u32> = fetched
+                .updates
+                .iter()
+                .map(|u| u.uid)
+                .chain(fetched.skipped.iter().flatten().copied())
+                .filter(|uid| (bottom..=top).contains(uid))
+                .collect();
+            // Out of order or repeated in the reply: newest first, once.
+            window.sort_unstable_by(|a, b| b.cmp(a));
+            window.dedup();
+            // The windows go down without overlapping, so `found` stays
+            // newest first.
+            found.extend(window);
+            top = bottom.saturating_sub(1);
+        }
+        found.truncate(want);
+        Ok(found)
     }
 
     /// Fetches and stores `uids` one batch at a time, in the order given.

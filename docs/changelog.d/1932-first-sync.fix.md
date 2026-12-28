@@ -1,0 +1,1 @@
+A new account on a server that never answers the mail search (an IMAP4rev2 server that leaves out an empty answer) now gets its mail: the first sync and "load older" read the newest messages' numbers with a plain fetch instead of failing on every try.

@@ -149,7 +149,7 @@ pub(super) fn moved_on(
         || matches!((info.highestmodseq, modseq), (Some(now), Some(then)) if now > then)
 }
 
-fn log_skipped(fetched: &FetchedFlags) {
+pub(super) fn log_skipped(fetched: &FetchedFlags) {
     for uid in &fetched.skipped {
         // Only the UID is logged, never what the server sent.
         tracing::warn!(uid = ?uid, "skipped an unreadable flags response");

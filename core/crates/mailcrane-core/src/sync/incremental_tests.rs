@@ -3537,11 +3537,11 @@ async fn a_first_sync_stopped_at_an_unanswered_window_leaves_no_gap() {
     );
 }
 
-/// #1923: a first sync whose first window gets no answer made no progress:
-/// an error, nothing stored, and the folder not marked synced, so the next
-/// sync is a first sync again and stores the mail.
+/// #1923, #1932: a first sync whose first window gets no answer reads the
+/// UIDs with `UID FETCH` instead (RFC 9051 §6.4.5) and stores the mail.
+/// Before #1932 it made no progress: an error, nothing stored, tried again.
 #[tokio::test]
-async fn a_first_sync_with_no_answer_at_all_fails_and_stores_nothing() {
+async fn a_first_sync_with_no_answer_at_all_stores_the_mail() {
     let imap = fake(
         10,
         None,
@@ -3551,29 +3551,19 @@ async fn a_first_sync_with_no_answer_at_all_fails_and_stores_nothing() {
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
-    let failed = FolderSyncer::new(
-        &store,
-        &mut session,
-        &events,
-        account,
-        SyncConfig::default(),
-    )
-    .sync_changes(folder)
-    .await;
-    assert!(
-        matches!(failed, Err(SyncError::SearchUnanswered)),
-        "{failed:?}"
-    );
-    assert!(store.list_uids(folder).expect("uids").is_empty());
-
-    // Still a first sync: the failed one wasn't recorded as done.
     let report = sync_changes(&store, &mut session, &events, account, folder).await;
     assert_eq!((report.strategy, report.new), (Strategy::Initial, 10));
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (1..=10).collect::<Vec<u32>>()
+    );
 }
 
-/// #1923: the cost. A window with an unknown answer at the top of a folder
-/// scanned in 3 windows costs 1 `UID SEARCH`, not 3: before the fix the scan
-/// never stopped early and walked every window down to 1.
+/// #1923, #1932: the cost. A window with an unknown answer at the top of a
+/// folder costs 1 `UID SEARCH`, not 3: before #1923 the scan never stopped
+/// early and walked every window down to 1. The UIDs are then read with one
+/// `UID FETCH` per window of the same size, and they are the real, sparse
+/// ones, not a count of numbers.
 #[tokio::test]
 async fn an_unanswered_top_window_costs_one_search() {
     let imap = fake(10, None, &[]).await;
@@ -3589,8 +3579,9 @@ async fn an_unanswered_top_window_costs_one_search() {
     let (store, account, folder) = setup();
     let events = Events::default();
     let skip = unreadable.received_commands().await.len();
+    let skip_sets = unreadable.received_uid_fetch_sets().await.len();
     let mut session = connect(&unreadable).await;
-    let failed = FolderSyncer::new(
+    FolderSyncer::new(
         &store,
         &mut session,
         &events,
@@ -3598,13 +3589,289 @@ async fn an_unanswered_top_window_costs_one_search() {
         SyncConfig::default(),
     )
     .sync_changes(folder)
+    .await
+    .expect("first sync");
+    assert_eq!(uid_searches_after(&unreadable, skip).await, 1);
+    let sets = unreadable.received_uid_fetch_sets().await;
+    assert_eq!(
+        sets.iter().skip(skip_sets).take(3).collect::<Vec<_>>(),
+        ["4909:9004", "813:4908", "1:812"]
+    );
+    let mut expected: Vec<u32> = (1..=10).chain(3000..=3004).chain(9000..=9004).collect();
+    expected.sort_unstable();
+    assert_eq!(store.list_uids(folder).expect("uids"), expected);
+    assert_eq!(expected, server_uids(&imap).await);
+}
+
+/// How many `UID FETCH ... (UID FLAGS)` the server got from `skip` FETCH
+/// commands on: the fallback's reads, not the header fetches.
+async fn flag_fetches_after(imap: &FakeImap, skip: usize) -> usize {
+    imap.received_fetch_items()
+        .await
+        .iter()
+        .skip(skip)
+        .filter(|items| *items == "(UID FLAGS)")
+        .count()
+}
+
+/// #1932: a server that never answers `UID SEARCH` (an IMAP4rev2 one that
+/// leaves out the empty `* ESEARCH`). The first sync reads the newest UIDs
+/// with `UID FETCH`, stores the newest `initial_count` of them (one window,
+/// not the whole folder) and records `UIDNEXT`, and the next sync is no
+/// longer a first sync. Before the fix it failed with `SearchUnanswered`
+/// every time and the account never got any mail.
+#[tokio::test]
+async fn a_first_sync_behind_an_unanswered_search_is_read_with_fetch() {
+    for (initial_count, expected) in [(200, 1..=10), (4, 7..=10)] {
+        let imap = fake(10, None, &[]).await;
+        let silent = sharing(
+            &imap,
+            &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only],
+            &[],
+        )
+        .await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let skip = silent.received_fetch_items().await.len();
+        let mut session = connect(&silent).await;
+        let config = SyncConfig {
+            initial_count,
+            ..SyncConfig::default()
+        };
+        let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, config);
+        let new = syncer.sync_folder(folder).await.expect("first sync");
+        assert_eq!(new, expected.clone().count(), "{initial_count}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            expected.collect::<Vec<u32>>(),
+            "{initial_count}"
+        );
+        assert_eq!(
+            flag_fetches_after(&silent, skip).await,
+            1,
+            "{initial_count}"
+        );
+        assert_eq!(stored_uidnext(&store, folder), Some(11), "{initial_count}");
+        let report = syncer.sync_changes(folder).await.expect("next sync");
+        assert_ne!(report.strategy, Strategy::Initial, "{initial_count}");
+        // A refresh fills in the newest through the same fallback, and
+        // fetches none of the mail already stored again.
+        let filled = syncer.sync_folder(folder).await.expect("refresh");
+        assert_eq!(filled, 0, "{initial_count}");
+    }
+}
+
+/// #1932 review: a sparse folder (30 messages at UIDs 1,999,970 up) behind a
+/// search with no answer. Once the FETCH has found as many UIDs as SELECT's
+/// `EXISTS`, the rest of the folder holds none, so it stops: one window, not
+/// the ~489 down to UID 1 it sent before, on every first sync and refresh.
+#[tokio::test]
+async fn the_fetch_fallback_stops_once_it_has_found_every_message() {
+    let imap = fake(0, None, &[]).await;
+    deliver_at(&imap, 1_999_970, 1..=30).await;
+    let silent = sharing(
+        &imap,
+        &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only],
+        &[],
+    )
+    .await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&silent).await;
+    FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_folder(folder)
+    .await
+    .expect("first sync");
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (1_999_970..=1_999_999).collect::<Vec<u32>>()
+    );
+    assert_eq!(flag_fetches_after(&silent, 0).await, 1);
+}
+
+/// #1932 review: the FETCH fallback reaches its window cap with nothing
+/// found while SELECT said the folder holds mail (10 messages at UIDs 1..10,
+/// `UIDNEXT` 5,000,000: more than 1024 windows of 4096 UIDs). That is no
+/// answer, not an empty folder: the sync fails with `SearchUnanswered` and
+/// nothing is stored, rather than a first sync that reports success with no
+/// mail and a `load_older` that reads as the end of the folder.
+#[tokio::test]
+async fn the_fetch_fallback_at_its_cap_with_mail_on_the_server_is_no_answer() {
+    let imap = fake(10, None, &[]).await;
+    imap.mailbox().set_uidnext(INBOX, 5_000_000).await;
+    let silent = sharing(
+        &imap,
+        &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only],
+        &[],
+    )
+    .await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&silent).await;
+    let failed = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_folder(folder)
     .await;
     assert!(
         matches!(failed, Err(SyncError::SearchUnanswered)),
         "{failed:?}"
     );
-    assert_eq!(uid_searches_after(&unreadable, skip).await, 1);
     assert!(store.list_uids(folder).expect("uids").is_empty());
+    assert_eq!(flag_fetches_after(&silent, 0).await, 1024);
+}
+
+/// #1932: a server whose search answers is unchanged: no `UID FETCH` of the
+/// UIDs is added to its first sync.
+#[tokio::test]
+async fn an_answered_first_sync_sends_no_fallback_fetch() {
+    let imap = fake(10, None, &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_folder(folder)
+    .await
+    .expect("first sync");
+    assert_eq!(flag_fetches_after(&imap, 0).await, 0);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (1..=10).collect::<Vec<u32>>()
+    );
+}
+
+/// #1932: "load older" on a server that never answers `UID SEARCH` reads
+/// the page below the oldest stored UID with `UID FETCH`, stores it and
+/// moves the floor, as with an answered search: two pages reach UID 1.
+#[tokio::test]
+async fn load_older_behind_an_unanswered_search_is_read_with_fetch() {
+    let imap = fake(10, None, &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let config = SyncConfig {
+        initial_count: 4,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, config)
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (7..=10).collect::<Vec<u32>>()
+    );
+
+    let silent = sharing(
+        &imap,
+        &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only],
+        &[],
+    )
+    .await;
+    for (page, expected) in [(1, 4..=10), (2, 1..=10)] {
+        let skip = silent.received_uid_fetch_sets().await.len();
+        let mut session = connect(&silent).await;
+        let loaded = FolderSyncer::new(&store, &mut session, &events, account, config)
+            .load_older(folder, 3)
+            .await
+            .expect("load older");
+        assert_eq!(loaded, 3, "page {page}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            expected.collect::<Vec<u32>>(),
+            "page {page}"
+        );
+        // The fallback read below the floor, from just under it.
+        let sets = silent.received_uid_fetch_sets().await;
+        let high = if page == 1 { 6 } else { 3 };
+        assert_eq!(
+            sets.get(skip).map(String::as_str),
+            Some(format!("1:{high}").as_str()),
+            "page {page}"
+        );
+    }
+    assert_eq!(
+        store.paging_floor_uid(folder).expect("floor"),
+        Some(1),
+        "the floor moved down to the oldest page"
+    );
+}
+
+/// #1932: the fallback `UID FETCH` of a first sync answers with a response
+/// that can't be read and has no UID, or is refused: the sync fails, nothing
+/// is stored and the folder is not marked synced, so the next sync is a
+/// first sync again and stores the mail.
+#[tokio::test]
+async fn an_unreadable_fetch_behind_an_unanswered_first_sync_stores_nothing() {
+    for refused in [false, true] {
+        let imap = fake(10, None, &[]).await;
+        let mut faults = Vec::new();
+        if refused {
+            faults.push(Fault::RefuseCommand {
+                folder: None,
+                text: "(UID FLAGS)".into(),
+            });
+        } else {
+            imap.mailbox().unreadable_flags_once(3, false).await;
+        }
+        let silent = sharing(
+            &imap,
+            &[Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only],
+            &faults,
+        )
+        .await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&silent).await;
+        let failed = FolderSyncer::new(
+            &store,
+            &mut session,
+            &events,
+            account,
+            SyncConfig::default(),
+        )
+        .sync_folder(folder)
+        .await;
+        if refused {
+            assert!(failed.is_err(), "{failed:?}");
+        } else {
+            assert!(
+                matches!(failed, Err(SyncError::SearchUnanswered)),
+                "{failed:?}"
+            );
+        }
+        assert!(
+            store.list_uids(folder).expect("uids").is_empty(),
+            "{refused}"
+        );
+        // Not marked synced: the next sync is a first sync again. (The
+        // SELECT already recorded `UIDNEXT` with the new `UIDVALIDITY`, as
+        // before #1932; with nothing stored that is still a first sync.)
+
+        let mut session = connect(&imap).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            (report.strategy, report.new),
+            (Strategy::Initial, 10),
+            "{refused}"
+        );
+    }
 }
 
 /// #1993: a server that answers SELECT with `UIDVALIDITY 0` (an
