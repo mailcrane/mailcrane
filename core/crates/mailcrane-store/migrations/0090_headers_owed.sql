@@ -18,6 +18,6 @@ CREATE TABLE headers_owed (
 ) WITHOUT ROWID;
 
 -- unreadable: a placeholder for a message whose headers couldn't be read after the last attempt:
--- no sender, subject or thread, only its UID and a date to sort by. A later read of the message
--- writes over it (same folder and UID) and clears this.
+-- no sender, subject or thread, only its UID and a date to sort by. No sync asks for its headers
+-- again; a header read that stores the same folder and UID anyway writes over it and clears this.
 ALTER TABLE messages ADD COLUMN unreadable INTEGER NOT NULL DEFAULT 0 CHECK (unreadable IN (0, 1));

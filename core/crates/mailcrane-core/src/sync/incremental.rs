@@ -186,15 +186,15 @@ impl FolderSyncer<'_> {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
                 Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
             }
-            // A first sync, or one after the folder was renumbered, owed
-            // nothing before it ran (a renumbering clears what was owed).
-            if report.strategy != Strategy::Initial {
-                // Best effort too: a failed read leaves them owed, with no
-                // attempt counted.
-                match self.pay_owed_headers(folder, &owed_before).await {
-                    Ok(n) => report.new = report.new.saturating_add(n),
-                    Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed headers not read yet"),
-                }
+            // Also after an Initial sync: a folder whose only messages were
+            // unreadable stores nothing, so it syncs as Initial every time and
+            // `fill_newest` leaves its owed UIDs to this (#3214 self-review).
+            // A renumbering cleared the table, so nothing stale is paid.
+            // Best effort too: a failed read leaves them owed, with no
+            // attempt counted.
+            match self.pay_owed_headers(folder, &owed_before).await {
+                Ok(n) => report.new = report.new.saturating_add(n),
+                Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed headers not read yet"),
             }
             let before = self.session.selected_info();
             self.reconcile_kept_colours(folder).await;

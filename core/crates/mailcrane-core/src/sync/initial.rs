@@ -756,8 +756,13 @@ impl<'a> FolderSyncer<'a> {
         }
         let mut rows = Vec::with_capacity(fetched.messages.len());
         for data in &fetched.messages {
-            if let Some(uid) = data.uid {
-                answered.insert(uid);
+            match data.uid {
+                Some(uid) => {
+                    answered.insert(uid);
+                }
+                // An answer without its UID may be for any UID asked for, so
+                // none of them can be taken as gone (#3214 self-review).
+                None => complete = false,
             }
             match header_row(folder, data) {
                 Some(row) => rows.push(row),

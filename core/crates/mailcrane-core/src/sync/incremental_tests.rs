@@ -3950,3 +3950,25 @@ async fn an_owed_message_expunged_before_the_retry_is_dropped_without_a_placehol
     sync_changes(&store, &mut session, &events, account, folder).await;
     assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
 }
+
+#[tokio::test]
+async fn a_folder_whose_only_message_is_unreadable_still_gets_its_placeholder() {
+    // #3214 self-review: nothing is stored, so every sync is Initial, and the
+    // owed UID must still be read again there.
+    let imap = fake(1, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 1).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    syncer.sync_folder(folder).await.expect("first sync");
+    assert!(store.list_uids(folder).expect("uids").is_empty());
+    assert_eq!(owed(&store, folder), [1]);
+
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 1);
+    assert_eq!(store.list_uids(folder).expect("uids"), [1]);
+    assert!(owed(&store, folder).is_empty());
+    assert!(row_of(&store, folder, 1).expect("row 1").unreadable);
+}
