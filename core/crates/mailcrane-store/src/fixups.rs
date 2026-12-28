@@ -551,7 +551,9 @@ mod tests {
         // file in turn once it had the lock. Now the second skips, or finds
         // the name once the first is done.
         let name = "test_rewrite_together";
-        let (_dir, path, conn) = file_db()?;
+        // `conn` stays idle while the threads run: a read here would keep
+        // the log from being emptied below.
+        let (_dir, path, mut conn) = file_db()?;
         let opens: Vec<_> = (0..2)
             .map(|_| {
                 let path = path.clone();
@@ -564,14 +566,30 @@ mod tests {
         for open in opens {
             open.join().map_err(|_| "panicked")??;
         }
-        let ran = REWRITES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|n| *n == name)
-            .count();
-        assert!(ran <= 1, "rewrote {ran} times");
-        assert_eq!(ran == 1, done(&conn, name)?);
+        let ran = || {
+            REWRITES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|n| *n == name)
+                .count()
+        };
+        // At most one, not exactly one: a store of another test in this
+        // process may hold `MIGRATING`, and then both threads skip (#3225).
+        let together = ran();
+        assert!(together <= 1, "rewrote {together} times");
+        // A rewrite that ran doesn't mean the name is written: the other
+        // thread's reads can keep the log, which a later open then empties
+        // (#3225). That open, with no other connection left: the name, and
+        // no second rewrite. `vacuum_locked`, not `vacuum_once`, so a store
+        // of another test holding `MIGRATING` can't make it skip.
+        vacuum_locked(&mut conn, name, None, T)?;
+        assert_eq!(ran(), 1, "rewrote {} times", ran());
+        assert!(done(&conn, name)?, "the log was not emptied");
+        assert!(
+            !done(&conn, &format!("{name}{VACUUMED}"))?,
+            "the half-done name stayed"
+        );
         Ok(())
     }
 }
