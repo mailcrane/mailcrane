@@ -19,7 +19,7 @@
 #                 (android-qa-sharer-apk, #3070); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows-lint  fmt and clippy of the core on Windows, to keep it portable
-#   windows       the core's tests on Windows, in three parallel shards (#1617, #2360)
+#   windows       the core's tests on Windows, in four parallel shards (#1617, #2360, #3171)
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   actionlint    actionlint and shellcheck on every workflow file, when a workflow, an
 #                 action, actionlint's config or its canary changed (#1201)
@@ -1067,13 +1067,13 @@ jobs:
   # The core on Windows, in four parallel jobs (#1617): one job ran fmt, clippy, the test build
   # and the tests one after another in 17 to 18 minutes, the slowest job of most runs and so the
   # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
-  # three shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
+  # four shards (three until #3171), each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
   # read by xtask's test step; the two fixture lib runs take the same partition in every shard
-  # (#2543), the doctests run in the last shard only), so every test still runs exactly once.
+  # (#2543), the doctests run in the last shard only, shard 4), so every test still runs exactly once.
   # Two shards left the last one (with the extras)
   # at 20 to 25 minutes against 13 to 15 for the first, the longest job of every run (#2360); a
   # third pays its own setup, cache restore and test build (about 4 minutes) but ends near the
-  # next-longest job. A fourth would gain about 2 minutes for 4 more runner minutes. Each job
+  # next-longest job. By #3171 the tests had grown and shard 1 took 27 to 30 minutes, so a fourth shard came. Each job
   # builds for itself: one shared build (nextest's archive) would run before the shards, not
   # beside them.
   windows-lint:
@@ -1106,19 +1106,20 @@ jobs:
       - run: cargo xtask ci --strict --only fmt,lint
 
 
-  # The tests, in three shards; needs.windows.result is failure if any failed. Fail fast, unlike
+  # The tests, in four shards (#3171: three left shard 1 at 27 to 30 minutes against the 30-minute
+  # timeout, and a slow runner ejected a good PR from the merge queue); needs.windows.result is failure if any failed. Fail fast, unlike
   # fleet: cancel-on-windows waits for the whole matrix, so a failed shard cancels the others and
   # the run is cancelled at once, not when the other shard ends. ci-ok still names the failed
   # step: the failed shard keeps "failure". The job keeps its id, so its cache (key and job id)
   # is the one main already saved.
   windows:
-    name: windows (${{ matrix.shard }}/3)
+    name: windows (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     strategy:
       fail-fast: true
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -1134,14 +1135,14 @@ jobs:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
 
-      # All shards build the workspace tests, so they share the key; only shard 3 saves it, as it
+      # All shards build the workspace tests, so they share the key; only shard 4 saves it, as it
       # also builds the doctests (every shard builds the fixture builds, #2543), and several
       # shards saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: windows
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 3 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 4 }}
 
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
@@ -1162,7 +1163,7 @@ jobs:
       - run: cargo xtask ci --strict --only test
         env:
           NEXTEST_PROFILE: ci
-          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/3
+          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/4
 
 
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
