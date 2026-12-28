@@ -2298,6 +2298,52 @@ async fn a_twin_finished_first_in_the_pass_keeps_its_copy_from_the_other() {
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
+/// #2995 review: as above, but the first twin's copy is recorded (as a
+/// retry's search records it). That twin finishes first in the pass and its
+/// record goes with its row; the second, never copied, still doesn't take
+/// that copy for its own, so its original is kept. Before the fix the
+/// recorded twin was left out of the search and its UID out of the claims:
+/// the second counted the copy and its original was deleted.
+#[tokio::test]
+async fn a_twin_finished_first_with_its_copy_recorded_keeps_it_from_the_other() {
+    let (imap, s, events) =
+        twins_in_inbox(&[Fault::DropAfterCommandOnce("UID EXPUNGE".into())]).await;
+    let (first_id, second_id) = (s.message(1), s.message(2));
+    act(&s, 1, Action::Archive, &events);
+    act(&s, 2, Action::Archive, &events);
+    record_archive_floor_on_all(&imap, &s).await;
+    replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    let copy = server_uids(&imap, "Archive").await;
+    let [copy] = copy[..] else {
+        panic!("one copy in Archive: {copy:?}");
+    };
+    renumber_inbox_keeping_archive(&imap, &s, &[1, 1, 3]).await;
+    imap.mailbox().add_flag("INBOX", 1, "\\Deleted").await;
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    let finished_first = ops
+        .iter()
+        .find(|op| op.step == 2)
+        .expect("the first flagged");
+    s.store
+        .record_copied_uids(&[(finished_first.id, first_id, Some(copy))])
+        .expect("recorded");
+
+    replay_now(&imap, &s, &events, NOW + 10_000).await;
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(
+        copies_of(&imap, "INBOX", 1).await,
+        1,
+        "the second's original kept"
+    );
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(
+        reported(&events),
+        [(SyncErrorKind::FolderReset, vec![second_id])]
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
 /// #2995: a retry records the copy it found for one of two messages with
 /// one Message-ID and size, then loses its COPY's OK for the other. The
 /// next retry checks the recorded copy by its UID; when another client has

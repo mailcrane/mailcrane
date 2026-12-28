@@ -545,6 +545,20 @@ async fn copies_before_renumber(
         return Ok(none);
     };
     let claimed = claims.of(store, dest_id, target.uidvalidity)?;
+    // The copies recorded for the loop's moves into this destination, as
+    // read when the loop started: an op finished or dropped earlier in it
+    // took its records out of the store with its rows, but the copy is still
+    // its message's (#2995 review).
+    claimed.uids.extend(
+        ops.iter()
+            .filter(|o| {
+                o.kind == OpKind::Move
+                    && o.dest_folder_id == Some(dest_id)
+                    && o.target
+                        .is_some_and(|t| t.uidvalidity == target.uidvalidity)
+            })
+            .flat_map(|o| o.messages.iter().filter_map(|m| m.copied_uid)),
+    );
     // The messages of the moves past their copy into the same destination
     // that share a Message-ID with one of this op's, their copy not yet
     // known: they have one there, so it is theirs, not this op's.
