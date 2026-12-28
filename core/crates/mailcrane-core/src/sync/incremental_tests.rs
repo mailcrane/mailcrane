@@ -4068,7 +4068,13 @@ async fn a_message_unreadable_once_is_read_on_the_next_sync() {
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
-    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
     syncer.sync_folder(folder).await.expect("first sync");
     assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
     imap.mailbox().repair_envelope(INBOX, 3).await;
