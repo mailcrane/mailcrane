@@ -39,6 +39,96 @@ def home(job, created, sha='b'):
     return entry('gradle-home-v2|%s[android-setup]-%s' % (job, sha * 40), created)
 
 
+GB = 1024  # MB
+
+
+class Budget(unittest.TestCase):
+    """#3198: over 8 GiB, older build-cache entries go first; the dependencies entry and homes stay."""
+    NOW = '2026-12-28T09:00:00Z'
+
+    def pointer(self):
+        """A zero-size home from 05:00, so the anchor is 04:00 and today's rules keep every build cache below."""
+        h = home('android-apk', '2026-12-28T05:00:00Z')
+        h['size_in_bytes'] = 0
+        return h
+
+    def listing(self, c_mb=3482):
+        # Every build cache was read after the anchor (the home, 07:28 minus an hour), so only the budget acts.
+        return [
+            home('android-test', '2026-12-28T07:28:00Z'),
+            entry('gradle-dependencies-v2-d', '2026-12-28T07:28:00Z', 700, '2026-12-28T07:30:00Z'),
+            entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 3174, '2026-12-28T07:40:00Z'),
+            entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 3379, '2026-12-28T07:41:00Z'),
+            entry('gradle-build-cache-v2-c', '2026-12-28T07:00:00Z', c_mb, '2026-12-28T07:42:00Z'),
+            entry('v0-rust-lint-x64-1-aaaaaaaa', '2026-12-28T04:00:00Z', 500),
+        ]
+
+    def test_deletes_the_oldest_build_caches_until_under_the_budget(self):
+        # 10 + 700 + 3174 + 3379 + 3482 + 500 = 11245 MB; without a: 8071 <= 8192, so only a goes.
+        self.assertEqual(run(self.listing(), self.NOW), ['gradle-build-cache-v2-a'])
+
+    def test_goes_on_to_the_next_while_still_over(self):
+        # c of 4000 MB: 11763 - 3174 = 8589 > 8192, so b goes too (5210 left); c stays as the newest.
+        self.assertEqual(run(self.listing(4000), self.NOW), ['gradle-build-cache-v2-a', 'gradle-build-cache-v2-b'])
+
+    def test_a_total_exactly_at_the_budget_deletes_nothing(self):
+        entries = [
+            entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 4 * GB, '2026-12-28T07:40:00Z'),
+            entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 4 * GB, '2026-12-28T07:41:00Z'),
+        ]
+        self.assertEqual(run([self.pointer()] + entries, self.NOW), [])
+
+    def test_one_byte_over_the_budget_deletes_the_older_one(self):
+        entries = [
+            entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 4 * GB, '2026-12-28T07:40:00Z'),
+            entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 4 * GB, '2026-12-28T07:41:00Z'),
+        ]
+        entries[0]['size_in_bytes'] += 1
+        self.assertEqual(run([self.pointer()] + entries, self.NOW), ['gradle-build-cache-v2-a'])
+
+    def test_an_entry_in_grace_stays_even_over_budget(self):
+        entries = [
+            entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 5 * GB, '2026-12-28T08:30:00Z'),
+            entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 5 * GB, '2026-12-28T07:41:00Z'),
+            entry('gradle-build-cache-v2-c', '2026-12-28T07:00:00Z', 5 * GB, '2026-12-28T07:42:00Z'),
+        ]
+        self.assertEqual(run([self.pointer()] + entries, self.NOW), ['gradle-build-cache-v2-b'])
+
+    def test_still_over_with_nothing_allowed_left_exits_zero_and_keeps_the_rest(self):
+        entries = [
+            entry('gradle-dependencies-v2-d', '2026-12-28T07:00:00Z', 9 * GB, '2026-12-28T07:01:00Z'),
+            home('android-apk', '2026-12-28T07:00:00Z'),
+            entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 1 * GB, '2026-12-28T07:40:00Z'),
+            entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 1 * GB, '2026-12-28T07:41:00Z'),
+        ]
+        self.assertEqual(run(entries, self.NOW), ['gradle-build-cache-v2-a'])
+
+    def test_rust_entries_count_in_the_total_but_are_never_chosen(self):
+        entries = [
+            entry('v0-rust-lint-x64-1-aaaaaaaa', '2026-12-28T04:00:00Z', 7 * GB),
+            entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 1 * GB, '2026-12-28T07:40:00Z'),
+            entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 1 * GB, '2026-12-28T07:41:00Z'),
+        ]
+        self.assertEqual(run([self.pointer()] + entries, self.NOW), ['gradle-build-cache-v2-a'])
+
+    def test_missing_null_and_zero_sizes_and_missing_read_times(self):
+        a = entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 0)
+        b = entry('gradle-build-cache-v2-b', '2026-12-28T06:00:00Z', 0)
+        del b['size_in_bytes']
+        c = entry('gradle-build-cache-v2-c', '2026-12-28T07:00:00Z', 0)
+        c['size_in_bytes'] = None
+        del c['last_accessed_at']
+        h = home('android-apk', '2026-12-28T06:00:00Z')  # anchor 05:00: all three were read after it
+        self.assertEqual(run([h, a, b, c], self.NOW), [])
+        self.assertEqual(run([], self.NOW), [])
+        self.assertEqual(run([a], self.NOW), [])
+
+    def test_equal_creation_times_break_on_id(self):
+        a = entry('gradle-build-cache-v2-a', '2026-12-28T05:00:00Z', 5 * GB, '2026-12-28T07:40:00Z')
+        b = entry('gradle-build-cache-v2-b', '2026-12-28T05:00:00Z', 5 * GB, '2026-12-28T07:41:00Z')
+        self.assertEqual(run([self.pointer(), b, a], self.NOW), ['gradle-build-cache-v2-a'])
+
+
 class Selection(unittest.TestCase):
     def test_old_unread_build_cache_entries_go_and_the_newest_stays(self):
         keys = run([
