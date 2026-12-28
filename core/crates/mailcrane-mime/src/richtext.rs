@@ -91,12 +91,20 @@ fn spans_html(spans: &[Span], out: &mut String) {
 }
 
 /// The HTML body (no `<html>`/`<body>` wrapper).
+///
+/// Each paragraph and list item is `dir="auto"` (#1860), so it takes its
+/// direction from its own first strong character in any reader, not only
+/// ours: an Arabic or Hebrew line reads right to left beside an English one
+/// (HTML Living Standard §3.2.6.4, "The `dir` attribute", `auto` state).
+/// `<ul>` and `<ol>` stay bare: each item is its own paragraph for direction,
+/// and its marker follows the item's direction, so a list of mixed lines
+/// needs no single direction for the whole list.
 pub fn to_html(doc: &RichDoc) -> String {
     let mut out = String::new();
     for block in &doc.blocks {
         match block {
             Block::Paragraph(spans) => {
-                out.push_str("<p>");
+                out.push_str("<p dir=\"auto\">");
                 spans_html(spans, &mut out);
                 out.push_str("</p>");
             }
@@ -108,7 +116,7 @@ pub fn to_html(doc: &RichDoc) -> String {
                 };
                 out.push_str(&format!("<{tag}>"));
                 for item in items {
-                    out.push_str("<li>");
+                    out.push_str("<li dir=\"auto\">");
                     spans_html(item, &mut out);
                     out.push_str("</li>");
                 }

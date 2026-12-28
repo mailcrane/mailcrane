@@ -29,9 +29,12 @@ mod colour;
 mod css_number;
 mod hidden;
 mod markers;
+mod message_dir;
 mod nesting;
 mod policy;
 mod visible;
+
+pub use message_dir::Dir;
 
 /// Deepest tag nesting that is sanitised as HTML.
 const MAX_NESTING: usize = 1024;
@@ -249,6 +252,11 @@ pub struct SanitizedHtml {
     /// tapped link's text was (#2270). Read-only: collecting it changes
     /// nothing in `html`.
     pub links: Vec<LinkText>,
+    /// The sender's direction for the whole message (#1861): a valid `dir`
+    /// on the document's `<body>`, else on its `<html>`. Neither tag is in
+    /// `html`, so the reader puts it on its own `<body>`; never written into
+    /// `html` itself. A `dir` inside the message still wins where it is.
+    pub message_dir: Option<Dir>,
 }
 
 /// Most links collected from one message.
@@ -292,6 +300,7 @@ impl std::fmt::Debug for SanitizedHtml {
             .field("remote_resources_blocked", &self.remote_resources_blocked)
             .field("trackers_removed", &self.trackers_removed)
             .field("trackers", &self.trackers.len())
+            .field("message_dir", &self.message_dir)
             .finish()
     }
 }
@@ -317,6 +326,7 @@ fn plain_fallback(html: &UnsanitisedHtml) -> SanitizedHtml {
         trackers_removed: 0,
         trackers: Vec::new(),
         links: Vec::new(),
+        message_dir: message_dir::message_dir(html.as_unsanitised_str()),
     }
 }
 
@@ -332,6 +342,8 @@ fn sanitize_within(
     if nesting::over_budget(html.as_unsanitised_str(), &limits.budget) {
         return plain_fallback(html);
     }
+    // Read from the document, whose `<html>` and `<body>` ammonia drops (#1861).
+    let message_dir = message_dir::message_dir(html.as_unsanitised_str());
     // The internal URL prefix `cid:` references become. Used again below so a
     // second pass leaves already-rewritten images alone.
     let cid_prefix = cid_prefix(opts);
@@ -398,6 +410,7 @@ fn sanitize_within(
         trackers_removed: counts.trackers,
         trackers: counts.hits,
         links,
+        message_dir,
     }
 }
 
@@ -2144,6 +2157,49 @@ mod tests {
 
     fn run(html: &str, allow: bool) -> SanitizedHtml {
         sanitize_html(&UnsanitisedHtml::new(html.to_owned()), &opts(allow))
+    }
+
+    /// #1861: the sender's `<body>` or `<html>` direction is a field, never
+    /// markup: the fragment has no `<body>` and no `dir` the message didn't
+    /// put on an inner element, and an inner `dir` is kept as it was.
+    #[test]
+    fn the_senders_body_direction_is_a_field_not_markup() {
+        let evil = format!("<body dir=\"{}\">x", "rtl ".repeat(2560));
+        for (html, want) in [
+            (
+                "<html><body dir=\"rtl\"><p>x</p></body></html>",
+                Some(Dir::Rtl),
+            ),
+            ("<html dir=rtl><body><p>x</p></body></html>", Some(Dir::Rtl)),
+            ("<body dir=\"LTR \"><p>x</p>", Some(Dir::Ltr)),
+            (
+                "<html dir=\"ltr\"><body dir=\"rtl\"><p>x</p>",
+                Some(Dir::Rtl),
+            ),
+            ("<body dir=\"rtl;color:red\"><p>x</p>", None),
+            ("<body dir=\"evil\"><p>x</p>", None),
+            (evil.as_str(), None),
+            ("<p>x</p>", None),
+        ] {
+            let out = run(html, false);
+            assert_eq!(out.message_dir, want, "{html:?}");
+            assert!(!out.html.contains("<body"), "{html:?}: {}", out.html);
+            assert!(!out.html.contains("dir="), "{html:?}: {}", out.html);
+            assert!(!out.html.contains("color:red"), "{html:?}");
+            assert_eq!(
+                out.html,
+                run(&html.replace(" dir", " lang"), false).html,
+                "{html:?}"
+            );
+        }
+        let inner = run("<body dir=\"rtl\"><p dir=\"ltr\">x</p>", false);
+        assert_eq!(inner.message_dir, Some(Dir::Rtl));
+        assert_eq!(inner.html, "<p dir=\"ltr\">x</p>");
+        // A message too costly to sanitise keeps its direction as plain text.
+        let deep = format!("<body dir=\"rtl\">{}x", "<div>".repeat(2_000));
+        let fallback = run(&deep, false);
+        assert!(fallback.html.starts_with("<pre>"));
+        assert_eq!(fallback.message_dir, Some(Dir::Rtl));
     }
 
     /// The kept `style` of the first `<img>` in sanitised output, unescaped.

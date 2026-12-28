@@ -5,7 +5,7 @@
 
 use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_core::{pgp, phishing, trusted_images};
-use mailcrane_mime::{parse_message, sanitize_html, SanitizeOptions, TrackerHit, TrackerKind};
+use mailcrane_mime::{parse_message, sanitize_html, Dir, SanitizeOptions, TrackerHit, TrackerKind};
 use mailcrane_store::{
     BodyState, FolderId, MessageHeader, MessageId, Store, StoreError, ACCOUNT_COLOR_COUNT,
 };
@@ -833,10 +833,19 @@ use mailcrane_mime::cid_url;
 ///
 /// Known limits: a list item's marker and a quote's bar stay on the side
 /// of the element's own direction (the device's, unless the sender set
-/// one), while its text aligns to its paragraph; and a `dir` on the
-/// sender's `<html>` or `<body>` doesn't survive the sanitiser.
-pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
+/// one), while its text aligns to its paragraph.
+///
+/// `dir` is the sender's direction for the whole message, from a `dir` on
+/// their `<html>` or `<body>` ([`mailcrane_mime::SanitizedHtml::message_dir`], #1861): it
+/// goes on this document's `<body>`, a `[dir]` ancestor of every block, so
+/// the message reads as if the sender's own body were kept. It is one of
+/// three fixed keywords, never the sender's text.
+pub(crate) fn html_document(body: &str, dir: Option<Dir>, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
+    let body_open = match dir {
+        Some(dir) => format!("<body dir=\"{}\">", dir.as_str()),
+        None => "<body>".to_owned(),
+    };
     let bidi = paragraph_direction_css();
     format!(
         "<!DOCTYPE html><html><head>\
@@ -857,7 +866,7 @@ pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
          {{max-width:100% !important;min-width:0 !important;box-sizing:border-box}}\
          td,th{{overflow-wrap:break-word}}\
          blockquote{{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}}</style>\
-         </head><body>{body}</body></html>"
+         </head>{body_open}{body}</body></html>"
     )
 }
 
@@ -1484,11 +1493,11 @@ fn render_body(
                     }
                 }
                 links.extend(q.links);
-                html_document(&q.html, allow_remote)
+                html_document(&q.html, q.message_dir, allow_remote)
             });
             links.truncate(mailcrane_mime::MAX_LINKS);
             MessageBody::Html {
-                html: html_document(&clean.html, allow_remote),
+                html: html_document(&clean.html, clean.message_dir, allow_remote),
                 remote_blocked,
                 trackers_removed,
                 trackers,
@@ -2235,6 +2244,72 @@ pub(crate) mod tests {
         assert_eq!(*quoted_html, None);
     }
 
+    /// #1861: a `dir` on the sender's `<body>` or `<html>` is the whole message's
+    /// direction, written on the reader document's own `<body>`, so the sender-`dir`
+    /// rules of [`paragraph_direction_css`] apply to every block in it. Expected strings
+    /// by hand from each message's markup.
+    #[test]
+    fn a_dir_on_the_senders_body_or_html_is_the_whole_messages() {
+        let (_dir, path, folder) = setup();
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (fixture("html", "body-dir-rtl.eml"), "<body dir=\"rtl\">"),
+            // `<html dir="rtl">` with `<body dir="LTR ">`: the body's, trimmed and lower-cased.
+            (fixture("html", "body-dir-ltr.eml"), "<body dir=\"ltr\">"),
+            (
+                html_message("<html dir=\"rtl\"><body><p>x</p></body></html>"),
+                "<body dir=\"rtl\">",
+            ),
+            (
+                html_message("<html><body dir=\"auto\"><p>x</p></body></html>"),
+                "<body dir=\"auto\">",
+            ),
+            // No message-wide direction, or one that isn't a direction: as before.
+            (html_message("<html><body><p>x</p></body></html>"), "<body>"),
+            (
+                html_message("<body dir=\"rtl;color:red\"><p>x</p></body>"),
+                "<body>",
+            ),
+            // A `<body>` after content isn't the document's.
+            (
+                html_message("<p>x</p><body dir=\"rtl\"><p>y</p></body>"),
+                "<body>",
+            ),
+        ];
+        for (uid, (raw, want)) in (1..).zip(cases) {
+            let id = with_body(&path, folder, uid, &raw);
+            let m = get_message(path.clone(), id, false).expect("message");
+            let (html, _) = html_of(&m);
+            assert!(html.contains(want), "{want}: {html}");
+            assert_eq!(html.matches("<body").count(), 1, "{html}");
+            assert!(!html.contains("color:red"), "{html}");
+        }
+    }
+
+    /// #1861: a folded quote keeps the message's direction: its document is the source
+    /// with the sender's `<body>` around the quote, so it says the same `dir`.
+    #[test]
+    fn a_folded_quote_keeps_the_messages_direction() {
+        let (_dir, path, folder) = setup();
+        let raw = html_message(
+            "<html><body dir=\"rtl\"><p>\u{0634}\u{0643}\u{0631}\u{0627}</p>\
+             <blockquote>\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}</blockquote></body></html>",
+        );
+        let id = with_body(&path, folder, 1, &raw);
+        let m = get_message(path, id, false).expect("message");
+        let MessageBody::Html {
+            html, quoted_html, ..
+        } = &m.body
+        else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        assert!(html.contains("<body dir=\"rtl\">"), "{html}");
+        let quoted = quoted_html.as_deref().expect("a folded quote");
+        assert!(
+            quoted.contains("<body dir=\"rtl\"><blockquote>"),
+            "{quoted}"
+        );
+    }
+
     #[test]
     fn html_too_deep_to_sanitise_is_shown_whole_with_no_quote() {
         // #1376 path table: past the sanitiser's nesting limit the reply is
@@ -2353,6 +2428,7 @@ Content-Type: text/html
         let html = html_document(
             "<p>\u{0639}\u{0631}\u{0628}\u{064A}</p><p>English</p>\
              <div dir=\"ltr\">\u{0639}\u{0631}\u{0628}\u{064A}</div>",
+            None,
             false,
         );
         let style = html

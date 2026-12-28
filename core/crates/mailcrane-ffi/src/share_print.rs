@@ -196,25 +196,31 @@ pub(crate) fn print_document_with(
                 // `dir="auto"`: a right-to-left message prints from the right (#1407 review).
                 format!("<pre dir=\"auto\">{}</pre>", escape_html(&all))
             };
-            Some(html_document(&format!("{header}{pre}"), allow_remote))
+            Some(html_document(&format!("{header}{pre}"), None, allow_remote))
         }
     })
 }
 
-/// Where `html_document` opens and closes the body; nothing before it is the
-/// message's, and the sanitiser leaves no `<body>` tag in what is.
-const BODY_OPEN: &str = "</head><body>";
+/// Where `html_document` opens the body, up to its `>`: the body may carry
+/// the message's `dir` (#1861). Nothing before it is the message's, and the
+/// sanitiser leaves no `<body>` tag in what is.
+const BODY_OPEN: &str = "</head><body";
 const BODY_CLOSE: &str = "</body></html>";
+
+/// Where the body's content starts in a document `html_document` built.
+fn body_start(doc: &str) -> Option<usize> {
+    let open = doc.find(BODY_OPEN)? + BODY_OPEN.len();
+    Some(open + doc.get(open..)?.find('>')? + 1)
+}
 
 /// The reader's document `doc` with `header` first in its body and the body
 /// of the `quoted` document (built with the same policy) after it.
 fn with_header(doc: &str, header: &str, quoted: Option<&str>) -> String {
-    let mut out = doc.replacen(BODY_OPEN, &format!("{BODY_OPEN}{header}"), 1);
-    let quoted_body = quoted.and_then(|q| {
-        let start = q.find(BODY_OPEN)? + BODY_OPEN.len();
-        let end = q.rfind(BODY_CLOSE)?;
-        q.get(start..end)
-    });
+    let mut out = doc.to_owned();
+    if let Some(start) = body_start(&out) {
+        out.insert_str(start, header);
+    }
+    let quoted_body = quoted.and_then(|q| q.get(body_start(q)?..q.rfind(BODY_CLOSE)?));
     if let (Some(body), Some(end)) = (quoted_body, out.rfind(BODY_CLOSE)) {
         out.insert_str(end, body);
     }
