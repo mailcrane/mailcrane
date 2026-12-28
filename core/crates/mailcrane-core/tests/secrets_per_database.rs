@@ -2,6 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::{mpsc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use mailcrane_core::secrets::{
     delete_account_secrets, DatabaseSecrets, Secret, SecretError, SecretKey, SecretStore,
@@ -254,6 +257,172 @@ fn a_move_that_fails_halfway_keeps_the_secret() -> R {
     assert_eq!(
         platform.inner.keys(),
         ["db/halfway/account/1/password", "legacy/adopted-by"]
+    );
+    Ok(())
+}
+
+/// A store that holds the first put of a new key (`db/...`) until the test
+/// lets it go, and reports each delete of one.
+struct BlockingMove {
+    inner: MemorySecretStore,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    go: Mutex<Option<mpsc::Receiver<()>>>,
+    deleted: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl SecretStore for BlockingMove {
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        if key.as_str().starts_with("db/") {
+            let entered = self.entered.lock().ok().and_then(|mut e| e.take());
+            if let Some(entered) = entered {
+                let go = self.go.lock().ok().and_then(|mut g| g.take());
+                let _ = entered.send(());
+                if let Some(go) = go {
+                    let _ = go.recv();
+                }
+            }
+        }
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        if key.as_str().starts_with("db/") {
+            if let Some(deleted) = self.deleted.lock().ok().and_then(|d| d.clone()) {
+                let _ = deleted.send(());
+            }
+        }
+        self.inner.delete(key)
+    }
+    fn shared(&self) -> Option<Arc<dyn SecretStore>> {
+        None
+    }
+}
+
+/// A delete while a first read is moving the same older key never leaves
+/// the secret behind under the new key: the delete waits for the move.
+#[test]
+fn a_delete_during_a_move_removes_the_moved_secret() -> R {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (deleted_tx, deleted_rx) = mpsc::channel();
+    let platform = Arc::new(BlockingMove {
+        inner: MemorySecretStore::new(),
+        entered: Mutex::new(Some(entered_tx)),
+        go: Mutex::new(Some(go_rx)),
+        deleted: Mutex::new(Some(deleted_tx)),
+    });
+    let key = SecretKey::oauth_refresh_token(1);
+    platform.put(&key, &secret("t-1"))?;
+    let a = Arc::new(DatabaseSecrets::new(
+        platform.clone(),
+        "race-a".into(),
+        true,
+    ));
+
+    let reader = {
+        let (a, key) = (a.clone(), key.clone());
+        thread::spawn(move || read(a.as_ref(), &key))
+    };
+    // The read holds the moved secret, not yet under the new key.
+    entered_rx.recv().map_err(|_| SecretError::Unavailable)?;
+    let deleter = {
+        let (a, key) = (a.clone(), key.clone());
+        thread::spawn(move || a.delete(&key))
+    };
+    // Without the fix the delete reaches the new key at once; with it, it
+    // waits for the move, so this only bounds the wait.
+    let _ = deleted_rx.recv_timeout(Duration::from_millis(300));
+    go_tx.send(()).map_err(|_| SecretError::Unavailable)?;
+    assert_eq!(
+        reader.join().map_err(|_| SecretError::Unavailable)??,
+        Some(b"t-1".to_vec())
+    );
+    deleter.join().map_err(|_| SecretError::Unavailable)??;
+    assert_eq!(platform.inner.keys(), ["legacy/adopted-by"]);
+    Ok(())
+}
+
+/// A store whose reads of the marker or of the older keys fail with `error`.
+struct FailingLegacyRead {
+    inner: MemorySecretStore,
+    error: SecretError,
+}
+
+impl SecretStore for FailingLegacyRead {
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        if key.as_str().starts_with("db/") {
+            self.inner.get(key)
+        } else {
+            Err(self.error.clone())
+        }
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+    fn shared(&self) -> Option<Arc<dyn SecretStore>> {
+        None
+    }
+}
+
+/// The older keys are only a fallback: once the marker or an older key
+/// can't be read (the keystore key was regenerated), a read this database
+/// has no secret for is `None`, not an error. Secure storage that is only
+/// unavailable for now stays an error.
+#[test]
+fn an_unreadable_older_key_is_no_secret() -> R {
+    for (n, error) in [
+        SecretError::Invalidated,
+        SecretError::Other {
+            reason: "test".to_owned(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let platform = Arc::new(FailingLegacyRead {
+            inner: MemorySecretStore::new(),
+            error,
+        });
+        let a = DatabaseSecrets::new(platform.clone(), format!("unreadable-{n}"), true);
+        a.put(&SecretKey::account_password(1), &secret("pw"))?;
+        assert_eq!(read(&a, &SecretKey::oauth_refresh_token(1))?, None);
+        assert_eq!(
+            read(&a, &SecretKey::account_password(1))?,
+            Some(b"pw".to_vec())
+        );
+    }
+    let platform = Arc::new(FailingLegacyRead {
+        inner: MemorySecretStore::new(),
+        error: SecretError::Unavailable,
+    });
+    let a = DatabaseSecrets::new(platform.clone(), "unreadable-later".into(), true);
+    assert_eq!(
+        read(&a, &SecretKey::oauth_refresh_token(1)),
+        Err(SecretError::Unavailable)
+    );
+    Ok(())
+}
+
+/// Removing an account this database never had an older key for claims
+/// nothing: a database whose accounts were all added after the upgrade
+/// never takes another database's older keys.
+#[test]
+fn removing_an_account_without_an_older_key_claims_nothing() -> R {
+    let platform = Arc::new(MemorySecretStore::new());
+    platform.put(&SecretKey::account_password(1), &secret("b-old"))?;
+    let a = DatabaseSecrets::new(platform.clone(), "noclaim-a".into(), true);
+    a.put(&SecretKey::account_password(5), &secret("a-new"))?;
+    delete_account_secrets(&a, 5)?;
+    assert_eq!(platform.keys(), ["account/1/password"]);
+    let b = DatabaseSecrets::new(platform.clone(), "noclaim-b".into(), true);
+    assert_eq!(
+        read(&b, &SecretKey::account_password(1))?,
+        Some(b"b-old".to_vec())
     );
     Ok(())
 }

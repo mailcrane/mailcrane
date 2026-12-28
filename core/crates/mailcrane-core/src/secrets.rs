@@ -159,9 +159,10 @@ pub fn delete_account_secrets(store: &dyn SecretStore, account_id: i64) -> Resul
 ///
 /// Secrets stored before the change are under `account/{n}/...` alone. Only
 /// a database that had accounts then may take them, and only one: the first
-/// whose read finds one, or that removes an account, claims them all, in the
-/// store itself, so another database never does afterwards. One app process uses the store: the claim
-/// is a read then a write, guarded in this process only. A read that misses
+/// whose read finds one, or whose removal of an account finds one, claims
+/// them all, in the store itself, so another database never does
+/// afterwards. One app process uses the store: the claim is a read then a
+/// write, guarded in this process only. A read that misses
 /// moves the old key: the new one is put first, then the old one deleted, so
 /// a failure between leaves both and never neither; a later read (or the
 /// account's removal) deletes what is left. Reading a secret this database
@@ -192,6 +193,18 @@ fn known<T>(f: impl FnOnce(&mut Known) -> T) -> T {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_or_insert_with(Known::default))
+}
+
+/// A read of the older keys, or of who claimed them, failed. They are only
+/// a fallback, so a key that can't be read any more (the platform's key was
+/// regenerated) counts as none, and the read misses as it would without
+/// them. Secure storage that is only unavailable for now stays an error, so
+/// the caller tries again rather than asking the user to sign in.
+fn no_older_key(err: SecretError) -> Result<Option<Secret>, SecretError> {
+    match err {
+        SecretError::Unavailable => Err(err),
+        SecretError::Invalidated | SecretError::Other { .. } => Ok(None),
+    }
 }
 
 /// Who holds the old keys, as far as one database is concerned.
@@ -303,11 +316,18 @@ impl SecretStore for DatabaseSecrets {
         if let Some(value) = self.inner.get(&scoped)? {
             return Ok(Some(value));
         }
-        let adopter = self.adopter()?;
+        let adopter = match self.adopter() {
+            Ok(adopter) => adopter,
+            Err(err) => return no_older_key(err),
+        };
         if adopter == Adopter::Another {
             return Ok(None);
         }
-        let Some(value) = self.inner.get(key)? else {
+        let found = match self.inner.get(key) {
+            Ok(found) => found,
+            Err(err) => return no_older_key(err),
+        };
+        let Some(value) = found else {
             // Nothing writes the old keys any more: none will turn up.
             known(|k| k.swept.insert(scoped.as_str().to_owned()));
             return Ok(None);
@@ -330,22 +350,27 @@ impl SecretStore for DatabaseSecrets {
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
-        self.inner.delete(&key.in_database(&self.database_id))?;
-        if self.may_hold_legacy() {
-            // A removed account's older secret mustn't stay behind: unless
-            // another database has claimed them, the removal claims the
-            // older keys, as a database removing account n had one. Best
-            // effort, as an old key that can't be deleted (after a restore
-            // to another device) mustn't keep the account.
-            let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
-            let mine = match self.adopter() {
-                Ok(Adopter::This) => true,
-                Ok(Adopter::Nobody) => self.claim(),
-                Ok(Adopter::Another) | Err(_) => false,
-            };
-            if mine {
-                let _ = self.inner.delete(key);
-            }
+        let scoped = key.in_database(&self.database_id);
+        if !self.may_hold_legacy() {
+            return self.inner.delete(&scoped);
+        }
+        // Held from before the new key is deleted, as a read moving the
+        // old key now would put it back under the new one afterwards.
+        let _one = LEGACY.lock().unwrap_or_else(PoisonError::into_inner);
+        self.inner.delete(&scoped)?;
+        // A removed account's older secret mustn't stay behind: unless
+        // another database has claimed them, a removal that finds an old
+        // key for the account claims the older keys, as only the database
+        // that had account n then can have one. Best effort, as an old key
+        // that can't be read or deleted (after a restore to another device)
+        // mustn't keep the account.
+        let mine = match self.adopter() {
+            Ok(Adopter::This) => true,
+            Ok(Adopter::Nobody) => matches!(self.inner.get(key), Ok(Some(_))) && self.claim(),
+            Ok(Adopter::Another) | Err(_) => false,
+        };
+        if mine {
+            let _ = self.inner.delete(key);
         }
         Ok(())
     }
