@@ -65,6 +65,7 @@ pub use colour::{colour_bit, colour_mask, MAX_KEYWORDS, MAX_KEYWORD_LEN};
 pub use error::StoreError;
 pub use model::*;
 pub use repo::FolderResets;
+pub use repo::OwedHeader;
 pub use repo::PushSubscriptionRow;
 pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
 pub use repo::{
@@ -87,7 +88,6 @@ pub use repo::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
-pub use repo::OwedHeader;
 pub use repo::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use repo::{JmapMailboxesApplied, JmapPaging, JmapRow, JmapUpserted, Protocol};

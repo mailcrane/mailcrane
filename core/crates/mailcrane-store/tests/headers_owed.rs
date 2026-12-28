@@ -79,8 +79,16 @@ fn owing_counts_one_attempt_and_keeps_the_count_when_owed_again() -> R {
     assert_eq!(
         all,
         [
-            OwedHeader { uid: 7, attempts: 1, by_search: false },
-            OwedHeader { uid: 3, attempts: 2, by_search: false },
+            OwedHeader {
+                uid: 7,
+                attempts: 1,
+                by_search: false
+            },
+            OwedHeader {
+                uid: 3,
+                attempts: 2,
+                by_search: false
+            },
         ]
     );
     // A search row's only while every path owing it was a search.
@@ -118,27 +126,45 @@ fn a_placeholder_takes_its_neighbours_dates_and_a_real_read_replaces_it() -> R {
     let (s, f) = setup()?;
     s.store_header_batch(f, &[header(f, 2, 200), header(f, 9, 900)], &[], &[])?;
     s.owe_headers(f, &[1, 5, 12], false)?;
-    assert_eq!(s.store_unreadable_placeholders(f, &[1, 5, 12], 5_000)?, [1, 5, 12]);
+    assert_eq!(
+        s.store_unreadable_placeholders(f, &[1, 5, 12], 5_000)?,
+        [1, 5, 12]
+    );
     assert!(owed(&s, f)?.is_empty());
     let dates = |uid| -> Result<(i64, i64, bool, bool), StoreError> {
         let m = row(&s, f, uid)?.ok_or(StoreError::Invalid { field: "row" })?;
-        Ok((m.details.date, m.details.internal_date, m.unreadable, m.details.flags.seen))
+        Ok((
+            m.details.date,
+            m.details.internal_date,
+            m.unreadable,
+            m.details.flags.seen,
+        ))
     };
     // Below none: the one above. Between: the one below. Above all: below.
     assert_eq!(dates(1)?, (200, 201, true, true));
     assert_eq!(dates(5)?, (200, 201, true, true));
     assert_eq!(dates(12)?, (900, 901, true, true));
     let p = row(&s, f, 5)?.ok_or(StoreError::Invalid { field: "row" })?;
-    assert_eq!((p.details.subject.as_str(), p.details.thread_id), ("", None));
+    assert_eq!(
+        (p.details.subject.as_str(), p.details.thread_id),
+        ("", None)
+    );
     // A UID with a row by now keeps it.
     assert!(s.store_unreadable_placeholders(f, &[9], 5_000)?.is_empty());
-    assert!(!row(&s, f, 9)?.ok_or(StoreError::Invalid { field: "row" })?.unreadable);
+    assert!(
+        !row(&s, f, 9)?
+            .ok_or(StoreError::Invalid { field: "row" })?
+            .unreadable
+    );
 
     // Read at last: the real row replaces the placeholder.
     s.store_header_batch(f, &[header(f, 5, 500)], &[], &[])?;
     let m = row(&s, f, 5)?.ok_or(StoreError::Invalid { field: "row" })?;
     assert!(!m.unreadable);
-    assert_eq!((m.details.subject.as_str(), m.details.date), ("Message 5", 500));
+    assert_eq!(
+        (m.details.subject.as_str(), m.details.date),
+        ("Message 5", 500)
+    );
     Ok(())
 }
 

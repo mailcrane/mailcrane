@@ -194,7 +194,9 @@ impl FolderSyncer<'_> {
             // attempt counted.
             match self.pay_owed_headers(folder, &owed_before).await {
                 Ok(n) => report.new = report.new.saturating_add(n),
-                Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed headers not read yet"),
+                Err(e) => {
+                    tracing::warn!(folder = folder.0, error = %e, "owed headers not read yet")
+                }
             }
             let before = self.session.selected_info();
             self.reconcile_kept_colours(folder).await;
@@ -395,7 +397,12 @@ impl FolderSyncer<'_> {
             let mut last: Vec<u32> = Vec::new();
             for (uid, attempts) in counted {
                 // By UID only, never what the server sent (AGENTS.md §4.4).
-                tracing::warn!(folder = folder.0, uid, attempts, "owed headers still unreadable");
+                tracing::warn!(
+                    folder = folder.0,
+                    uid,
+                    attempts,
+                    "owed headers still unreadable"
+                );
                 if attempts >= MAX_HEADER_ATTEMPTS {
                     last.push(uid);
                 }

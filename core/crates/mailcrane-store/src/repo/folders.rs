@@ -335,7 +335,10 @@ pub(crate) fn reset_folder_in(
     )?;
     tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![id.0])?;
     // The owed UIDs (#3214) meant messages of the old numbering.
-    tx.execute("DELETE FROM headers_owed WHERE folder_id = ?1", params![id.0])?;
+    tx.execute(
+        "DELETE FROM headers_owed WHERE folder_id = ?1",
+        params![id.0],
+    )?;
     tx.execute(
         "UPDATE local_colour_hidden SET orphaned_at = CAST(strftime('%s', 'now') AS INTEGER) \
          WHERE folder_id = ?1 AND orphaned_at IS NULL",

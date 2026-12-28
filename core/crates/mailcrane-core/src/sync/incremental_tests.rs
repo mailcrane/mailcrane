@@ -3821,7 +3821,13 @@ async fn a_message_unreadable_once_is_read_on_the_next_sync() {
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
-    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
     syncer.sync_folder(folder).await.expect("first sync");
     assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
     assert_eq!(owed(&store, folder), [3]);
@@ -3844,12 +3850,21 @@ async fn a_message_unreadable_three_times_gets_a_placeholder_row() {
         let (store, account, folder) = setup();
         let events = Events::default();
         let mut session = connect(&imap).await;
-        let mut syncer =
-            FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &events,
+            account,
+            SyncConfig::default(),
+        );
         syncer.sync_folder(folder).await.expect("first sync");
         // The first sync is the first attempt, this the second.
         sync_changes(&store, &mut session, &events, account, folder).await;
-        assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5], "{quirk:?}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            [1, 2, 4, 5],
+            "{quirk:?}"
+        );
         let attempts: Vec<u32> = store
             .headers_owed(folder, 10)
             .expect("owed")
@@ -3861,7 +3876,11 @@ async fn a_message_unreadable_three_times_gets_a_placeholder_row() {
         // The third: a placeholder lists it.
         let report = sync_changes(&store, &mut session, &events, account, folder).await;
         assert_eq!(report.new, 1, "{quirk:?}");
-        assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3, 4, 5], "{quirk:?}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            [1, 2, 3, 4, 5],
+            "{quirk:?}"
+        );
         assert!(owed(&store, folder).is_empty(), "{quirk:?}");
         let placeholder = row_of(&store, folder, 3).expect("placeholder");
         let below = row_of(&store, folder, 2).expect("row 2");
@@ -3870,13 +3889,19 @@ async fn a_message_unreadable_three_times_gets_a_placeholder_row() {
         assert_eq!(placeholder.details.thread_id, None, "{quirk:?}");
         // Dated as its neighbour below, never 1970.
         assert_eq!(placeholder.details.date, below.details.date, "{quirk:?}");
-        assert_eq!(placeholder.details.internal_date, below.details.internal_date, "{quirk:?}");
+        assert_eq!(
+            placeholder.details.internal_date, below.details.internal_date,
+            "{quirk:?}"
+        );
         // Unread only as the server says: its flags are read with it.
         assert!(!placeholder.details.flags.seen, "{quirk:?}");
         // Nothing more to try: a later sync leaves it as it is.
         let report = sync_changes(&store, &mut session, &events, account, folder).await;
         assert_eq!(report.new, 0, "{quirk:?}");
-        assert!(row_of(&store, folder, 3).expect("placeholder").unreadable, "{quirk:?}");
+        assert!(
+            row_of(&store, folder, 3).expect("placeholder").unreadable,
+            "{quirk:?}"
+        );
     }
 }
 
@@ -3918,7 +3943,13 @@ async fn a_uidvalidity_reset_clears_what_was_owed() {
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
-    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
     syncer.sync_folder(folder).await.expect("first sync");
     assert_eq!(owed(&store, folder), [3]);
 
@@ -3937,7 +3968,13 @@ async fn an_owed_message_expunged_before_the_retry_is_dropped_without_a_placehol
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
-    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
     syncer.sync_folder(folder).await.expect("first sync");
     assert_eq!(owed(&store, folder), [3]);
 
@@ -3960,7 +3997,13 @@ async fn a_folder_whose_only_message_is_unreadable_still_gets_its_placeholder() 
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
-    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, SyncConfig::default());
+    let mut syncer = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    );
     syncer.sync_folder(folder).await.expect("first sync");
     assert!(store.list_uids(folder).expect("uids").is_empty());
     assert_eq!(owed(&store, folder), [1]);
