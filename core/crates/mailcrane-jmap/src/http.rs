@@ -253,6 +253,8 @@ struct Live {
     driver: tokio::task::JoinHandle<()>,
     /// The origin it was opened to: host and port.
     origin: (String, u16),
+    /// When its last answer was read to the end: how long it has sat idle.
+    last_used: std::time::Instant,
 }
 
 impl Drop for Live {
@@ -305,6 +307,7 @@ async fn open(url: &url::Url, config: &ClientConfig) -> Result<Live, JmapError> 
         sender,
         driver,
         origin,
+        last_used: std::time::Instant::now(),
     })
 }
 
@@ -422,12 +425,34 @@ async fn exchange(
 #[derive(Default)]
 pub struct JmapConn {
     live: tokio::sync::Mutex<Option<Live>>,
+    /// How long a connection may sit idle and still be reused; `None` is
+    /// [`IDLE_LIMIT`].
+    idle_limit: Option<std::time::Duration>,
 }
+
+/// How long a kept connection may sit idle and still be reused (#2458
+/// review). The network can drop a connection without a close or a reset
+/// (a NAT entry that timed out, a switch from Wi-Fi to mobile data), and
+/// `ready()` can't tell: the next request would wait out the whole request
+/// timeout on a dead socket, and a timeout is not retried. A connection
+/// idle longer than this is closed and a new one opened, as a call with
+/// no kept connection does. The calls of one run follow each other within
+/// seconds, so a live run keeps its connection.
+const IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl JmapConn {
     /// A handle with no connection yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A handle that reuses a connection idle for at most `limit` (tests).
+    #[doc(hidden)]
+    pub fn with_idle_limit(limit: std::time::Duration) -> Self {
+        Self {
+            live: tokio::sync::Mutex::default(),
+            idle_limit: Some(limit),
+        }
     }
 }
 
@@ -452,8 +477,8 @@ pub(crate) async fn send_on(
     )
     .await
     .map_err(|_| {
-        // The request may be half-way: the connection is dropped by the
-        // next request, which finds it unusable or not yet answered.
+        // The request may be half-way: the connection it was on is dropped
+        // with the cancelled future, and the slot stays empty.
         JmapError::Timeout
     })?
 }
@@ -474,6 +499,14 @@ async fn send_on_inner(
         *slot = None;
     }
     let mut reused = false;
+    // One idle for long may be dead without the socket saying so.
+    let idle_max = conn.idle_limit.unwrap_or(IDLE_LIMIT);
+    if slot
+        .as_ref()
+        .is_some_and(|l| l.last_used.elapsed() > idle_max)
+    {
+        *slot = None;
+    }
     if let Some(live) = slot.as_mut() {
         if live.sender.ready().await.is_ok() {
             reused = true;
@@ -502,6 +535,7 @@ async fn send_on_inner(
     };
     // Kept only after an answer that left the connection in order.
     if matches!(&result, Ok(r) if (200..=299).contains(&r.status)) {
+        live.last_used = std::time::Instant::now();
         *slot = Some(live);
     }
     result
