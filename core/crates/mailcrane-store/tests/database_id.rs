@@ -57,7 +57,7 @@ fn from_before(path: &std::path::Path, accounts: usize) -> R {
             [format!("a{i}@example.org")],
         )?;
     }
-    db.execute_batch("ALTER TABLE pending_op_messages DROP COLUMN copied_uid; DROP TABLE meta; PRAGMA user_version = 87;")?;
+    db.execute_batch("ALTER TABLE pending_op_messages DROP COLUMN copied_uid; DROP TRIGGER copy_claims_release; DROP TABLE copy_claims; DROP TABLE meta; PRAGMA user_version = 87;")?;
     Ok(())
 }
 
@@ -67,7 +67,7 @@ fn a_database_upgraded_with_accounts_may_hold_the_older_keys() -> R {
     let path = dir.path().join("m.db");
     from_before(&path, 2)?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 89);
+    assert_eq!(store.schema_version()?, 90);
     assert!(is_id(&store.database_id()?));
     assert!(store.holds_legacy_keys()?);
     Ok(())
@@ -79,7 +79,7 @@ fn a_database_upgraded_without_accounts_holds_none() -> R {
     let path = dir.path().join("m.db");
     from_before(&path, 0)?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 89);
+    assert_eq!(store.schema_version()?, 90);
     assert!(!store.holds_legacy_keys()?);
     Ok(())
 }

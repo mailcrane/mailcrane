@@ -1816,6 +1816,7 @@ pub(crate) fn take_folder_ops(
             .into_iter()
             .map(|m| m.message_id)
             .collect();
+        release_claims(tx, OpId(id))?;
         delete_op(tx, OpId(id))?;
         dropped.push(DroppedOp {
             kind,
@@ -1884,6 +1885,7 @@ pub(crate) fn take_ops_into(
                 shown.push(m);
             }
         }
+        release_claims(tx, OpId(id))?;
         delete_op(tx, OpId(id))?;
         if kind == OpKind::Move && step >= STEP_COPIED && !shown.is_empty() {
             apply_and_queue_in_tx(
@@ -1959,6 +1961,56 @@ fn half_done_messages(
         });
     }
     Ok(out)
+}
+
+/// Sets the destination copy recorded on `message` of `op` (#2995) and
+/// moves its claim with it (#3167): the old UID's claim goes, and the new
+/// one is claimed for the destination at the op's recorded `UIDVALIDITY`
+/// (none while the op has none). A message no longer in `op` is skipped.
+fn set_copied_uid(
+    tx: &Transaction<'_>,
+    op: OpId,
+    message: MessageId,
+    uid: Option<u32>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM copy_claims WHERE EXISTS (SELECT 1 FROM pending_op_messages pm \
+         JOIN pending_ops o ON o.id = pm.op_id \
+         WHERE pm.op_id = ?1 AND pm.message_id = ?2 AND pm.copied_uid IS NOT ?3 \
+         AND copy_claims.dest_folder_id = o.dest_folder_id \
+         AND copy_claims.uidvalidity = o.target_uidvalidity \
+         AND copy_claims.uid = pm.copied_uid)",
+        params![op.0, message.0, uid],
+    )?;
+    let changed = tx.execute(
+        "UPDATE pending_op_messages SET copied_uid = ?3 WHERE op_id = ?1 AND message_id = ?2",
+        params![op.0, message.0, uid],
+    )?;
+    if let (Some(uid), true) = (uid, changed > 0) {
+        tx.execute(
+            "INSERT OR IGNORE INTO copy_claims (dest_folder_id, uidvalidity, uid) \
+             SELECT dest_folder_id, target_uidvalidity, ?2 FROM pending_ops \
+             WHERE id = ?1 AND dest_folder_id IS NOT NULL AND target_uidvalidity IS NOT NULL",
+            params![op.0, uid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Gives up the claims of `op`'s recorded copies (#3167), for a move
+/// dropped or refused and so reported to the user: its copies are no
+/// longer kept from another move. A move that finishes keeps them (see
+/// migration 0090).
+fn release_claims(tx: &Transaction<'_>, op: OpId) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM copy_claims WHERE EXISTS (SELECT 1 FROM pending_op_messages pm \
+         JOIN pending_ops o ON o.id = pm.op_id \
+         WHERE pm.op_id = ?1 AND copy_claims.dest_folder_id = o.dest_folder_id \
+         AND copy_claims.uidvalidity = o.target_uidvalidity \
+         AND copy_claims.uid = pm.copied_uid)",
+        params![op.0],
+    )?;
+    Ok(())
 }
 
 fn delete_op(tx: &Transaction<'_>, op: OpId) -> Result<(), StoreError> {
@@ -2317,6 +2369,7 @@ impl Store {
                 reverted.push(m.message_id);
             }
         }
+        release_claims(&tx, op)?;
         delete_op(&tx, op)?;
         tx.commit()?;
         Ok(reverted)
@@ -2555,6 +2608,13 @@ impl Store {
                 "UPDATE pending_op_messages SET copied_uid = NULL WHERE op_id = ?1",
                 params![op.0],
             )?;
+            // #3167: the claims on the destination's old numbering name
+            // nothing in the renumbered folder either.
+            tx.execute(
+                "DELETE FROM copy_claims WHERE uidvalidity IS NOT ?2 AND dest_folder_id = \
+                 (SELECT dest_folder_id FROM pending_ops WHERE id = ?1)",
+                params![op.0, target.uidvalidity],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -2583,6 +2643,12 @@ impl Store {
     /// The record goes with the message's row when the action finishes or
     /// is dropped, and [`Store::set_op_target`] clears it with a new
     /// `UIDVALIDITY`.
+    ///
+    /// Each UID recorded is also claimed for the destination at the
+    /// action's recorded `UIDVALIDITY` (#3167): the claim outlives the
+    /// action, so a move of a twin that ends later, from this pass or
+    /// another folder, never takes the copy for its own. A cleared record
+    /// gives up its claim.
     pub fn record_copied_uids(
         &self,
         copies: &[(OpId, MessageId, Option<u32>)],
@@ -2592,11 +2658,40 @@ impl Store {
         }
         let tx = self.write_tx()?;
         for (op, message, uid) in copies {
-            tx.execute(
-                "UPDATE pending_op_messages SET copied_uid = ?3 \
-                 WHERE op_id = ?1 AND message_id = ?2",
-                params![op.0, message.0, uid],
-            )?;
+            set_copied_uid(&tx, *op, *message, *uid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records the copies a `UID COPY` of move `op` made, as its
+    /// `COPYUID` named them (RFC 4315 §3), with their claims, as
+    /// [`Store::record_copied_uids`] does (#3167). Nothing is recorded
+    /// unless `uidvalidity`, the destination's as the `COPYUID` gave it, is
+    /// the one recorded on `op` ([`Store::set_op_target`]): a copy under
+    /// another numbering is not one the floor knows of.
+    pub fn record_copies_made(
+        &self,
+        op: OpId,
+        uidvalidity: u32,
+        copies: &[(MessageId, u32)],
+    ) -> Result<(), StoreError> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        let target: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT target_uidvalidity FROM pending_ops WHERE id = ?1",
+                params![op.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if target.flatten() != Some(i64::from(uidvalidity)) {
+            return Ok(());
+        }
+        for (message, uid) in copies {
+            set_copied_uid(&tx, op, *message, Some(*uid))?;
         }
         tx.commit()?;
         Ok(())
@@ -2604,14 +2699,17 @@ impl Store {
 
     /// The destination UIDs recorded as copies ([`Store::record_copied_uids`])
     /// by any queued move into `dest` whose recorded destination is at
-    /// `uidvalidity` (#2995), sorted: each already belongs to one message,
-    /// so no other takes it for its own copy.
+    /// `uidvalidity` (#2995), and those still claimed for `dest` by moves
+    /// that have ended (#3167), sorted: each already belongs to one
+    /// message, so no other takes it for its own copy.
     pub fn claimed_copies(&self, dest: FolderId, uidvalidity: u32) -> Result<Vec<u32>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT pm.copied_uid FROM pending_op_messages pm \
+            "SELECT pm.copied_uid FROM pending_op_messages pm \
              JOIN pending_ops o ON o.id = pm.op_id \
              WHERE o.dest_folder_id = ?1 AND o.target_uidvalidity = ?2 \
-             AND pm.copied_uid IS NOT NULL ORDER BY pm.copied_uid",
+             AND pm.copied_uid IS NOT NULL \
+             UNION SELECT uid FROM copy_claims WHERE dest_folder_id = ?1 AND uidvalidity = ?2 \
+             ORDER BY 1",
         )?;
         let rows = stmt.query_map(params![dest.0, uidvalidity], |r| r.get::<_, i64>(0))?;
         let mut out = Vec::new();

@@ -371,6 +371,8 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+             DROP TRIGGER copy_claims_release;
+             DROP TABLE copy_claims;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;

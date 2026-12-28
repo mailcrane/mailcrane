@@ -92,6 +92,101 @@ fn one_copyuid(code: Option<&Code>) -> Option<u32> {
     }
 }
 
+/// What a `[COPYUID <uidvalidity> <source-uids> <target-uids>]` code (RFC
+/// 4315 §3) says about one `UID COPY`: the target's `UIDVALIDITY`, and each
+/// copied message's (source UID, target UID).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyUids {
+    pub uidvalidity: u32,
+    pub pairs: Vec<(u32, u32)>,
+}
+
+/// The full [`CopyUids`] of a `UID COPY` of `sent` (#3167), from the
+/// tagged reply or an untagged OK (RFC 6851 §4.3). RFC 4315 §3 lists the
+/// source and target UIDs in the same order; each set is read item by item,
+/// a range in ascending order. Anything that doesn't describe exactly the
+/// messages sent gives `None`: a code without three parts, a zero
+/// `UIDVALIDITY`, a set that doesn't parse, more UIDs than were sent, a
+/// source set other than `sent`, or a target UID named twice. The server
+/// is not trusted to name the copies right; `None` only means the copies
+/// stay unrecorded, as with no code at all.
+fn copyuid_pairs(done: &Done, sent: &[u32]) -> Option<CopyUids> {
+    done.untagged
+        .iter()
+        .find_map(|u| match u {
+            Untagged::Condition {
+                condition: Condition::Ok,
+                text,
+            } => copyuid_args(text.code.as_ref()),
+            _ => None,
+        })
+        .or_else(|| copyuid_args(done.text.code.as_ref()))
+        .and_then(|args| parse_copyuid(args, sent))
+}
+
+fn copyuid_args(code: Option<&Code>) -> Option<&str> {
+    match code {
+        Some(Code::Other { name, args }) if name.eq_ignore_ascii_case("COPYUID") => args.as_deref(),
+        _ => None,
+    }
+}
+
+/// See [`copyuid_pairs`].
+fn parse_copyuid(args: &str, sent: &[u32]) -> Option<CopyUids> {
+    let mut parts = args.split_whitespace();
+    let (Some(uidvalidity), Some(source), Some(target), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let uidvalidity: u32 = uidvalidity.parse().ok().filter(|v| *v > 0)?;
+    let source = expand_uid_set(source, sent.len())?;
+    let target = expand_uid_set(target, sent.len())?;
+    if source.len() != target.len() {
+        return None;
+    }
+    let mut sorted_source = source.clone();
+    sorted_source.sort_unstable();
+    let mut sorted_sent = sent.to_vec();
+    sorted_sent.sort_unstable();
+    sorted_sent.dedup();
+    if sorted_source != sorted_sent {
+        return None;
+    }
+    let mut sorted_target = target.clone();
+    sorted_target.sort_unstable();
+    sorted_target.dedup();
+    if sorted_target.len() != target.len() {
+        return None;
+    }
+    Some(CopyUids {
+        uidvalidity,
+        pairs: source.into_iter().zip(target).collect(),
+    })
+}
+
+/// The UIDs of `set` in order, or `None` when it doesn't parse or names
+/// more than `most`, counted before anything is expanded.
+fn expand_uid_set(set: &str, most: usize) -> Option<Vec<u32>> {
+    let ranges = crate::parser::parse_uid_ranges(set.as_bytes())?;
+    let mut count = 0usize;
+    for (low, high) in &ranges {
+        let len = usize::try_from(high.checked_sub(*low)?)
+            .ok()?
+            .checked_add(1)?;
+        count = count.checked_add(len)?;
+        if count > most {
+            return None;
+        }
+    }
+    Some(
+        ranges
+            .into_iter()
+            .flat_map(|(low, high)| low..=high)
+            .collect(),
+    )
+}
+
 fn check(done: &Done) -> Result<(), ChangeError> {
     if done.status == StatusKind::Ok {
         return Ok(());
@@ -238,6 +333,33 @@ impl Session {
         Ok(copyuid(&done))
     }
 
+    /// [`Session::uid_copy`], returning which copy each message got when the
+    /// server said so for every one of `uids` (`COPYUID`, RFC 4315 §3;
+    /// #3167); `None` without the code (a server without UIDPLUS) or with
+    /// one that doesn't name exactly `uids` (see [`copyuid_pairs`]).
+    pub async fn uid_copy_mapped(
+        &mut self,
+        uids: &[u32],
+        to_raw_name: &str,
+    ) -> Result<Option<CopyUids>, ChangeError> {
+        if uids.is_empty() {
+            return Ok(None);
+        }
+        let set = uid_set(uids);
+        let done = self
+            .run_command(
+                "UID",
+                &[
+                    Arg::Raw("COPY"),
+                    Arg::Built(&set),
+                    Arg::Str(to_raw_name.as_bytes()),
+                ],
+            )
+            .await?;
+        check(&done)?;
+        Ok(copyuid_pairs(&done, uids))
+    }
+
     /// `UID MOVE <uids> <folder>` (RFC 6851 §3.2). Moving UIDs that are no
     /// longer in the folder does nothing, so a repeat after a dropped
     /// connection makes no duplicates. Only call it when
@@ -341,6 +463,57 @@ mod tests {
                 "{status:?} {code:?}"
             );
         }
+    }
+
+    fn copyuid_done(args: &str) -> Done {
+        Done {
+            untagged: Vec::new(),
+            tag: String::new(),
+            status: StatusKind::Ok,
+            text: RespText {
+                code: Some(Code::Other {
+                    name: "COPYUID".to_string(),
+                    args: Some(args.to_string()),
+                }),
+                text: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn copyuid_pairs_each_sent_uid_with_its_copy_in_order() {
+        // RFC 4315 §3: the sets are in the same order; a range ascends.
+        let pairs = |args: &str, sent: &[u32]| {
+            copyuid_pairs(&copyuid_done(args), sent).map(|c| (c.uidvalidity, c.pairs))
+        };
+        assert_eq!(
+            pairs("7 3,1:2 40:42", &[1, 2, 3]),
+            Some((7, vec![(3, 40), (1, 41), (2, 42)]))
+        );
+        assert_eq!(pairs("7 5 9", &[5]), Some((7, vec![(5, 9)])));
+        // A reversed range is the same range (RFC 9051 §9 seq-range).
+        assert_eq!(pairs("7 2:1 9,8", &[1, 2]), Some((7, vec![(1, 9), (2, 8)])));
+    }
+
+    #[test]
+    fn a_copyuid_that_doesnt_name_exactly_the_sent_uids_gives_none() {
+        for (args, sent) in [
+            ("7 1:2 40", &[1u32, 2][..]),              // fewer targets
+            ("7 1 40:41", &[1][..]),                   // more targets than sent
+            ("7 1:3 40:42", &[1, 2][..]),              // a source not sent
+            ("7 1 40", &[1, 2][..]),                   // a sent UID left out
+            ("7 1,1 40:41", &[1, 2][..]),              // a source named twice
+            ("7 1:2 40,40", &[1, 2][..]),              // a target named twice
+            ("0 1 40", &[1][..]),                      // no UIDVALIDITY
+            ("7 1", &[1][..]),                         // no targets
+            ("7 1 40 9", &[1][..]),                    // a fourth part
+            ("7 1 0", &[1][..]),                       // a zero UID
+            ("7 1 *", &[1][..]),                       // not a UID
+            ("7 1:4294967295 1:4294967295", &[1][..]), // huge, not expanded
+        ] {
+            assert_eq!(copyuid_pairs(&copyuid_done(args), sent), None, "{args}");
+        }
+        assert_eq!(copyuid_pairs(&done(StatusKind::Ok, None), &[1]), None);
     }
 
     #[test]

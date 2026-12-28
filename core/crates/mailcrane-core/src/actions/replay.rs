@@ -2,7 +2,7 @@
 
 use crate::events::{ActionKind, CoreEvent, EventListener, SyncErrorKind};
 use crate::sync::{FolderSyncer, SyncConfig, SyncError};
-use mailcrane_imap::{ChangeError, ImapError, Session, SystemFlag};
+use mailcrane_imap::{ChangeError, CopyUids, ImapError, Session, SystemFlag};
 use mailcrane_store::{
     AccountId, DroppedOp, FolderId, HalfDoneMessage, HalfDoneOp, MessageId, OpId, OpKind, OpTarget,
     PendingOp, Store,
@@ -1018,7 +1018,8 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
                     None => return Err(ChangeError::Refused { transient: true }),
                 }
                 if !missing.is_empty() {
-                    session.uid_copy(&missing, &to).await?;
+                    let made = session.uid_copy_mapped(&missing, &to).await?;
+                    record_copies_made(store, op, made)?;
                 }
                 set_step(store, op, STEP_COPIED)?;
             }
@@ -1485,6 +1486,36 @@ async fn copies_since(
     hits.sort_unstable();
     hits.dedup();
     Ok(hits)
+}
+
+/// Records the copies a `UID COPY` of `op` made, each with the message it
+/// copied, as the server's `COPYUID` named them (RFC 4315 §3; #3167): a
+/// copy recorded is claimed for that message, so no move of a twin takes it
+/// for its own, in this pass or a later one, from this folder or another.
+/// Without `COPYUID` (no UIDPLUS) nothing is recorded, and a later pass
+/// finds the copies by search as before. The store keeps them only under
+/// the destination numbering recorded on the op.
+fn record_copies_made(
+    store: &Store,
+    op: &PendingOp,
+    made: Option<CopyUids>,
+) -> Result<(), ChangeError> {
+    let Some(made) = made else {
+        return Ok(());
+    };
+    let copies: Vec<(MessageId, u32)> = made
+        .pairs
+        .iter()
+        .filter_map(|(source, copy)| {
+            op.messages
+                .iter()
+                .find(|m| m.uid == *source)
+                .map(|m| (m.message_id, *copy))
+        })
+        .collect();
+    store
+        .record_copies_made(op.id, made.uidvalidity, &copies)
+        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))
 }
 
 fn set_step(store: &Store, op: &PendingOp, step: u8) -> Result<(), ChangeError> {
