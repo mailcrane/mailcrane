@@ -26,7 +26,7 @@ failure-output = "immediate-final"
 
 # The colour-flags model test takes 3 to 4 minutes on Windows: it gets 10, so
 # a slow runner doesn't fail it while every other test keeps the 6-minute stop.
-# It hashes onto one of CI's three Windows shards (hash:m/3); the doctests run
+# It hashes onto one of CI's four Windows shards (hash:m/4); the doctests run
 # in the last part and the fixture lib runs are split like the rest (xtask,
 # #1617, #2543), so renaming it can move it: check the shards' times if you do.
 [[profile.ci.overrides]]
