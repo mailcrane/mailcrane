@@ -93,7 +93,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0085_one_time_fixup_failures.sql"),
     include_str!("../migrations/0086_gone_copies.sql"),
     include_str!("../migrations/0087_recipient_checks.sql"),
-    include_str!("../migrations/0088_copied_uid.sql"),
+    include_str!("../migrations/0089_copied_uid.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -422,7 +422,7 @@ mod tests {
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
         // (#1973), 0060's (#264), 0061's (#2052), 0062's (#2030), 0068's (#668), 0076's (#2492),
-        // 0077's (#2804), 0079's (#2124), 0081's (#3013), 0087's (#3020), 0088's (#2995).
+        // 0077's (#2804), 0079's (#2124), 0081's (#3013), 0087's (#3020), 0089's (#2995).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
