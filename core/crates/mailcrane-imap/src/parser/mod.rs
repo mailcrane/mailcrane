@@ -558,13 +558,21 @@ impl Cursor<'_> {
         match upper.as_str() {
             // RFC 9051 §7.2.2
             "CAPABILITY" => {
-                let caps = self.atom_list(MAX_CAPABILITIES)?;
+                let (caps, skipped) = self.atom_list(MAX_CAPABILITIES)?;
                 self.crlf()?;
+                // A list that kept nothing because every token was skipped is
+                // no list, as in the `[CAPABILITY]` code: an empty one would be
+                // taken as the server's whole set, and without it the session
+                // asks with `CAPABILITY` (#3200 review).
+                if skipped && caps.is_empty() {
+                    return Ok(Untagged::Other { name: upper });
+                }
                 Ok(Untagged::Capability(caps))
             }
             // RFC 5161 §3.2
             "ENABLED" => {
-                let caps = self.atom_list(MAX_CAPABILITIES)?;
+                // All skipped reads as "not enabled" (RFC 5161 §3.2).
+                let (caps, _) = self.atom_list(MAX_CAPABILITIES)?;
                 self.crlf()?;
                 Ok(Untagged::Enabled(caps))
             }
@@ -595,10 +603,14 @@ impl Cursor<'_> {
     /// count toward `cap` (#3200): a client ignores what it doesn't
     /// understand (RFC 9051 §7.1), and one such token must not drop the
     /// connection. Skipping can only remove a capability, never add one.
-    fn atom_list(&mut self, cap: usize) -> Result<Vec<String>, ParseError> {
+    /// The flag says whether a token was skipped.
+    fn atom_list(&mut self, cap: usize) -> Result<(Vec<String>, bool), ParseError> {
         let mut out = Vec::new();
+        let mut skipped = false;
         while self.eat(b' ') {
+            let before = self.pos;
             let Some(token) = self.capability_token(false) else {
+                skipped |= self.pos > before;
                 continue;
             };
             if out.len() >= cap {
@@ -609,7 +621,7 @@ impl Cursor<'_> {
         if !self.at_eol() {
             return Err(self.err());
         }
-        Ok(out)
+        Ok((out, skipped))
     }
 
     /// One token of a capability list (#3200): the bytes up to the next SP

@@ -1758,6 +1758,9 @@ fn a_capability_code_over_the_cap_is_dropped_not_fatal() {
 // and the rest of the line is kept.
 
 /// The atoms of `* <keyword><rest>\r\n`, for `CAPABILITY` and `ENABLED`.
+/// A `CAPABILITY` whose every token was skipped is no list (`Other`, #3200
+/// review; see `an_all_unreadable_capability_line_is_no_list`): read here as
+/// empty, like the `ENABLED` one.
 fn capability_lists(rest: &[u8]) -> [Vec<String>; 2] {
     ["CAPABILITY", "ENABLED"].map(|keyword| {
         let mut line = format!("* {keyword}").into_bytes();
@@ -1765,6 +1768,11 @@ fn capability_lists(rest: &[u8]) -> [Vec<String>; 2] {
         line.extend_from_slice(b"\r\n");
         match parse(&line) {
             Response::Untagged(Untagged::Capability(l)) if keyword == "CAPABILITY" => l,
+            Response::Untagged(Untagged::Other { name })
+                if keyword == "CAPABILITY" && name == "CAPABILITY" =>
+            {
+                Vec::new()
+            }
             Response::Untagged(Untagged::Enabled(l)) if keyword == "ENABLED" => l,
             other => panic!("{keyword}{}: {other:?}", String::from_utf8_lossy(rest)),
         }
@@ -1779,7 +1787,7 @@ fn an_unreadable_capability_token_is_skipped_not_fatal() {
         // The issue's example: `]` isn't an atom char, so the whole token
         // `X-FOO[1]` is dropped (not cut to `X-FOO[1`), for both responses.
         (b" IMAP4rev1 X-FOO[1] IDLE", &["IMAP4rev1", "IDLE"]),
-        // Every token unreadable: an empty list, not an error.
+        // Every token unreadable: no list for CAPABILITY, an empty ENABLED, never an error.
         (b" (a) (b)", &[]),
         // Last on the line, and before a trailing space.
         (b" IMAP4rev1 X\"FOO", &["IMAP4rev1"]),
@@ -1806,6 +1814,28 @@ fn an_unreadable_capability_token_is_skipped_not_fatal() {
         for got in capability_lists(rest) {
             assert_eq!(got, *want, "{}", String::from_utf8_lossy(rest));
         }
+    }
+}
+
+/// #3200 review: an untagged `CAPABILITY` that kept nothing because every
+/// token was skipped is not a `Capability` (an empty list would be taken as
+/// the server's whole set, so the session would never ask), while one empty
+/// as sent still is.
+#[test]
+fn an_all_unreadable_capability_line_is_no_list() {
+    for line in [&b"* CAPABILITY (a) (b)\r\n"[..], b"* CAPABILITY X\"Y \r\n"] {
+        assert!(
+            matches!(parse(line), Response::Untagged(Untagged::Other { ref name }) if name == "CAPABILITY"),
+            "{}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    for line in [&b"* CAPABILITY\r\n"[..], b"* CAPABILITY \r\n"] {
+        assert!(
+            matches!(parse(line), Response::Untagged(Untagged::Capability(ref l)) if l.is_empty()),
+            "{}",
+            String::from_utf8_lossy(line)
+        );
     }
 }
 
