@@ -779,3 +779,36 @@ fn the_signature_is_found_by_header_i_and_by_an_idn_in_u_labels() {
         Some("https://xn--bcher-kva.example/u")
     );
 }
+
+/// #3185 review: in internationalised mail `d=` may be in U-labels (RFC 8616 §5). The sender's
+/// `d=b\u{fc}cher.example` signature that leaves the fields out is the same domain as an A-label
+/// one a relay added that covers them, so one-click is not offered; a U-label signature that
+/// covers both is enough on its own.
+#[test]
+fn a_u_label_signature_is_the_same_domain_as_its_a_labels() {
+    let pass = Some("mx.example.org; dkim=pass header.d=xn--bcher-kva.example");
+    let o = options_from_raw(&raw_signed(
+        pass,
+        "news@xn--bcher-kva.example",
+        "<https://xn--bcher-kva.example/u>",
+        POST,
+        &[
+            signature("xn--bcher-kva.example", SIGNED),
+            signature("b\u{fc}cher.example", "from:to:subject"),
+        ],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click, None);
+    let o = options_from_raw(&raw_signed(
+        pass,
+        "news@xn--bcher-kva.example",
+        "<https://xn--bcher-kva.example/u>",
+        POST,
+        &[signature("b\u{fc}cher.example", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(
+        o.one_click.as_deref(),
+        Some("https://xn--bcher-kva.example/u")
+    );
+}

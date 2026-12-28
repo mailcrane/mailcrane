@@ -164,14 +164,14 @@ pub fn options_from_raw_for(
         .iter()
         .any(|d| {
             dkim_aligned(d, from_domain)
-                // `d=` is in A-labels (RFC 6376 §3.5); the provider may name an IDN in U-labels.
-                && to_ascii(d).is_some_and(|d| {
-                    dkim_signs(
-                        &parsed.dkim_signatures,
-                        &d,
-                        &["list-unsubscribe", "list-unsubscribe-post"],
-                    )
-                })
+                // The provider and each `d=` may name an IDN in U-labels or A-labels (RFC 8616
+                // §5): both are compared in A-labels.
+                && dkim_signs(
+                    &parsed.dkim_signatures,
+                    d,
+                    &["list-unsubscribe", "list-unsubscribe-post"],
+                    to_ascii,
+                )
         });
     // Only a URI the url crate parses (#2582 review): one it rejects, such as a host with a
     // full-width solidus, can be neither posted to nor named by `check_link`, so offering it would

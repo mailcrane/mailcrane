@@ -1245,10 +1245,24 @@ fn dkim_signatures_are_kept_and_their_h_tag_read() {
     assert_eq!(m.dkim_signatures.len(), 2);
     assert!(m.dkim_signatures[0].contains("d=esp.example"));
     let both = ["list-unsubscribe", "list-unsubscribe-post"];
-    assert!(dkim_signs(&m.dkim_signatures, "example.net", &both));
-    assert!(dkim_signs(&m.dkim_signatures, "EXAMPLE.net.", &both));
-    assert!(!dkim_signs(&m.dkim_signatures, "esp.example", &both));
-    assert!(dkim_signs(&m.dkim_signatures, "esp.example", &["subject"]));
+    let ascii = |d: &str| Some(d.to_owned());
+    assert!(dkim_signs(&m.dkim_signatures, "example.net", &both, ascii));
+    assert!(dkim_signs(&m.dkim_signatures, "EXAMPLE.net.", &both, ascii));
+    assert!(!dkim_signs(&m.dkim_signatures, "esp.example", &both, ascii));
+    assert!(dkim_signs(
+        &m.dkim_signatures,
+        "esp.example",
+        &["subject"],
+        ascii
+    ));
     // No signature for the domain: nothing is signed.
-    assert!(!dkim_signs(&m.dkim_signatures, "other.example", &[]));
+    assert!(!dkim_signs(&m.dkim_signatures, "other.example", &[], ascii));
+    // #3185 review: a `d=` the conversion refuses may be this domain's, so it signs nothing.
+    let refuse_esp = |d: &str| (!d.starts_with("esp")).then(|| d.to_owned());
+    assert!(!dkim_signs(
+        &m.dkim_signatures,
+        "example.net",
+        &both,
+        refuse_esp
+    ));
 }
