@@ -2065,6 +2065,21 @@ async fn a_search_hit_of_zero_does_not_end_the_scan_as_complete() {
     }
 }
 
+/// #2734 self-review: a server may spread one answer over several
+/// `* SEARCH` lines. When one of them holds a 0, the hits on it are lost,
+/// so the window is unanswered even with good hits on the other line.
+#[tokio::test]
+async fn a_search_hit_of_zero_beside_good_hits_is_unanswered() {
+    let answer = "* SEARCH 9000 8999\r\n* SEARCH 8000 7999 0\r\n";
+    let (mut session, _) = scan_script(&[answer, "* SEARCH 5\r\n", "* SEARCH 1\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(9_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(scan.unanswered);
+    assert!(scan.uids.is_empty(), "{:?}", scan.uids);
+}
+
 /// #2734: by UID (no `EXISTS`), a hit of 0 was dropped by the range filter
 /// and the rest read as "nothing matched"; now it is no answer.
 #[tokio::test]
