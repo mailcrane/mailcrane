@@ -2323,8 +2323,10 @@ pub(crate) mod tests {
 
     /// #3169 review: the direction is read once, from the whole message, so the new text and
     /// the folded quote always agree. Here content before the sender's `<html>` starts the
-    /// body, so the message has no direction; the quote's document, which loses that content,
-    /// would find `<body dir="rtl">` first if it were read on its own.
+    /// body, and `message_dir` reads no `<body>` after that (a browser would merge its `dir`
+    /// into the body, HTML §13.2.6.4.7; the scan's documented limit), so the message has no
+    /// direction. The quote's document, which loses that content, would find
+    /// `<body dir="rtl">` first if it were read on its own.
     #[test]
     fn the_new_text_and_its_folded_quote_have_one_direction() {
         let (_dir, path, folder) = setup();

@@ -15,7 +15,11 @@
 //! "after head" insertion modes). It stops at the first `<body>` start tag,
 //! and at anything that would start the body without one (text or any other
 //! tag), so a `<body>` after content, in a table or in a quoted reply is not
-//! the document's and is never read. The `dir` on the first `<html>` start
+//! the document's and is never read. (A browser would add such a later
+//! `<body>`'s or `<html>`'s `dir` to the body or root when it has none,
+//! §13.2.6.4.7, "in body", a start tag whose name is `body` or `html`; this
+//! scan doesn't, so a quoted reply's own `<body dir>` never sets the whole
+//! message's direction.) The `dir` on the first `<html>` start
 //! tag counts, and of a repeated attribute the first, as the tokenizer keeps
 //! it (§13.2.5.33, "Attribute name state").
 //!

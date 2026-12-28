@@ -377,7 +377,8 @@ fn print_keeps_the_messages_direction() {
     assert!(doc.ends_with("</body></html>"));
 
     // #3169 review: content before the sender's `<html>` leaves the message with no
-    // direction, in print as in the reader, the unfolded quote included.
+    // direction (`message_dir` reads no `<body>` after content), in print as in the reader,
+    // the unfolded quote included.
     let raw = html_message(
         "<p>[EXTERNAL]</p><html><head></head><body dir=\"rtl\">\
          <p>\u{0634}\u{0643}\u{0631}\u{0627}</p>\
