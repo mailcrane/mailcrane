@@ -591,22 +591,48 @@ impl Cursor<'_> {
 
     /// Zero or more space-separated atoms up to the end of the line, at most
     /// `cap` of them ([`ParseError::TooLarge`] past it, #1497). Tolerates a
-    /// trailing space.
+    /// trailing space. A token that isn't an atom is skipped and doesn't
+    /// count toward `cap` (#3200): a client ignores what it doesn't
+    /// understand (RFC 9051 §7.1), and one such token must not drop the
+    /// connection. Skipping can only remove a capability, never add one.
     fn atom_list(&mut self, cap: usize) -> Result<Vec<String>, ParseError> {
         let mut out = Vec::new();
         while self.eat(b' ') {
-            if self.at_eol() {
-                break;
-            }
+            let Some(token) = self.capability_token(false) else {
+                continue;
+            };
             if out.len() >= cap {
                 return Err(ParseError::TooLarge);
             }
-            out.push(self.atom()?);
+            out.push(String::from_utf8_lossy(token).into_owned());
         }
         if !self.at_eol() {
             return Err(self.err());
         }
         Ok(out)
+    }
+
+    /// One token of a capability list (#3200): the bytes up to the next SP
+    /// or the line end, or, inside a response code (`in_code`), up to `]`,
+    /// which always ends the code (RFC 9051 §9). Returns the token if it is
+    /// a non-empty atom; otherwise it is skipped and `None` returned. Byte
+    /// based and allocation free, so a line of bad tokens is read in one
+    /// pass. A bare CR is part of a token: only CRLF or LF ends the line.
+    fn capability_token(&mut self, in_code: bool) -> Option<&[u8]> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            let line_end = match b {
+                b'\n' => true,
+                b'\r' => matches!(self.buf.get(self.pos.saturating_add(1)), Some(b'\n') | None),
+                _ => false,
+            };
+            if b == b' ' || line_end || (in_code && b == b']') {
+                break;
+            }
+            self.bump();
+        }
+        let token = self.buf.get(start..self.pos).unwrap_or_default();
+        (!token.is_empty() && token.iter().all(|&b| is_atom_char(b))).then_some(token)
     }
 
     /// The frame is already complete, so the rest of it (literals and all)
@@ -631,19 +657,22 @@ impl Cursor<'_> {
             if name.eq_ignore_ascii_case("CAPABILITY") {
                 let mut caps = Vec::new();
                 let mut over = false;
+                // A token that isn't an atom is skipped, up to the next SP
+                // or `]`, and doesn't count toward the cap (#3200).
                 while self.eat(b' ') {
-                    if self.peek() == Some(b']') {
-                        break;
+                    let Some(token) = self.capability_token(true) else {
+                        continue;
+                    };
+                    if over {
+                        continue;
                     }
-                    let atom = self.atom()?;
-                    if !over && caps.len() >= MAX_CAPABILITIES {
+                    if caps.len() >= MAX_CAPABILITIES {
                         // Read past the rest, keeping none (#1497).
                         over = true;
                         caps = Vec::new();
+                        continue;
                     }
-                    if !over {
-                        caps.push(atom);
-                    }
+                    caps.push(String::from_utf8_lossy(token).into_owned());
                 }
                 code = (!over).then_some(Code::Capability(caps));
             } else {
