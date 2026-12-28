@@ -9,8 +9,6 @@ import android.net.Uri
 import android.os.Build
 import android.text.format.Formatter
 import androidx.activity.compose.LocalActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -67,7 +65,6 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -138,7 +135,6 @@ import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.TrustKind
-import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.security.CryptoUi
 import app.mailcrane.security.DeviceAuth
 import app.mailcrane.security.PROMPT_SHOWS_WITHIN_MS
@@ -1973,12 +1969,15 @@ internal fun rememberAttachmentHandlers(
     // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
     // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
     val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
+    // The application's context: the copy may outlast this activity.
+    val app = context.applicationContext
     val saveHere =
-        save ?: rememberSaveAs { pending, uri ->
+        save ?: rememberSaveAs(
+            viewModel.waitingSave,
+            onUnclaimed = { uri -> viewModel.removeDocument(DocumentTarget(app, uri)) },
+        ) { pending, uri ->
             // The view model writes and copies it, asking for the screen lock first if its key needs it, and
-            // removes the picked document when nothing was written (#2764). The application's context: the copy
-            // may outlast this activity.
-            val app = context.applicationContext
+            // removes the picked document when nothing was written (#2764).
             viewModel.saveAttachment(pending.attachment, attachmentCacheDir(app), DocumentTarget(app, uri))
         }.let { pick -> { a: AttachmentInfo -> pick(PendingSave(READER_SAVE, a)) } }
     UnlockPrompt(viewModel)
@@ -2021,72 +2020,6 @@ internal fun rememberAttachmentHandlers(
 
 /** The reader's [PendingSave.messageId]: its view model knows its message. */
 private const val READER_SAVE = 0L
-
-/** An attachment waiting for the save-as picker's answer, and in a conversation its card's message (#1871). */
-internal data class PendingSave(
-    val messageId: Long,
-    val attachment: AttachmentInfo,
-)
-
-/**
- * Keeps a [PendingSave] in saved state (#1871): an [AttachmentInfo] isn't Parcelable, so its fields go in a list.
- * Anything else restores as no save waiting.
- */
-internal val PendingSaveSaver: Saver<PendingSave?, Any> =
-    Saver(
-        save = { p ->
-            p?.let {
-                arrayListOf(
-                    it.messageId,
-                    it.attachment.name,
-                    it.attachment.mimeType,
-                    it.attachment.size.toLong(),
-                    it.attachment.partId,
-                )
-            }
-        },
-        restore = { saved ->
-            val l = saved as? List<*>
-            val messageId = l?.getOrNull(0) as? Long
-            val name = l?.getOrNull(1) as? String
-            val mimeType = l?.getOrNull(2) as? String
-            val size = l?.getOrNull(3) as? Long
-            val partId = l?.getOrNull(4) as? String
-            if (messageId == null || name == null || mimeType == null || size == null || partId == null) {
-                null
-            } else {
-                PendingSave(
-                    messageId,
-                    AttachmentInfo(name = name, mimeType = mimeType, size = size.toULong(), partId = partId),
-                )
-            }
-        },
-    )
-
-/**
- * The save-as picker (#1871): [onPicked] gets the save the picker was launched for and the picked document. The save
- * waiting for the answer is kept in saved state, so a recreate while the picker is open (rotation, theme, process
- * death) still hands it over when the result comes back; a plain `remember` lost it, and nothing was written.
- */
-@Composable
-internal fun rememberSaveAs(
-    // The name the picker suggests, cleaned by the core as before (a parameter so a JVM test needs no core).
-    suggestedName: (AttachmentInfo) -> String = { sanitizeFilename(it.name.ifBlank { "attachment" }) },
-    onPicked: (PendingSave, Uri) -> Unit,
-): (PendingSave) -> Unit {
-    var saving by rememberSaveable(stateSaver = PendingSaveSaver) { mutableStateOf<PendingSave?>(null) }
-    val picked by rememberUpdatedState(onPicked)
-    val createDocument =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val pending = saving
-            saving = null
-            if (uri != null && pending != null) picked(pending, uri)
-        }
-    return { pending ->
-        saving = pending
-        createDocument.launch(suggestedName(pending.attachment))
-    }
-}
 
 /**
  * The system's screen-lock prompt for [viewModel]'s [unlock][MessageViewModel.unlock] (#2764), as the key settings

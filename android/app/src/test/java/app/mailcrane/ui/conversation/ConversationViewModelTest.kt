@@ -22,6 +22,7 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.first
+import app.mailcrane.ui.message.removeDocument
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoOffer
 import kotlinx.coroutines.Dispatchers
@@ -1564,4 +1565,28 @@ class ConversationViewModelTest {
             assertEquals(listOf("pgp/1"), handed)
             assertFalse(target.removed)
         }
+
+    /** #1871 review: a document picked with no save waiting is removed, never left empty. */
+    @Test
+    fun anUnclaimedDocumentIsRemoved() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget()
+            vm.removeDocument(target)
+            assertTrue(target.removed)
+            assertTrue(target.copied.isEmpty())
+        }
+
+    /** #1871 review: the waiting save is the view model's saved state, so a layout change can't lose it. */
+    @Test
+    fun theWaitingSaveIsKeptInTheSavedState() {
+        val saved = androidx.lifecycle.SavedStateHandle()
+        val pending =
+            app.mailcrane.ui.message
+                .PendingSave(4, attachment("2"))
+        ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock(), saved = saved)
+            .waitingSave.pending = pending
+        val again = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock(), saved = saved)
+        assertEquals(pending, again.waitingSave.pending)
+    }
 }

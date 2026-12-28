@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -124,6 +125,7 @@ import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.message.PendingSave
 import app.mailcrane.ui.message.SaveTarget
+import app.mailcrane.ui.message.WaitingSave
 import app.mailcrane.ui.message.actionRefusalText
 import app.mailcrane.ui.message.attachmentCacheDir
 import app.mailcrane.ui.message.attachmentNoticeText
@@ -133,6 +135,7 @@ import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
 import app.mailcrane.ui.message.rememberSaveAs
+import app.mailcrane.ui.message.removeDocument
 import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
@@ -191,6 +194,8 @@ class ConversationViewModel
         private val handOff: UndoHandOff = UndoHandOff(),
         /** The Trash or Spam folder whose row opened it, whose messages it shows (#2150); null reads across folders. */
         @Assisted("origin") private val originFolderId: Long? = null,
+        /** Holds the save waiting for the save-as picker's answer (#1871 review). */
+        saved: SavedStateHandle = SavedStateHandle(),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -289,6 +294,22 @@ class ConversationViewModel
 
         /** The composed cards' Save as (#1871 review): here, so a result after a recreate finds the cards again. */
         internal val cardSavers = CardSavers()
+
+        /**
+         * The conversation's save waiting for the save-as picker's answer (#1871 review): here, not in the
+         * composition, as a rotation across the layout switch composes the conversation in another place.
+         */
+        internal val waitingSave =
+            WaitingSave(
+                saved,
+                if (originFolderId ==
+                    null
+                ) {
+                    "save-as-thread-$threadId"
+                } else {
+                    "save-as-thread-$threadId-in-$originFolderId"
+                },
+            )
 
         /**
          * The conversation's save-as result (#1871 review): [attachment] of [messageId] goes into the picked
@@ -1062,7 +1083,10 @@ fun ConversationScreen(
     // saves, or says it can't (#1871 review). The application's context: the copy may outlast this activity.
     val saveContext = LocalContext.current.applicationContext
     val saveAs =
-        rememberSaveAs { pending, uri ->
+        rememberSaveAs(
+            viewModel.waitingSave,
+            onUnclaimed = { uri -> viewModel.removeDocument(DocumentTarget(saveContext, uri)) },
+        ) { pending, uri ->
             viewModel.saveAttachment(
                 pending.messageId,
                 pending.attachment,

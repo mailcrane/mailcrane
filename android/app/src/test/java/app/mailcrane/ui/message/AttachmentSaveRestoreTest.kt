@@ -6,13 +6,17 @@ import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.runtime.remember
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.core.app.ActivityOptionsCompat
+import androidx.lifecycle.SavedStateHandle
 import app.mailcrane.core.AttachmentInfo
+import app.mailcrane.ui.MailLayout
+import app.mailcrane.ui.MailPanes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -24,9 +28,11 @@ import org.robolectric.annotation.Config
 /**
  * #1871: the save-as picker's result still reaches the save it was launched for after the activity is recreated
  * while the picker is open; with a plain `remember` the attachment was forgotten and nothing was written. The
- * registry stands in for the activity's, which outlives a recreate the same way. What happens to the picked
- * document next (the view model's write, the screen lock, removing it on failure) is #2764's and is tested in
- * MessageViewModelTest and ConversationViewModelTest.
+ * registry stands in for the activity's, and each picker's [SavedStateHandle] for its view model's, which both
+ * outlive a recreate the same way. A rotation across the 600 dp switch composes the picker somewhere else (#1871
+ * review), and a second Save as while one waits is ignored. What happens to the picked document next (the view
+ * model's write, the screen lock, removing it on failure) is #2764's and is tested in MessageViewModelTest and
+ * ConversationViewModelTest.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
@@ -38,6 +44,15 @@ class AttachmentSaveRestoreTest {
 
     /** What each picker handed over: the picker's index, the save and the document. */
     private val picked = mutableListOf<Triple<Int, PendingSave, Uri>>()
+
+    /** The documents picked with no save waiting, to be removed. */
+    private val unclaimed = mutableListOf<Uri>()
+
+    /** Each picker's view model's saved state, which a recreate keeps. */
+    private val handles = MutableList(2) { SavedStateHandle() }
+
+    /** Where the picker is composed: the reader's place in one pane, or the detail pane beside the list. */
+    private var layout = MailLayout.ONE_PANE
 
     private val registry = Registry()
 
@@ -64,15 +79,28 @@ class AttachmentSaveRestoreTest {
 
     @Composable
     private fun Picker(index: Int) {
-        saves += rememberSaveAs(suggestedName = { it.name }) { pending, uri -> picked += Triple(index, pending, uri) }
+        val waiting = remember(index) { WaitingSave(handles[index], "save-as-$index") }
+        saves +=
+            rememberSaveAs(waiting, onUnclaimed = { unclaimed += it }, suggestedName = { it.name }) { pending, uri ->
+                picked += Triple(index, pending, uri)
+            }
+    }
+
+    /** As MailboxScreen composes the reader: on its own in one pane, in `MailPanes`' detail pane otherwise. */
+    @Composable
+    private fun Mailbox(pickers: Int) {
+        val detail: @Composable () -> Unit = { repeat(pickers) { Picker(it) } }
+        if (layout == MailLayout.ONE_PANE) {
+            Box { detail() }
+        } else {
+            MailPanes(layout, list = {}, detail = detail)
+        }
     }
 
     private fun show(pickers: Int = 1): StateRestorationTester {
         val restorer = StateRestorationTester(compose)
         restorer.setContent {
-            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
-                repeat(pickers) { Picker(it) }
-            }
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) { Mailbox(pickers) }
         }
         return restorer
     }
@@ -134,16 +162,70 @@ class AttachmentSaveRestoreTest {
         compose.runOnIdle { assertEquals(1, picked.size) }
     }
 
+    /** #1871 review: a phone rotated from portrait (one pane) to landscape (two panes) with the picker open. */
     @Test
-    fun theLaterOfTwoSavesIsTheOneHandedOver() {
+    fun aRotationAcrossTheLayoutSwitchStillHandsOverTheSave() {
         val restorer = show()
-        compose.runOnIdle {
-            saves.last()(save("2"))
-            saves.last()(save("3"))
-        }
+        compose.runOnIdle { saves.last()(save("pgp/1.2")) }
+        layout = MailLayout.TWO_PANES
         restore(restorer)
         pick(target)
-        compose.runOnIdle { assertEquals(listOf(save("3")), picked.map { it.second }) }
+        compose.runOnIdle {
+            assertEquals(listOf(Triple(0, save("pgp/1.2"), target)), picked)
+            assertEquals(emptyList<Uri>(), unclaimed)
+        }
+    }
+
+    @Test
+    fun aRotationBackToOnePaneStillHandsOverTheSave() {
+        layout = MailLayout.TWO_PANES
+        val restorer = show()
+        compose.runOnIdle { saves.last()(save("2")) }
+        layout = MailLayout.ONE_PANE
+        restore(restorer)
+        pick(target)
+        compose.runOnIdle { assertEquals(listOf(Triple(0, save("2"), target)), picked) }
+    }
+
+    /** #1871 review: two cards' Save as tapped before the picker covers the screen; the first one stands. */
+    @Test
+    fun aSecondSaveWhileOneWaitsIsIgnored() {
+        val restorer = show()
+        compose.runOnIdle {
+            saves.last()(save("2", messageId = 4L))
+            saves.last()(save("3", messageId = 5L))
+        }
+        compose.runOnIdle { assertEquals(1, registry.launches.size) }
+        restore(restorer)
+        pick(target)
+        compose.runOnIdle { assertEquals(listOf(save("2", messageId = 4L)), picked.map { it.second }) }
+    }
+
+    @Test
+    fun onceAnsweredASaveCanWaitAgain() {
+        show()
+        compose.runOnIdle { saves.last()(save("2")) }
+        pick(null)
+        compose.runOnIdle { saves.last()(save("3")) }
+        pick(target)
+        compose.runOnIdle {
+            assertEquals(2, registry.launches.size)
+            assertEquals(listOf(save("3")), picked.map { it.second })
+        }
+    }
+
+    /** A picked document whose save was lost is handed over to be removed, never left empty. */
+    @Test
+    fun aDocumentPickedWithNoSaveWaitingIsHandedOverForRemoval() {
+        val restorer = show()
+        compose.runOnIdle { saves.last()(save("2")) }
+        handles[0].remove<Any>("save-as-0")
+        restore(restorer)
+        pick(target)
+        compose.runOnIdle {
+            assertEquals(emptyList<Any>(), picked)
+            assertEquals(listOf(target), unclaimed)
+        }
     }
 
     @Test
@@ -159,12 +241,15 @@ class AttachmentSaveRestoreTest {
     }
 
     @Test
-    fun aPendingSaveSurvivesItsSaver() {
-        val scope = SaverScope { true }
+    fun aPendingSaveSurvivesItsSavedState() {
         val pending = save("pgp/1.2", messageId = Long.MAX_VALUE)
-        val saved = with(PendingSaveSaver) { scope.save(pending) }
-        assertEquals(pending, PendingSaveSaver.restore(saved!!))
-        assertNull(PendingSaveSaver.restore(listOf("not", "a", "save")))
-        assertNull(PendingSaveSaver.restore("2"))
+        assertEquals(pending, pendingSaveOf(savedPendingSave(pending)))
+        val waiting = WaitingSave(SavedStateHandle(), "k")
+        waiting.pending = pending
+        assertEquals(pending, waiting.pending)
+        waiting.pending = null
+        assertNull(waiting.pending)
+        assertNull(pendingSaveOf(listOf("not", "a", "save")))
+        assertNull(pendingSaveOf("2"))
     }
 }
