@@ -309,6 +309,18 @@ class FollowOpenRowTest {
     }
 
     @Test
+    fun aMessageOfTheConversationInAnotherFolderMarksNoRow() {
+        // #2336 self-review: opened from search (or followed to another folder), not one this folder lists.
+        threadOf = mixedThreadOf() + (999L to longThread)
+        showList(MessageListState(messages = messages, isLoading = false, grouped = true, threads = mixedThreads()))
+        open(12)
+        val before = position()
+        open(999)
+        assertEquals(before, position())
+        compose.onAllNodes(isSelected()).assertCountEquals(0)
+    }
+
+    @Test
     fun aConversationNotLoadedYetMarksNothingUntilItsRowArrives() {
         threadOf = mixedThreadOf()
         showList(

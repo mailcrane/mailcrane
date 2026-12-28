@@ -576,7 +576,7 @@ private fun Messages(
                 state.messages.associate { it.id as Any to RowTarget.Message(it.id) }
             }
         }
-    val openThreadIds = rememberOpenThreadIds(showThreads, openMessageIds, state.threads, openThreadIdsOf)
+    val openThreadIds = rememberOpenThreadIds(showThreads, openMessageIds, byId, state.threads, openThreadIdsOf)
     // The open message's row, by its place in the list: each entry, a date header too, is one item (#2324). In the
     // threads view, the row of the open message's conversation, whichever of its messages is open ([isCurrentThread],
     // #2336); the first in the list when two are open.
@@ -737,7 +737,8 @@ private fun ThreadItem(
                 selected = single.id in state.selectedMessages,
                 onAvatarClick = { selection.onToggleMessage(single.id) },
                 accountLabel = accountLabels[single.accountId],
-                current = single.id in openMessageIds,
+                // By its conversation too, as the list finds the row to follow (#2336 self-review).
+                current = isCurrentThread(thread, openMessageIds, openThreadIds),
             )
         } else {
             ThreadRow(

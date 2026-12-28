@@ -95,23 +95,28 @@ private class OpenThreads(
 )
 
 /**
- * The conversations the open messages are in (#2336), read from the core off the main thread by [lookup]: empty
- * outside the threads view, and until the answer for exactly these [openMessageIds] arrives, so a lookup that
- * finishes after J or K opened another message never marks the old row. Read again when the open messages change
- * (the old read is cancelled) or the list's conversations do, so the mark follows a merge and a row's page loading.
+ * The conversations the open messages are in (#2336), read from the core off the main thread by [lookup]. Only open
+ * messages this folder lists ([listed]) are looked up, so a message opened from search or followed to another folder
+ * never marks this folder's row of its conversation. Empty outside the threads view, and until the answer for exactly
+ * these messages arrives, so a lookup that finishes after J or K opened another message never marks the old row.
+ * Read again when they change (the old read is cancelled) or the list's set of conversations does, so the mark
+ * follows a merge and a row's page loading; a sync that only updates rows doesn't restart it.
  */
 @Composable
 internal fun rememberOpenThreadIds(
     showThreads: Boolean,
     openMessageIds: Set<Long>,
+    listed: Map<Long, MessageSummary>,
     threads: List<ThreadSummary>,
     lookup: suspend (List<Long>) -> Set<Long>,
 ): Set<Long> {
     val read by rememberUpdatedState(lookup)
+    val asked = remember(openMessageIds, listed) { openMessageIds.filterTo(mutableSetOf()) { it in listed } }
+    val threadIds = remember(threads) { threads.mapTo(mutableSetOf()) { it.threadId } }
     var answer by remember { mutableStateOf<OpenThreads?>(null) }
-    LaunchedEffect(showThreads, openMessageIds, threads) {
-        if (!showThreads || openMessageIds.isEmpty()) return@LaunchedEffect
-        answer = OpenThreads(openMessageIds, read(openMessageIds.toList()))
+    LaunchedEffect(showThreads, asked, threadIds) {
+        if (!showThreads || asked.isEmpty()) return@LaunchedEffect
+        answer = OpenThreads(asked, read(asked.toList()))
     }
-    return answer?.takeIf { showThreads && it.forIds == openMessageIds }?.threadIds.orEmpty()
+    return answer?.takeIf { showThreads && asked.isNotEmpty() && it.forIds == asked }?.threadIds.orEmpty()
 }
