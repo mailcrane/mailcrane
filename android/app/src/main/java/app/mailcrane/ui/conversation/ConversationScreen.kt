@@ -304,12 +304,14 @@ class ConversationViewModel
             target: SaveTarget,
             waitMs: Long = CARD_RETURN_WAIT_MS,
         ) {
+            // The copy its card followed the message to while the picker was open, if any (#748): the original is gone.
+            val id = follows[messageId]?.first ?: messageId
             viewModelScope.launch {
                 // The document is the card's once handed to it, or kept once copied into.
                 var kept = false
                 try {
                     val protected = isProtectedPart(attachment.partId)
-                    val card = cardSavers.now(messageId) ?: if (protected) cardSavers.await(messageId, waitMs) else null
+                    val card = cardSavers.now(id) ?: if (protected) cardSavers.await(id, waitMs) else null
                     when {
                         card != null -> {
                             card(attachment, target)
@@ -317,7 +319,7 @@ class ConversationViewModel
                         }
                         protected -> notices.post(R.string.attachment_cant_save)
                         else -> {
-                            kept = plainFile(messageId, attachment.partId, dir)?.let { target.copy(it) } == true
+                            kept = plainFile(id, attachment.partId, dir)?.let { target.copy(it) } == true
                             notices.post(if (kept) R.string.attachment_saved else R.string.attachment_cant_save)
                         }
                     }
@@ -1796,11 +1798,14 @@ private fun LoadedMessageBody(
             val app = context.applicationContext
             { a, target -> viewModel.saveAttachment(a, attachmentCacheDir(app), target) }
         }
-    DisposableEffect(conversation, message.id, cardSave) {
-        conversation.cardSavers.register(message.id, cardSave)
-        onDispose { conversation.cardSavers.unregister(message.id, cardSave) }
+    // Under its row's id and, once it followed a move, the copy's (#748, #2959): a save names the copy then.
+    DisposableEffect(conversation, message.id, readyId, cardSave) {
+        val ids = setOfNotNull(message.id, readyId)
+        ids.forEach { conversation.cardSavers.register(it, cardSave) }
+        onDispose { ids.forEach { conversation.cardSavers.unregister(it, cardSave) } }
     }
-    val attachments = rememberAttachmentHandlers(viewModel, save = { a -> saveAs(PendingSave(message.id, a)) })
+    val attachments =
+        rememberAttachmentHandlers(viewModel, save = { a -> saveAs(PendingSave(readyId ?: message.id, a)) })
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     val copyFailedScope = rememberCoroutineScope()
     linkPreview?.let { preview ->

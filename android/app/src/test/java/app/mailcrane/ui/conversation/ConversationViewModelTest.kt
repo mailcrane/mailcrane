@@ -1550,4 +1550,18 @@ class ConversationViewModelTest {
             assertTrue(target.removed)
             assertEquals(R.string.attachment_cant_save, vm.notices.first())
         }
+
+    /** #1871 self-review, #2959: a message moved while the picker was open saves from the copy its card followed. */
+    @Test
+    fun aSaveAsOfAMovedMessageGoesToTheCopy() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val handed = mutableListOf<String>()
+            vm.cardSavers.register(9, { a, _ -> handed += a.partId })
+            vm.followed(4, 9, ARCHIVE)
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("pgp/1"), tempDir(), target, waitMs = 0)
+            assertEquals(listOf("pgp/1"), handed)
+            assertFalse(target.removed)
+        }
 }
