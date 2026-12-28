@@ -34,7 +34,8 @@ impl SyncEngine {
         outgoing: ServerConfig,
         password: Option<String>,
     ) -> Result<(), AddAccountError> {
-        let secrets = crate::secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        let secrets = crate::secrets::secret_store_at(&self.db_path)
+            .map_err(|_| AddAccountError::NotReady)?;
         let options = SetupOptions {
             extra_root_certs: self.extra_root_cert().into_iter().collect(),
             ..SetupOptions::default()

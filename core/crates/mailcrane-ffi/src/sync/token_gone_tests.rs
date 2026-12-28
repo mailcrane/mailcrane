@@ -78,14 +78,13 @@ fn a_token_gone_oauth_account_is_replayed_once_then_left_until_it_signs_in() {
     )
     .expect("to wake");
     // No refresh token and no access token (none cached for this new
-    // database), and no sign-out recorded. The store holds the passwords
-    // the tests running alongside log in with (`pw` for low ids), so
-    // installing it doesn't fail their logins.
+    // database), and no sign-out recorded. The store holds only this
+    // database's passwords (`pw` for low ids).
     let platform = Platform::default();
     for id in 1..=8 {
         platform
             .put(
-                SecretKey::account_password(id).as_str().to_owned(),
+                crate::secrets::platform_key(&store, &SecretKey::account_password(id)),
                 b"pw".to_vec(),
             )
             .expect("password");

@@ -70,7 +70,7 @@ pub(super) fn add_account(
         .expect("folder");
     platform
         .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
+            crate::secrets::platform_key(store, &SecretKey::account_password(account.0)),
             b"pw".to_vec(),
         )
         .expect("password");

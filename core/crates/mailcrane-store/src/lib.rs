@@ -214,6 +214,29 @@ impl Store {
         &self.scope
     }
 
+    /// Names this database for the secrets kept outside it (#437): 128
+    /// random bits as hex, made once by its migration. Unlike
+    /// [`Store::cache_scope`] it is kept when the file is moved, copied or
+    /// restored, so its secrets are still found there.
+    pub fn database_id(&self) -> Result<String, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT database_id FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Whether this database had accounts before secrets were stored under
+    /// its [`Store::database_id`] (#437), so some may still be under the
+    /// older keys, which name the account alone.
+    pub fn holds_legacy_keys(&self) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT legacy_keys FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
     /// Runs `f` with this thread's writes to this store's database marked
     /// urgent ([`urgent_writes`], #294), keyed by the path the store was
     /// opened with. Wrap only the writes the user is waiting for (#473). An

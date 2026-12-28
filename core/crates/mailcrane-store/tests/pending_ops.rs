@@ -1619,6 +1619,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE accounts DROP COLUMN own_domains;
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
+             DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;
              DROP TABLE draft_upload_leftovers;

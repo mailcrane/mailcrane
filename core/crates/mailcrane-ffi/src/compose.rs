@@ -69,7 +69,7 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
     let accounts = store.list_accounts().map_err(|_| storage())?;
     let colors = crate::messages::marker_colors(&store).map_err(|_| storage())?;
     // Unreadable secure storage hides the banner rather than the accounts.
-    let secrets = secrets::secret_store().ok();
+    let secrets = secrets::secret_store_for(&store).ok();
     Ok(accounts
         .into_iter()
         .map(|a| {
@@ -897,7 +897,7 @@ impl From<core::SendError> for SendFailure {
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn send(db_path: String, draft: ComposeDraft) -> Result<SendResult, SendFailure> {
     crate::worker::on_worker_thread(move || async move {
-        let secrets = secrets::secret_store().map_err(|_| SendFailure::NotReady)?;
+        let secrets = secrets::secret_store_at(&db_path).map_err(|_| SendFailure::NotReady)?;
         send_with(
             &db_path,
             secrets.as_ref(),
