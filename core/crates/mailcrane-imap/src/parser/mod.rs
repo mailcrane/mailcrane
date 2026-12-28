@@ -657,10 +657,13 @@ impl Cursor<'_> {
             if name.eq_ignore_ascii_case("CAPABILITY") {
                 let mut caps = Vec::new();
                 let mut over = false;
+                let mut skipped = false;
                 // A token that isn't an atom is skipped, up to the next SP
                 // or `]`, and doesn't count toward the cap (#3200).
                 while self.eat(b' ') {
+                    let before = self.pos;
                     let Some(token) = self.capability_token(true) else {
+                        skipped |= self.pos > before;
                         continue;
                     };
                     if over {
@@ -674,7 +677,12 @@ impl Cursor<'_> {
                     }
                     caps.push(String::from_utf8_lossy(token).into_owned());
                 }
-                code = (!over).then_some(Code::Capability(caps));
+                // A code that kept nothing because every token was skipped
+                // is dropped, like one over the cap: an empty list would be
+                // taken as the server's whole set, and without the code the
+                // session asks with `CAPABILITY` (#3200 self-review).
+                let unreadable = skipped && caps.is_empty();
+                code = (!over && !unreadable).then_some(Code::Capability(caps));
             } else {
                 let args = if self.eat(b' ') {
                     let bytes = self.take_while(|b| b != b']' && b != b'\r' && b != b'\n');

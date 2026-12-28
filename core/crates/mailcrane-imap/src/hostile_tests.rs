@@ -2942,6 +2942,8 @@ async fn an_unreadable_capability_token_keeps_the_session() {
         "A0001 OK [CAPABILITY IMAP4rev1 X\"FOO IDLE] done\r\n",
         "* CAPABILITY IMAP4rev1 X\"FOO IDLE\r\nA0001 OK done\r\n",
         "A0001 OK done\r\n* CAPABILITY IMAP4rev1 X-FOO[1] IDLE\r\nA0002 OK done\r\n",
+        // A code with nothing readable is no code: the session asks.
+        "A0001 OK [CAPABILITY (x) X\"Y] done\r\n* CAPABILITY IMAP4rev1 X\"FOO IDLE\r\nA0002 OK done\r\n",
     ] {
         let next = if answer.contains("A0002") {
             "A0003"

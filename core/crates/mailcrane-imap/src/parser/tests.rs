@@ -1870,7 +1870,13 @@ fn an_unreadable_token_in_a_capability_code_is_skipped_not_fatal() {
             caps(&["IMAP4rev1"]),
             "ready",
         ),
-        ("[CAPABILITY (a) (b)] ready", caps(&[]), "ready"),
+        // Every token skipped: no code (as past the cap), so the session
+        // asks with `CAPABILITY` instead of taking an empty set. A code
+        // that is empty as sent stays an empty list.
+        ("[CAPABILITY (a) (b)] ready", None, "ready"),
+        ("[CAPABILITY (a) ] ready", None, "ready"),
+        ("[CAPABILITY] ready", caps(&[]), "ready"),
+        ("[CAPABILITY ] ready", caps(&[]), "ready"),
         (
             "[CAPABILITY IMAP4rev1  IDLE] ready",
             caps(&["IMAP4rev1", "IDLE"]),
@@ -1989,8 +1995,10 @@ proptest! {
         for got in capability_lists(rest.as_bytes()) {
             prop_assert_eq!(&got, &want);
         }
+        let any_bad = tokens.iter().any(|(good, _)| !*good);
+        let code_want = (!(any_bad && want.is_empty())).then(|| Code::Capability(want.clone()));
         for (code, text) in capability_codes(&format!("[CAPABILITY{rest}] hi")) {
-            prop_assert_eq!(code, Some(Code::Capability(want.clone())));
+            prop_assert_eq!(code, code_want.clone());
             prop_assert_eq!(text, "hi");
         }
     }
