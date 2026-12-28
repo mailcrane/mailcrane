@@ -5,7 +5,10 @@ One table of every open PR's real state, so nothing sits conflicting, red or cle
 .DESCRIPTION
 FLAKY REPEAT (#2553, sweep-flaky.ps1): a test that failed in CI in 2 or more distinct PRs (or main) in 7 days, from re-run passes,
 merge-queue ejections and failed pushes to main, with its Flaky: issue or UNFILED; UNFILED fails the sweep, `flakyRepeat` in -Out json.
-Read-only apart from the schedule kick (below). One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
+MERGE-GROUP FAIL (#3191, sweep-flaky.ps1): each failing test of a failed merge-queue run in 24 h (PR, job, test, its Flaky:
+issue, the run link). The live table sweep opens one Flaky: issue per test, or adds the run link to the open one (at most 5
+writes a sweep; -NoIssueWrites only prints them); it never re-queues, labels or comments on the PR. `mergeGroupFail` in -Out json.
+Read-only apart from the schedule kick (below) and those issue writes. One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
 Each row has:
 - the merge state (mergeable, mergeStateStatus);
 - ci-ok on the head, by the first failed step (rule 82), not by the run's conclusion, which the fast
@@ -267,6 +270,9 @@ param(
     [string] $UsageScript = '',
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
     [string] $FlakyStateFile,
+    # MERGE-GROUP FAIL (#3191): a live sweep opens or comments on the failing test's Flaky: issue; with this it only
+    # records what it would write and prints it (a read-only dry run).
+    [switch] $NoIssueWrites,
     # FINDINGS-STALE messages (#2591): sent by the lead's live table sweep (see .PARAMETER Notify); -Notify sends in any
     # other mode too (the tests), -NoNotify never.
     [switch] $Notify,
@@ -1694,6 +1700,8 @@ $alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNo
 $flaky = @()
 $flakyRepeat = @()
 $flakyNotes = @()
+$mergeGroupFail = @()
+$mergeGroupWrites = @()
 $flakyFixture = [bool]($Json -and $data.PSObject.Properties['flakyRuns'])
 $flakyLive = (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)
 if ($flakyFixture -or $flakyLive) {
@@ -1713,6 +1721,19 @@ if ($flakyFixture -or $flakyLive) {
             $flakyState = Read-FlakyState $flakyFile
             $flakyNow = $Now.ToUniversalTime()
             $flakyRes = Get-FlakeTestRows $flakyIo $flakyState $flakyNow
+            # MERGE-GROUP FAIL (#3191), before FLAKY REPEAT so its log reads note when more than 5 tests failed.
+            # A dry run (-NoIssueWrites) swaps the live writer for the fixture's recorder.
+            try {
+                $mgIo = $flakyIo
+                if ($NoIssueWrites -and -not $flakyFixture) {
+                    $rec = New-FlakyFixtureIo ([pscustomobject]@{})
+                    $mgIo = @{}; foreach ($k in $flakyIo.Keys) { $mgIo[$k] = $flakyIo[$k] }
+                    $mgIo.FileIssue = $rec.FileIssue; $mgIo.Writes = $rec.Writes
+                }
+                $mgRes = Get-MergeGroupFailRows $mgIo $flakyState $flakyNow $Repo -NoLedger:($flakyFixture -or $NoIssueWrites)
+                $mergeGroupFail = @($mgRes.Rows); $flakyNotes += @($mgRes.Notes)
+                if ($mgIo.ContainsKey('Writes')) { $mgW = & $mgIo.Writes; $mergeGroupWrites = @($mgW) }
+            } catch { $flakyNotes += "merge-group fail: the check failed ($($_.Exception.Message))." }
             $flakyRepeatRes = $null
             try { $flakyRepeatRes = Get-FlakyRepeatRows $flakyIo $flakyState $flakyNow @($flakyRes.Rows) } catch { $flakyNotes += "flaky repeat: the check failed ($($_.Exception.Message))." }
             if ($flakyRepeatRes) { $flakyRepeat = @($flakyRepeatRes.Rows); $flakyNotes += @($flakyRepeatRes.Notes) }
@@ -1725,6 +1746,7 @@ if ($flakyFixture -or $flakyLive) {
 }
 $flakyFlagged = @($flaky | Where-Object { $_.flagged })
 $flakyRepeatFlagged = @($flakyRepeat | Where-Object { $_.flagged })
+$mergeGroupFlagged = @($mergeGroupFail | Where-Object { $_.flagged })
 
 # The Synapse bus (#883) and the disk (#1067) are checked by the table sweep and by -Report (#1525), through these.
 $busDown = $false
@@ -1972,6 +1994,8 @@ if ($Out -eq 'json') {
         flaky = @($flaky | ForEach-Object { $_ | Select-Object test, job, step, pr, runId, attempt, event, headSha, issue, issueState })
         flakyRepeat = @($flakyRepeat | ForEach-Object { $_ | Select-Object test, hits, detail, issue, issueState, flagged })
         flakyNotes = @($flakyNotes)
+        mergeGroupFail = @($mergeGroupFail | ForEach-Object { $_ | Select-Object test, job, pr, runId, attempt, link, issue, flagged, text })
+        mergeGroupWrites = @($mergeGroupWrites | ForEach-Object { $_ | Select-Object Kind, Number, Title, Body, Labels })
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
 }
@@ -1987,6 +2011,14 @@ if ($flaky.Count -gt 0) {
 if ($flakyRepeat.Count -gt 0) {
     Write-Output 'FLAKY REPEAT (#2553; a test that failed in 2 or more PRs, or main, in 7 days; file a Flaky: issue for UNFILED):'
     $flakyRepeat | ForEach-Object { Write-Output $_.text }
+}
+if ($mergeGroupFail.Count -gt 0) {
+    Write-Output 'MERGE-GROUP FAIL (#3191; a test failed in the merge queue; re-queue the PR by hand once the failure is not its diff):'
+    $mergeGroupFail | ForEach-Object { Write-Output $_.text }
+}
+foreach ($w in $mergeGroupWrites) {
+    $what = if ($w.Kind -eq 'open') { "open issue '$($w.Title)'" } else { "comment on #$($w.Number)" }
+    Write-Output "pr-sweep: merge-group fail: recorded, not sent: $what"
 }
 foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
 foreach ($n in $findingsLines) { Write-Output "pr-sweep: $n" }
@@ -2120,6 +2152,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file; $($flakyRepeatFlagged.Count) repeat flake(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $flakyRepeatFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file; $($flakyRepeatFlagged.Count) repeat flake(s) to file$(if ($mergeGroupFlagged.Count -gt 0) { "; $($mergeGroupFlagged.Count) merge-group failure(s) to file" })$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or @($issues | Where-Object { $_.Flag -ne 'READY-HELD-SEV' }).Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $flakyRepeatFlagged.Count -gt 0 -or $mergeGroupFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0

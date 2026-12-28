@@ -1,0 +1,62 @@
+2026-12-28T06:02:26.2649767Z [32;1m        PASS[0m [   7.094s] ( 675/1378) [35;1mmailcrane-ffi[0m [36msync::pool_tests[0m[36m::[0m[34;1mopens_searches_and_syncs_together_leak_no_connections[0m
+2026-12-28T06:02:32.2537789Z [32;1m        PASS[0m [  17.221s] ( 676/1378) [35;1mmailcrane-ffi[0m [36msync::open_deadline_tests[0m[36m::[0m[34;1msearch_waits_behind_a_sync_that_keeps_hearing_from_its_server[0m
+2026-12-28T06:02:37.7814338Z [32;1m        PASS[0m [  20.964s] ( 677/1378) [35;1mmailcrane-ffi[0m [36msync::open_deadline_tests[0m[36m::[0m[34;1msync_folder_waits_behind_a_holder_that_keeps_hearing[0m
+2026-12-28T06:02:37.8787033Z [32;1m        PASS[0m [  11.614s] ( 678/1378) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1mbattery_saver_and_low_storage_stop_downloads[0m
+2026-12-28T06:02:57.0864150Z [31;1m        FAIL[0m [  24.822s] ( 679/1378) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1mindexing_text_for_query_follows_the_folder_the_run_covers[0m
+2026-12-28T06:02:57.0937697Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+2026-12-28T06:02:57.0993654Z 
+2026-12-28T06:02:57.0998891Z     running 1 test
+2026-12-28T06:02:57.1002399Z     test sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers ... FAILED
+2026-12-28T06:02:57.1014306Z 
+2026-12-28T06:02:57.1017365Z     failures:
+2026-12-28T06:02:57.1018711Z 
+2026-12-28T06:02:57.1019734Z     failures:
+2026-12-28T06:02:57.1040460Z         sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers
+2026-12-28T06:02:57.1042081Z 
+2026-12-28T06:02:57.1042921Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 834 filtered out; finished in 24.79s
+2026-12-28T06:02:57.1050290Z     [0m
+2026-12-28T06:02:57.1052011Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+2026-12-28T06:02:57.1055136Z 
+2026-12-28T06:02:57.1065218Z     [0m[31;1mthread 'sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers' (3776) panicked at crates\mailcrane-ffi\src\sync\prefetch_tests.rs:1500:5:[0m
+2026-12-28T06:02:57.1071718Z     [31;1massertion failed: !any(None, "lunch")[0m
+2026-12-28T06:02:57.1073090Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+2026-12-28T06:02:57.1073963Z 
+2026-12-28T06:02:57.1171345Z [32;1m        PASS[0m [   0.038s] ( 680/1378) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1mthe_lock_is_taken_on_a_spawn_blocking_thread[0m
+2026-12-28T06:03:11.3815998Z [32;1m        PASS[0m [  33.503s] ( 681/1378) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1mmail_too_big_to_download_is_text_indexed_under_the_same_conditions[0m
+2026-12-28T06:03:17.5580784Z [32;1m        PASS[0m [  20.441s] ( 682/1378) [35;1mmailcrane-ffi[0m [36msync::push_tests[0m[36m::[0m[34;1mregister_answer_and_unregister_through_the_engine[0m
+2026-12-28T06:03:25.7681352Z [33;1m        SLOW[0m [> 60.000s] (─────────) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1ma_stop_between_two_budget_chunks_ends_the_drop[0m
+2026-12-28T06:03:26.2535401Z [32;1m        PASS[0m [   8.695s] ( 683/1378) [35;1mmailcrane-ffi[0m [36msync::remove_tests[0m[36m::[0m[34;1ma_failed_removal_keeps_the_account_and_its_connection[0m
+2026-12-28T06:03:26.7279682Z [32;1m        PASS[0m [  48.947s] ( 684/1378) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1mlive_updates_and_a_download_share_one_writer_and_never_hit_busy[0m
+2026-12-28T06:03:35.5984001Z [32;1m        PASS[0m [   8.870s] ( 685/1378) [35;1mmailcrane-ffi[0m [36msync::stack_tests[0m[36m::[0m[34;1mpooled_and_sync_calls_run_from_a_small_stack_thread[0m
+2026-12-28T06:06:10.7659459Z [32;1m        PASS[0m [  18.639s] (1377/1378) [35;1mmailcrane-store::thread_cap[0m [34;1ma_20000_message_conversation_reads_500_quickly[0m
+2026-12-28T06:06:18.5267436Z [32;1m        PASS[0m [  22.266s] (1378/1378) [35;1mmailcrane-testkit::text_budget[0m [34;1mtext_budget_keeps_exactly_the_newest_whatever_the_order[0m
+2026-12-28T06:06:18.5273233Z ────────────
+2026-12-28T06:06:18.5274407Z [31;1m     Summary[0m [ 512.076s] [1m1378[0m tests run: [1m1377[0m [32;1mpassed[0m ([1m1[0m [33;1mslow[0m), [1m1[0m [31;1mfailed[0m, [1m4003[0m [33;1mskipped[0m
+2026-12-28T06:06:18.5276407Z [31;1m        FAIL[0m [  24.822s] ( 679/1378) [35;1mmailcrane-ffi[0m [36msync::prefetch_tests[0m[36m::[0m[34;1mindexing_text_for_query_follows_the_folder_the_run_covers[0m
+2026-12-28T06:06:18.5277634Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+2026-12-28T06:06:18.5277996Z 
+2026-12-28T06:06:18.5278141Z     running 1 test
+2026-12-28T06:06:18.5278863Z     test sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers ... FAILED
+2026-12-28T06:06:18.5279452Z 
+2026-12-28T06:06:18.5279634Z     failures:
+2026-12-28T06:06:18.5279827Z 
+2026-12-28T06:06:18.5280004Z     failures:
+2026-12-28T06:06:18.5280594Z         sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers
+2026-12-28T06:06:18.5281128Z 
+2026-12-28T06:06:18.5281623Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 834 filtered out; finished in 24.79s
+2026-12-28T06:06:18.5282514Z     [0m
+2026-12-28T06:06:18.5283001Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+2026-12-28T06:06:18.5283374Z 
+2026-12-28T06:06:18.5284609Z     [0m[31;1mthread 'sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers' (3776) panicked at crates\mailcrane-ffi\src\sync\prefetch_tests.rs:1500:5:[0m
+2026-12-28T06:06:18.5285988Z     [31;1massertion failed: !any(None, "lunch")[0m
+2026-12-28T06:06:18.5286882Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+2026-12-28T06:06:18.5287460Z 
+2026-12-28T06:06:18.5331611Z [31;1merror[0m: test run failed
+2026-12-28T06:06:19.0330786Z [1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+2026-12-28T06:12:34.7247388Z [32;1m     Summary[0m [ 207.508s] [1m218[0m tests run: [1m218[0m [32;1mpassed[0m, [1m623[0m [33;1mskipped[0m
+2026-12-28T06:12:34.7356738Z 
+2026-12-28T06:12:34.7357198Z Summary
+2026-12-28T06:12:34.7358396Z   test       FAILED: `cargo nextest run --workspace --no-fail-fast --partition hash:4/4` failed: FAIL [  24.822s] ( 679/1378) mailcrane-ffi sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers
+2026-12-28T06:12:34.7400376Z ##[error]`cargo nextest run --workspace --no-fail-fast --partition hash:4/4` failed: FAIL [  24.822s] ( 679/1378) mailcrane-ffi sync::prefetch_tests::indexing_text_for_query_follows_the_folder_the_run_covers
+2026-12-28T06:12:34.7415503Z XTASK FAILED: test
+2026-12-28T06:12:34.8597641Z ##[error]Process completed with exit code 1.

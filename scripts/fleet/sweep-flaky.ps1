@@ -4,8 +4,9 @@ pr-sweep's FLAKY rows (#1951, rule 141): a test that failed in CI and passed on 
 
 .DESCRIPTION
 Dot-sourced by pr-sweep.ps1. Functions over data handed in, with an $Io table of readers (Runs, Jobs, Log,
-Issues), so the tests and the -Json fixture make no network call. The step only reports; it never
-re-runs anything.
+Issues, Comments), so the tests and the -Json fixture make no network call. The step never re-runs anything.
+Its one write is $Io.FileIssue, used only by the MERGE-GROUP FAIL rows (#3191, at the end of this file) to open or
+comment on a Flaky: issue; the fixture's is a recorder.
 
 A candidate is a failed run or attempt of ci.yml in the last 24 h that a later run or attempt of the same
 head passed: (a) a re-run attempt that passed after an earlier attempt failed, or two runs of one head_sha
@@ -27,7 +28,9 @@ $FlakyTestSteps = @(
     @{ Job = '^fleet( \(.*\))?$'; Step = '^Fleet script tests$' }
 )
 # Test-name patterns, one per log format (a fixture line for each is in pr-sweep.test.ps1).
-$FlakyNextestPattern = '^\s*(FAIL|TIMEOUT) \[\s*[\d.]+s\] (\S+) (\S+)$'
+# nextest prints a "( 679/1378)" counter between the time and the binary when it knows the total (the real log in
+# fixtures/merge-group-fail/windows-4-4.log, #3191); older output has none.
+$FlakyNextestPattern = '^\s*(FAIL|TIMEOUT) \[\s*[\d.]+s\](?: \(\s*\d+/\d+\))? (\S+) (\S+)$'
 $FlakyGradlePattern = '^(\S+) > (.+) FAILED$'
 $FlakyFleetErrorPattern = '::error title=Fleet script tests::failed: (.+)'
 $FlakyFleetFailPattern = '^FAIL (.+)$'
@@ -57,12 +60,13 @@ function Format-FlakyLogLine([string] $Line) {
 }
 
 # The failed tests named in one job's log (at most 5, sanitised); an empty list when none is found.
-function Get-FlakyTestNames([string] $Log) {
+# $Max: how many to keep (the MERGE-GROUP FAIL rows ask for one more, to say when there were more than 5).
+function Get-FlakyTestNames([string] $Log, [int] $Max = $FlakyMaxNames) {
     $names = New-Object System.Collections.Generic.List[string]
     $add = {
         param($n)
         $c = Format-FlakyName $n
-        if ($c -and -not $names.Contains($c) -and $names.Count -lt $FlakyMaxNames) { $names.Add($c) }
+        if ($c -and -not $names.Contains($c) -and $names.Count -lt $Max) { $names.Add($c) }
     }
     foreach ($raw in ("$Log" -split "`n")) {
         $l = Format-FlakyLogLine $raw
@@ -170,12 +174,12 @@ function Select-FlakyIssue($Found, [string] $Segment, $RunAt = $null) {
 # The cache file: { listing: {at, runs}, jobs: {key: {at, jobs}}, logs: {key: {at, names}}, issues: {name: {at, found}},
 # hits: the 7-day FLAKY REPEAT ledger [{test, pr, run, kind, at}], repeatFilledAt }.
 function Read-FlakyState([string] $Path) {
-    $empty = @{ listing = $null; jobs = @{}; logs = @{}; issues = @{}; hits = @(); repeatFilledAt = $null }
+    $empty = @{ listing = $null; jobs = @{}; logs = @{}; issues = @{}; hits = @(); repeatFilledAt = $null; mgWritten = @{} }
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $empty }
     try {
         $o = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
-        $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{}; hits = @(@($o.hits) | Where-Object { $_ -and $_.test -and $_.at -and (Test-FlakyDate $_.at) }); repeatFilledAt = $o.repeatFilledAt }
-        foreach ($k in 'jobs', 'logs', 'issues') { if ($o.$k) { foreach ($p in $o.$k.PSObject.Properties) { $s[$k][$p.Name] = $p.Value } } }
+        $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{}; hits = @(@($o.hits) | Where-Object { $_ -and $_.test -and $_.at -and (Test-FlakyDate $_.at) }); repeatFilledAt = $o.repeatFilledAt; mgWritten = @{} }
+        foreach ($k in 'jobs', 'logs', 'issues', 'mgWritten') { if ($o.$k) { foreach ($p in $o.$k.PSObject.Properties) { $s[$k][$p.Name] = $p.Value } } }
         return $s
     } catch { return $empty }
 }
@@ -278,6 +282,10 @@ function Optimize-FlakyState($State, [datetime] $Now) {
         foreach ($key in @($State[$k].Keys)) { if (-not (Test-FlakyFresh $State[$k][$key] $Now $FlakyLogTtl)) { $State[$k].Remove($key) } }
     }
     foreach ($key in @($State.issues.Keys)) { if (-not (Test-FlakyFresh $State.issues[$key] $Now $FlakyIssueTtl)) { $State.issues.Remove($key) } }
+    # The MERGE-GROUP FAIL write ledger outlives the 24 h listing, so a run is never written twice.
+    if ($State.ContainsKey('mgWritten')) {
+        foreach ($key in @($State.mgWritten.Keys)) { if (-not (Test-FlakyFresh $State.mgWritten[$key] $Now $FlakyLogTtl)) { $State.mgWritten.Remove($key) } }
+    }
     # The FLAKY REPEAT ledger keeps a hit for 7 days (one exactly 7 days old still counts).
     if ($State.ContainsKey('hits')) {
         $State.hits = @(@($State.hits) | Where-Object { $_ -and ($u = ConvertTo-FlakyUtc $_.at) -and (($Now.ToUniversalTime() - $u) -le $FlakyRepeatWindow) })
@@ -285,10 +293,23 @@ function Optimize-FlakyState($State, [datetime] $Now) {
 }
 
 # The readers for a fixture: the keys flakyRuns (the listing), flakyJobs ("runId/attempt"), flakyLogs (job id),
-# flakyIssues (search name). Nothing reaches the network.
+# flakyIssues (search name), flakyComments (issue number -> the body and comment texts). Nothing reaches the network:
+# FileIssue only records (Writes gives the list) and answers with a made-up number; flakyWriteFail makes it fail,
+# flakyNextIssue sets the first number (900001).
 function New-FlakyFixtureIo($Fix) {
     $get = { param($obj, $key) if ($obj -and $obj.PSObject.Properties[$key]) { $obj.PSObject.Properties[$key].Value } else { $null } }
+    $writes = New-Object System.Collections.ArrayList
+    $next = @{ n = $(if ($Fix.flakyNextIssue) { [int]$Fix.flakyNextIssue } else { 900001 }) }
+    $writeFail = [bool]$Fix.flakyWriteFail
     return @{
+        Comments = { param($number) $v = & $get $Fix.flakyComments "$number"; if ($null -eq $v) { , @() } else { , @(@($v) | ForEach-Object { "$_" }) } }.GetNewClosure()
+        FileIssue = { param($req)
+            [void]$writes.Add([pscustomobject]$req)
+            if ($writeFail) { return $null }
+            if ($req.Kind -eq 'open') { $n = $next.n; $next.n++; return $n }
+            return $true
+        }.GetNewClosure()
+        Writes = { , @($writes) }.GetNewClosure()
         Runs    = { [pscustomobject]@{ Runs = @($Fix.flakyRuns); Capped = [bool]$Fix.flakyCapped } }.GetNewClosure()
         Jobs    = { param($id, $att) $v = & $get $Fix.flakyJobs "$id/$att"; if ($null -eq $v) { $null } else { , @($v) } }.GetNewClosure()
         Log     = { param($id) $v = & $get $Fix.flakyLogs "$id"; if ($null -eq $v) { $null } else { "$v" } }.GetNewClosure()
@@ -337,6 +358,34 @@ function New-FlakyLiveIo([scriptblock] $GhCall, [string] $Repo, [datetime] $Now)
         }.GetNewClosure()
         Jobs   = { param($id, $att) $raw = & $GhCall @('api', "repos/$Repo/actions/runs/$id/attempts/$att/jobs?per_page=100"); if (-not $raw) { $null } else { , @(($raw | ConvertFrom-Json).jobs) } }.GetNewClosure()
         Log    = { param($id) $raw = & $GhCall @('api', "repos/$Repo/actions/jobs/$id/logs"); if (-not $raw) { $null } else { "$raw" } }.GetNewClosure()
+        # The body and the comments of one issue (MERGE-GROUP FAIL looks for its run link there before commenting).
+        Comments = { param($number)
+            $b = & $GhCall @('api', "repos/$Repo/issues/$([int]$number)", '--jq', '.body // empty')
+            if ($null -eq $b) { return $null }
+            $raw = & $GhCall @('api', "repos/$Repo/issues/$([int]$number)/comments?per_page=100", '--jq', '[.[].body]')
+            if ($null -eq $raw) { return $null }
+            try { $list = @("$raw" | ConvertFrom-Json) } catch { return $null }
+            , (@("$b") + @($list | ForEach-Object { "$_" }))
+        }.GetNewClosure()
+        # The only write (#3191): opens a Flaky: issue or adds a comment, the JSON passed as a file (no argument quoting).
+        # Gives the new issue's number, $true for a comment, or $null when gh failed.
+        FileIssue = { param($req)
+            $f = [System.IO.Path]::GetTempFileName()
+            try {
+                if ($req.Kind -eq 'open') {
+                    $json = @{ title = "$($req.Title)"; body = "$($req.Body)"; labels = @($req.Labels) } | ConvertTo-Json -Depth 4
+                    [System.IO.File]::WriteAllText($f, $json, (New-Object System.Text.UTF8Encoding $false))
+                    $out = & $GhCall @('api', '--method', 'POST', "repos/$Repo/issues", '--input', $f, '--jq', '.number')
+                    if ("$out" -match '^\s*(\d+)\s*$') { return [int]$Matches[1] }
+                    return $null
+                }
+                $json = @{ body = "$($req.Body)" } | ConvertTo-Json -Depth 4
+                [System.IO.File]::WriteAllText($f, $json, (New-Object System.Text.UTF8Encoding $false))
+                $out = & $GhCall @('api', '--method', 'POST', "repos/$Repo/issues/$([int]$req.Number)/comments", '--input', $f, '--jq', '.id')
+                if ($null -eq $out) { return $null }
+                return $true
+            } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
+        }.GetNewClosure()
         # The search API, not `gh issue list --json`: that has no author association (gh exits 1 on the field),
         # and the search items carry author_association and closed_at. No phrase quotes: Windows PowerShell 5.1
         # drops the quotes of an argument with spaces; the words are matched whole in Select-FlakyIssue.
@@ -366,7 +415,9 @@ function Get-FlakyRunNames($Io, $State, [datetime] $Now, $Run) {
     else {
         $jobs = & $Io.Jobs "$($Run.id)" $att
         if ($null -eq $jobs) { return [pscustomobject]@{ Names = @(); Bad = $true } }
-        $failedJobs = @(Select-FlakyTestJobs $jobs)
+        # Select-FlakyTestJobs and Get-FlakyTestNames return their list as one object: wrapped in @() it nests, and the
+        # cache that MERGE-GROUP FAIL shares got one job with every id in it (#3191).
+        $failedJobs = Select-FlakyTestJobs $jobs; $failedJobs = @($failedJobs)
         $State.jobs[$jk] = @{ at = $iso; jobs = @($failedJobs | ForEach-Object { @{ Id = $_.Id; Name = $_.Name; Step = $_.Step } }) }
     }
     $names = @(); $bad = $false
@@ -375,7 +426,7 @@ function Get-FlakyRunNames($Io, $State, [datetime] $Now, $Run) {
         if (Test-FlakyFresh $State.logs[$lk] $Now $FlakyLogTtl) { $names += @($State.logs[$lk].names); continue }
         $log = & $Io.Log "$($j.Id)"
         if ($null -eq $log) { $bad = $true; continue }
-        $n = @(Get-FlakyTestNames "$log")
+        $n = Get-FlakyTestNames "$log"; $n = @($n)
         $State.logs[$lk] = @{ at = $iso; names = @($n) }
         $names += $n
     }
@@ -490,4 +541,145 @@ function Get-FlakyRepeatRows($Io, $State, [datetime] $Now, $FlakeRows = @()) {
     }
     $rows = @($rows | Sort-Object at -Descending)
     return [pscustomobject]@{ Rows = $rows; Notes = $notes }
+}
+
+# --- MERGE-GROUP FAIL (#3191): the failing test of a failed merge-queue run, and its one Flaky: issue. ---
+
+$FlakyMaxWrites = 5
+# How the fleet labels a flaky-test issue (Flaky: #1926, #2373): never agent-ready or needs-human, which dispatch work.
+$FlakyIssueLabels = @('bug', 'fleet')
+
+# A sanitised name inside a code span, for an issue title or body: a span can't mention anyone or link an issue.
+function Format-FlakyCodeSpan([string] $Text) {
+    $t = (Format-FlakyName $Text) -replace '`', "'"
+    if (-not $t) { $t = '?' }
+    return '`' + $t + '`'
+}
+
+# The MERGE-GROUP FAIL rows: one per failed test of a failed merge_group run in the 24 h listing ($State.listing, read by
+# Get-FlakeTestRows first). A run the queue ejected ends "cancelled" (cancel-on-*), so that counts too; Select-FlakyTestJobs
+# keeps only failed test steps, so a toolchain failure or a plain cancel gives no row. Each named test gets one Flaky:
+# issue through $Io.FileIssue (at most $FlakyMaxWrites writes a sweep): an open one gets the run link as a comment once,
+# none (or one closed before the run) gets a new issue that links the closed one. Never re-queues, labels or comments on
+# the PR. $State.mgWritten ("runId|name" -> issue) keeps a run from being written twice.
+# -NoLedger (a fixture or a dry run, whose writes are only recorded): what was "written" is kept for this call only, so
+# the cache file never holds a made-up issue or a write that never happened.
+# Returns { Rows; Notes }. A reader or writer that fails gives a row that says so, never an error.
+function Get-MergeGroupFailRows($Io, $State, [datetime] $Now, [string] $Repo = 'mailcrane/mailcrane', [switch] $NoLedger) {
+    $notes = @(); $rows = @()
+    $now = $Now.ToUniversalTime()
+    $iso = $now.ToString('o')
+    if (-not $State.ContainsKey('mgWritten') -or $null -eq $State.mgWritten) { $State.mgWritten = @{} }
+    $ledger = if ($NoLedger) { @{} } else { $State.mgWritten }
+    $opened = @{}   # search name -> the issue row opened in this call (the search index lags)
+    if (-not $State.listing) { return [pscustomobject]@{ Rows = @(); Notes = @() } }
+    $writes = @{ n = 0 }
+    $runs = @(@($State.listing.runs) | Where-Object {
+            $_ -and "$($_.event)" -eq 'merge_group' -and "$($_.conclusion)" -in 'failure', 'timed_out', 'cancelled' -and $_.created_at -and (Test-FlakyDate $_.created_at) } |
+        Sort-Object { [datetime]$_.created_at }, { [int64]$_.id })
+    foreach ($r in $runs) {
+        $att = [math]::Max(1, [int]$r.run_attempt)
+        $jk = "$($r.id)/$att"
+        $pr = Get-FlakyQueuePr "$($r.head_branch)"
+        $prText = if ($pr -eq 'unknown') { 'PR unknown' } else { "PR #$pr" }
+        $link = "https://github.com/$Repo/actions/runs/$([int64]$r.id)"
+        $failedJobs = $null
+        if (Test-FlakyFresh $State.jobs[$jk] $now $FlakyLogTtl) { $failedJobs = @($State.jobs[$jk].jobs) }
+        else {
+            $jobs = $null
+            try { $jobs = & $Io.Jobs "$($r.id)" $att } catch { $jobs = $null }
+            if ($null -eq $jobs) { $notes += "merge-group fail: the jobs of run $($r.id) could not be read."; continue }
+            $failedJobs = Select-FlakyTestJobs $jobs; $failedJobs = @($failedJobs)
+            $State.jobs[$jk] = @{ at = $iso; jobs = @($failedJobs | ForEach-Object { @{ Id = $_.Id; Name = $_.Name; Step = $_.Step } }) }
+        }
+        foreach ($j in $failedJobs) {
+            $jobName = Format-FlakyName "$($j.Name)"
+            $lk = "$($r.id)/$att/$($j.Id)"
+            $names = $null; $more = $false
+            if (Test-FlakyFresh $State.logs[$lk] $now $FlakyLogTtl) {
+                $names = @(@($State.logs[$lk].names) | Where-Object { $_ })
+                $more = [bool]($State.logs[$lk].more)
+            } else {
+                $log = $null
+                try { $log = & $Io.Log "$($j.Id)" } catch { $log = $null }
+                # A log that is gone (expired, 404) or unreadable: a note, no row, not cached (the next sweep tries again).
+                if ($null -eq $log) { $notes += "merge-group fail: the log of run $($r.id) job $jobName could not be read."; continue }
+                # Get-FlakyTestNames returns its list as one object: assigned, not wrapped in @(), or the list nests.
+                $all = Get-FlakyTestNames "$log" ($FlakyMaxNames + 1); $all = @($all)
+                $more = ($all.Count -gt $FlakyMaxNames)
+                $names = @($all | Select-Object -First $FlakyMaxNames)
+                $State.logs[$lk] = @{ at = $iso; names = @($names); more = $more }
+            }
+            $noName = ($names.Count -eq 0)
+            if ($noName) { $names = @('(test not found in log)') }
+            $moreText = if ($more) { "  (more than $FlakyMaxNames tests failed; the first $FlakyMaxNames are named)" } else { '' }
+            foreach ($name in $names) {
+                $status = $null; $issueNo = $null; $flag = $false
+                if ($noName) { $status = 'no test name in the log' }
+                else {
+                    $seg = Get-FlakySearchName $name
+                    $ik = $seg.ToLowerInvariant()
+                    $wk = "$([int64]$r.id)|$ik"
+                    $found = $null
+                    if (Test-FlakyFresh $State.issues[$ik] $now $FlakyIssueTtl) { $found = @($State.issues[$ik].found) }
+                    else {
+                        try { $found = & $Io.Issues $seg } catch { $found = $null }
+                        if ($null -ne $found) { $found = @($found | Where-Object { $_ }); $State.issues[$ik] = @{ at = $iso; found = @($found) } }
+                    }
+                    $issue = $null
+                    if ($null -ne $found -and $opened.ContainsKey($ik)) { $found = @(@($found) + @($opened[$ik])) }
+                    if ($null -ne $found) { $issue = Select-FlakyIssue $found $seg $r.created_at }
+                    if ($ledger.ContainsKey($wk) -and $ledger[$wk].issue) {
+                        # This run was written already (another job's row, or an earlier sweep).
+                        $issueNo = [int]$ledger[$wk].issue; $status = "filed #$issueNo"
+                    } elseif ($null -eq $found) {
+                        $status = 'issue search failed'
+                    } elseif ($issue -and $issue.State -eq 'open') {
+                        $issueNo = $issue.Number
+                        $texts = $null
+                        try { $texts = & $Io.Comments $issueNo } catch { $texts = $null }
+                        if ($null -eq $texts) { $status = 'issue search failed' }
+                        elseif (@($texts | Where-Object { "$_".Contains($link) }).Count -gt 0) {
+                            $ledger[$wk] = @{ at = $iso; issue = $issueNo }; $status = "filed #$issueNo"
+                        } elseif ($writes.n -ge $FlakyMaxWrites) { $status = "filed #$issueNo (run link not added: issue not filed (limit))" }
+                        else {
+                            $writes.n++
+                            $body = "**mailbot.lead:** failed again in a merge-queue run: $link (job $(Format-FlakyCodeSpan $jobName), $($prText -replace '#', '')). Found by pr-sweep (#3191)."
+                            $ok = $null
+                            try { $ok = & $Io.FileIssue @{ Kind = 'comment'; Number = $issueNo; Body = $body } } catch { $ok = $null }
+                            if ($ok) { $ledger[$wk] = @{ at = $iso; issue = $issueNo }; $status = "filed #$issueNo (run link added)" }
+                            else { $status = 'issue search failed (the comment could not be written)' }
+                        }
+                    } elseif ($issue -and $issue.Since) {
+                        # Closed after this run: the fix came after the failure, nothing new to file.
+                        $issueNo = $issue.Number; $status = "filed #$issueNo (closed since)"
+                    } elseif ($writes.n -ge $FlakyMaxWrites) {
+                        $status = 'UNFILED (issue not filed (limit))'; $flag = $true
+                    } else {
+                        $writes.n++
+                        $span = Format-FlakyCodeSpan $name
+                        $closedLine = if ($issue) { "`n- Earlier issue, closed: #$($issue.Number) (not reopened)" } else { '' }
+                        $body = "**mailbot.lead:** pr-sweep (#3191) saw this test fail in a merge-queue run.`n`n- Test: $span`n- Job: $(Format-FlakyCodeSpan $jobName)`n- $($prText -replace '#', '')`n- Run: $link$closedLine`n`nThe sweep never re-queues the PR: check that the failure doesn't involve its diff before re-queueing it."
+                        $n = $null
+                        try { $n = & $Io.FileIssue @{ Kind = 'open'; Title = "Flaky: $span"; Body = $body; Labels = @($FlakyIssueLabels) } } catch { $n = $null }
+                        if ("$n" -match '^\d+$' -and [int]$n -gt 0) {
+                            $issueNo = [int]$n
+                            $ledger[$wk] = @{ at = $iso; issue = $issueNo }
+                            # The search index lags: the new issue goes into the cached search too (not for -NoLedger), so the
+                            # next sweep and FLAKY REPEAT see it.
+                            $opened[$ik] = [pscustomobject]@{ number = $issueNo; title = "Flaky: $span"; state = 'OPEN'; authorAssociation = 'OWNER'; closedAt = $null }
+                            if (-not $NoLedger) { $State.issues[$ik] = @{ at = $iso; found = @(@($found) + @($opened[$ik])) } }
+                            $status = "filed #$issueNo (opened)"
+                        } else { $status = 'issue search failed (the issue could not be opened)' }
+                    }
+                }
+                $rows += [pscustomobject][ordered]@{
+                    test = $name; job = $jobName; pr = $pr; runId = [int64]$r.id; attempt = [int]$att; link = $link
+                    issue = $issueNo; flagged = $flag; at = [datetime]$r.created_at
+                    text = "MERGE-GROUP FAIL $prText $($jobName): $name  $status  $link$moreText"
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Rows = @($rows); Notes = $notes }
 }
