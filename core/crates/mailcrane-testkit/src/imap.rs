@@ -46,6 +46,9 @@ struct Shared {
     fired: std::sync::Mutex<Vec<String>>,
     /// The APPENDs that armed a [`Fault::SearchWithoutAnswerAfterAppend`].
     appends_armed: AtomicUsize,
+    /// The users whose right password is refused for now (#3047): see
+    /// [`FakeImap::set_signed_out`].
+    signed_out: Arc<std::sync::RwLock<Vec<String>>>,
 }
 use tokio::task::JoinHandle;
 
@@ -89,6 +92,8 @@ pub struct FakeImap {
     fetch_items: Arc<Mutex<Vec<String>>>,
     uid_fetch_sets: Arc<Mutex<Vec<String>>>,
     selected: Arc<Mutex<Vec<String>>>,
+    /// See [`FakeImap::set_signed_out`].
+    signed_out: Arc<std::sync::RwLock<Vec<String>>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
     connections: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
     accepted: Arc<AtomicUsize>,
@@ -273,6 +278,7 @@ impl FakeImapBuilder {
         let fetch_items = Arc::new(Mutex::new(Vec::new()));
         let uid_fetch_sets = Arc::new(Mutex::new(Vec::new()));
         let selected = Arc::new(Mutex::new(Vec::new()));
+        let signed_out = Arc::new(std::sync::RwLock::new(Vec::new()));
         let shared = Arc::new(Shared {
             accounts,
             faults: self.faults,
@@ -287,6 +293,7 @@ impl FakeImapBuilder {
             selected: selected.clone(),
             fired: std::sync::Mutex::new(Vec::new()),
             appends_armed: AtomicUsize::new(0),
+            signed_out: signed_out.clone(),
         });
         let connections = Arc::new(std::sync::Mutex::new(Vec::<AbortHandle>::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -319,6 +326,7 @@ impl FakeImapBuilder {
             fetch_items,
             uid_fetch_sets,
             selected,
+            signed_out,
             shutdown: Arc::new(RwLock::new(Some(handle))),
             connections,
             accepted,
@@ -398,6 +406,18 @@ impl FakeImap {
     /// How many connections the server has accepted so far, on either port.
     pub fn connections_accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Signs these users out on the server's side (#3047), as a password
+    /// changed or revoked elsewhere would: from now on their right password
+    /// gets `NO [AUTHENTICATIONFAILED]` (RFC 5530 §3), which a client takes
+    /// as "sign in again". The list replaces the last one, so an empty one
+    /// lets everyone in again. Sessions already logged in stay open: call
+    /// [`FakeImap::drop_connections`] to make clients log in again.
+    pub fn set_signed_out(&self, users: Vec<String>) {
+        if let Ok(mut list) = self.signed_out.write() {
+            *list = users;
+        }
     }
 
     /// Closes every open connection at once, without a `BYE`, as a network
@@ -671,6 +691,22 @@ fn account_index(shared: &Shared, name: &[u8], pass: &[u8]) -> Option<usize> {
         .position(|a| a.user.as_bytes() == name && a.password.as_bytes() == pass)
 }
 
+/// Account `index` is signed out on the server's side (#3047).
+fn signed_out(shared: &Shared, index: usize) -> bool {
+    let Some(account) = shared.accounts.get(index) else {
+        return false;
+    };
+    shared
+        .signed_out
+        .read()
+        .is_ok_and(|list| list.contains(&account.user))
+}
+
+/// The reply to a right password of a signed-out user (#3047).
+fn revoked(tag: &str) -> String {
+    format!("{tag} NO [AUTHENTICATIONFAILED] credentials revoked\r\n")
+}
+
 /// A login as account `index` succeeded: the connection uses its mailbox
 /// from now on, and is counted there instead of on the one it opened on.
 async fn log_in(shared: &Shared, state: &mut ConnState, index: usize) {
@@ -817,8 +853,12 @@ async fn handle_imap_command(
         return Ok(());
     }
     for fault in faults {
-        if let Fault::Delay(duration) = fault {
-            tokio::time::sleep(*duration).await;
+        match fault {
+            Fault::Delay(duration) => tokio::time::sleep(*duration).await,
+            Fault::DelayBodyFetch(duration) if fetches_body(&line) => {
+                tokio::time::sleep(*duration).await;
+            }
+            _ => {}
         }
     }
     if faults.contains(&Fault::MalformedResponse) {
@@ -894,6 +934,8 @@ async fn handle_imap_command(
             };
             if let Some(no) = refusal {
                 no
+            } else if found.is_some_and(|index| signed_out(shared, index)) {
+                revoked(tag)
             } else if let Some(index) = found {
                 log_in(shared, state, index).await;
                 format!("{tag} OK LOGIN completed\r\n")
@@ -925,7 +967,10 @@ async fn handle_imap_command(
             let line = String::from_utf8_lossy(response.get(..read).unwrap_or_default());
             let decoded = decode_base64(line.trim()).unwrap_or_default();
             let want = format!("user={first_user}\x01auth=Bearer {expected}\x01\x01");
-            if decoded == want.as_bytes() && !faults.contains(&Fault::RejectLogin) {
+            if decoded == want.as_bytes()
+                && !faults.contains(&Fault::RejectLogin)
+                && !signed_out(shared, 0)
+            {
                 log_in(shared, state, 0).await;
                 format!("{tag} OK AUTHENTICATE completed\r\n")
             } else {
@@ -968,7 +1013,9 @@ async fn handle_imap_command(
                     (Some(name), Some(pass)) => account_index(shared, name, pass),
                     _ => None,
                 };
-                if let Some(index) = found {
+                if found.is_some_and(|index| signed_out(shared, index)) {
+                    revoked(tag)
+                } else if let Some(index) = found {
                     log_in(shared, state, index).await;
                     format!("{tag} OK AUTHENTICATE completed\r\n")
                 } else {
@@ -1186,31 +1233,43 @@ async fn handle_imap_command(
             format!("* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n")
         }
         "APPEND" => {
-            // `APPEND <folder> [(<flags>)] {LITERAL}` (RFC 9051 §6.3.12).
+            // `APPEND <folder> [(<flags>)] ["<date-time>"] {LITERAL}` (RFC
+            // 9051 §6.3.12).
             let folder = parts
                 .get(2)
                 .copied()
                 .unwrap_or("")
                 .trim_matches('"')
                 .to_string();
-            let flags: Vec<String> = parts
+            let args: Vec<&str> = parts
                 .iter()
                 .skip(3)
                 .take_while(|p| **p != "{LITERAL}")
+                .copied()
+                .collect();
+            let date = args.iter().find(|p| p.starts_with('"'));
+            let internal_date = date.map(|d| parse_date_time(d.trim_matches('"')));
+            let flags: Vec<String> = args
+                .iter()
+                .filter(|p| !p.starts_with('"'))
                 .map(|p| p.trim_matches(|c| c == '(' || c == ')').to_string())
                 .filter(|p| !p.is_empty())
                 .collect();
-            match state.literal.take() {
-                None => format!("{tag} BAD APPEND needs a message\r\n"),
-                Some(raw) => match mailbox
-                    .append(
+            match (state.literal.take(), internal_date) {
+                (None, _) => format!("{tag} BAD APPEND needs a message\r\n"),
+                (Some(_), Some(None)) => format!("{tag} BAD invalid date-time\r\n"),
+                (Some(raw), internal_date) => match mailbox
+                    .append_dated(
                         &folder,
-                        if quirks.contains(&Quirk::RewriteOnAppend) {
+                        if quirks.contains(&Quirk::RewriteBodyOnAppend) {
+                            rewrite_body_on_append(&raw)
+                        } else if quirks.contains(&Quirk::RewriteOnAppend) {
                             rewrite_on_append(&raw)
                         } else {
                             raw
                         },
                         flags,
+                        internal_date.flatten(),
                     )
                     .await
                     .inspect(|_| arm_search_after_append(shared, faults, state))
@@ -1592,6 +1651,13 @@ async fn select_response(
         "* {count} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}]\r\n* OK [UIDNEXT {}]\r\n",
         mailbox.selected_uidnext(folder).await
     );
+    if quirks.contains(&Quirk::HugeFlagsLine) {
+        out.push_str("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft");
+        for i in 0..8_000 {
+            out.push_str(&format!(" $kw{i:08}"));
+        }
+        out.push_str(")\r\n");
+    }
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
     if quirks.contains(&Quirk::NoCustomKeywords)
         || quirks.contains(&Quirk::SessionOnlyKeywords)
@@ -1638,6 +1704,38 @@ async fn select_response(
         }
     }
     out + &format!("{tag} OK {command} completed\r\n")
+}
+
+/// Whether a command line (upper-cased, without its tag) is a `FETCH` or
+/// `UID FETCH` that asks for message bytes beyond the header (#3002): a
+/// `BODY[`, `BODY.PEEK[`, `BINARY[` or `BINARY.PEEK[` item whose section
+/// doesn't start with `HEADER` (RFC 9051 §6.4.5), or `RFC822` or
+/// `RFC822.TEXT` (RFC 3501 §6.4.5). `BINARY.SIZE`, `RFC822.SIZE` and
+/// `RFC822.HEADER` carry no body bytes.
+pub(crate) fn fetches_body(line: &str) -> bool {
+    let Some(items) = line
+        .strip_prefix("FETCH ")
+        .or_else(|| line.strip_prefix("UID FETCH "))
+    else {
+        return false;
+    };
+    let section_item = ["BODY[", "BODY.PEEK[", "BINARY[", "BINARY.PEEK["]
+        .iter()
+        .any(|item| {
+            items.match_indices(item).any(|(at, found)| {
+                // `BODY[` must start an item, not end `X-BODY[`.
+                let starts_item = items
+                    .get(..at)
+                    .and_then(|before| before.chars().last())
+                    .is_none_or(|c| c == ' ' || c == '(');
+                let section = items.get(at.saturating_add(found.len())..).unwrap_or("");
+                starts_item && !section.starts_with("HEADER")
+            })
+        });
+    section_item
+        || items
+            .split([' ', '(', ')'])
+            .any(|token| token == "RFC822" || token == "RFC822.TEXT")
 }
 
 /// Decodes standard base64 (RFC 4648 §4); `None` if it is not valid.
@@ -2711,6 +2809,39 @@ fn partial_range(items: &str) -> Option<(usize, usize)> {
     Some((start.parse().ok()?, length.parse().ok()?))
 }
 
+/// An IMAP `date-time` (RFC 9051 §9, `DD-Mon-YYYY HH:MM:SS +HHMM`) as
+/// seconds since 1970, or `None` if it isn't one (or is before 1970).
+pub(crate) fn parse_date_time(text: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (date, rest) = text.trim().split_once(' ')?;
+    let (time, zone) = rest.split_once(' ')?;
+    let mut d = date.split('-');
+    let day: i64 = d.next()?.trim().parse().ok()?;
+    let month = d.next()?;
+    let month = MONTHS.iter().position(|m| *m == month)?;
+    let year: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (t.next()??, t.next()??, t.next()??);
+    let sign = match zone.get(..1)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let zone: i64 = zone.get(1..)?.parse().ok()?;
+    let offset = sign * (zone / 100 * 3600 + zone % 100 * 60);
+    // Days from civil (Howard Hinnant's algorithm).
+    let month = i64::try_from(month).ok()? + 1;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + m * 60 + s - offset).ok()
+}
+
 /// `secs` since 1970 as an IMAP `date-time` (RFC 3501 §9), in UTC.
 fn internal_date(secs: u64) -> String {
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
@@ -2802,6 +2933,49 @@ pub(crate) fn rewrite_on_append(raw: &[u8]) -> Vec<u8> {
         }
     }
     out.extend_from_slice(body);
+    out
+}
+
+/// What a [`Quirk::RewriteBodyOnAppend`] server stores for `raw` (#2515): a
+/// quoted-printable body decoded and labelled `8bit`; a message in another
+/// encoding is stored as sent.
+pub(crate) fn rewrite_body_on_append(raw: &[u8]) -> Vec<u8> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return raw.to_vec();
+    };
+    let (head, body) = raw.split_at(split.saturating_add(4));
+    let text = String::from_utf8_lossy(head).into_owned();
+    let marker = "Content-Transfer-Encoding: quoted-printable";
+    let Some(at) = text.to_ascii_lowercase().find(&marker.to_ascii_lowercase()) else {
+        return raw.to_vec();
+    };
+    let mut out = text.get(..at).unwrap_or_default().as_bytes().to_vec();
+    out.extend_from_slice(b"Content-Transfer-Encoding: 8bit");
+    out.extend_from_slice(
+        text.get(at.saturating_add(marker.len())..)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let mut i = 0;
+    while let Some(&b) = body.get(i) {
+        if b == b'=' {
+            if body.get(i.saturating_add(1)..i.saturating_add(3)) == Some(b"\r\n") {
+                i = i.saturating_add(3);
+                continue;
+            }
+            let hex = body
+                .get(i.saturating_add(1)..i.saturating_add(3))
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(byte) = hex {
+                out.push(byte);
+                i = i.saturating_add(3);
+                continue;
+            }
+        }
+        out.push(b);
+        i = i.saturating_add(1);
+    }
     out
 }
 
@@ -3200,5 +3374,30 @@ mod rewrite_tests {
              \r\n\
              Subject: in the body\r\nbye\r\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod append_date_tests {
+    use super::{internal_date, parse_date_time};
+
+    /// #3026: an APPEND's date-time is read for every month, and the zone
+    /// is applied.
+    #[test]
+    fn append_dates_read_back() {
+        for text in [
+            "01-Jan-2024 10:00:00 +0000",
+            "01-Feb-2024 10:00:00 +0000",
+            "29-Feb-2000 00:00:00 +0000",
+            "03-Dec-2026 12:00:00 +0000",
+        ] {
+            let secs = parse_date_time(text).expect(text);
+            assert_eq!(internal_date(secs), text);
+        }
+        assert_eq!(
+            parse_date_time(" 1-Feb-2024 12:00:00 +0200"),
+            parse_date_time("01-Feb-2024 10:00:00 +0000")
+        );
+        assert_eq!(parse_date_time("01-Foo-2024 10:00:00 +0000"), None);
     }
 }

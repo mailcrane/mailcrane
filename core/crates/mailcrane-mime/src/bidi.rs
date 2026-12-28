@@ -120,6 +120,28 @@ pub fn strip_name_reordering(name: &str) -> Cow<'_, str> {
     )
 }
 
+/// Whether `name` has nothing to show: only white space, bidi marks and
+/// characters that draw as nothing ([`crate::is_invisible`]). A name with any
+/// visible character isn't blank, hidden characters around it included.
+pub fn name_is_blank(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_whitespace() || is_bidi_control(c) || crate::is_invisible(c))
+}
+
+/// A stored account or identity name as it is shown (#1831, #2629):
+/// without what [`name_reorders`] refuses ([`strip_name_reordering`]),
+/// trimmed, and empty when [`name_is_blank`]. The one rule for the app's
+/// screens, From and the local search's `account:` match.
+pub fn shown_name(stored: &str) -> String {
+    let clean = strip_name_reordering(stored);
+    let clean = clean.trim();
+    if name_is_blank(clean) {
+        String::new()
+    } else {
+        clean.to_owned()
+    }
+}
+
 /// `text` without bidi controls ([`is_bidi_control`]), so it displays in the
 /// order it is stored. Borrows when there is nothing to remove.
 pub fn strip_bidi(text: &str) -> Cow<'_, str> {

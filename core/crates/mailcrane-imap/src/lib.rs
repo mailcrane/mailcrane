@@ -45,7 +45,7 @@ mod store_cmds;
 mod tls;
 
 pub use alert::{LoginFailure, ServerAlert};
-pub use append::{AppendFlags, SearchKey};
+pub use append::{imap_date_time, AppendError, AppendFlags, AppendOptions, SearchKey};
 pub use condstore::{
     uid_run_sets, FetchedFlags, FlagUpdate, QresyncParams, QresyncSelect, UID_SET_BYTES,
 };

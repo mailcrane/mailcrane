@@ -5,6 +5,7 @@ emulator named in qa-emulators.json that says it is one, and only the app id app
 
 .DESCRIPTION
     scripts/fleet/emu.ps1 install -Apk <path> [-Emulator <name>]
+    scripts/fleet/emu.ps1 capture on|off|status [-Emulator <name>]
     scripts/fleet/emu.ps1 dev-mail start [-NewMailEvery <s>] [-Emulator <name>]
     scripts/fleet/emu.ps1 dev-mail stop | status
     scripts/fleet/emu.ps1 restore [-NoDevMail] [-NewMailEvery <s>] [-Emulator <name>]
@@ -31,6 +32,17 @@ install:
   read that copy, so a file swapped after the check is never what gets installed. Deleted afterwards.
 - Then `adb -s <serial> install -r <copy>`, no other flag. Success needs exit 0 and a `Success` line.
 - Never uninstall or pm: a signature mismatch is reported, and QA clears it by hand.
+
+capture (#2886): the debug app's QA switch that lets the emulator screenshot the screens FLAG_SECURE blocks (the
+password fields). `on` makes the file files/qa-capture in app.mailcrane.debug's private folder, then stops the app
+(`am force-stop`), because the app reads the file once, at a cold start; `off` removes it; `status` says which.
+- The same device rules as install, checked first: the config's emulator, `get-state` is `device`, ro.kernel.qemu or
+  ro.boot.qemu is exactly 1. A phone or anything else exits 1 before any write.
+- Only fixed commands, on the constant app id app.mailcrane.debug (never a release id, never a parameter):
+  `adb -s <serial> shell run-as app.mailcrane.debug touch files/qa-capture` (on), `rm -f files/qa-capture` (off),
+  `ls files/qa-capture` (status). The debug app also checks for an emulator itself, and the release app has no
+  such code (cargo xtask ci --only android-release scans its dex).
+- Use it for the shot, then `capture off`: the app lock's own secure window is never lifted by it.
 
 dev-mail:
 - start: the device check, then the source check (#2618): dev-mail is built only from the trusted source tree,
@@ -90,15 +102,17 @@ without a prompt. Safe to run twice: each part that is already up is left alone.
 - dev-mail: `emu.ps1 dev-mail start` (above), unless -NoDevMail. A dev-mail already running keeps its own
   interval: -NewMailEvery then isn't applied (restore says so; `dev-mail stop` first to change it).
 
-shutdown: the end of a QA session: `dev-mail stop`, `adb disconnect`, the recorded tunnel stopped (and
-confirmed gone), the VM stopped and confirmed `stopped`. Exits 1 if the tunnel port still listens afterwards
-(a tunnel this script didn't open) or dev-mail didn't stop.
+shutdown: the end of a QA session: a navigation mode qa/navmode.ps1 switched put back first
+(`navmode.ps1 -Mode restore` when its navmode-was-<serial>.txt is there; best effort, a failure is a warning, #3070),
+`dev-mail stop`, `adb disconnect`, the recorded tunnel stopped (and confirmed gone), the VM stopped and confirmed
+`stopped`. restore warns while such a file is there. Exits 1 if the tunnel port still listens afterwards (a tunnel
+this script didn't open) or dev-mail didn't stop.
 
 .PARAMETER Verb
-install, dev-mail, restore, shutdown, or keep-dev-mail (internal, started only by `dev-mail start`).
+install, capture, dev-mail, restore, shutdown, or keep-dev-mail (internal, started only by `dev-mail start`).
 
 .PARAMETER Action
-For dev-mail: start, stop or status. For install, the APK path may be given here instead of -Apk.
+For dev-mail: start, stop or status. For capture: on, off or status. For install, the APK path may be given here instead of -Apk.
 
 .PARAMETER Apk
 The debug APK to install.
@@ -128,7 +142,7 @@ program, a file or a folder (all but EMU_PORT, EMU_WAIT_SECONDS, EMU_KEEPER_DELA
 EMU_STOP_WAIT_SECONDS) must also lie under the temp folder (%LOCALAPPDATA%\Temp, never TMP or TEMP) with no link on the way, or the run is refused (#1962, #2072).
 #>
 param(
-    [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'dev-mail', 'keep-dev-mail', 'restore', 'shutdown')] [string] $Verb,
+    [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'capture', 'dev-mail', 'keep-dev-mail', 'restore', 'shutdown')] [string] $Verb,
     [Parameter(Position = 1)] [string] $Action,
     [string] $Apk,
     [string] $Emulator,
@@ -153,7 +167,7 @@ function Exit-Refused([string] $Why) {
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
-$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS', 'EMU_TRUSTED_SRC')
+$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS', 'EMU_TRUSTED_SRC', 'EMU_NAVMODE_SECONDS')
 # A path override counts only under the temp folder, where the tests put their fakes (#1962): one variable can no
 # longer point the script at any program. Resolved with GetFullPath and compared case-insensitively with a
 # trailing separator, so C:\Temp2 isn't under C:\Temp.
@@ -244,6 +258,9 @@ $portPollMs = 500
 if (Get-Override 'EMU_POLL_MS') { $portPollMs = [Math]::Max(10, [int](Get-Override 'EMU_POLL_MS')) }
 $stopWait = $null
 if (Get-Override 'EMU_STOP_WAIT_SECONDS') { $stopWait = [int](Get-Override 'EMU_STOP_WAIT_SECONDS') }
+# shutdown's navmode.ps1 restore (#3070): ten read-backs QA_SETTLE_MS apart and a few adb calls fit well inside it.
+$navWait = 90
+if (Get-Override 'EMU_NAVMODE_SECONDS') { $navWait = [int](Get-Override 'EMU_NAVMODE_SECONDS') }
 $waitOverride = Get-Override 'EMU_WAIT_SECONDS'
 if ($waitOverride) { $startWait = [int]$waitOverride }
 # restore and shutdown (#2011): the maintainer's ssh config names the key, so no command here names it.
@@ -438,6 +455,49 @@ function Install-Copy([string] $Aapt2, [string] $Copy, [string] $Full, $Entry) {
     Exit-Refused $why
 }
 
+# ---- capture (#2886)
+
+# The flag file, relative to the app's private folder (run-as starts there).
+$CaptureFlag = 'files/qa-capture'
+
+function Invoke-Capture {
+    if (@('on', 'off', 'status') -cnotcontains $Action) { Exit-Refused 'capture needs on, off or status.' }
+    $entry = Resolve-Emulator
+    # A refusal after the connect (a phone, a failed write) closes the link this run opened, as install does.
+    $script:onRefuse = { Disconnect-Ours }
+    $serial = Assert-Emulator $entry
+    # Fixed argument lists: nothing the caller typed goes to the device.
+    $runAs = @('shell', 'run-as', $DebugAppId)
+    switch ($Action) {
+        'on' {
+            # files/ is made by the app's first run; a fixed mkdir first, so a fresh install works.
+            $null = Invoke-Adb $serial ($runAs + @('mkdir', '-p', 'files')) -KeepErr
+            $r = Invoke-Adb $serial ($runAs + @('touch', $CaptureFlag)) -KeepErr
+            if ($r.Code -ne 0) { Exit-Refused "capture on failed on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
+            # The app reads the file once, at a cold start.
+            $s = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            if ($s.Code -ne 0) { Exit-Refused "capture on: the flag file is written on $serial but the app was not stopped (am force-stop exit $($s.Code): $($s.Out.Trim())). It is not on until the app starts again: stop it by hand (or run capture on again)." }
+            Write-Output "emu: capture on for $DebugAppId on $serial (app stopped; open it again). Run 'capture off' when done."
+        }
+        'off' {
+            $r = Invoke-Adb $serial ($runAs + @('rm', '-f', $CaptureFlag)) -KeepErr
+            if ($r.Code -ne 0) { Exit-Refused "capture off failed on $serial (exit $($r.Code)): $($r.Out.Trim())." }
+            $s = Invoke-Adb $serial @('shell', 'am', 'force-stop', $DebugAppId) -KeepErr
+            if ($s.Code -ne 0) { Exit-Refused "capture off: the flag file is gone on $serial but the app is still running (am force-stop exit $($s.Code): $($s.Out.Trim())), so its windows keep FLAG_SECURE off until it restarts. Stop it (am force-stop $DebugAppId) before relying on the protection." }
+            Write-Output "emu: capture off for $DebugAppId on $serial (app stopped)."
+        }
+        'status' {
+            $r = Invoke-Adb $serial ($runAs + @('ls', $CaptureFlag)) -KeepErr
+            # Only a plain missing file is "off": run-as failing (app not installed, not debuggable) is an error.
+            $state = if ($r.Code -eq 0) { 'on' } elseif ($r.Out -match 'No such file or directory') { 'off' } else { $null }
+            if (-not $state) { Exit-Refused "can't read the capture flag on $serial (exit $($r.Code)): $($r.Out.Trim()). Is $DebugAppId installed as a debug build?" }
+            Write-Output "emu: capture is $state for $DebugAppId on $serial."
+        }
+    }
+    Disconnect-Ours
+    exit 0
+}
+
 # ---- dev-mail
 
 # dev-mail's port, or -Port's (the tunnel's local end).
@@ -461,7 +521,7 @@ function Test-PortOpen([int] $Port = $script:port) {
 # connect is 'closed' only when no socket a 127.0.0.1 connect reaches listens on the port (Test-PortListener); one
 # that does is 'open', and one WMI can't tell about is 'refused' (#2651 self-review), which Wait-PortClosed weighs
 # on its own.
-function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
+function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000, $State = $null) {
     $c = New-Object Net.Sockets.TcpClient
     try {
         try { $null = $c.Client.IOControl([int]-1744830447, [byte[]](0xFF, 0xFF, 0xFE, 0), $null) } catch { }
@@ -474,25 +534,98 @@ function Get-PortState([int] $Port = $script:port, [int] $TimeoutMs = 5000) {
         while ($e -and -not ($e -is [Net.Sockets.SocketException])) { $e = $e.InnerException }
         if (-not ($e -and $e.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused)) { return 'unknown' }
     } finally { $c.Close() }
-    switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000)))) {
+    switch (Test-PortListener $Port ([Math]::Max(1, [int][Math]::Ceiling($TimeoutMs / 1000))) $State) {
         'no' { return 'closed' }
         'yes' { return 'open' }
         default { return 'refused' }
     }
 }
 
+# The OperationTimeoutSec of a WMI call made while a port wait runs (#2740 review): what is left of the wait's
+# deadline (at least 1 s, at most 10), so a hanging WMI can't run the wait far past it; 10 s outside a wait.
+$script:wmiDeadline = $null
+$script:portOrphan = $false
+function Get-WmiTimeoutSec {
+    if (-not $script:wmiDeadline) { return 10 }
+    return [int][Math]::Max(1, [Math]::Min(10, [Math]::Ceiling(($script:wmiDeadline - [DateTime]::UtcNow).TotalSeconds)))
+}
 # Whether a socket a 127.0.0.1 connect reaches listens on $Port: 'yes', 'no', or 'unknown' when WMI fails or hasn't
-# answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0, or a
-# dual-mode one on [::] (WMI shows it as '::') or ::ffff:127.0.0.1 (#2651 self-review): WMI can't tell a dual-mode
-# [::] from an IPv6-only one, so both make stop wait. A listener on [::1] or another address never does. The query is
-# Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no listener is no rows, not an error.
-function Test-PortListener([int] $Port, [int] $TimeoutSec = 5) {
+# answered in $TimeoutSec (#2650 self-review; Test-Keeper meets the same). That is one on 127.0.0.1 or 0.0.0.0 (any
+# owner: someone else's server still holds the port; ::ffff:127.0.0.1 is the same, #2651 self-review), or a
+# dual-mode one on [::] (WMI shows it as '::'). WMI can't tell a dual-mode [::] from an IPv6-only one, so the owner decides
+# (#2740): with a record ($State), such a row counts only when its owner is the recorded keeper or run or one of
+# their descendants; an IPv6-only listener of another process doesn't hold dev-mail's port. With no record, every
+# such row counts, as before. An owner WMI can't place makes the answer 'unknown'. A listener on [::1] or another
+# address never counts. The query is Get-NetTCPConnection's own class, with a timeout: that cmdlet has none, and no
+# listener is no rows, not an error.
+function Test-PortListener([int] $Port, [int] $TimeoutSec = 5, $State = $null) {
     try {
         $ls = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -OperationTimeoutSec $TimeoutSec -ErrorAction Stop |
             Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::', '::ffff:127.0.0.1' })
     } catch { $script:portWmiUnknown = $true; return 'unknown' }
-    if ($ls.Count -gt 0) { return 'yes' }
+    # A v4-mapped loopback listener is reached by any 127.0.0.1 connect: not ambiguous, any owner counts.
+    if (@($ls | Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::ffff:127.0.0.1' }).Count -gt 0) { return 'yes' }
+    $unknown = $false
+    $ctx = @{}
+    foreach ($row in $ls) {
+        switch (Test-RecordedOwner $row.OwningProcess $State $ctx) {
+            'yes' { return 'yes' }
+            'orphan' { $unknown = $true; $script:portOrphan = $true }
+            'unknown' { $unknown = $true }
+        }
+    }
+    if ($unknown) { $script:portWmiUnknown = $true; return 'unknown' }
     return 'no'
+}
+
+# Whether process $Owner is the recorded keeper, the recorded run (heavy.ps1 and its children, or a direct run) or
+# started by one of them: 'yes', 'no', or 'unknown' when WMI didn't answer. With no record, 'yes' (#2740). The
+# keeper and the run are the live ones Test-Keeper and Get-HeavyRunIds vouch for (start time and command line, never
+# the pid alone). The walk up the parent chain is bounded by creation times (#2740 review): a descendant is never
+# older than the record's earliest start, so the first process older than that ends the walk with 'no' (an app
+# started from Explorer reaches explorer.exe, which is older, long before userinit.exe is gone); a parent pid that
+# now belongs to a newer process was reused and is read as gone; and a link to a recorded pid counts only when the
+# child is not older than that process's start. A chain that ends in a gone parent after the record's start could
+# be an orphan of the run (its keeper and heavy run were killed first): 'orphan' (Test-PortListener reads it as
+# unknown and sets $script:portOrphan, so Wait-PortClosed never takes three refusals as closed), never 'no'.
+function Test-RecordedOwner($Owner, $State, $Ctx = @{}) {
+    if (-not $State) { return 'yes' }
+    # The keeper and the run are looked up once per listener check ($Ctx), not once per row.
+    if (-not $Ctx.ContainsKey('keeper')) {
+        $Ctx.keeper = Test-Keeper $State
+        $script:directUnknown = $false
+        $ids = @(Get-HeavyRunIds $State)
+        $Ctx.directUnknown = [bool]$script:directUnknown
+        $runStart = if ($State.mode -eq 'direct') { $State.runStart } else { $State.heavyStart }
+        $Ctx.floor = @{}
+        foreach ($i in $ids) { if ($runStart) { $Ctx.floor[[int]$i] = [long]$runStart } }
+        if ($Ctx.keeper -eq 'yes' -and $State.start) { $Ctx.floor[[int]$State.pid] = [long]$State.start }
+        $starts = @(@($State.start, $State.heavyStart, $State.runStart) | Where-Object { $_ } | ForEach-Object { [long]$_ })
+        $Ctx.min = if ($starts.Count -gt 0) { ($starts | Measure-Object -Minimum).Minimum } else { 0 }
+    }
+    if ($Ctx.keeper -eq 'unknown' -or $Ctx.directUnknown) { return 'unknown' }
+    $floor = $Ctx.floor
+    $p = [int]$Owner
+    if ($floor.ContainsKey($p)) { return 'yes' }
+    $tol = 10000
+    $childBorn = $null
+    for ($depth = 0; $depth -lt 8 -and $p -gt 0; $depth++) {
+        if ($script:wmiDeadline -and [DateTime]::UtcNow -ge $script:wmiDeadline) { return 'unknown' }
+        try { $w = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop } catch { return 'unknown' }
+        if (-not $w) { if ($depth -eq 0) { return 'no' } else { return 'orphan' } }
+        $born = if ($w.CreationDate) { $w.CreationDate.ToUniversalTime().Ticks } else { $null }
+        if ($null -eq $born) { return 'unknown' }
+        # A parent newer than its child holds a reused pid: the real parent is gone.
+        if ($null -ne $childBorn -and $born -gt $childBorn) { return 'orphan' }
+        # Older than every recorded start: not a descendant of the keeper or the run, nor are its ancestors.
+        if ($Ctx.min -gt 0 -and $born -lt $Ctx.min - $tol) { return 'no' }
+        $pp = [int]$w.ParentProcessId
+        if ($floor.ContainsKey($pp) -and $born -ge $floor[$pp] - $tol) { return 'yes' }
+        $childBorn = $born
+        $p = $pp
+    }
+    # The walk ran out of steps (eight) without reaching an older process: not placed, never 'no'.
+    return 'orphan'
 }
 
 # Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.
@@ -527,6 +660,11 @@ function Get-TokenHash([string] $Token) {
     return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Token)) | ForEach-Object { $_.ToString('x2') }))
 }
 function Clear-State { Remove-Item -Force -LiteralPath $statePath -ErrorAction SilentlyContinue }
+# qa/navmode.ps1's saved original navigation mode for a serial (#3070): the file it writes under qa-artifacts, beside
+# this script's state. A switched mode outlives the session, also across the VM's reboot, until it is put back.
+function Get-NavModeFile([string] $Serial) {
+    return (Join-Path (Join-Path $stateDir 'qa-artifacts') ('navmode-was-' + ($Serial -replace '[^A-Za-z0-9._-]', '_') + '.txt'))
+}
 
 # A process's start time in UTC ticks, or $null when it is gone.
 function Get-StartTicks([int] $Id) {
@@ -541,10 +679,10 @@ function Test-Recorded($Id, $Start, [string] $Like) {
     if ($null -eq $ticks -or $ticks -ne [long]$Start) { return 'no' }
     for ($try = 1; $try -le 3; $try++) {
         try {
-            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Id)" -ErrorAction Stop
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Id)" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop
             if (-not $p) { return 'no' }
             if ($p.CommandLine -and $p.CommandLine -like $Like) { return 'yes' } else { return 'no' }
-        } catch { Start-Sleep -Milliseconds 300 }
+        } catch { if ($script:wmiDeadline -and [DateTime]::UtcNow -ge $script:wmiDeadline) { break }; Start-Sleep -Milliseconds 300 }
     }
     return 'unknown'
 }
@@ -558,11 +696,15 @@ function Test-Keeper($State) {
 # or WMI didn't answer: never a guess.
 function Get-HeavyRunIds($State) {
     if ($State -and $State.mode -eq 'direct') { return @(Get-DirectRunIds $State) }
+    $script:directUnknown = $false
     if (-not $State -or -not $State.heavyPid) { return @() }
-    if ((Test-Recorded $State.heavyPid $State.heavyStart '*heavy*') -ne 'yes') { return @() }
+    # WMI not answering is not the run being gone: flagged like a direct run's, so callers keep the record (#2740 review).
+    $rec = Test-Recorded $State.heavyPid $State.heavyStart '*heavy*'
+    if ($rec -eq 'unknown') { $script:directUnknown = $true; return @() }
+    if ($rec -ne 'yes') { return @() }
     $ids = @([int]$State.heavyPid)
     $kids = @()
-    try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$State.heavyPid)" -ErrorAction Stop) } catch { }
+    try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$State.heavyPid)" -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
     foreach ($k in $kids) {
         # A child older than the run has a parent id Windows gave out before: not this run's (heavy.ps1's
         # 1 ms tolerance).
@@ -582,7 +724,7 @@ function Get-DirectRunIds($State) {
     if ($rec -eq 'unknown') { $script:directUnknown = $true; return @() }
     if ($rec -ne 'yes') { return @() }
     $all = @()
-    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
+    try { $all = @(Get-CimInstance Win32_Process -OperationTimeoutSec (Get-WmiTimeoutSec) -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
     $ids = @([int]$State.runPid)
     $from = @{ ([int]$State.runPid) = [long]$State.runStart }
     $queue = [Collections.Generic.Queue[int]]::new()
@@ -655,7 +797,7 @@ function Assert-TrustedSource {
             $gitBad = $null
             try { $git = Get-TrustedGitExe $repo } catch { $gitBad = $_.Exception.Message }
             if ($gitBad) { Exit-Refused "$gitBad. Nothing was started." }
-            $main = "$(& $git -C $repo rev-parse --verify --quiet 'origin/main^{commit}' 2>$null)".Trim()
+            $main = "$(& $git -C $repo rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>$null)".Trim()
             $mainOk = $LASTEXITCODE -eq 0 -and $main
             $gitDir = "$(& $git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
             if ($LASTEXITCODE -ne 0) { $gitDir = '' }
@@ -706,7 +848,7 @@ function Start-DevMail {
         $left = @(Get-DirectRunIds $st)
         if ($script:directUnknown) { Exit-Refused "can't list the processes of the earlier direct dev-mail run (WMI didn't answer); the record is kept. Nothing was started. Try again." }
         foreach ($id in $left) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-        $null = Wait-PortClosed 10
+        $null = Wait-PortClosed 10 $st
     }
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
     $src = Assert-TrustedSource
@@ -756,24 +898,40 @@ function Invoke-HeavyStatus {
 # WMI can't fail a stop whose server is gone ($script:portClosedByRefusals says so). An 'open' or 'unknown' read
 # starts both counts again. A count one read short at the deadline gets one more read. Each connect waits at most
 # the time left (at least 250 ms), and so does the WMI query after a refused one (at least 1 s), so the wait ends
-# near $Seconds (#2650 self-review).
-function Wait-PortClosed([int] $Seconds) {
+# near $Seconds (#2650 self-review). A full accept queue refuses connects too, so with a record ($State) the third
+# refusal counts only when its keeper and run are gone; a live one starts the count again (#2740).
+# $script:portConfirmedClosed says WMI confirmed 'closed' at least once.
+function Wait-PortClosed([int] $Seconds, $Record = $null) {
     if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $script:wmiDeadline = $deadline
+    try {
     $closedReads = 0
     $refusedReads = 0
+    # Each wait says its own: stop makes two.
+    $script:portConfirmedClosed = $false
+    $script:portClosedByRefusals = $false
     do {
         $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
-        $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left)))
+        $script:portOrphan = $false
+        $state = Get-PortState -TimeoutMs ([Math]::Min(5000, [Math]::Max(250, $left))) -State $Record
         if ($state -eq 'closed' -or $state -eq 'refused') {
             if ($state -eq 'closed') { $closedReads++ }
             $refusedReads++
+            if ($state -eq 'closed') { $script:portConfirmedClosed = $true }
             if ($closedReads -ge 2) { return $true }
-            if ($refusedReads -ge 3) { $script:portClosedByRefusals = $true; return $true }
+            if ($refusedReads -ge 3) {
+                $script:directUnknown = $false
+                if ($Record -and ($script:portOrphan -or (Test-Keeper $Record) -ne 'no' -or @(Get-HeavyRunIds $Record).Count -gt 0 -or $script:directUnknown)) {
+                    $refusedReads = 0
+                    $closedReads = 0
+                } else { $script:portClosedByRefusals = $true; return $true }
+            }
         } else { $closedReads = 0; $refusedReads = 0 }
         Start-Sleep -Milliseconds $portPollMs
     } while ([DateTime]::UtcNow -lt $deadline -or $closedReads -eq 1 -or $refusedReads -eq 2)
     return $false
+    } finally { $script:wmiDeadline = $null }
 }
 
 # The link start made, from the record (also when its keeper was killed without stop): adb disconnect <serial>.
@@ -792,7 +950,7 @@ function Stop-DevMail {
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
     $run = @(Get-HeavyRunIds $st)
     # A keeper that is still alive is stopped first, and takes its direct run with it (its job object).
-    if ($script:directUnknown -and $alive -ne 'yes') { Exit-Refused "can't list the processes of the direct dev-mail run (WMI didn't answer); the record is kept. Try again." }
+    if ($script:directUnknown -and $alive -ne 'yes') { Exit-Refused "can't list the processes of the dev-mail run (WMI didn't answer); the record is kept. Try again." }
     if ($alive -eq 'no' -and $run.Count -eq 0) {
         # Nothing of ours is left to stop, so the record goes; a port still open is someone else's server.
         Disconnect-Recorded $st
@@ -808,7 +966,7 @@ function Stop-DevMail {
         Write-Output "emu: stopped the keeper (pid $id); waiting for port $port to close."
         # A direct run (#2020) has no heavy.ps1 watchdog: it is stopped here, with what it started.
         if ($st.mode -eq 'direct') { foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue } }
-        $closed = Wait-PortClosed 30
+        $closed = Wait-PortClosed 30 $st
     }
     # heavy stops its server when the keeper goes. If it hasn't, stop the keeper's own heavy run (recorded
     # pid and start time, and its relaunched child), never `heavy.ps1 -Cancel`, which would cancel this
@@ -819,7 +977,7 @@ function Stop-DevMail {
             Write-Output "emu: port $port is still open; stopping the keeper's $(if ($st.mode -eq 'direct') { 'direct run' } else { 'heavy.ps1 run' }) (pid $($run -join ', '))."
             foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue }
         }
-        $closed = Wait-PortClosed 10
+        $closed = Wait-PortClosed 10 $st
     }
     if (-not $closed) {
         # Kept, so a retry can still reach the run while it lives.
@@ -828,7 +986,10 @@ function Stop-DevMail {
     }
     Disconnect-Recorded $st
     Clear-State
-    if ($script:portClosedByRefusals) { Write-Output "emu: WARNING: port $port refused three connects in a row, but WMI never confirmed nothing listens there; taken as closed." }
+    if ($script:portClosedByRefusals) {
+        $wmi = if ($script:portConfirmedClosed) { 'WMI confirmed nothing listens there only once' } else { 'WMI never confirmed nothing listens there' }
+        Write-Output "emu: WARNING: port $port refused three connects in a row, but $wmi; taken as closed."
+    }
     Write-Output 'emu: dev-mail stopped.'
     exit 0
 }
@@ -1421,6 +1582,9 @@ function Invoke-Restore {
             Write-Output "emu: dev-mail was already running and keeps its own interval: -NewMailEvery $NewMailEvery was not applied (run dev-mail stop, then restore again)."
         }
     }
+    if (Test-Path -LiteralPath (Get-NavModeFile $serial)) {
+        Write-Output "emu: WARNING: navmode.ps1 saved an original navigation mode for $serial that was never put back: the device may still be in the switched mode. Run qa/navmode.ps1 -Mode restore (shutdown runs it too)."
+    }
     Write-Output "emu: restored: VM running, tunnel open, $serial ready$(if (-not $NoDevMail) { ', dev-mail up' })."
     exit 0
 }
@@ -1429,7 +1593,38 @@ function Invoke-Shutdown {
     $entry = Resolve-VmEntry
     $serial = Get-Serial $entry
     Enter-RestoreLock
-    # dev-mail first, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
+    # A navigation mode navmode.ps1 switched (#3070) is put back first, while the device still answers (dev-mail's stop
+    # drops the adb link too): best effort, a failure is a warning and doesn't change the exit code. Its saved file and
+    # adb are this script's, so both agree. It runs as a child with a deadline ($navWait s), its output in files: a
+    # wedged device that hangs an adb call can't hold the VM up or the lock, and a stderr line can't throw here.
+    $navFile = Get-NavModeFile $serial
+    if (Test-Path -LiteralPath $navFile) {
+        $navKeep = @{ QA_NAVMODE_STATE_DIR = $env:QA_NAVMODE_STATE_DIR; QA_ADB = $env:QA_ADB }
+        $navLogs = @([IO.Path]::GetTempFileName(), [IO.Path]::GetTempFileName())
+        $navCode = 'none'
+        try {
+            $env:QA_NAVMODE_STATE_DIR = Split-Path $navFile -Parent
+            $env:QA_ADB = $adbExe
+            $np = Start-Process -FilePath $psExeForHeavy -PassThru -WindowStyle Hidden -RedirectStandardOutput $navLogs[0] -RedirectStandardError $navLogs[1] `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $PSScriptRoot 'qa/navmode.ps1') + '"'), '-Mode', 'restore', '-Serial', $serial)
+            $null = $np.Handle
+            if ($np.WaitForExit($navWait * 1000)) { $np.WaitForExit(); $navCode = $np.ExitCode }
+            else {
+                # Only the child this call started, and what it started (its adb call): by its own id.
+                $null = Invoke-Native 'taskkill.exe' @('/T', '/F', '/PID', "$($np.Id)")
+                $navCode = "none: stopped after $navWait s"
+            }
+            foreach ($log in $navLogs) {
+                foreach ($line in @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)) { if ("$line".Trim()) { Write-Output "$line" } }
+            }
+        } catch { Write-Output "emu: navmode.ps1 could not run: $($_.Exception.Message)" }
+        finally {
+            foreach ($k in $navKeep.Keys) { [Environment]::SetEnvironmentVariable($k, $navKeep[$k]) }
+            foreach ($log in $navLogs) { Remove-Item -Force -LiteralPath $log -ErrorAction SilentlyContinue }
+        }
+        if ("$navCode" -ne '0') { Write-Output "emu: WARNING: the navigation mode was not put back (navmode.ps1 exit $navCode); the next session should run qa/navmode.ps1 -Mode restore, then -Mode show." }
+    }
+    # dev-mail next, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
     # still serving that seat's test. Its keeper and server would otherwise outlive the session and hold the
     # memory the floor protects.
     $st = Read-State
@@ -1477,6 +1672,7 @@ switch ($Verb) {
     'restore' { Invoke-Restore }
     'shutdown' { Invoke-Shutdown }
     'install' { Invoke-Install }
+    'capture' { Invoke-Capture }
     'keep-dev-mail' { Invoke-Keeper }
     'dev-mail' {
         switch ($Action) {

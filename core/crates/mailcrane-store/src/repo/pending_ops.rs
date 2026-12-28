@@ -4,7 +4,7 @@
 //! with the queue, so the mailbox is never half-changed.
 
 use super::narrow;
-use crate::{AccountId, FolderId, MessageId, Store, StoreError};
+use crate::{colour_bit, AccountId, FolderId, MessageId, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 /// Row id of a queued action.
@@ -636,14 +636,35 @@ const SAME_MESSAGE: &str = "WHERE id = ?1 AND folder_id = ?2 AND uid = ?3";
 
 /// `keywords_json` with keyword `?4` added (`add`) or removed, compared
 /// without case; every other keyword is kept as it is (#262). Unreadable
-/// JSON counts as no keywords, never an error.
-fn keywords_with(add: bool) -> String {
-    json_list_with("keywords_json", add)
+/// JSON counts as no keywords, never an error. `colour` is the label when `?4` is a colour
+/// keyword, `None` for any other (see [`json_list_with`]).
+fn keywords_with(add: bool, colour: Option<ColourLabel>) -> String {
+    json_list_with("keywords_json", add, colour)
 }
 
 /// [`keywords_with`] for any JSON keyword column.
-fn json_list_with(column: &str, add: bool) -> String {
-    let list = format!("CASE WHEN json_valid({column}) THEN {column} ELSE '[]' END");
+///
+/// A colour keyword (`colour` is its label, #1124) is added only if
+/// [`colour_mask`](crate::colour_mask), the scanner every reader of colours uses (the row
+/// dots, `label:`), doesn't already see it, and goes at the front of the list: `json_each`
+/// decodes JSON escapes the scanner skips and has no 256-element cap, so a list the SQL
+/// calls "has it" could still read as "no colour" and the set would do nothing. A remove drops
+/// every element equal to it without case, as it always did. Any other keyword keeps the
+/// plain case-insensitive check and is appended.
+fn json_list_with(column: &str, add: bool, colour: Option<ColourLabel>) -> String {
+    // Anything but a JSON array (invalid text, an object, a scalar, null) reads as the empty list.
+    let list = format!(
+        "CASE WHEN json_valid({column}) THEN \
+         CASE WHEN json_type({column}) = 'array' THEN {column} ELSE '[]' END ELSE '[]' END"
+    );
+    if let (true, Some(label)) = (add, colour) {
+        let bit = colour_bit(label);
+        return format!(
+            "CASE WHEN colour_mask({column}) & {bit} <> 0 THEN {column} ELSE \
+             '[' || json_quote(?4) || CASE WHEN json_array_length({list}) > 0 THEN ',' ELSE '' END \
+             || substr(json({list}), 2) END"
+        );
+    }
     if add {
         format!(
             "CASE WHEN EXISTS (SELECT 1 FROM json_each({list}) WHERE lower(value) = lower(?4)) \
@@ -706,7 +727,7 @@ fn keep_mdn_sent_in(
                 &format!(
                     "UPDATE local_colours SET keywords_json = {} \
                      WHERE account_id = ?1 AND message_id_header = ?2",
-                    json_list_with("keywords_json", true).replace("?4", "?3")
+                    json_list_with("keywords_json", true, None).replace("?4", "?3")
                 ),
                 params![account, header, MDN_SENT],
             )?;
@@ -716,7 +737,7 @@ fn keep_mdn_sent_in(
             tx.execute(
                 &format!(
                     "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-                    json_list_with("local_keywords_json", true)
+                    json_list_with("local_keywords_json", true, None)
                 ),
                 params![m.message_id.0, folder.0, m.uid, MDN_SENT],
             )?;
@@ -792,7 +813,7 @@ fn local_colour_in_session(
             tx.execute(
                 &format!(
                     "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-                    json_list_with("local_keywords_json", on)
+                    json_list_with("local_keywords_json", on, Some(label))
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
@@ -967,7 +988,7 @@ fn set_shared(
         &format!(
             "UPDATE local_colours SET keywords_json = {} \
              WHERE account_id = ?1 AND message_id_header = ?2",
-            json_list_with("keywords_json", on).replace("?4", "?3")
+            json_list_with("keywords_json", on, Some(label)).replace("?4", "?3")
         ),
         params![account, header, label.keyword()],
     )?;
@@ -1437,7 +1458,7 @@ fn apply_local(
             let n = tx.execute(
                 &format!(
                     "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                    keywords_with(true)
+                    keywords_with(true, None)
                 ),
                 params![m.message_id.0, folder.0, m.uid, MDN_SENT],
             )?;
@@ -1448,7 +1469,7 @@ fn apply_local(
             let n = tx.execute(
                 &format!(
                     "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                    keywords_with(add)
+                    keywords_with(add, Some(label))
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
@@ -1476,11 +1497,11 @@ fn kept_on_device(
     Ok(tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(local_keywords_json) \
-                 THEN local_keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-                 FROM messages {SAME_MESSAGE}"
+                "SELECT colour_mask(local_keywords_json) & {} <> 0 \
+                 FROM messages {SAME_MESSAGE}",
+                colour_bit(label)
             ),
-            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            params![m.message_id.0, folder.0, m.uid],
             |r| r.get(0),
         )
         .optional()?
@@ -1516,11 +1537,11 @@ fn in_mirror(
     let found: Option<bool> = tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
-                 THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-                 FROM messages {SAME_MESSAGE}"
+                "SELECT colour_mask(keywords_json) & {} <> 0 \
+                 FROM messages {SAME_MESSAGE}",
+                colour_bit(label)
             ),
-            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            params![m.message_id.0, folder.0, m.uid],
             |r| r.get(0),
         )
         .optional()?;
@@ -1599,7 +1620,7 @@ fn revert_local(
         let n = tx.execute(
             &format!(
                 "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
-                keywords_with(false)
+                keywords_with(false, Some(label))
             ),
             params![m.message_id.0, folder.0, m.uid, label.keyword()],
         )?;
@@ -2376,6 +2397,58 @@ impl Store {
         }
         tx.commit()?;
         Ok(dropped)
+    }
+
+    /// Takes `messages` out of the half-done `op` into an action of their
+    /// own at `step` (#2238): the ones of a step-0 move whose copy reached
+    /// the destination but that couldn't be finished after a renumber, so
+    /// the reset reports them as half-done and the rest of `op` as never
+    /// sent. The new action is `op`'s row as it is, with the step set, and
+    /// the messages keep their rows; a draft going with one of them goes
+    /// with the new action. Returns its id, or `None` when none of
+    /// `messages` is in `op`.
+    pub fn split_op_messages(
+        &self,
+        op: OpId,
+        messages: &[MessageId],
+        step: u8,
+    ) -> Result<Option<OpId>, StoreError> {
+        let tx = self.write_tx()?;
+        let mut taken = Vec::new();
+        for m in messages {
+            let in_op: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2)",
+                params![op.0, m.0],
+                |r| r.get(0),
+            )?;
+            if in_op {
+                taken.push(*m);
+            }
+        }
+        if taken.is_empty() {
+            return Ok(None);
+        }
+        let n = tx.execute(
+            "INSERT INTO pending_ops (account_id, kind, folder_id, dest_folder_id, step, attempts, \
+             next_attempt_at, created_at, last_error, keyword, target_uidvalidity, target_uidnext) \
+             SELECT account_id, kind, folder_id, dest_folder_id, ?2, attempts, next_attempt_at, \
+             created_at, last_error, keyword, target_uidvalidity, target_uidnext \
+             FROM pending_ops WHERE id = ?1",
+            params![op.0, step],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let new = tx.last_insert_rowid();
+        for m in &taken {
+            super::drafts::repoint_retired_in_tx(&tx, op.0, new, m.0)?;
+            tx.execute(
+                "UPDATE pending_op_messages SET op_id = ?2 WHERE op_id = ?1 AND message_id = ?3",
+                params![op.0, new, m.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(OpId(new)))
     }
 
     /// Claims `op` just before it is sent (#655): counts the attempt now, in

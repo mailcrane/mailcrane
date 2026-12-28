@@ -3,7 +3,8 @@
 //! The rules keep their local meaning (M4-09):
 //!
 //! - they run in order; a rule's text tests are "contains", ignoring case
-//!   (a List-Id test looks only inside the id's angle brackets, #1366);
+//!   (a List-Id test looks only inside the id's angle brackets, #1366, or
+//!   in the whole value when it has none, #1734);
 //! - flag actions (mark read, flag) add up;
 //! - of the moving actions (move, archive, delete) the first matching rule's
 //!   wins;
@@ -55,6 +56,12 @@ pub enum Field {
     Subject,
     /// The List-Id header (RFC 2919); the text is the id without `<>`.
     ListId,
+    /// The From address is exactly the text (normalised: lower case, the
+    /// domain as A-labels), never the display name (#3017).
+    FromAddress,
+    /// The From address's domain is the text or one of its subdomains
+    /// (#3017).
+    FromDomain,
 }
 
 /// One condition: the header contains the text.
@@ -165,17 +172,87 @@ fn test_text(t: &Test, ext: &Extensions) -> String {
         Field::ToCc => "[\"to\", \"cc\"]",
         Field::Subject => "\"subject\"",
         Field::ListId => "\"list-id\"",
+        Field::FromAddress => return address_test(&[text], comparator(ext)),
+        Field::FromDomain => return domain_test(&[text], comparator(ext)),
     };
-    let comparator = if ext.unicode_casemap {
-        " :comparator \"i;unicode-casemap\""
-    } else {
-        ""
-    };
+    let comparator = comparator(ext);
     if t.field == Field::ListId {
         return list_id_test(text, comparator);
     }
     // RFC 5228 §5.7; `:contains` has no wildcards, so the text is literal.
     format!("header :contains{comparator} {headers} {}", quote(text))
+}
+
+fn comparator(ext: &Extensions) -> &'static str {
+    if ext.unicode_casemap {
+        " :comparator \"i;unicode-casemap\""
+    } else {
+        ""
+    }
+}
+
+/// A Sieve string list (RFC 5228 §2.4.2.1): one string bare, more in
+/// brackets.
+fn string_list(items: &[String]) -> String {
+    match items {
+        [one] => one.clone(),
+        _ => format!("[{}]", items.join(", ")),
+    }
+}
+
+/// The From address is exactly one of `addresses`: RFC 5228 §5.1's
+/// `address` test with the `:all` part (the default, §2.7.4), so the
+/// display name never counts, and `:is` (§2.7.1), so `ann@example.org`
+/// never matches `joann@example.org`. The comparator ignores case (the
+/// default `i;ascii-casemap`, §2.7.3, or `i;unicode-casemap`, RFC 5051).
+fn address_test(addresses: &[&str], comparator: &str) -> String {
+    let keys: Vec<String> = addresses
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .map(quote)
+        .collect();
+    if keys.is_empty() {
+        return "false".into();
+    }
+    format!("address :is{comparator} \"from\" {}", string_list(&keys))
+}
+
+/// The From address's domain is one of `domains` or a subdomain of one:
+/// the `:domain` part (RFC 5228 §2.7.4) with `:is`, and `:matches "*.d"`
+/// (§2.7.1) for the subdomains, so `example.org` never matches
+/// `notexample.org`. `*`, `?` and `\` have a meaning in `:matches`; a
+/// domain holding one is no domain (the store keeps A-labels only), so it
+/// is left out rather than becoming a live wildcard.
+fn domain_test(domains: &[&str], comparator: &str) -> String {
+    match domain_tests(domains, comparator).as_slice() {
+        [] => "false".into(),
+        tests => format!("anyof({})", tests.join(", ")),
+    }
+}
+
+/// [`domain_test`]'s two tests, or none when no domain is usable.
+fn domain_tests(domains: &[&str], comparator: &str) -> Vec<String> {
+    let domains: Vec<&str> = domains
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty() && !d.contains(['*', '?', '\\']))
+        .collect();
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<String> = domains.iter().map(|d| quote(d)).collect();
+    let below: Vec<String> = domains.iter().map(|d| quote(&format!("*.{d}"))).collect();
+    vec![
+        format!(
+            "address :domain :is{comparator} \"from\" {}",
+            string_list(&exact)
+        ),
+        format!(
+            "address :domain :matches{comparator} \"from\" {}",
+            string_list(&below)
+        ),
+    ]
 }
 
 /// A List-Id test (#1366): the text is somewhere inside the id's angle
@@ -189,20 +266,55 @@ fn test_text(t: &Test, ext: &Extensions) -> String {
 /// gives `*`, `?` and `\` a meaning, and an id holds only
 /// `[A-Za-z0-9._+=-]` (`list_id_of` in mailcrane-mime): text with any other
 /// character can't match on the device either, so it is `false`, never a
-/// live wildcard. A List-Id without brackets matches nowhere once the rule
-/// is on the server: the server needs the brackets, as the old
-/// `:contains "<id>"` did, and the device skips a rule the server runs
-/// (#1734).
+/// live wildcard. A List-Id without brackets (`List-Id: deals.shop.example.com`,
+/// which RFC 2919 §3 doesn't allow but some senders write) is the id on the
+/// device, so the second test matches the text anywhere in a value that is
+/// one id as `list_id_of` reads it: no ASCII character outside the id's set
+/// (`<`, `@`, `(` and the rest, and a space or a tab inside the value), and
+/// a dot (#1734). A bare
+/// value with a non-ASCII character (`é`) or longer than 255 characters
+/// still matches here and not on the device: Sieve has no character classes
+/// or lengths, and such a value is rarer still. The dot test is left out
+/// when the text holds one, as a value that contains the text then does
+/// too (#1734 review: each test is repeated in later rules' guards).
+/// A space or a tab with a character on each side. `list_id_of` trims the
+/// value, so whitespace at its edges (a folded `List-Id:` line, a trailing
+/// space) leaves the id whole on the device; a server that keeps it must not
+/// refuse the value for it (#1734 self-review). Two blanks in a row at an
+/// edge are refused here and not on the device: Sieve can't tell a blank
+/// from any other character.
+const INNER_SPACE: [&str; 2] = ["*? ?*", "*?\t?*"];
+
 fn list_id_test(text: &str, comparator: &str) -> String {
     let id = text.trim_start_matches('<').trim_end_matches('>');
-    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=');
-    if id.is_empty() || !id.chars().all(id_char) {
+    if id.is_empty() || !id.chars().all(is_list_id_char) {
         return "false".into();
     }
+    let header = "\"list-id\"";
+    let not_id: Vec<String> = (' '..='~')
+        .filter(|c| *c != ' ' && !is_list_id_char(*c))
+        .map(|c| quote(&c.to_string()))
+        .collect();
+    let dot = if id.contains('.') {
+        String::new()
+    } else {
+        format!("header :contains{comparator} {header} \".\", ")
+    };
     format!(
-        "header :matches{comparator} \"list-id\" {}",
-        quote(&format!("*<*{id}*>*"))
+        "anyof(header :matches{comparator} {header} {}, \
+         allof(not header :contains{comparator} {header} [{}], \
+         not header :matches{comparator} {header} [{}], \
+         {dot}header :contains{comparator} {header} {}))",
+        quote(&format!("*<*{id}*>*")),
+        not_id.join(", "),
+        INNER_SPACE.map(quote).join(", "),
+        quote(id)
     )
+}
+
+/// A character `list_id_of` (mailcrane-mime) keeps in an id.
+fn is_list_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=')
 }
 
 fn condition(rule: &ScriptRule, ext: &Extensions) -> String {
@@ -214,47 +326,77 @@ fn condition(rule: &ScriptRule, ext: &Extensions) -> String {
     }
 }
 
+/// One entry of the block list (#3017), normalised by the caller: lower
+/// case, a domain as A-labels (a caller may add its Unicode form as a
+/// second entry, for a server that compares the header as it came).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Blocked {
+    /// Exactly this From address.
+    Address(String),
+    /// From this domain or one of its subdomains.
+    Domain(String),
+}
+
+/// The flag a matching stop rule adds to the script's own flag variable
+/// (RFC 5232 §3), so later rules add none; removed before any move, so it
+/// never reaches a message. `$` keywords are free for clients (RFC 3501
+/// §2.3.2).
+const STOP_MARK: &str = "$MailcraneStop";
+
+/// Most block-list entries in one `if` of the script.
+pub const BLOCK_GROUP: usize = 50;
+
 /// The script for `rules`, in order. Fails if any rule is unsupported (the
 /// caller keeps those on the device) or the script is too large.
 pub fn compile(rules: &[ScriptRule], ext: &Extensions) -> Result<String, ScriptError> {
-    if rules.iter().any(|r| !r.supported(ext)) {
+    compile_with_blocked(&[], "", rules, ext)
+}
+
+/// [`compile`], with the block list first (#3017): in groups of at most
+/// [`BLOCK_GROUP`] entries, a blocked sender's message is filed into
+/// `trash` (RFC 5228 §4.1) and the script stops there (§3.3), so no rule
+/// of the user's runs for it. Needs `fileinto`; an empty `blocked` gives
+/// exactly [`compile`]'s script.
+pub fn compile_with_blocked(
+    blocked: &[Blocked],
+    trash: &str,
+    rules: &[ScriptRule],
+    ext: &Extensions,
+) -> Result<String, ScriptError> {
+    if rules.iter().any(|r| !r.supported(ext)) || (!blocked.is_empty() && !ext.fileinto) {
         return Err(ScriptError::Unsupported);
     }
     let rules: Vec<&ScriptRule> = rules.iter().filter(|r| r.does_something()).collect();
     let conds: Vec<String> = rules.iter().map(|r| condition(r, ext)).collect();
-    // guard[i]: rule i matches and no earlier stop-rule did.
-    let mut guards = Vec::with_capacity(rules.len());
-    let mut stops: Vec<&str> = Vec::new();
-    for (rule, cond) in rules.iter().zip(&conds) {
-        let guard = match stops.as_slice() {
-            [] => cond.clone(),
-            [one] => format!("allof({cond}, not {one})"),
-            many => format!("allof({cond}, not anyof({}))", many.join(", ")),
-        };
-        guards.push(guard);
-        if rule.stop {
-            stops.push(cond);
-        }
-        if stops.iter().map(|s| s.len()).sum::<usize>() > MAX_SCRIPT {
-            return Err(ScriptError::TooLarge);
-        }
-    }
-
+    // Whether a later rule adds flags or moves: only then does a stop rule
+    // need a place in the flags part or the move chain.
+    let flags_after: Vec<bool> = (0..rules.len())
+        .map(|i| rules[i + 1..].iter().any(|r| !r.flags.is_empty()))
+        .collect();
+    let moves_after: Vec<bool> = (0..rules.len())
+        .map(|i| rules[i + 1..].iter().any(|r| r.moving.is_some()))
+        .collect();
+    let marks: Vec<bool> = rules
+        .iter()
+        .zip(&flags_after)
+        .map(|(r, after)| r.stop && *after)
+        .collect();
     let uses_flags = rules.iter().any(|r| !r.flags.is_empty());
     let uses_fileinto = rules
         .iter()
         .any(|r| matches!(r.moving, Some(Moving::FileInto(_))));
     let mut require = Vec::new();
-    if uses_fileinto {
+    if uses_fileinto || !blocked.is_empty() {
         require.push("\"fileinto\"");
     }
     if uses_flags {
         require.push("\"imap4flags\"");
     }
     if ext.unicode_casemap
-        && rules
-            .iter()
-            .any(|r| r.tests.iter().any(|t| !t.text.trim().is_empty()))
+        && (!blocked.is_empty()
+            || rules
+                .iter()
+                .any(|r| r.tests.iter().any(|t| !t.text.trim().is_empty())))
     {
         require.push("\"comparator-i;unicode-casemap\"");
     }
@@ -263,10 +405,42 @@ pub fn compile(rules: &[ScriptRule], ext: &Extensions) -> Result<String, ScriptE
     if !require.is_empty() {
         let _ = write!(out, "require [{}];\r\n", require.join(", "));
     }
-    for (rule, guard) in rules.iter().zip(&guards) {
-        if rule.flags.is_empty() {
-            continue;
+    let comparator = comparator(ext);
+    for group in blocked.chunks(BLOCK_GROUP) {
+        let mut addresses = Vec::new();
+        let mut domains = Vec::new();
+        for entry in group {
+            match entry {
+                Blocked::Address(a) => addresses.push(a.as_str()),
+                Blocked::Domain(d) => domains.push(d.as_str()),
+            }
         }
+        let mut tests = Vec::new();
+        if !addresses.is_empty() {
+            tests.push(address_test(&addresses, comparator));
+        }
+        tests.extend(domain_tests(&domains, comparator));
+        let cond = match tests.as_slice() {
+            [] => continue,
+            [one] => one.clone(),
+            many => format!("anyof({})", many.join(", ")),
+        };
+        let _ = write!(
+            out,
+            "if {cond} {{\r\n  fileinto {};\r\n  stop;\r\n}}\r\n",
+            quote(trash)
+        );
+        if out.len() > MAX_SCRIPT {
+            return Err(ScriptError::TooLarge);
+        }
+    }
+    // The flags part (RFC 5232 §4: `fileinto` and the implicit keep take
+    // the flags set so far, so every flag comes before every move). A stop
+    // rule that matched adds STOP_MARK, and the flags of every later rule
+    // wait for its absence (`hasflag`, §5), so each stop rule's condition
+    // is written once (#3112), not in the guard of every later rule.
+    let mut marked = false;
+    for (i, (rule, cond)) in rules.iter().zip(&conds).enumerate() {
         let mut flags: Vec<&str> = Vec::new();
         for f in &rule.flags {
             let name = match f {
@@ -277,26 +451,44 @@ pub fn compile(rules: &[ScriptRule], ext: &Extensions) -> Result<String, ScriptE
                 flags.push(name);
             }
         }
-        let _ = write!(
-            out,
-            "if {guard} {{\r\n  addflag [{}];\r\n}}\r\n",
-            flags.join(", ")
-        );
+        let mark = quote(STOP_MARK);
+        if marks[i] {
+            flags.push(&mark);
+        }
+        if !flags.is_empty() {
+            let guard = if marked {
+                format!("allof({cond}, not hasflag {mark})")
+            } else {
+                cond.clone()
+            };
+            let _ = write!(
+                out,
+                "if {guard} {{\r\n  addflag [{}];\r\n}}\r\n",
+                flags.join(", ")
+            );
+        }
+        marked |= marks[i];
         if out.len() > MAX_SCRIPT {
             return Err(ScriptError::TooLarge);
         }
     }
+    if marked {
+        let _ = write!(out, "removeflag {};\r\n", quote(STOP_MARK));
+    }
+    // The move chain: the first match wins. A stop rule without a move
+    // takes its place in it as `stop;`, so no move of a later rule runs
+    // once it matched (RFC 5228 §3.3), while a move of an earlier rule
+    // still comes first.
     let mut first = true;
-    for (rule, guard) in rules.iter().zip(&guards) {
-        let Some(moving) = &rule.moving else {
-            continue;
-        };
-        let action = match moving {
-            Moving::FileInto(mailbox) => format!("fileinto {};", quote(mailbox)),
-            Moving::Discard => "discard;".into(),
+    for (i, (rule, cond)) in rules.iter().zip(&conds).enumerate() {
+        let action = match &rule.moving {
+            Some(Moving::FileInto(mailbox)) => format!("fileinto {};", quote(mailbox)),
+            Some(Moving::Discard) => "discard;".into(),
+            None if rule.stop && moves_after[i] => "stop;".into(),
+            None => continue,
         };
         let keyword = if first { "if" } else { "elsif" };
-        let _ = write!(out, "{keyword} {guard} {{\r\n  {action}\r\n}}\r\n");
+        let _ = write!(out, "{keyword} {cond} {{\r\n  {action}\r\n}}\r\n");
         first = false;
         if out.len() > MAX_SCRIPT {
             return Err(ScriptError::TooLarge);
@@ -304,6 +496,10 @@ pub fn compile(rules: &[ScriptRule], ext: &Extensions) -> Result<String, ScriptE
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "script_eval_tests.rs"]
+mod eval_tests;
 
 #[cfg(test)]
 mod tests {
@@ -380,7 +576,8 @@ mod tests {
              if header :contains \"from\" \"boss@example.org\" {{\r\n  addflag [\"\\\\Flagged\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  fileinto \"Bills\";\r\n}}\r\n\
-             elsif header :matches \"list-id\" \"*<*news.example.net*>*\" {{\r\n  discard;\r\n}}\r\n"
+             elsif {} {{\r\n  discard;\r\n}}\r\n",
+            list_id_want("", "news.example.net")
         );
         assert_eq!(script, want);
     }
@@ -403,12 +600,16 @@ mod tests {
             ),
         ];
         let script = compile(&rules, &ALL).expect("compiles");
-        assert!(script.contains(
-            "elsif allof(header :contains \"subject\" \"c\", not anyof(header :contains \"subject\" \"a\", header :contains \"subject\" \"b\")) {"
-        ));
-        assert!(script.contains(
-            "if allof(header :contains \"subject\" \"b\", not header :contains \"subject\" \"a\") {"
-        ));
+        // #3112: each condition once; a stop rule marks the run instead of
+        // guarding every later rule, and holds a place in the move chain.
+        let want = format!(
+            "{HEADER}require [\"fileinto\", \"imap4flags\"];\r\n\
+             if header :contains \"subject\" \"a\" {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
+             if header :contains \"subject\" \"a\" {{\r\n  stop;\r\n}}\r\n\
+             elsif header :contains \"subject\" \"b\" {{\r\n  fileinto \"B\";\r\n}}\r\n\
+             elsif header :contains \"subject\" \"c\" {{\r\n  fileinto \"C\";\r\n}}\r\n"
+        );
+        assert_eq!(script, want);
     }
 
     #[test]
@@ -481,23 +682,43 @@ mod tests {
         }
     }
 
+    /// What a List-Id test for `id` compiles to, with `c` the comparator part.
+    fn list_id_want(c: &str, id: &str) -> String {
+        // Every printable ASCII character `list_id_of` refuses but a space,
+        // then a space or a tab inside the value.
+        let not_id = concat!(
+            r##"["!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", ",", "/", ":", ";", "<", ">", "?", "@", "##,
+            r##""[", "\\", "]", "^", "`", "{", "|", "}", "~"]"##,
+        );
+        // No dot test when the id holds a dot (#1734 review).
+        let dot = if id.contains('.') {
+            String::new()
+        } else {
+            format!("header :contains{c} \"list-id\" \".\", ")
+        };
+        format!(
+            "anyof(header :matches{c} \"list-id\" \"*<*{id}*>*\", \
+             allof(not header :contains{c} \"list-id\" {not_id}, \
+             not header :matches{c} \"list-id\" [\"*? ?*\", \"*?\t?*\"], \
+             {dot}header :contains{c} \"list-id\" \"{id}\"))"
+        )
+    }
+
     /// #1366: a List-Id test is "contains" inside the brackets, written
-    /// from RFC 5228 §2.7.1.
+    /// from RFC 5228 §2.7.1; the id is the text without `<>` or spaces.
     #[test]
     fn a_list_id_test_matches_inside_the_brackets() {
         let none = Extensions::default();
-        for (text, want) in [
-            ("qalist", "header :matches \"list-id\" \"*<*qalist*>*\""),
-            (
-                "<news.example.net>",
-                "header :matches \"list-id\" \"*<*news.example.net*>*\"",
-            ),
-            (
-                " a-b_c+d=e.NET ",
-                "header :matches \"list-id\" \"*<*a-b_c+d=e.NET*>*\"",
-            ),
+        for (text, id) in [
+            ("qalist", "qalist"),
+            ("<news.example.net>", "news.example.net"),
+            (" a-b_c+d=e.NET ", "a-b_c+d=e.NET"),
         ] {
-            assert_eq!(test_text(&list_id(text), &none), want, "{text:?}");
+            assert_eq!(
+                test_text(&list_id(text), &none),
+                list_id_want("", id),
+                "{text:?}"
+            );
         }
         let casemap = Extensions {
             unicode_casemap: true,
@@ -505,8 +726,48 @@ mod tests {
         };
         assert_eq!(
             test_text(&list_id("qalist"), &casemap),
-            "header :matches :comparator \"i;unicode-casemap\" \"list-id\" \"*<*qalist*>*\""
+            list_id_want(" :comparator \"i;unicode-casemap\"", "qalist")
         );
+    }
+
+    /// #1734: a List-Id written without brackets (`List-Id: deals.shop.example.com`,
+    /// which RFC 2919 §3 doesn't allow) is the id on the device (`list_id_of`), so
+    /// on the server too the text may be anywhere in a value that is one bare id.
+    #[test]
+    fn a_list_id_test_also_matches_a_value_without_brackets() {
+        let bare = list_id_want;
+        let none = Extensions::default();
+        assert_eq!(
+            test_text(&list_id("shop.example"), &none),
+            bare("", "shop.example")
+        );
+        let casemap = Extensions {
+            unicode_casemap: true,
+            ..ALL
+        };
+        assert_eq!(
+            test_text(&list_id("<news.example.net>"), &casemap),
+            bare(" :comparator \"i;unicode-casemap\"", "news.example.net")
+        );
+        // #1734 review: a value `list_id_of` refuses (`news@shop.example.com`,
+        // `shop.example.com(Deals)`, a tab) holds one of the ruled-out
+        // characters, so the bare branch is false for it, as on the device.
+        let text = test_text(&list_id("shop.example"), &none);
+        let not_id = text
+            .split("not header :contains \"list-id\" [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("a key list");
+        for c in ["@", "(", ")", ";", ",", ":", "/", "<", ">"] {
+            assert!(not_id.contains(&quote(c)), "{c:?} not ruled out");
+        }
+        // #1734 self-review: whitespace only inside the value, as the device
+        // trims it (`List-Id:\r\n\tdeals.shop.example`, a trailing space).
+        assert!(!not_id.contains("\" \""), "a space at an edge ruled out");
+        assert!(text.contains("not header :matches \"list-id\" [\"*? ?*\", \"*?\t?*\"]"));
+        for c in ['.', '-', '_', '+', '=', 'a', '0'] {
+            assert!(!not_id.contains(&quote(&c.to_string())), "{c:?} ruled out");
+        }
     }
 
     /// #1366: text no id can hold is `false`, never a wildcard.
@@ -532,6 +793,139 @@ mod tests {
         let big = "x".repeat(MAX_SCRIPT);
         let rules = [rule(vec![subject(&big)], vec![Flag::Seen], None, false)];
         assert_eq!(compile(&rules, &ALL), Err(ScriptError::TooLarge));
+    }
+
+    fn from_address(t: &str) -> Test {
+        Test {
+            field: Field::FromAddress,
+            text: t.into(),
+        }
+    }
+
+    fn from_domain(t: &str) -> Test {
+        Test {
+            field: Field::FromDomain,
+            text: t.into(),
+        }
+    }
+
+    /// #3017: an exact address and a domain with its subdomains, never
+    /// "contains" and never the display name (RFC 5228 §2.7.4, §5.1).
+    #[test]
+    fn exact_from_tests_use_the_address_test() {
+        assert_eq!(
+            test_text(&from_address("ann@example.org"), &ALL),
+            "address :is \"from\" \"ann@example.org\""
+        );
+        assert_eq!(
+            test_text(&from_domain("example.org"), &ALL),
+            "anyof(address :domain :is \"from\" \"example.org\", \
+             address :domain :matches \"from\" \"*.example.org\")"
+        );
+        let casemap = Extensions {
+            unicode_casemap: true,
+            ..ALL
+        };
+        assert_eq!(
+            test_text(&from_address("ann@example.org"), &casemap),
+            "address :is :comparator \"i;unicode-casemap\" \"from\" \"ann@example.org\""
+        );
+        // Quotes, backslashes and line breaks can't end the string.
+        assert_eq!(
+            test_text(&from_address("a\"b\\c\r\n@x.example"), &ALL),
+            "address :is \"from\" \"a\\\"b\\\\c@x.example\""
+        );
+        // A wildcard never goes live in `:matches`; empty never matches.
+        assert_eq!(test_text(&from_domain("*.example"), &ALL), "false");
+        assert_eq!(test_text(&from_domain("a?b"), &ALL), "false");
+        assert_eq!(test_text(&from_address("  "), &ALL), "false");
+    }
+
+    /// #3017: the block list comes first, in groups, each filing into the
+    /// Trash and stopping; the user's rules follow unchanged. Compared with
+    /// a hand-written script.
+    #[test]
+    fn the_block_list_comes_first_and_stops() {
+        let blocked = [
+            Blocked::Address("ann@example.org".into()),
+            Blocked::Domain("spam.example".into()),
+            Blocked::Domain("xn--bcher-kva.example".into()),
+            Blocked::Domain("bücher.example".into()),
+        ];
+        let rules = [rule(
+            vec![subject("Invoice")],
+            vec![Flag::Seen],
+            Some(Moving::FileInto("Bills".into())),
+            false,
+        )];
+        let script =
+            compile_with_blocked(&blocked, "Deleted \"Items\"", &rules, &ALL).expect("compiles");
+        let want = format!(
+            "{HEADER}require [\"fileinto\", \"imap4flags\"];\r\n\
+             if anyof(address :is \"from\" \"ann@example.org\", \
+             address :domain :is \"from\" [\"spam.example\", \"xn--bcher-kva.example\", \"bücher.example\"], \
+             address :domain :matches \"from\" [\"*.spam.example\", \"*.xn--bcher-kva.example\", \"*.bücher.example\"]) {{\r\n  \
+             fileinto \"Deleted \\\"Items\\\"\";\r\n  stop;\r\n}}\r\n\
+             if header :contains \"subject\" \"Invoice\" {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
+             if header :contains \"subject\" \"Invoice\" {{\r\n  fileinto \"Bills\";\r\n}}\r\n"
+        );
+        assert_eq!(script, want);
+
+        // No block list: exactly the old script.
+        assert_eq!(
+            compile_with_blocked(&[], "Trash", &rules, &ALL),
+            compile(&rules, &ALL)
+        );
+        // Only addresses, with the Unicode comparator.
+        let casemap = Extensions {
+            unicode_casemap: true,
+            ..ALL
+        };
+        let script = compile_with_blocked(
+            &[Blocked::Address("ann@example.org".into())],
+            "Trash",
+            &[],
+            &casemap,
+        )
+        .expect("compiles");
+        assert_eq!(
+            script,
+            format!(
+                "{HEADER}require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\n\
+                 if address :is :comparator \"i;unicode-casemap\" \"from\" \"ann@example.org\" {{\r\n  \
+                 fileinto \"Trash\";\r\n  stop;\r\n}}\r\n"
+            )
+        );
+        // The block list needs fileinto.
+        let no_fileinto = Extensions {
+            fileinto: false,
+            ..ALL
+        };
+        assert_eq!(
+            compile_with_blocked(&blocked, "Trash", &[], &no_fileinto),
+            Err(ScriptError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn the_block_list_is_grouped_and_two_thousand_entries_fit() {
+        let blocked: Vec<Blocked> = (0..2_000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Blocked::Address(format!("sender-number-{i}@some-long-domain-name.example"))
+                } else {
+                    Blocked::Domain(format!("blocked-domain-number-{i}.example"))
+                }
+            })
+            .collect();
+        let casemap = Extensions {
+            unicode_casemap: true,
+            ..ALL
+        };
+        let script = compile_with_blocked(&blocked, "Trash", &[], &casemap).expect("fits");
+        assert!(script.len() <= MAX_SCRIPT);
+        assert_eq!(script.matches("stop;").count(), 2_000 / BLOCK_GROUP);
+        assert_eq!(script.matches("fileinto \"Trash\";").count(), 40);
     }
 
     proptest! {

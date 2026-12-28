@@ -1,3 +1,4 @@
+use super::text_budget::set_text_bytes;
 use super::{narrow, unread_moving_into, woken_rows, HAS_QUEUED_OP};
 use crate::{
     BodyFiles, BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewMessageHeader,
@@ -245,7 +246,14 @@ impl Store {
     }
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
-    /// cached-body state is kept. A row still without a body takes the one
+    /// cached-body state is kept, and so are a downloaded body's paperclip
+    /// and snippet (#1726): the server's guess from the header doesn't undo
+    /// what the body settled. After "forget downloaded bodies" the paperclip
+    /// holds only while the body's attachment rows are there (it keeps them,
+    /// #1438); a body that stored none gets the header's guess back. The
+    /// snippet then follows a non-empty server snippet (JMAP's preview); an
+    /// empty one (IMAP's) never blanks a stored one. The size stays the
+    /// server's. A row still without a body takes the one
     /// kept for it when its message was moved into the folder (#1457). The
     /// header's attachment names go to the search index unless the body's
     /// own attachment list is there (#1441).
@@ -274,7 +282,11 @@ impl Store {
                seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered, \
                draft = excluded.draft, deleted = excluded.deleted, \
                keywords_json = excluded.keywords_json, \
-               has_attachments = excluded.has_attachments, snippet = excluded.snippet \
+               has_attachments = CASE WHEN messages.body_state = 'fetched' \
+                 OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id) \
+                 THEN messages.has_attachments ELSE excluded.has_attachments END, \
+               snippet = CASE WHEN messages.body_state = 'fetched' OR excluded.snippet = '' \
+                 THEN messages.snippet ELSE excluded.snippet END \
              RETURNING id, body_state = 'none'",
             params![
                 m.folder_id.0,
@@ -336,6 +348,10 @@ impl Store {
     /// (that row would not be fetched again, and a List-Id rule would miss it). A batch with no
     /// List-Id and no priority costs what [`Self::upsert_message_headers`] does.
     /// Returns the row ids in the order of `headers`.
+    ///
+    /// The rows are stored in their own turn: any a server search stored
+    /// earlier are taken off its list ([`Self::store_search_header_batch`],
+    /// #3116), so they count for [`Self::paging_floor_uid`] again.
     pub fn store_header_batch(
         &self,
         folder: FolderId,
@@ -343,10 +359,45 @@ impl Store {
         list_ids: &[(u32, String)],
         priorities: &[(u32, crate::Priority)],
     ) -> Result<Vec<MessageId>, StoreError> {
+        self.store_header_batch_as(folder, headers, list_ids, priorities, false)
+    }
+
+    /// [`Self::store_header_batch`] for the matches a server search stores
+    /// (#3116): they come at any UID, so they are listed as search rows, in
+    /// the same transaction, and left out of [`Self::paging_floor_uid`] until
+    /// a sync or a load of older mail stores them in their own turn.
+    pub fn store_search_header_batch(
+        &self,
+        folder: FolderId,
+        headers: &[NewMessageHeader],
+        list_ids: &[(u32, String)],
+        priorities: &[(u32, crate::Priority)],
+    ) -> Result<Vec<MessageId>, StoreError> {
+        self.store_header_batch_as(folder, headers, list_ids, priorities, true)
+    }
+
+    fn store_header_batch_as(
+        &self,
+        folder: FolderId,
+        headers: &[NewMessageHeader],
+        list_ids: &[(u32, String)],
+        priorities: &[(u32, crate::Priority)],
+        by_search: bool,
+    ) -> Result<Vec<MessageId>, StoreError> {
         let tx = self.write_tx()?;
         let mut ids = Vec::with_capacity(headers.len());
         for h in headers {
             ids.push(Self::upsert_header_in(&tx, h)?);
+        }
+        {
+            let mut list = tx.prepare_cached(if by_search {
+                "INSERT OR IGNORE INTO imap_search_rows (message_id) VALUES (?1)"
+            } else {
+                "DELETE FROM imap_search_rows WHERE message_id = ?1"
+            })?;
+            for id in &ids {
+                list.execute([id.0])?;
+            }
         }
         if !list_ids.is_empty() {
             let mut set =
@@ -383,6 +434,38 @@ impl Store {
     pub fn oldest_uid(&self, folder: FolderId) -> Result<Option<u32>, StoreError> {
         let uid: Option<i64> = self.conn.query_row(
             "SELECT min(uid) FROM messages WHERE folder_id = ?1",
+            params![folder.0],
+            |r| r.get(0),
+        )?;
+        uid.map(|u| narrow(u, "uid")).transpose()
+    }
+
+    /// Takes `rows` off the server search's list without writing their headers
+    /// again (#3116 review): loading older mail reached them in its own turn, and
+    /// a fetch would write over flags a queued change holds back. Returns how
+    /// many were listed; unlisted rows are left as they are.
+    pub fn unmark_imap_search_rows(&self, rows: &[MessageId]) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let mut taken = 0usize;
+        {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM imap_search_rows WHERE message_id = ?1")?;
+            for row in rows {
+                taken = taken.saturating_add(stmt.execute([row.0])?);
+            }
+        }
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    /// The lowest UID loaded in the folder's own turn, by a sync or a load of
+    /// older mail: [`Self::oldest_uid`] without the rows only a server search
+    /// stored (#3116). Loading older mail pages below it, so an old search
+    /// match doesn't make it skip the mail between.
+    pub fn paging_floor_uid(&self, folder: FolderId) -> Result<Option<u32>, StoreError> {
+        let uid: Option<i64> = self.conn.query_row(
+            "SELECT min(m.uid) FROM messages m WHERE m.folder_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM imap_search_rows s WHERE s.message_id = m.id)",
             params![folder.0],
             |r| r.get(0),
         )?;
@@ -673,7 +756,8 @@ impl Store {
         )?;
         let n = tx.execute(
             &format!(
-                "UPDATE messages SET body_state = 'none', text_state = 0 WHERE id IN ({chosen})"
+                "UPDATE messages SET body_state = 'none', text_state = 0, text_bytes = 0, \
+                 text_dropped = 0 WHERE id IN ({chosen})"
             ),
             params![folder],
         )?;
@@ -688,7 +772,10 @@ impl Store {
             params![folder],
         )?;
         tx.execute(
-            &format!("UPDATE messages SET text_state = 0 WHERE id IN ({parts})"),
+            &format!(
+                "UPDATE messages SET text_state = 0, text_bytes = 0, text_dropped = 0 \
+                 WHERE id IN ({parts})"
+            ),
             params![folder],
         )?;
         // Bodies kept for moved messages go too (#1457), or a later sync would
@@ -805,6 +892,7 @@ impl Store {
             "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
             params![id.0, body.body_text],
         )?;
+        set_text_bytes(&tx, id, body.body_text.len())?;
         tx.commit()?;
         Ok(true)
     }
@@ -877,6 +965,12 @@ impl Store {
             tx.execute(
                 "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1                  AND EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?1)",
                 params![id.0, text],
+            )?;
+            // Only a body that is still stored gets its text back.
+            tx.execute(
+                "UPDATE messages SET text_bytes = ?2, text_dropped = 0 WHERE id = ?1 \
+                 AND EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?1)",
+                params![id.0, i64::try_from(text.len()).unwrap_or(i64::MAX)],
             )?;
         }
         tx.execute(
@@ -969,6 +1063,11 @@ fn copy_moved_body(
     conn.execute(
         "UPDATE messages_fts SET body_text = (SELECT body_text FROM moved_bodies WHERE id = ?2) \
          WHERE rowid = ?1",
+        params![id.0, stash],
+    )?;
+    conn.execute(
+        "UPDATE messages SET text_dropped = 0, text_bytes = coalesce((SELECT \
+         length(CAST(body_text AS BLOB)) FROM moved_bodies WHERE id = ?2), 0) WHERE id = ?1",
         params![id.0, stash],
     )?;
     index_attachment_names(conn, id)?;

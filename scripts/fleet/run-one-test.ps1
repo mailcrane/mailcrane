@@ -161,7 +161,10 @@ if ($testFilter.Contains('..')) { Stop-Script 1 'the filter must not contain ..'
 # 2. The branch.
 if ($Pr -and -not $Branch) {
     $json = Invoke-GhOrStop @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefName,isCrossRepository') "reading PR #$Pr"
-    try { $pv = $json | ConvertFrom-Json; $Branch = "$($pv.headRefName)"; if ($pv.isCrossRepository -eq $true) { Stop-Script 1 "PR #$Pr is from a fork: its branch isn't in this repository, so there is nothing to dispatch on." } } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    try { $pv = $json | ConvertFrom-Json; $Branch = "$($pv.headRefName)" } catch { Stop-Script 1 "gh's PR view isn't JSON: $json" }
+    # Fail closed (#3097): only a real boolean false means "a branch of this repository". The raw value isn't echoed.
+    if ($pv.isCrossRepository -isnot [bool]) { Stop-Script 1 "can't tell whether PR #$Pr is from a fork, so nothing is dispatched." }
+    if ($pv.isCrossRepository) { Stop-Script 1 "PR #$Pr is from a fork: its branch isn't in this repository, so there is nothing to dispatch on." }
     if (-not $Branch) { Stop-Script 1 "PR #$Pr has no head branch." }
 }
 if ($Branch -eq 'main') { Stop-Script 1 "$Workflow refuses to run on main." }

@@ -881,6 +881,7 @@ const SHIPPED: &str = include_str!(\"shipped.dat\");
                 "core/crates/mailcrane-mime/data/trackers.toml",
                 "core/crates/mailcrane-store/migrations/",
                 "core/crates/mailcrane-ffi/build.rs",
+                "core/crates/mailcrane-core/src/compose/attachment_words/",
             ]
         );
         let list = parse(&fs::read_to_string(root.join(FILE)).unwrap()).unwrap();

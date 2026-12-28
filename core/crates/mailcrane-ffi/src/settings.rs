@@ -2,6 +2,7 @@
 //! marker colour (M4-20).
 
 use mailcrane_core::account::display_name::{self, DisplayNameError};
+use mailcrane_core::compose::recipient_check::{self, OwnDomainsError, RecipientChecks};
 use mailcrane_core::compose::signature;
 use mailcrane_store::{
     is_valid_authserv_id, AccountId, SaveSentCopy, SignatureSetting, Store, ACCOUNT_COLOR_COUNT,
@@ -43,6 +44,12 @@ pub enum SettingsFailure {
     /// The sender name is longer than 256 characters (#1284).
     #[error("the name is too long")]
     NameTooLong,
+    /// An own domain isn't a domain name (#3020).
+    #[error("not a domain name")]
+    InvalidDomain,
+    /// More own domains than the limit (100, #3020).
+    #[error("too many domains")]
+    TooManyDomains,
 }
 
 /// Whether to save sent messages to the Sent folder.
@@ -399,6 +406,241 @@ pub fn set_provider_authserv_id(
         Ok(cleaned)
     } else {
         Err(SettingsFailure::NotFound)
+    }
+}
+
+/// An account's recipient checks in Compose (#3020), as Settings shows them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RecipientCheckSettings {
+    /// The account's own domains, as the user reads them (`bücher.example`,
+    /// not its A-labels). Empty: the outside note is off for the account.
+    pub own_domains: Vec<String>,
+    /// True while the user hasn't edited the list: it is then the address's
+    /// domain, or none for a free-mail address.
+    pub own_domains_default: bool,
+    /// Whether Compose notes recipients outside the own domains.
+    pub outside_note: bool,
+    /// Reply all to this many people or more asks first; 0 never asks.
+    pub reply_all_threshold: u32,
+}
+
+impl From<RecipientChecks> for RecipientCheckSettings {
+    fn from(c: RecipientChecks) -> Self {
+        Self {
+            own_domains: c
+                .own_domains
+                .iter()
+                .map(|d| display_own_domain(d))
+                .collect(),
+            own_domains_default: c.own_domains_default,
+            outside_note: c.outside_note,
+            reply_all_threshold: c.reply_all_threshold,
+        }
+    }
+}
+
+/// An own domain as the user reads it: its U-labels, but only when they
+/// clean back to the same stored A-labels. The app sends the list back on
+/// every add or remove, so a form that doesn't round-trip (a ZWJ after a
+/// virama is valid IDNA but refused as invisible when typed) would make every
+/// later edit fail; such a domain is shown as its A-labels instead.
+fn display_own_domain(stored: &str) -> String {
+    let unicode = url::quirks::domain_to_unicode(stored);
+    if recipient_check::normalize_own_domain(&unicode).as_deref() == Some(stored) {
+        unicode
+    } else {
+        stored.to_owned()
+    }
+}
+
+/// The account's recipient checks (#3020).
+#[uniffi::export]
+pub fn get_recipient_checks(
+    db_path: String,
+    account_id: i64,
+) -> Result<RecipientCheckSettings, SettingsFailure> {
+    recipient_check::recipient_checks(&open(&db_path)?, AccountId(account_id))
+        .map_err(|_| SettingsFailure::Storage)?
+        .map(Into::into)
+        .ok_or(SettingsFailure::NotFound)
+}
+
+/// A domain as the user typed it for the own-domain list, cleaned (a leading
+/// `@` or `*.` and a trailing dot dropped, lower case), as the user reads it;
+/// `None` when it isn't a domain name. For the add field, before saving.
+#[uniffi::export]
+pub fn clean_own_domain(input: String) -> Option<String> {
+    recipient_check::normalize_own_domain(&input).map(|d| display_own_domain(&d))
+}
+
+/// Saves the account's own-domain list, each entry cleaned and duplicates
+/// dropped; `None` goes back to the default. Refused with `InvalidDomain`
+/// or `TooManyDomains`, changing nothing. Returns the settings as saved.
+#[uniffi::export]
+pub fn set_own_domains(
+    db_path: String,
+    account_id: i64,
+    domains: Option<Vec<String>>,
+) -> Result<RecipientCheckSettings, SettingsFailure> {
+    recipient_check::set_own_domains(&open(&db_path)?, AccountId(account_id), domains.as_deref())
+        .map(Into::into)
+        .map_err(|e| match e {
+            OwnDomainsError::NotADomain(_) => SettingsFailure::InvalidDomain,
+            OwnDomainsError::TooMany => SettingsFailure::TooManyDomains,
+            OwnDomainsError::NotFound => SettingsFailure::NotFound,
+            OwnDomainsError::Storage => SettingsFailure::Storage,
+        })
+}
+
+/// Turns Compose's outside-recipient note on or off for the account.
+#[uniffi::export]
+pub fn set_outside_note(db_path: String, account_id: i64, on: bool) -> Result<(), SettingsFailure> {
+    open(&db_path)?
+        .set_outside_note(AccountId(account_id), on)
+        .map_err(|_| SettingsFailure::Storage)?
+        .then_some(())
+        .ok_or(SettingsFailure::NotFound)
+}
+
+/// Sets how many people a Reply all reaches before it asks; 0 never asks.
+/// Above 1,000 is saved as 1,000.
+#[uniffi::export]
+pub fn set_reply_all_threshold(
+    db_path: String,
+    account_id: i64,
+    threshold: u32,
+) -> Result<(), SettingsFailure> {
+    open(&db_path)?
+        .set_reply_all_threshold(
+            AccountId(account_id),
+            threshold.min(mailcrane_store::MAX_REPLY_ALL_THRESHOLD),
+        )
+        .map_err(|_| SettingsFailure::Storage)?
+        .then_some(())
+        .ok_or(SettingsFailure::NotFound)
+}
+
+#[cfg(test)]
+mod recipient_check_tests {
+    use super::*;
+    use mailcrane_store::{NewAccount, Security};
+
+    fn account(path: &str, email: &str) -> i64 {
+        Store::open(path)
+            .expect("store")
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: email.into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "ann".into(),
+            })
+            .expect("account")
+            .0
+    }
+
+    #[test]
+    fn recipient_checks_read_save_and_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let id = account(&path, "ann@corp.example");
+        assert_eq!(
+            get_recipient_checks(path.clone(), id),
+            Ok(RecipientCheckSettings {
+                own_domains: vec!["corp.example".into()],
+                own_domains_default: true,
+                outside_note: true,
+                reply_all_threshold: 10,
+            })
+        );
+        let saved = set_own_domains(
+            path.clone(),
+            id,
+            Some(vec!["corp.example".into(), "xn--bcher-kva.example".into()]),
+        )
+        .expect("saved");
+        // Shown as the user reads it.
+        assert_eq!(saved.own_domains, ["corp.example", "bücher.example"]);
+        assert!(!saved.own_domains_default);
+        assert_eq!(
+            set_own_domains(path.clone(), id, Some(vec!["a b".into()])),
+            Err(SettingsFailure::InvalidDomain)
+        );
+        let many = (0..=100).map(|i| format!("d{i}.example")).collect();
+        assert_eq!(
+            set_own_domains(path.clone(), id, Some(many)),
+            Err(SettingsFailure::TooManyDomains)
+        );
+        assert_eq!(set_outside_note(path.clone(), id, false), Ok(()));
+        assert_eq!(set_reply_all_threshold(path.clone(), id, 5000), Ok(()));
+        let now = get_recipient_checks(path.clone(), id).expect("read");
+        assert_eq!(now.own_domains, ["corp.example", "bücher.example"]);
+        assert!(!now.outside_note);
+        assert_eq!(now.reply_all_threshold, 1000);
+        assert_eq!(
+            set_own_domains(path.clone(), id, None).map(|s| s.own_domains_default),
+            Ok(true)
+        );
+        assert_eq!(
+            get_recipient_checks(path.clone(), 999),
+            Err(SettingsFailure::NotFound)
+        );
+        assert_eq!(
+            set_outside_note(path.clone(), 999, true),
+            Err(SettingsFailure::NotFound)
+        );
+        assert_eq!(
+            set_reply_all_threshold(path, 999, 1),
+            Err(SettingsFailure::NotFound)
+        );
+        assert_eq!(
+            clean_own_domain(" @Bücher.Example. ".into()).as_deref(),
+            Some("bücher.example")
+        );
+        assert_eq!(clean_own_domain("ann@corp.example".into()), None);
+    }
+
+    /// A ZWJ after a virama is a valid IDN label, but typed as U-labels it is
+    /// refused as invisible. Shown that way, the list the app sends back on the
+    /// next edit would fail every save (#3130 review), so it stays an A-label.
+    #[test]
+    fn a_domain_whose_u_labels_do_not_clean_back_is_shown_as_its_a_label() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let id = account(&path, "ann@corp.example");
+        // क्\u{200d}ष.example
+        let joiner = "xn--11b2ezcw70k.example";
+        assert_eq!(clean_own_domain(joiner.into()).as_deref(), Some(joiner));
+        let saved = set_own_domains(path.clone(), id, Some(vec![joiner.into()])).expect("saves");
+        assert_eq!(saved.own_domains, [joiner]);
+        // The next edit sends the shown list back, plus one more.
+        let mut next = saved.own_domains.clone();
+        next.push("corp.example".into());
+        let again = set_own_domains(path, id, Some(next)).expect("still saves");
+        assert_eq!(again.own_domains, [joiner, "corp.example"]);
+    }
+
+    /// Compose passes the list as Settings shows it (U-labels); the check
+    /// compares A-labels, so both forms match.
+    #[test]
+    fn compose_takes_the_shown_domains() {
+        use crate::compose::compose_outside_recipients;
+        let own = vec!["bücher.example".to_owned(), "not a domain".to_owned()];
+        assert_eq!(
+            compose_outside_recipients(
+                own.clone(),
+                vec!["a@xn--bcher-kva.example".into(), "b@other.example".into()],
+                vec!["c@BÜCHER.example".into()],
+            ),
+            ["b@other.example"]
+        );
+        assert!(
+            compose_outside_recipients(vec![], vec!["b@other.example".into()], vec![]).is_empty()
+        );
     }
 }
 

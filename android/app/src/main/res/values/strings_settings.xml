@@ -94,7 +94,7 @@
     <!-- #1462: added below accounts_remove_text when the Outbox couldn't be read, so the count is unknown. -->
     <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
     <!-- #1324: a toast when a notification or widget row of a removed account is tapped. -->
-    <string name="open_request_account_removed">That account was removed from this device.</string>
+    <string name="open_request_account_removed">That account is no longer on this device</string>
     <!-- #1283: under Push wake-ups, the explanation that used to be its switch's summary. -->
     <string name="push_footer">Mailcrane is woken without keeping a connection open. JMAP accounts are told the push address and push by themselves. IMAP servers don\'t: they need a push gateway on your side that watches your mailbox and sends to that address.</string>
     <!-- #1283 self-review: search words the shortened switch summaries no longer carry, comma-separated. -->
@@ -231,6 +231,75 @@
     <string name="rules_preview_incomplete">Fill in the conditions to see what matches</string>
     <string name="rules_preview_checking">Checking…</string>
     <string name="rules_preview_unavailable">Couldn’t check which messages match</string>
+    <!-- #2334: the quick sheet "Create rule from this message" opens. -->
+    <string name="rules_quick_title">Create a rule</string>
+    <string name="rules_quick_match">Match</string>
+    <string name="rules_quick_match_sender">This sender, %1$s</string>
+    <string name="rules_quick_match_domain">Anyone at %1$s</string>
+    <string name="rules_quick_match_list">This mailing list, %1$s</string>
+    <string name="rules_quick_match_subject">This subject, “%1$s”</string>
+    <string name="rules_quick_do">Then</string>
+    <string name="rules_quick_pick_folder">Choose a folder</string>
+    <string name="rules_quick_apply">Also apply now to the messages in Inbox</string>
+    <string name="rules_quick_more">More options</string>
+    <string name="rules_quick_saved">Rule saved</string>
+    <string name="rules_quick_saved_none">Rule saved. No messages in Inbox matched it.</string>
+    <string name="rules_quick_saved_changed">Rule saved. It changed meanwhile, so nothing was run on the Inbox.</string>
+    <string name="rules_quick_saved_not_run">Rule saved, but it couldn’t be run on the Inbox now.</string>
+    <string name="rules_quick_gone">This message is no longer here</string>
+    <string name="rules_quick_nothing">This message has nothing a rule could match.</string>
+    <plurals name="rules_quick_delete_confirm">
+        <item quantity="one">Delete %d message now and every new one that matches?</item>
+        <item quantity="other">Delete %d messages now and every new one that matches?</item>
+    </plurals>
+    <string name="rules_quick_delete_confirm_unknown">Delete the messages that match now and every new one that matches?</string>
     <string name="rules_preview_show_all">Show all</string>
-    <string name="rules_sender_hidden_chars">This sender’s address has hidden characters, so a rule can’t match it.</string>
+    <!-- #3019: General › Writing. On by default: Send and Schedule ask "Forgot the attachment?" when the message mentions a file and none is attached. -->
+    <string name="settings_attachment_reminder">Remind me about forgotten attachments</string>
+    <string name="settings_attachment_reminder_summary">Ask before sending when the message mentions an attachment but has none</string>
+    <!-- #3019: other words Settings search finds the reminder by, comma-separated as the other search_syn_ strings. -->
+    <string name="search_syn_attachment_reminder">attachment, file, forgot, missing attachment</string>
+    <!-- Account page, Sign-in row: a JMAP account that signs in with an app token (#1854). -->
+    <string name="account_page_sign_in_token">Signs in with an app token</string>
+    <!-- #3020: the account page's row, and the title of its page, for the checks on who a message goes to: the note about recipients outside the account's own domains, and the question before a Reply all to many people. -->
+    <string name="settings_recipient_checks_header">Recipient checks</string>
+    <!-- #3020: settings_recipient_checks_header's summary when the outside note is off or the account has no own domains (a free-mail address by default). -->
+    <string name="settings_recipient_checks_off">No outside-recipient note</string>
+    <!-- #3020: shown on the recipient checks page when the account's settings can't be read. -->
+    <string name="settings_recipient_checks_failed">These settings can’t be read just now.</string>
+    <!-- #3020: the switch for Compose's note about To and Cc recipients outside the account's own domains. -->
+    <string name="settings_outside_note">Note outside recipients</string>
+    <!-- #3020: settings_outside_note's summary. -->
+    <string name="settings_outside_note_summary">While you write, say which To and Cc addresses are outside your domains. Sending is never blocked.</string>
+    <!-- #3020: the heading over the account's own domains. -->
+    <string name="settings_own_domains_header">Your domains</string>
+    <!-- #3020: under settings_own_domains_header. -->
+    <string name="settings_own_domains_summary">Addresses at these domains, or their subdomains, count as inside your organisation.</string>
+    <!-- #3020: in place of the list when the account has no own domains, as a free-mail address starts. -->
+    <string name="settings_own_domains_none">No domains yet: add your organisation’s to get the note.</string>
+    <!-- #3020: TalkBack's label for the button that removes one own domain. %1$s is the domain. -->
+    <string name="settings_own_domains_remove">Remove %1$s</string>
+    <!-- #3020: the label of the field where a domain is typed (corp.example). -->
+    <string name="settings_own_domains_add_label">Add a domain</string>
+    <!-- #3020: the button that adds the typed domain. -->
+    <string name="settings_own_domains_add">Add</string>
+    <!-- #3020: under the field when what was typed isn't a domain. -->
+    <string name="settings_own_domains_invalid">That isn’t a domain, like example.com.</string>
+    <!-- #3020: under the field when the list already has 100 domains. -->
+    <string name="settings_own_domains_too_many">That’s the most domains an account can have.</string>
+    <!-- #3020: under the field when the list couldn't be saved. -->
+    <string name="settings_own_domains_not_saved">Couldn’t save your domains. Try again.</string>
+    <!-- #3020: the button that puts the list back to the domain of the account's address (none for a free-mail address). -->
+    <string name="settings_own_domains_reset">Use the default</string>
+    <!-- #3020: the heading over the Reply all question's setting. -->
+    <string name="settings_reply_all_header">Reply all</string>
+    <!-- #3020: the choice of when the app asks before a Reply all. -->
+    <string name="settings_reply_all_ask">Ask before replying to many people</string>
+    <!-- #3020: the choice of settings_reply_all_ask that never asks. -->
+    <string name="settings_reply_all_never">Never ask</string>
+    <!-- #3020: a choice of settings_reply_all_ask. %1$d is how many people. -->
+    <plurals name="settings_reply_all_at">
+        <item quantity="one">At %1$d person or more</item>
+        <item quantity="other">At %1$d people or more</item>
+    </plurals>
 </resources>

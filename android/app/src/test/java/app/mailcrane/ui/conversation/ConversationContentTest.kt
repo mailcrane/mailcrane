@@ -1,15 +1,19 @@
 package app.mailcrane.ui.conversation
 
 import android.app.Application
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -18,11 +22,14 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.down
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.moveBy
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -33,6 +40,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.up
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
@@ -117,6 +125,94 @@ class ConversationContentTest {
             .performClick()
         assertEquals(setOf(2L), expanded)
         compose.onNodeWithText("Body 1").assertDoesNotExist()
+    }
+
+    /**
+     * #1870: a held expanded message, held by a button as by a swipe, shows nothing of itself, header and body,
+     * and comes back whole when it is let go.
+     */
+    @Test
+    fun aHeldExpandedMessageHidesItsHeaderAndBodyUntilItIsLetGo() {
+        var held by mutableStateOf(emptySet<Long>())
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    held = held,
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        held = setOf(1L)
+        compose.waitForIdle()
+        // Gone from the semantics tree, so TalkBack can't reach its buttons either.
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+        // The header goes too: a button's Archive or Delete never swiped it, so nothing else would keep it away.
+        compose.onAllNodesWithTag(EXPANDED_HEADER).assertCountEquals(0)
+        // The collapsed row is unaffected.
+        compose.onNodeWithContentDescription("Bob", substring = true).assertIsDisplayed()
+        held = emptySet()
+        compose.waitForIdle()
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.onNodeWithText("Body 1").assertIsDisplayed()
+        compose.onAllNodesWithTag(EXPANDED_HEADER).assertCountEquals(1)
+    }
+
+    /** #1870: what the user opened in a card (loaded images, details, the quote) is still there after a hold. */
+    @Test
+    fun aHeldCardKeepsWhatTheUserOpenedInItWhenItIsLetGo() {
+        var held by mutableStateOf(emptySet<Long>())
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = {
+                        var imagesLoaded by rememberSaveable { mutableStateOf(false) }
+                        Text(
+                            if (imagesLoaded) "Images loaded" else "Images blocked",
+                            Modifier.testTag("body-${it.id}").clickable { imagesLoaded = true },
+                        )
+                    },
+                    held = held,
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").performClick()
+        compose.onNodeWithText("Images loaded").assertIsDisplayed()
+        held = setOf(1L)
+        compose.waitForIdle()
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+        held = emptySet()
+        compose.waitForIdle()
+        compose.onNodeWithText("Images loaded").assertIsDisplayed()
+    }
+
+    /** #1870: holding a collapsed message leaves an expanded one's body alone. */
+    @Test
+    fun aHeldCollapsedMessageLeavesAnotherBodyAlone() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    held = setOf(2L),
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
     }
 
     /** #1383: a fold says how many messages it holds, and a tap shows them as collapsed rows, loading no body. */
@@ -730,6 +826,162 @@ class ConversationContentTest {
         flagged.performTouchInput { swipeRight() }
         compose.mainClock.advanceTimeBy(1_000)
         assertEquals("a flag swipe springs back", flagStart, left(flagged), 1f)
+    }
+
+    /**
+     * #1870 QA: a swipe to Archive hides the expanded message's body from the release, while the header still
+     * slides, as the Archive button's hold does; it no longer waits for the swipe to settle. A swipe that keeps
+     * the row (Flag) leaves it, and so does one dragged back.
+     */
+    @Test
+    fun aSwipeToArchiveHidesTheExpandedBodyAtOnceAndAFlagSwipeLeavesIt() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { swipeRight() }
+        compose.mainClock.advanceTimeBy(100)
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { swipeLeft() }
+        // Released and still sliding: nothing has settled yet, so no hold has run.
+        compose.mainClock.advanceTimeBy(50)
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+    }
+
+    /** #1870 review: the body stays while the finger is down past the threshold, and goes at the release. */
+    @Test
+    fun theBodyStaysWhileTheFingerIsDownPastTheThresholdAndGoesAtTheRelease() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { Text("Body ${it.id}", Modifier.testTag("body-${it.id}")) },
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.9f, 0f))
+        }
+        compose.mainClock.advanceTimeBy(100)
+        compose.onNodeWithTag("body-1").assertIsDisplayed()
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { up() }
+        compose.mainClock.advanceTimeBy(50)
+        compose.onNodeWithTag("body-1").assertDoesNotExist()
+    }
+
+    /**
+     * #1870 review: a swipe's release leaves the card's own laid-out state alone, so a body still PENDING (its page
+     * not drawn) isn't counted as seen by its header alone: that would mark it read and release remote images.
+     */
+    @Test
+    fun aSwipesReleaseNeverCountsAHeaderOnlyCardAsSeen() {
+        val shown = mutableMapOf<Long, Boolean>()
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    onToggle = {},
+                    expandedBody = { m ->
+                        val scope = this
+                        shown[m.id] = scope.shown
+                        LaunchedEffect(Unit) { scope.onLaidOut(LaidOut.PENDING) }
+                        Box(Modifier.fillMaxWidth().height(600.dp).testTag("body-${m.id}"))
+                    },
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertEquals("its page isn't drawn: not seen", false, shown[1L])
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag(EXPANDED_HEADER).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(50)
+        assertEquals("released: still not seen", false, shown[1L])
+        compose.mainClock.advanceTimeBy(2_000)
+        assertEquals("settled: still not seen", false, shown[1L])
+    }
+
+    /**
+     * #2905: the core reads at most the newest 500 messages of a conversation, with up to 250 older unread ones
+     * (#2905 review). A read of 500 to 749 says older read ones are left out, in one line from the string resource;
+     * one of 750 says unread ones may be too; 499 says nothing. The bounds are written as numbers here.
+     */
+    @Test
+    fun aRowAboveTheOldestShownSaysHowManyAreLeftOut() {
+        // What the core said the read left out (#2935): none for a conversation of exactly 500.
+        var older by mutableStateOf(OlderMessages())
+        var taps = 0
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Flood",
+                    messages = (1L..500L).map { message(it, "Ana", "Re: Flood") },
+                    onBack = {},
+                    expanded = setOf(500L),
+                    expandedBody = { Text("Body ${it.id}") },
+                    older = older,
+                    onShowOlder = { taps++ },
+                )
+            }
+        }
+        compose.onAllNodesWithTag(OLDER_ROW).assertCountEquals(0)
+
+        // 501: one left out, and the newest is still the one opened (#2931).
+        older = OlderMessages(leftOut = 1)
+        compose.waitForIdle()
+        compose.onNodeWithText("Body 500").assertIsDisplayed()
+        compose.onNodeWithTag("conversation").performScrollToIndex(0)
+        compose.onNodeWithTag(OLDER_ROW).assertIsDisplayed()
+        compose.onNodeWithText("Show 1 older message").assertIsDisplayed()
+        compose.onNode(hasClickLabel("Show older messages")).performClick()
+        assertEquals(1, taps)
+
+        older = OlderMessages(leftOut = 700, pages = 1)
+        compose.waitForIdle()
+        compose.onNodeWithText("Show 700 older messages").assertIsDisplayed()
+
+        // Reading: no second tap while a page is on its way.
+        older = OlderMessages(leftOut = 700, pages = 1, loading = true)
+        compose.waitForIdle()
+        compose.onNodeWithTag(OLDER_ROW).assertHasNoClickAction()
+
+        older = OlderMessages(leftOut = 700, pages = 1, failed = true)
+        compose.waitForIdle()
+        compose.onNodeWithText("Couldn’t load older messages. Tap to try again.").performClick()
+        assertEquals(2, taps)
+
+        // At the ceiling the row only says how many aren't shown.
+        older = OlderMessages(leftOut = 9_250, pages = CONVERSATION_MAX_PAGES)
+        compose.waitForIdle()
+        compose.onNodeWithText("9250 older messages aren’t shown here").assertIsDisplayed()
+        compose.onNodeWithTag(OLDER_ROW).assertHasNoClickAction()
+
+        // All paged in: the row goes.
+        older = OlderMessages(leftOut = 0, pages = 3)
+        compose.waitForIdle()
+        compose.onAllNodesWithTag(OLDER_ROW).assertCountEquals(0)
     }
 
     // Where the row is, unclipped: a row swiped off the screen has a negative x.

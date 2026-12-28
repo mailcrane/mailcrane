@@ -150,10 +150,14 @@ internal fun UnsubscribeDialog(
     // before the browser opens the page or the core posts to it.
     val web = method == UnsubscribeMethod.ONE_CLICK || method == UnsubscribeMethod.WEB
     val check = if (web) remember(info.webUrl, linkCheck) { linkCheck(info.webUrl.orEmpty()) } else null
-    val host = check?.displayHost.orEmpty()
+    // The sender writes the host, so a very long one is cut as the link preview cuts it (#3127).
+    val host = shownLink(check?.displayHost.orEmpty())
     // A page the core can't read isn't named at all (#2582 review): only its warning is shown, with nothing to confirm.
     // The core offers no such page (options_from_raw_for keeps only URIs the url crate parses), so this is a guard.
-    val unusable = check?.warnings?.contains(LinkWarning.UnsupportedScheme) == true
+    // A browser page over the cap can't be opened either (#3127): the core posts a one-click itself, so only WEB stops.
+    val tooLong = method == UnsubscribeMethod.WEB && tooLongToOpen(info.webUrl.orEmpty())
+    val unusable = tooLong || check?.warnings?.contains(LinkWarning.UnsupportedScheme) == true
+    val warnings = check?.warnings.orEmpty().filterNot { tooLong && it == LinkWarning.TooLong }
     val explanation =
         when (method) {
             UnsubscribeMethod.ONE_CLICK -> stringResource(R.string.unsubscribe_how_one_click, ltrIsolate(host))
@@ -166,8 +170,15 @@ internal fun UnsubscribeDialog(
         title = { Text(stringResource(R.string.unsubscribe_confirm_title, isolate(sender))) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (tooLong) {
+                    Text(
+                        stringResource(R.string.link_warning_too_long_to_open),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (!unusable) Text(explanation)
-                for (warning in check?.warnings.orEmpty()) {
+                for (warning in warnings) {
                     Text(
                         warningText(warning, host),
                         style = MaterialTheme.typography.bodyMedium,

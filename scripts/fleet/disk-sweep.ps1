@@ -823,10 +823,34 @@ function Get-UnsafeReason([string] $Path, [string] $Head, [string] $Branch) {
     return "no merged or closed PR for $Branch"
 }
 
+# The paths git still lists as worktrees (git worktree list --porcelain, one call per sweep, #2067), normalised:
+# backslashes, no trailing one, lower case. $null when the call failed: then no folder counts as named.
+$script:listedWorktrees = $null
+$script:listedLoaded = $false
+function Test-WorktreeListed([string] $Path) {
+    if (-not $script:listedLoaded) {
+        $script:listedLoaded = $true
+        $out = @(Invoke-Git @('-C', $repoDir, 'worktree', 'list', '--porcelain'))
+        if ($LASTEXITCODE -eq 0) {
+            $set = @{}
+            foreach ($l in $out) {
+                if ($l -match '^worktree\s+(.+?)\s*$') { $set[$Matches[1].Replace('/', '\').TrimEnd('\').ToLowerInvariant()] = $true }
+            }
+            $script:listedWorktrees = $set
+        }
+    }
+    if ($null -eq $script:listedWorktrees) { return $false }
+    return $script:listedWorktrees.ContainsKey($Path.Replace('/', '\').TrimEnd('\').ToLowerInvariant())
+}
+
 # Why an agent worktree stays, or '' when it can go: each check in the spec's order (#1952).
 function Get-AgentKeepReason([string] $Path) {
     $dotGit = Join-Path $Path '.git'
-    if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) { return 'not a linked worktree (no .git file)' }
+    if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) {
+        # git worktree remove deletes .git early and stops at a locked file: git still lists such a folder (#2067).
+        if (Test-WorktreeListed $Path) { return 'half-removed (no .git left; a git worktree remove stopped part-way; after checking, delete the folder, then git worktree prune)' }
+        return 'not a linked worktree (no .git file)'
+    }
     # git writes the gitdir line as UTF-8; 5.1 would read it in the ANSI code page.
     $line = "$(Get-Content -LiteralPath $dotGit -TotalCount 1 -Encoding UTF8 -ErrorAction SilentlyContinue)"
     if ($line -notmatch '^gitdir:\s*(.+?)\s*$') { return 'not a linked worktree (.git names no gitdir)' }

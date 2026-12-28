@@ -98,6 +98,34 @@ impl SyncEngine {
     pub fn downloading_in_background(&self, account_id: Option<i64>) -> bool {
         self.prefetch.downloading(account_id.map(AccountId))
     }
+
+    /// Whether a background download runs now that will index the text of
+    /// messages a search for `query` has not looked into (#2144): true when
+    /// the folder of a running download, for `account_id` or with `None` for
+    /// any account, holds a message that search counts as unsearched
+    /// (`search_unsearched_count` counted for that folder's rows only, with the
+    /// query's own filters; a copy searched in another folder leaves the
+    /// message out, as it does from the search's count) and whose text is
+    /// still to come: a row dropped for the budget (#2890) isn't indexed by a
+    /// run, so it doesn't count. A run covers only the folder it was started for, so
+    /// "Still indexing." is honest only then; a run for another folder
+    /// leaves the count as it is. False when the database can't be read.
+    /// A `BackgroundDownloadEnded` event says when a run ends.
+    pub fn indexing_text_for_query(&self, account_id: Option<i64>, query: String) -> bool {
+        let account = account_id.map(AccountId);
+        let folders = self.prefetch.downloading_folders(account);
+        if folders.is_empty() {
+            return false;
+        }
+        let Ok(store) = Store::open(&self.db_path) else {
+            return false;
+        };
+        let query = mailcrane_core::search::parse_query(&query);
+        folders.into_iter().any(|folder| {
+            mailcrane_core::search::unsearched_count_in_folder(&store, account, folder, &query)
+                .is_ok_and(|n| n > 0)
+        })
+    }
 }
 
 /// One account's writer lock (issue #282) and who is waiting for it. The
@@ -217,6 +245,12 @@ impl AccountGate {
         let holder = || match self.write_lock.heard() {
             Some((shown, bytes)) => Some(((true, shown, 0), bytes)),
             None => {
+                // At work with no count (#2386 review): its count is the
+                // clock, so each look finds progress. Every such step has
+                // a limit of its own.
+                if let Some(shown) = self.write_lock.shows_busy() {
+                    return Some(((true, shown, 1), busy_clock()));
+                }
                 let shown = self.write_lock.shows_pooled()?;
                 pooled().map(|(owner, bytes)| ((false, shown, owner), bytes))
             }
@@ -227,6 +261,12 @@ impl AccountGate {
         self.write_lock.show_heard(None);
         deadline.heard();
         Some(guard)
+    }
+
+    /// Shows that the holder is at work with no byte count (#2386 review):
+    /// see [`WriteLock::show_busy`]. By the holder only.
+    pub(crate) fn show_busy(&self) {
+        self.write_lock.show_busy();
     }
 
     /// Shows the bytes the holder's own connection has heard to calls
@@ -263,6 +303,33 @@ impl AccountGate {
     fn lock_background(&self) -> tokio::sync::MutexGuard<'_, ()> {
         super::pool::check_lock_order();
         self.write_lock.blocking_lock()
+    }
+
+    /// Lets others have the lock between two server calls of one background
+    /// batch (#2458): drops `held`, waits while a call the user waits for
+    /// is announced (it takes the lock first; so does anyone already
+    /// queued, the lock being fair), then takes the lock again, and shows
+    /// `received` as the bytes the holder has heard. Answers whether the
+    /// batch goes on: `false` once `stop` says so, which it is asked
+    /// before the wait, during it and after the lock is back. The lock is
+    /// held again on return in every case, so what the batch has read is
+    /// written under it. No database transaction or pooled connection may
+    /// be held across it (lock order: this lock first).
+    pub(super) async fn between_calls<'a>(
+        &'a self,
+        held: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
+        received: &Arc<AtomicU64>,
+        stop: impl Fn() -> bool,
+    ) -> bool {
+        drop(held.take());
+        while self.foreground_waiting() && !stop() {
+            tokio::time::sleep(GIVE_WAY_POLL).await;
+        }
+        super::pool::check_lock_order();
+        let guard = self.write_lock.lock().await;
+        self.write_lock.show_heard(Some(received.clone()));
+        *held = Some(guard);
+        !stop()
     }
 
     /// Whether a call the user waits for wants the lock.
@@ -305,6 +372,17 @@ impl AccountGate {
 #[cfg(test)]
 pub(crate) type AnnounceHook = Box<dyn Fn() + Send + Sync>;
 
+/// Milliseconds since the first call: the count of a holder that is busy,
+/// which grows between any two looks (#2386 review).
+fn busy_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX).saturating_add(1)
+}
+
 /// Counts a waiting call while it lives; see [`AccountGate::announce`].
 pub(crate) struct Waiting<'a>(&'a AtomicUsize);
 
@@ -338,6 +416,8 @@ pub(crate) fn gate_for(
 /// A running download thread.
 struct Running {
     thread: JoinHandle<()>,
+    /// The folder this run downloads (#2144): a run covers that folder only.
+    folder: FolderId,
     /// Set to stop this thread alone after its current batch (#1452).
     cancel: Arc<AtomicBool>,
     /// Set by the thread once it is done downloading, just before it says
@@ -460,6 +540,17 @@ impl Prefetcher {
         }
     }
 
+    /// The folders the running downloads cover (#2144), for `account`, or
+    /// with `None` for every account: the runs [`Self::downloading`] counts.
+    pub(crate) fn downloading_folders(&self, account: Option<AccountId>) -> Vec<FolderId> {
+        let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        running
+            .iter()
+            .filter(|(id, run)| account.is_none_or(|a| a.0 == **id) && run.downloading())
+            .map(|(_, run)| run.folder)
+            .collect()
+    }
+
     fn limits(&self) -> PrefetchLimits {
         *self.limits.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -495,7 +586,14 @@ impl Prefetcher {
                     && text_index::candidates(&store, job.folder, 1, &HashSet::new())
                         .is_ok_and(|t| !t.is_empty())
             };
-            bodies.is_ok_and(|b| !b.is_empty()) || texts()
+            // An account left over its text budget (a run killed between a
+            // batch and its enforcement) is brought back within it (#2124).
+            let over = || {
+                store
+                    .indexed_text_bytes(job.account)
+                    .is_ok_and(|bytes| bytes > self.limits().text_budget)
+            };
+            bodies.is_ok_and(|b| !b.is_empty()) || texts() || over()
         });
         if !has_work {
             return;
@@ -511,6 +609,7 @@ impl Prefetcher {
             return;
         }
         let account = job.account.0;
+        let folder = job.folder;
         let prefetcher = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
@@ -543,6 +642,7 @@ impl Prefetcher {
                 account,
                 Running {
                     thread,
+                    folder,
                     cancel,
                     ended,
                     ending,
@@ -577,6 +677,35 @@ impl Prefetcher {
             }
             std::thread::sleep(GIVE_WAY_POLL);
         }
+    }
+
+    /// Records a run for `folder` that downloads until the returned sender
+    /// is used or dropped (tests, #2144): a run held with no server and no
+    /// clock.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        self.running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                account.0,
+                Running {
+                    thread,
+                    folder,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    ended: Arc::new(AtomicBool::new(false)),
+                    ending: Vec::new(),
+                },
+            );
+        release
     }
 
     /// Whether a download thread is held for `account` (tests).
@@ -690,6 +819,7 @@ impl Link<'_> {
         store: &Store,
         batch: &[Candidate],
         received: &Arc<AtomicU64>,
+        between: &mut impl AsyncFnMut() -> bool,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
         let (remote_name, uidvalidity) = match self {
             Link::Imap {
@@ -699,7 +829,7 @@ impl Link<'_> {
             Link::Jmap(syncer, _) => {
                 return runtime.block_on(mailcrane_jmap::counting_reads(
                     received.clone(),
-                    syncer.text_batch(batch),
+                    syncer.text_batch_between(batch, between),
                 ));
             }
         };
@@ -832,6 +962,9 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
     let mut texts_tried: HashSet<MessageId> = HashSet::new();
     let index_text = indexes_text(&store, job.account);
     let mut link: Option<Link<'_>> = None;
+    // Text saved but not announced yet: the account is over its budget, and
+    // the drop that follows announces it (#2124).
+    let mut untold = false;
     loop {
         if cancel.load(Ordering::SeqCst) || !prefetcher.allows() {
             break;
@@ -843,10 +976,31 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         }
         // Lock order: WriteLock here, then the pooled connection in
         // `Link::batch`.
-        let guard = job.gate.lock_background();
+        let mut guard = Some(job.gate.lock_background());
         if job.gate.foreground_waiting() {
             drop(guard);
             continue;
+        }
+        // Past the budget the oldest text goes first, one chunk a pass under
+        // the lock, so a stop or a call the user waits for gets in between
+        // two (#2124, #2891 review). It runs before the next batch, so
+        // nothing is told of text the budget would drop.
+        if over_budget(&store, job.account, limits.text_budget) {
+            match store.enforce_text_budget_chunk(job.account, limits.text_budget) {
+                Ok(dropped) if dropped > 0 => {
+                    drop(guard);
+                    untold = false;
+                    listener.on_event(events::CoreEvent::MessagesChanged {
+                        folder_id: job.folder,
+                    });
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log_failure("prefetch", &CoreSyncError::from(e), None);
+                    break;
+                }
+            }
         }
         // Bodies first, asked again each batch: new mail's bodies come
         // before the text pass's next batch.
@@ -860,6 +1014,35 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             }
             let wanted = u32::try_from(batch_size).unwrap_or(u32::MAX).min(left);
             todo = text_index::candidates(&store, job.folder, wanted, &texts_tried);
+        }
+        // Past the account's byte budget the oldest text is not fetched
+        // at all (#2124): the rest of the run, newest first, goes on.
+        if text {
+            if let Ok(batch) = &todo {
+                let batch = batch.get(..batch.len().min(batch_size)).unwrap_or_default();
+                match text_index::within_budget(
+                    &store,
+                    job.account,
+                    job.folder,
+                    limits.text_budget,
+                    batch,
+                ) {
+                    Ok((take, skipped)) => {
+                        texts_tried.extend(skipped.iter().copied());
+                        if take.is_empty() && !skipped.is_empty() {
+                            // Nothing to fetch: the left-out messages end
+                            // "still indexing"; ask for the next ones.
+                            drop(guard);
+                            listener.on_event(events::CoreEvent::MessagesChanged {
+                                folder_id: job.folder,
+                            });
+                            continue;
+                        }
+                        todo = Ok(take);
+                    }
+                    Err(e) => todo = Err(e),
+                }
+            }
         }
         let todo = match todo {
             Ok(todo) => todo,
@@ -894,14 +1077,27 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             Link::Imap { .. } => None,
         };
         let result = if text {
-            open.text_batch(&runtime, job, &store, batch, &received)
+            // The text pass's JMAP calls each take the lock for one call:
+            // between two, a call the user waits for gets it (#2458).
+            let mut between = async || {
+                job.gate
+                    .between_calls(&mut guard, &received, || {
+                        cancel.load(Ordering::SeqCst) || !prefetcher.allows()
+                    })
+                    .await
+            };
+            open.text_batch(&runtime, job, &store, batch, &received, &mut between)
         } else {
             open.batch(&runtime, job, &store, batch, limits.max_size, &received)
         };
         drop(guard);
         // Some bodies may be saved even when a later one failed.
         let changed = !matches!(&result, Ok(o) if o.saved == 0);
-        if changed {
+        // Past the budget the oldest text goes before anyone is told
+        // (#2124): the next pass drops it and tells.
+        if changed && over_budget(&store, job.account, limits.text_budget) {
+            untold = true;
+        } else if changed {
             listener.on_event(events::CoreEvent::MessagesChanged {
                 folder_id: job.folder,
             });
@@ -920,6 +1116,21 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             }
         }
     }
+    // A run stopped while over its budget leaves the rest to the next run,
+    // whose start sees the account over it (#2124); what it saved is told.
+    if untold {
+        listener.on_event(events::CoreEvent::MessagesChanged {
+            folder_id: job.folder,
+        });
+    }
+}
+
+/// Whether the search text of `account` is over `budget` bytes (#2124). A
+/// failed read counts as not over: the next pass or run checks again.
+fn over_budget(store: &Store, account: AccountId, budget: u64) -> bool {
+    store
+        .indexed_text_bytes(account)
+        .is_ok_and(|bytes| bytes > budget)
 }
 
 /// Starts background downloads when live updates report changes in the

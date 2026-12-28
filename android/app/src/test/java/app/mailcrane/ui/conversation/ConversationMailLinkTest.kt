@@ -1,6 +1,8 @@
 package app.mailcrane.ui.conversation
 
 import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
@@ -41,14 +43,21 @@ class ConversationMailLinkTest {
     private fun TestScope.cardDoes(
         effect: MessageEffect,
         accountId: Long? = 7,
-    ): Outcome = act { composeTo, notify -> cardEffect(effect, accountId, app, app.resources, notify, composeTo) }
+        context: Context = app,
+    ): Outcome = act { composeTo, notify -> cardEffect(effect, accountId, context, app.resources, notify, composeTo) }
 
     private fun TestScope.readerDoes(
         url: String,
         accountId: Long? = 7,
     ): Outcome =
         act { composeTo, notify ->
-            followLink(url, accountId, app, composeTo) {
+            followLink(
+                url,
+                accountId,
+                app,
+                composeTo,
+                cantOpen = { notify(app.resources.getString(R.string.link_cant_open)) },
+            ) {
                 notify(app.resources.getString(R.string.share_link_refused))
             }
         }
@@ -136,6 +145,27 @@ class ConversationMailLinkTest {
             assertEquals(Intent.ACTION_VIEW, outcome.started?.action)
             assertEquals(Uri.parse("https://example.com/a"), outcome.started?.data)
             assertTrue(outcome.composed.isEmpty())
+        }
+
+    @Test
+    fun aWebLinkTheSystemRefusesSaysSoInsteadOfCrashing() =
+        runTest {
+            // #3127: the binder refuses an intent too large for it, and the platform rethrows a RuntimeException.
+            val refusing =
+                object : ContextWrapper(app) {
+                    override fun startActivity(intent: Intent?): Unit = throw RuntimeException("binder")
+                }
+            val outcome = cardDoes(MessageEffect.OpenLink("https://example.com/a"), context = refusing)
+            assertEquals(app.getString(R.string.link_cant_open), outcome.snackbar)
+        }
+
+    @Test
+    fun aWebLinkOverTheCapIsNeverOpenedAndSaysSo() =
+        runTest {
+            val outcome = cardDoes(MessageEffect.OpenLink("https://example.com/" + "a".repeat(600_000)))
+            assertNull(outcome.started)
+            assertEquals(app.getString(R.string.link_cant_open), outcome.snackbar)
+            assertEquals(outcome, readerDoes("https://example.com/" + "a".repeat(600_000)))
         }
 
     @Test

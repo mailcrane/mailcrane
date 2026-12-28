@@ -1,6 +1,7 @@
 package app.mailcrane.ui.account
 
 import app.mailcrane.core.ConnectionSecurity
+import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.JmapAccountSetup
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.MailcraneCore
@@ -17,8 +18,15 @@ internal class FakeSetupCore(
 
     override fun isGmailAddress(email: String) = email.endsWith("@gmail.com")
 
-    override fun googleOAuthProvider() =
-        OAuthProviderConfig(
+    /** How many times the browser's provider was asked for: a refused name never gets that far (#1839). */
+    var providerCalls = 0
+
+    /** The core's rule for a name, as far as these tests need it: an override is refused. */
+    override fun checkSenderName(name: String) = if ('\u202E' in name) FieldProblem.INVALID_CHARACTERS else null
+
+    override fun googleOAuthProvider(): OAuthProviderConfig {
+        providerCalls++
+        return OAuthProviderConfig(
             id = "google",
             authorizationEndpoint = "https://accounts.example.org/auth",
             tokenEndpoint = "https://oauth2.example.org/token",
@@ -27,6 +35,7 @@ internal class FakeSetupCore(
             redirectUri = "app.mailcrane:/oauth2redirect",
             extraAuthParams = emptyList(),
         )
+    }
 
     override suspend fun addAccountGoogle(
         signInId: String,

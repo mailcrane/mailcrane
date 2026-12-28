@@ -1019,7 +1019,10 @@ class SelfReviewTests(unittest.TestCase):
 
     def test_remarks_inside_the_brackets_fail_and_say_where_they_go(self):
         problem = self.problem("Self-review: done (8 findings, 6 fixed, 1 kept)")
-        self.assertIn("Self-review: done (<n> findings, <m> fixed)", problem)
+        self.assertIn("Self-review: done (<level>, <n> findings, <m> fixed)", problem)
+        self.assertIn("without a level is accepted", problem)
+        self.assertIn("BEFORE you push", problem)
+        self.assertNotIn("exactly this form", problem)
         self.assertIn("next line", problem)
 
     def test_the_pattern_is_not_loosened(self):

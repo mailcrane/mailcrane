@@ -805,6 +805,18 @@ impl Mailbox {
     /// Appends a message with `flags` to an existing folder, as `APPEND`
     /// does. Returns its UID, or `None` if the folder doesn't exist.
     pub async fn append(&self, folder: &str, raw: Vec<u8>, flags: Vec<String>) -> Option<u32> {
+        self.append_dated(folder, raw, flags, None).await
+    }
+
+    /// [`Mailbox::append`] with the internal date the client gave (RFC 9051
+    /// §6.3.12), or now without one.
+    pub async fn append_dated(
+        &self,
+        folder: &str,
+        raw: Vec<u8>,
+        flags: Vec<String>,
+        internal_date: Option<u64>,
+    ) -> Option<u32> {
         let mut inner = self.inner.lock().await;
         let target = inner.folders.get_mut(folder)?;
         let uid = target.next_uid;
@@ -817,7 +829,7 @@ impl Mailbox {
             corrupt_envelope: false,
             nil_body: false,
             modseq,
-            internal_date: unix_now(),
+            internal_date: internal_date.unwrap_or_else(unix_now),
         });
         drop(inner);
         self.notify.notify_waiters();

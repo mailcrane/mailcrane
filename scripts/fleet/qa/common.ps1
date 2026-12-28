@@ -38,6 +38,13 @@ function Resolve-QaDevice([string] $Serial, [string] $Config, [switch] $AllowOff
     return $Serial
 }
 
+# A gh call's output lines, or $null when gh failed (install-pr.ps1 and install-main.ps1).
+function Invoke-GhLines([string[]] $GhArgs) {
+    $r = Invoke-Native $ghExe $GhArgs
+    if ($r.Code -ne 0) { return $null }
+    return @($r.Out -split "`n")
+}
+
 # Whether the debug app has the focus: dumpsys window's mCurrentFocus names app.mailcrane.debug.
 function Test-Foreground([string] $Serial) {
     $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
