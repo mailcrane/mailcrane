@@ -136,6 +136,9 @@ data class GroupSettings(
     val swipe: SwipeSettings = SwipeSettings(),
     val undoSendSeconds: Int? = DEFAULT_UNDO_SEND_SECONDS,
     val onUndoSendChange: (Int) -> Unit = {},
+    /** "Remind me about forgotten attachments" (#3019). */
+    val attachmentReminder: Boolean? = true,
+    val onAttachmentReminderChange: (Boolean) -> Unit = {},
     val cleanLinks: Boolean? = true,
     val onCleanLinksChange: (Boolean) -> Unit = {},
     val confirmLinks: Boolean? = true,
@@ -189,6 +192,8 @@ fun SettingsGroupScreen(
                 settings.swipe,
                 settings.undoSendSeconds,
                 settings.onUndoSendChange,
+                settings.attachmentReminder,
+                settings.onAttachmentReminderChange,
                 sections,
                 onBack,
             )

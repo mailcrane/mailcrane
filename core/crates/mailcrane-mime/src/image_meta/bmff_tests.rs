@@ -1,0 +1,719 @@
+#![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+
+use super::super::tests::{assert_no_details, contains, fixture, removed};
+use super::super::{photo_details_status, strip_photo_details, PhotoDetails, Stripped};
+
+const HEIFS: [&str; 5] = [
+    "gps-xmp.heic",
+    "gps-xmp.avif",
+    "thumbnail.heic",
+    "sequence.heic",
+    "exif-in-idat.heic",
+];
+
+// ---------------------------------------------------------------- the oracle
+//
+// The boxes read the plain way, panicking on anything odd: the files here
+// are the generator's or the code under test's output, both well formed.
+
+#[derive(Clone, Copy, Debug)]
+struct B {
+    kind: [u8; 4],
+    start: usize,
+    payload: usize,
+    end: usize,
+}
+
+fn be(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |n, &b| n << 8 | u64::from(b))
+}
+
+/// The boxes from `from` to `to`, which must fill it exactly.
+fn walk(bytes: &[u8], from: usize, to: usize) -> Vec<B> {
+    let mut out = Vec::new();
+    let mut pos = from;
+    while pos < to {
+        let size = be(&bytes[pos..pos + 4]) as usize;
+        let kind = bytes[pos + 4..pos + 8].try_into().unwrap();
+        let (payload, end) = match size {
+            1 => (pos + 16, pos + be(&bytes[pos + 8..pos + 16]) as usize),
+            0 => (pos + 8, to),
+            n => (pos + 8, pos + n),
+        };
+        assert!(end <= to, "{} runs past its container", show(kind));
+        out.push(B {
+            kind,
+            start: pos,
+            payload,
+            end,
+        });
+        pos = end;
+    }
+    assert_eq!(pos, to, "the box sizes add up to the container");
+    out
+}
+
+fn show(kind: [u8; 4]) -> String {
+    String::from_utf8_lossy(&kind).into_owned()
+}
+
+fn top(bytes: &[u8]) -> Vec<B> {
+    walk(bytes, 0, bytes.len())
+}
+
+fn one(boxes: &[B], kind: &[u8; 4]) -> B {
+    let found: Vec<_> = boxes.iter().filter(|b| &b.kind == kind).collect();
+    assert_eq!(found.len(), 1, "one {}", show(*kind));
+    *found[0]
+}
+
+fn find(boxes: &[B], kind: &[u8; 4]) -> Option<B> {
+    boxes.iter().find(|b| &b.kind == kind).copied()
+}
+
+/// `meta`'s children (after its version and flags).
+fn meta_children(bytes: &[u8]) -> Vec<B> {
+    let meta = one(&top(bytes), b"meta");
+    walk(bytes, meta.payload + 4, meta.end)
+}
+
+/// Every item: its type and its bytes, read through `iinf` and `iloc`.
+fn items(bytes: &[u8]) -> BTreeMap<u32, (Vec<u8>, Vec<u8>)> {
+    let children = meta_children(bytes);
+    let mut kinds = BTreeMap::new();
+    let iinf = one(&children, b"iinf");
+    let skip = if bytes[iinf.payload] == 0 { 6 } else { 8 };
+    for infe in walk(bytes, iinf.payload + skip, iinf.end) {
+        let p = infe.payload;
+        let (id, at) = match bytes[p] {
+            2 => (be(&bytes[p + 4..p + 6]) as u32, p + 8),
+            3 => (be(&bytes[p + 4..p + 8]) as u32, p + 10),
+            v => panic!("infe version {v}"),
+        };
+        kinds.insert(id, bytes[at..at + 4].to_vec());
+    }
+    let idat = find(&children, b"idat");
+    let iloc = one(&children, b"iloc");
+    let p = iloc.payload;
+    let version = bytes[p];
+    let (offset_size, length_size) = ((bytes[p + 4] >> 4) as usize, (bytes[p + 4] & 15) as usize);
+    let base_size = (bytes[p + 5] >> 4) as usize;
+    let index_size = if version == 0 {
+        0
+    } else {
+        (bytes[p + 5] & 15) as usize
+    };
+    let mut at = p + 6;
+    let mut take = |n: usize| {
+        let v = be(&bytes[at..at + n]);
+        at += n;
+        v
+    };
+    let count = take(if version < 2 { 2 } else { 4 });
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let id = take(if version < 2 { 2 } else { 4 }) as u32;
+        let method = if version == 0 { 0 } else { take(2) & 15 };
+        assert_eq!(take(2), 0, "data in this file");
+        let base = take(base_size) as usize;
+        let mut data = Vec::new();
+        for _ in 0..take(2) {
+            take(index_size);
+            let start = base + take(offset_size) as usize;
+            let len = take(length_size) as usize;
+            let origin = match method {
+                0 => 0,
+                1 => idat.expect("an idat").payload,
+                m => panic!("construction method {m}"),
+            };
+            data.extend_from_slice(&bytes[origin + start..origin + start + len]);
+        }
+        let kind = kinds.remove(&id).expect("every located item is listed");
+        assert!(out.insert(id, (kind, data)).is_none());
+    }
+    assert!(kinds.is_empty(), "every listed item is located: {kinds:?}");
+    out
+}
+
+/// `iref`'s references: type, from, to.
+fn refs(bytes: &[u8]) -> Vec<([u8; 4], u32, Vec<u32>)> {
+    let children = meta_children(bytes);
+    let Some(iref) = find(&children, b"iref") else {
+        return Vec::new();
+    };
+    let w = if bytes[iref.payload] == 0 { 2 } else { 4 };
+    walk(bytes, iref.payload + 4, iref.end)
+        .into_iter()
+        .map(|r| {
+            let p = r.payload;
+            let from = be(&bytes[p..p + w]) as u32;
+            let n = be(&bytes[p + w..p + w + 2]) as usize;
+            let to = (0..n)
+                .map(|i| be(&bytes[p + w + 2 + i * w..p + w + 2 + (i + 1) * w]) as u32)
+                .collect();
+            assert_eq!(p + w + 2 + n * w, r.end);
+            (r.kind, from, to)
+        })
+        .collect()
+}
+
+/// `ipco`'s bytes and each item's property associations, raw.
+fn properties(bytes: &[u8]) -> (Vec<u8>, BTreeMap<u32, Vec<u8>>) {
+    let children = meta_children(bytes);
+    let iprp = one(&children, b"iprp");
+    let inner = walk(bytes, iprp.payload, iprp.end);
+    let ipco = one(&inner, b"ipco");
+    let ipma = one(&inner, b"ipma");
+    let p = ipma.payload;
+    let w = if bytes[p] == 0 { 2 } else { 4 };
+    let pw = if bytes[p + 3] & 1 == 1 { 2 } else { 1 };
+    let mut at = p + 8;
+    let mut map = BTreeMap::new();
+    for _ in 0..be(&bytes[p + 4..p + 8]) {
+        let id = be(&bytes[at..at + w]) as u32;
+        let n = bytes[at + w] as usize;
+        map.insert(id, bytes[at + w + 1..at + w + 1 + n * pw].to_vec());
+        at += w + 1 + n * pw;
+    }
+    assert_eq!(at, ipma.end);
+    (bytes[ipco.start..ipco.end].to_vec(), map)
+}
+
+/// Every chunk offset in the movie (stco and co64), in order.
+fn chunk_offsets(bytes: &[u8]) -> Vec<usize> {
+    fn visit(bytes: &[u8], b: B, out: &mut Vec<usize>) {
+        match &b.kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                for child in walk(bytes, b.payload, b.end) {
+                    visit(bytes, child, out);
+                }
+            }
+            b"stco" | b"co64" => {
+                let w = if &b.kind == b"co64" { 8 } else { 4 };
+                let n = be(&bytes[b.payload + 4..b.payload + 8]) as usize;
+                for i in 0..n {
+                    let at = b.payload + 8 + i * w;
+                    out.push(be(&bytes[at..at + w]) as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(moov) = find(&top(bytes), b"moov") {
+        visit(bytes, moov, &mut out);
+    }
+    out
+}
+
+fn is_metadata(kind: &[u8]) -> bool {
+    kind == b"Exif" || kind == b"mime"
+}
+
+// ---------------------------------------------------------------- the fixtures
+
+#[test]
+fn image_meta_bmff_fixtures_lose_exif_and_xmp_and_keep_every_image_item() {
+    for name in HEIFS {
+        let original = fixture(name);
+        assert_eq!(photo_details_status(&original), PhotoDetails::Has, "{name}");
+        let out = removed(&original);
+        assert_no_details(&out);
+        assert!(out.len() < original.len(), "{name} shrinks");
+        // The box sizes add up to the file, at every level the oracle reads.
+        top(&out);
+
+        let before = items(&original);
+        let after = items(&out);
+        let kept: BTreeMap<_, _> = before
+            .iter()
+            .filter(|(_, (kind, _))| !is_metadata(kind))
+            .map(|(id, v)| (*id, v.clone()))
+            .collect();
+        assert!(kept.len() < before.len(), "{name} had metadata items");
+        assert_eq!(after, kept, "{name}: the same image items, byte for byte");
+
+        // Properties (codec configuration, size, rotation, mirror) unchanged
+        // and still tied to the same items.
+        let (ipco_before, assoc_before) = properties(&original);
+        let (ipco_after, assoc_after) = properties(&out);
+        assert_eq!(ipco_after, ipco_before, "{name}: ipco");
+        let assoc_kept: BTreeMap<_, _> = assoc_before
+            .into_iter()
+            .filter(|(id, _)| kept.contains_key(id))
+            .collect();
+        assert_eq!(assoc_after, assoc_kept, "{name}: ipma");
+
+        // References keep only the items that stay.
+        let refs_kept: Vec<_> = refs(&original)
+            .into_iter()
+            .filter(|(_, from, _)| kept.contains_key(from))
+            .map(|(kind, from, to)| {
+                let to: Vec<u32> = to.into_iter().filter(|id| kept.contains_key(id)).collect();
+                (kind, from, to)
+            })
+            .filter(|(_, _, to)| !to.is_empty())
+            .collect();
+        assert_eq!(refs(&out), refs_kept, "{name}: iref");
+
+        // Nothing left to remove, and the same bytes a second time.
+        assert_eq!(strip_photo_details(&out), Stripped::Clean, "{name}");
+    }
+}
+
+#[test]
+fn image_meta_bmff_keeps_the_rotation_and_mirror() {
+    let out = removed(&fixture("gps-xmp.heic"));
+    assert!(contains(&properties(&out).0, b"\0\0\0\x09irot\x01"));
+    let out = removed(&fixture("gps-xmp.avif"));
+    assert!(contains(&properties(&out).0, b"\0\0\0\x09imir\x00"));
+}
+
+#[test]
+fn image_meta_bmff_drops_the_references_that_name_only_removed_items() {
+    // The image names its Exif and XMP (cdsc from the primary item): the
+    // reference goes with them.
+    assert_eq!(refs(&fixture("gps-xmp.avif")).len(), 1);
+    assert!(refs(&removed(&fixture("gps-xmp.avif"))).is_empty());
+    // The thumbnail and the grid's tiles stay.
+    assert_eq!(
+        refs(&removed(&fixture("thumbnail.heic"))),
+        vec![(*b"thmb", 2, vec![1])]
+    );
+    assert_eq!(
+        refs(&removed(&fixture("exif-in-idat.heic"))),
+        vec![(*b"dimg", 1, vec![2, 3])]
+    );
+}
+
+#[test]
+fn image_meta_bmff_moves_the_chunk_offsets_with_the_samples() {
+    let original = fixture("sequence.heic");
+    let out = removed(&original);
+    let before = chunk_offsets(&original);
+    let after = chunk_offsets(&out);
+    assert_eq!(before.len(), 3);
+    assert_eq!(after.len(), 3);
+    let samples: [&[u8]; 3] = [
+        b"SAMPLE-1-example",
+        b"SAMPLE-2-example",
+        b"VIDEO-SAMPLE-example",
+    ];
+    for ((old, new), sample) in before.iter().zip(&after).zip(samples) {
+        assert_eq!(&original[*old..old + sample.len()], sample);
+        assert_eq!(&out[*new..new + sample.len()], sample);
+    }
+    // The movie's and the tracks' user data and metadata are gone.
+    assert!(!contains(&out, b"udta"));
+    let moov = one(&top(&out), b"moov");
+    assert!(!contains(&out[moov.start..moov.end], b"meta"));
+}
+
+#[test]
+fn image_meta_bmff_drops_free_boxes_and_writes_a_64_bit_size_as_32() {
+    let original = fixture("gps-xmp.heic");
+    assert!(find(&top(&original), b"free").is_some());
+    assert!(find(&top(&removed(&original)), b"free").is_none());
+
+    let original = fixture("thumbnail.heic");
+    let mdat = one(&top(&original), b"mdat");
+    assert_eq!(mdat.payload - mdat.start, 16);
+    let out = removed(&original);
+    let mdat = one(&top(&out), b"mdat");
+    assert_eq!(mdat.payload - mdat.start, 8);
+}
+
+#[test]
+fn image_meta_bmff_reads_a_meta_box_before_the_ftyp() {
+    // Swapping the first two boxes leaves the mdat where it was, so every
+    // offset still holds.
+    let original = fixture("gps-xmp.heic");
+    let boxes = top(&original);
+    let (ftyp, meta) = (boxes[0], boxes[1]);
+    assert_eq!((&ftyp.kind, &meta.kind), (b"ftyp", b"meta"));
+    let mut swapped = original[meta.start..meta.end].to_vec();
+    swapped.extend_from_slice(&original[ftyp.start..ftyp.end]);
+    swapped.extend_from_slice(&original[meta.end..]);
+    let out = removed(&swapped);
+    assert_no_details(&out);
+    assert_eq!(top(&out)[0].kind, *b"meta");
+    assert_eq!(items(&out), items(&removed(&original)));
+}
+
+// ---------------------------------------------------------------- what it can't follow
+
+/// Where `gps-xmp.heic`'s `iloc` entries start (version 1, 4-byte offsets
+/// and lengths, no base offset: 16 bytes each, Exif then image then XMP).
+fn iloc_entry(bytes: &[u8], n: usize) -> usize {
+    let iloc = one(&meta_children(bytes), b"iloc");
+    iloc.payload + 8 + 16 * n
+}
+
+fn unreadable(bytes: &[u8], what: &str) {
+    assert_eq!(strip_photo_details(bytes), Stripped::Unreadable, "{what}");
+    assert_eq!(
+        photo_details_status(bytes),
+        PhotoDetails::Unreadable,
+        "{what}"
+    );
+}
+
+#[test]
+fn image_meta_bmff_items_it_cant_locate_are_unreadable() {
+    let original = fixture("gps-xmp.heic");
+
+    // Construction method 2: bytes from other items.
+    let mut bytes = original.clone();
+    bytes[iloc_entry(&original, 1) + 3] = 2;
+    unreadable(&bytes, "construction method 2");
+
+    // Data in another file.
+    let mut bytes = original.clone();
+    bytes[iloc_entry(&original, 1) + 5] = 1;
+    unreadable(&bytes, "a data reference");
+
+    // One item more than the box holds.
+    let mut bytes = original.clone();
+    let at = iloc_entry(&bytes, 0) - 1;
+    bytes[at] += 1;
+    unreadable(&bytes, "a broken iloc");
+
+    // The image's bytes inside the Exif's, wholly or in part.
+    let exif_offset = original[iloc_entry(&original, 0) + 8..][..4].to_vec();
+    let mut bytes = original.clone();
+    let at = iloc_entry(&bytes, 1) + 8;
+    bytes[at..at + 4].copy_from_slice(&exif_offset);
+    unreadable(&bytes, "an image inside the Exif");
+    let mut bytes = original.clone();
+    let start = u32::from_be_bytes(exif_offset.try_into().unwrap());
+    bytes[at..at + 4].copy_from_slice(&(start + 10).to_be_bytes());
+    unreadable(&bytes, "an image overlapping the Exif");
+
+    // An extent of no length, or past the mdat.
+    let mut bytes = original.clone();
+    let at = iloc_entry(&bytes, 1) + 12;
+    bytes[at..at + 4].copy_from_slice(&[0; 4]);
+    unreadable(&bytes, "an empty extent");
+    let mut bytes = original.clone();
+    bytes[at..at + 4].copy_from_slice(&[0, 0, 0x10, 0]);
+    unreadable(&bytes, "an extent past the mdat");
+
+    // An Exif item with no location: nothing says which bytes to cut.
+    let mut bytes = original.clone();
+    let at = iloc_entry(&bytes, 0);
+    bytes[at..at + 2].copy_from_slice(&[0, 9]);
+    unreadable(&bytes, "an Exif with no location");
+}
+
+/// The `n`th track's `minf` and `stbl` children in `sequence.heic`.
+fn track(bytes: &[u8], n: usize) -> (Vec<B>, Vec<B>) {
+    let inside = |b: B, kind: &[u8; 4]| one(&walk(bytes, b.payload, b.end), kind);
+    let moov = one(&top(bytes), b"moov");
+    let trak = walk(bytes, moov.payload, moov.end)
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+        .nth(n)
+        .unwrap();
+    let minf = inside(inside(trak, b"mdia"), b"minf");
+    let stbl = one(&walk(bytes, minf.payload, minf.end), b"stbl");
+    (
+        walk(bytes, minf.payload, minf.end),
+        walk(bytes, stbl.payload, stbl.end),
+    )
+}
+
+fn at(bytes: &[u8], what: &[u8]) -> usize {
+    bytes.windows(what.len()).position(|w| w == what).unwrap()
+}
+
+#[test]
+fn image_meta_bmff_tracks_it_cant_follow_are_unreadable() {
+    let original = fixture("sequence.heic");
+    let (minf, stbl) = track(&original, 0);
+
+    // A chunk with the Exif inside it: its offset can't move every sample.
+    let image = at(&original, b"HEVC-IMAGE-example-");
+    let samples = at(&original, b"SAMPLE-1-example");
+    assert!(image < samples);
+    let mut bytes = original.clone();
+    let stco = one(&stbl, b"stco");
+    let first = stco.payload + 8;
+    bytes[first..first + 4].copy_from_slice(&(image as u32 + 4).to_be_bytes());
+    let stsz = one(&stbl, b"stsz");
+    let size = stsz.payload + 12;
+    bytes[size..size + 4].copy_from_slice(&((samples - image) as u32).to_be_bytes());
+    unreadable(&bytes, "a chunk around the Exif");
+
+    // No sample sizes to tell where a chunk ends.
+    let mut bytes = original.clone();
+    bytes[stsz.start + 4..stsz.start + 8].copy_from_slice(b"abcd");
+    unreadable(&bytes, "no sample sizes");
+
+    // Samples in another file.
+    let mut bytes = original.clone();
+    let url = at(&original[..], b"url ");
+    assert!(one(&minf, b"dinf").payload < url);
+    bytes[url + 7] = 0;
+    unreadable(&bytes, "samples in another file");
+}
+
+#[test]
+fn image_meta_bmff_matches_xmp_by_its_media_type() {
+    assert!(super::is_xmp(b"application/rdf+xml"));
+    assert!(super::is_xmp(b"Application/RDF+XML"));
+    assert!(super::is_xmp(b"application/rdf+xml; charset=utf-8"));
+    assert!(super::is_xmp(b" application/rdf+xml ;charset=\"utf-8\""));
+    assert!(!super::is_xmp(b"application/rdf+xmlx"));
+    assert!(!super::is_xmp(b"text/plain"));
+
+    // The XMP item of gps-xmp.heic, its type in capitals, still goes.
+    let mut bytes = fixture("gps-xmp.heic");
+    let ty = at(&bytes, b"application/rdf+xml");
+    bytes[ty..ty + 19].copy_from_slice(b"Application/RDF+XML");
+    let out = removed(&bytes);
+    assert_no_details(&out);
+    assert!(!items(&out).values().any(|(kind, _)| is_metadata(kind)));
+}
+
+#[test]
+fn image_meta_bmff_bytes_no_item_claims_are_unreadable() {
+    // The Exif's location ends early: its last bytes (the GPS) would be
+    // left in mdat with no item pointing at them.
+    let original = fixture("gps-xmp.heic");
+    let mut bytes = original.clone();
+    let len = iloc_entry(&original, 0) + 12;
+    let n = u32::from_be_bytes(original[len..len + 4].try_into().unwrap());
+    bytes[len..len + 4].copy_from_slice(&(n - 10).to_be_bytes());
+    unreadable(&bytes, "the end of an Exif no item claims");
+
+    // The same in idat: the grid description a byte short.
+    let original = fixture("exif-in-idat.heic");
+    let iloc = one(&meta_children(&original), b"iloc");
+    // Entries of 16 bytes, as in gps-xmp.heic: the grid is the second.
+    let len = iloc.payload + 8 + 16 + 12;
+    let mut bytes = original.clone();
+    assert_eq!(&original[len..len + 4], &[0, 0, 0, 8]);
+    bytes[len + 3] = 7;
+    unreadable(&bytes, "an idat byte no item claims");
+}
+
+#[test]
+fn image_meta_bmff_metadata_tracks_and_descriptions_are_unreadable() {
+    // A timed metadata track: a location for every frame.
+    let original = fixture("sequence.heic");
+    let mut bytes = original.clone();
+    let hdlr = at(&original, b"vide");
+    bytes[hdlr..hdlr + 4].copy_from_slice(b"meta");
+    unreadable(&bytes, "a timed metadata track");
+
+    // A user description property: written text.
+    let original = fixture("gps-xmp.heic");
+    let mut bytes = original.clone();
+    let irot = at(&original, b"irot");
+    bytes[irot..irot + 4].copy_from_slice(b"udes");
+    unreadable(&bytes, "a user description");
+
+    // A box this doesn't know, in meta and in a sample table.
+    let mut bytes = original.clone();
+    let iref = one(&meta_children(&original), b"iref");
+    bytes[iref.start + 4..iref.start + 8].copy_from_slice(b"abcd");
+    unreadable(&bytes, "an unknown box in meta");
+    let original = fixture("sequence.heic");
+    let (_, stbl) = track(&original, 0);
+    let stsd = one(&stbl, b"stsd");
+    let mut bytes = original.clone();
+    bytes[stsd.start + 4..stsd.start + 8].copy_from_slice(b"abcd");
+    unreadable(&bytes, "an unknown box in a track");
+}
+
+#[test]
+fn image_meta_bmff_drops_vendor_boxes_in_meta() {
+    let original = fixture("gps-xmp.heic");
+    let mut bytes = original.clone();
+    let iref = one(&meta_children(&original), b"iref");
+    bytes[iref.start + 4..iref.start + 8].copy_from_slice(b"uuid");
+    let out = removed(&bytes);
+    assert!(find(&meta_children(&out), b"uuid").is_none());
+}
+
+#[test]
+fn image_meta_bmff_clears_a_burst_s_dates() {
+    let original = fixture("sequence.heic");
+    let mut bytes = original.clone();
+    let headers = [b"mvhd", b"tkhd", b"mdhd"];
+    for kind in headers {
+        let mut from = 0;
+        while let Some(n) = bytes[from..].windows(4).position(|w| w == kind) {
+            let payload = from + n + 4;
+            bytes[payload + 4..payload + 12]
+                .copy_from_slice(&[0x5e, 0x12, 0x34, 0x56, 0x5e, 0x12, 0x34, 0x57]);
+            from = payload;
+        }
+    }
+    assert!(contains(&bytes, &[0x5e, 0x12, 0x34, 0x56]));
+    let out = removed(&bytes);
+    assert!(!contains(&out, &[0x5e, 0x12, 0x34, 0x56]));
+    assert!(!contains(&out, &[0x5e, 0x12, 0x34, 0x57]));
+    assert_eq!(chunk_offsets(&out).len(), 3);
+}
+
+#[test]
+fn image_meta_bmff_sniffs_a_64_bit_ftyp() {
+    let mut bytes = b"\0\0\0\x01ftyp\0\0\0\0\0\0\0\x18heic\0\0\0\0".to_vec();
+    assert!(super::sniff(&bytes));
+    bytes[16..20].copy_from_slice(b"isom");
+    assert!(!super::sniff(&bytes));
+}
+
+#[test]
+fn image_meta_bmff_files_it_cant_follow_are_unreadable() {
+    let original = fixture("gps-xmp.heic");
+    let boxes = top(&original);
+
+    // An unknown brand beside a meta box.
+    let mut bytes = original.clone();
+    let ftyp = boxes[0];
+    for at in (ftyp.payload..ftyp.end).step_by(4) {
+        bytes[at..at + 4].copy_from_slice(b"abcd");
+    }
+    unreadable(&bytes, "an unknown brand");
+
+    // A box larger than the file, and a file cut inside its mdat.
+    let mut bytes = original.clone();
+    let mdat = one(&boxes, b"mdat");
+    let size = (mdat.end - mdat.start + 100) as u32;
+    bytes[mdat.start..mdat.start + 4].copy_from_slice(&size.to_be_bytes());
+    unreadable(&bytes, "a box larger than the file");
+    unreadable(&original[..original.len() - 10], "cut inside the mdat");
+
+    // A top-level box this doesn't know: a movie fragment.
+    let mut bytes = original.clone();
+    let free = one(&boxes, b"free");
+    bytes[free.start + 4..free.start + 8].copy_from_slice(b"moof");
+    unreadable(&bytes, "a movie fragment");
+
+    // Protected items.
+    let mut bytes = original.clone();
+    let hdlr = one(&meta_children(&original), b"hdlr");
+    bytes[hdlr.start + 4..hdlr.start + 8].copy_from_slice(b"ipro");
+    unreadable(&bytes, "protected items");
+
+    // The primary item is the Exif.
+    let mut bytes = original.clone();
+    let pitm = one(&meta_children(&original), b"pitm");
+    bytes[pitm.payload + 5] = 2;
+    unreadable(&bytes, "an Exif as the primary item");
+}
+
+#[test]
+fn image_meta_bmff_every_cut_off_file_is_unreadable() {
+    for name in HEIFS {
+        let original = fixture(name);
+        for cut in 12..original.len() {
+            assert_eq!(
+                strip_photo_details(&original[..cut]),
+                Stripped::Unreadable,
+                "{name} cut at {cut}"
+            );
+        }
+    }
+}
+
+fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn full(kind: &[u8; 4], version: u8, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![version, 0, 0, 0];
+    p.extend_from_slice(payload);
+    bx(kind, &p)
+}
+
+const FTYP_HEIC: &[u8] = b"\0\0\0\x14ftypheic\0\0\0\0mif1";
+
+#[test]
+fn image_meta_bmff_nesting_is_read_8_boxes_deep() {
+    for (traks, expected) in [(7, Stripped::Clean), (8, Stripped::Unreadable)] {
+        let mut inner = full(b"stco", 0, &[0; 4]);
+        for _ in 0..traks {
+            inner = bx(b"trak", &inner);
+        }
+        let mut bytes = b"\0\0\0\x14ftypmsf1\0\0\0\0mif1".to_vec();
+        bytes.extend(bx(b"moov", &inner));
+        assert_eq!(strip_photo_details(&bytes), expected, "{traks} tracks deep");
+    }
+}
+
+#[test]
+fn image_meta_bmff_reads_at_most_4096_items() {
+    for (count, expected) in [(4096u32, Stripped::Clean), (4097, Stripped::Unreadable)] {
+        let mut entries = count.to_be_bytes().to_vec();
+        for id in 1..=count {
+            let mut infe = (id as u16).to_be_bytes().to_vec();
+            infe.extend_from_slice(b"\0\0hvc1\0");
+            entries.extend(full(b"infe", 2, &infe));
+        }
+        let mut bytes = FTYP_HEIC.to_vec();
+        bytes.extend(full(b"meta", 0, &full(b"iinf", 1, &entries)));
+        assert_eq!(strip_photo_details(&bytes), expected, "{count} items");
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_video_is_not_a_photo() {
+    let mut bytes = b"\0\0\0\x18ftypisom\0\0\0\0isommp42".to_vec();
+    bytes.extend(bx(b"moov", &bx(b"udta", b"ExampleCam")));
+    bytes.extend(bx(b"mdat", b"VIDEO-example"));
+    assert_eq!(strip_photo_details(&bytes), Stripped::Clean);
+}
+
+// ---------------------------------------------------------------- hostile bytes
+
+fn check(bytes: &[u8]) -> Result<(), TestCaseError> {
+    if let Stripped::Removed(out) = strip_photo_details(bytes) {
+        prop_assert!(out.len() <= bytes.len());
+        prop_assert_ne!(&out[..], bytes);
+        prop_assert_eq!(strip_photo_details(&out), Stripped::Clean);
+    }
+    Ok(())
+}
+
+fn mutated() -> impl Strategy<Value = Vec<u8>> {
+    (
+        proptest::sample::select(HEIFS.to_vec()),
+        proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+    )
+        .prop_map(|(name, changes)| {
+            let mut bytes = fixture(name);
+            for (at, value) in changes {
+                let i = at.index(bytes.len());
+                bytes[i] = value;
+            }
+            bytes
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn image_meta_bmff_arbitrary_boxes_never_panic_grow_or_strip_twice(
+        rest in proptest::collection::vec(any::<u8>(), 0..2048),
+    ) {
+        let mut bytes = FTYP_HEIC.to_vec();
+        bytes.extend_from_slice(&rest);
+        check(&bytes)?;
+    }
+
+    #[test]
+    fn image_meta_bmff_changed_photos_never_panic_grow_or_strip_twice(bytes in mutated()) {
+        check(&bytes)?;
+    }
+}

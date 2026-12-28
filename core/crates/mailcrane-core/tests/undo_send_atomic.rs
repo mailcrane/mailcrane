@@ -82,6 +82,7 @@ fn queue_as(db: &Db, subject: &str, with_attachment: bool) -> OutboxId {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: db.account,
         to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],

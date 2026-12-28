@@ -22,6 +22,7 @@ import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.ui.components.first
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -54,7 +55,7 @@ private fun info(id: Long) =
         ),
     )
 
-private data class SuggestCall(
+internal data class SuggestCall(
     val accountId: Long?,
     val field: RuleField,
     val prefix: String,
@@ -70,7 +71,7 @@ private fun subjectDraft(text: String) =
 /** Rule [id] as the editor opens it, unchanged. */
 private fun opened(id: Long) = RuleDraft.of(info(id))
 
-private class FakeRules : RulesCore {
+internal class FakeRules : RulesCore {
     var rules = listOf(info(1), info(2))
     var locations = emptyList<RuleLocation>()
     var notices = emptyList<ServerRulesNotice>()
@@ -89,13 +90,25 @@ private class FakeRules : RulesCore {
 
     val saved = mutableListOf<RuleInput>()
 
+    /** The id [saveRule] answers; when set, the saved rule is listed under it (#2334). */
+    var saveReturns: Long? = null
+
+    /** [saveRule] waits for it when set (#2860 review). */
+    var saveGate: CompletableDeferred<Unit>? = null
+
+    /** The name the core stores for the one asked, as `rule_name` cleans it (#2860 review). */
+    var storedName: (String) -> String = { it }
+
     override suspend fun saveRule(
         id: Long?,
         rule: RuleInput,
     ): Long {
+        saveGate?.await()
         saveFailure?.let { throw it }
         saved += rule
-        return 0L
+        val made = saveReturns ?: return 0L
+        rules = rules + RuleInfo(made, rule.copy(name = storedName(rule.name)))
+        return made
     }
 
     /** What [suggestRuleValues] answers for a prefix, and the asks it got (#2333). */
@@ -154,7 +167,7 @@ private class FakeRules : RulesCore {
     }
 }
 
-private class FakeMailbox : MailboxCore {
+internal class FakeMailbox : MailboxCore {
     override val events = MutableSharedFlow<CoreEvent>()
     val synced = mutableListOf<Long>()
 
@@ -826,5 +839,123 @@ class RulesViewModelTest {
                 two.copy(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "alic"), ConditionDraft())),
             )
             assertNull(vm.suggestions.value)
+        }
+
+    private fun quickDraft() =
+        RuleDraft(
+            conditions = listOf(ConditionDraft(ConditionKind.FROM, "ann@example.org")),
+            actions = listOf(ActionDraft(ActionKind.ARCHIVE)),
+        )
+
+    private fun quickInput() =
+        RuleInput(
+            accountId = 7,
+            name = "Made up",
+            enabled = true,
+            matchAll = true,
+            stopProcessing = false,
+            conditions = listOf(RuleConditionInfo.From("ann@example.org")),
+            actions = listOf(RuleActionInfo.Archive),
+        )
+
+    @Test
+    fun aQuickSaveWithoutApplyNowSavesOneRuleAndMovesNothing() =
+        runTest {
+            val core = FakeRules().apply { saveReturns = 5 }
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            assertEquals(listOf(quickInput()), core.saved)
+            assertTrue(mailbox.counted.isEmpty())
+            assertTrue(mailbox.ran.isEmpty())
+            assertEquals(QuickSave.Done(R.string.rules_quick_saved to -1), vm.quick.value)
+        }
+
+    @Test
+    fun aQuickSaveWithApplyNowSavesCountsThenRunsTheSavedRule() =
+        runTest {
+            val core = FakeRules().apply { saveReturns = 5 }
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.saveQuick(quickDraft(), applyNow = true, inboxId = 10, madeUpName = "Made up")
+            assertEquals(listOf(quickInput()), core.saved)
+            assertEquals(listOf(5L to 10L), mailbox.counted)
+            assertEquals(listOf(5L to 10L), mailbox.ran)
+            assertEquals(QuickSave.Done(R.plurals.rules_ran to 50), vm.quick.value)
+        }
+
+    @Test
+    fun aQuickSaveThatMatchesNothingRunsNothing() =
+        runTest {
+            val core = FakeRules().apply { saveReturns = 5 }
+            val mailbox = FakeMailbox().apply { matches = 0 }
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.saveQuick(quickDraft(), applyNow = true, inboxId = 10, madeUpName = "Made up")
+            assertTrue(mailbox.ran.isEmpty())
+            assertEquals(QuickSave.Done(R.string.rules_quick_saved_none to -1), vm.quick.value)
+        }
+
+    @Test
+    fun aSecondQuickSaveWhileTheFirstIsDoneMakesNoSecondRule() =
+        runTest {
+            val core = FakeRules().apply { saveReturns = 5 }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            assertEquals(1, core.saved.size)
+            vm.quickClosed()
+            assertEquals(QuickSave.Idle, vm.quick.value)
+        }
+
+    @Test
+    fun aQuickSaveWhoseNameTheCoreCleansStillRuns() =
+        runTest {
+            // #2860 review: a made-up name with a hidden character came back cleaned, and nothing ran.
+            val core =
+                FakeRules().apply {
+                    saveReturns = 5
+                    storedName = { it.replace("\u200B", "") }
+                }
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.saveQuick(quickDraft(), applyNow = true, inboxId = 10, madeUpName = "Made\u200B up")
+            assertEquals(listOf(5L to 10L), mailbox.ran)
+            assertEquals(QuickSave.Done(R.plurals.rules_ran to 50), vm.quick.value)
+        }
+
+    @Test
+    fun aSaveLeftRunningByAClosedSheetMakesNoSecondRule() =
+        runTest {
+            // #2860 review: the next sheet's Save got past Idle, and the first save closed it with its note.
+            val core =
+                FakeRules().apply {
+                    saveReturns = 5
+                    saveGate = CompletableDeferred()
+                }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            vm.quickClosed()
+            // The next sheet shows the save still running, not a Save that does nothing (#2860 self-review).
+            assertEquals(QuickSave.Saving, vm.quick.value)
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            core.saveGate!!.complete(Unit)
+            runCurrent()
+            assertEquals(1, core.saved.size)
+            assertEquals(QuickSave.Idle, vm.quick.value)
+            // Once it has ended, the open sheet saves as usual.
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            runCurrent()
+            assertEquals(2, core.saved.size)
+            assertEquals(QuickSave.Done(R.string.rules_quick_saved to -1), vm.quick.value)
+        }
+
+    @Test
+    fun aRefusedQuickSaveSaysSoAndCanBeTriedAgain() =
+        runTest {
+            val core = FakeRules().apply { saveFailure = RulesFailure.TargetCantTakeMessages() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.saveQuick(quickDraft(), applyNow = false, inboxId = 10, madeUpName = "Made up")
+            assertEquals(QuickSave.Idle, vm.quick.value)
+            assertEquals(R.string.rules_target_refused to -1, vm.results.first())
         }
 }

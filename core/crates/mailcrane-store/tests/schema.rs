@@ -26,6 +26,8 @@ fn every_table_and_index_exists() -> R {
             "attachments",
             // Autocrypt peer state (#528).
             "autocrypt_peers",
+            // Blocked senders (#3017).
+            "blocked_senders",
             "correspondents",
             // A draft's attachments (#975).
             "draft_attachments",
@@ -35,7 +37,11 @@ fn every_table_and_index_exists() -> R {
             // Held-back flag changes owed a re-read (#708).
             "flags_owed",
             "folders",
+            // What deleted messages were, for a day (#2940).
+            "gone_copies",
             "held_syncs",
+            // Rows an IMAP server search stored (#3116).
+            "imap_search_rows",
             // Answers to calendar invites (#263).
             "invite_replies",
             // JMAP (M3-04).
@@ -70,6 +76,10 @@ fn every_table_and_index_exists() -> R {
             // New-mail notifications (M4-05).
             "notified",
             "notify_accounts",
+            // When a once-only clean-up last failed (#2916).
+            "one_time_fixup_failures",
+            // Once-only clean-ups that have run (#2577).
+            "one_time_fixups",
             "outbox",
             // A Bcc recipient's own encrypted copy (#527).
             "outbox_bcc_copies",
@@ -94,6 +104,8 @@ fn every_table_and_index_exists() -> R {
             "snippet_repairs",
             "snooze_notices",
             "snoozes",
+            // Templates and canned replies (#253).
+            "templates",
             "thread_keys",
             "threads",
             // Senders whose remote images load without asking (#555).
@@ -108,6 +120,7 @@ fn every_table_and_index_exists() -> R {
         "idx_pending_ops_account",
         "idx_pending_op_messages_message",
         "idx_notified_at",
+        "idx_templates_name",
         "idx_notified_pending",
         "idx_snooze_notices_woken",
         "idx_pgp_keys_account",
@@ -116,6 +129,12 @@ fn every_table_and_index_exists() -> R {
         "idx_moved_bodies_dest",
         "idx_smime_certs_source",
         "idx_smime_cert_addresses_address",
+        // Rebuilt with the rule conditions table (#3017).
+        "idx_rule_conditions_rule",
+        // What deleted messages were (#2940).
+        "idx_gone_copies_folder",
+        "idx_gone_copies_gone_at",
+        "idx_gone_copies_seq",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -147,7 +166,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 87);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -158,7 +177,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 75);
+    assert_eq!(store.schema_version()?, 87);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

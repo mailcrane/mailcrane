@@ -1,6 +1,7 @@
 package app.mailcrane.ui
 
 import android.os.SystemClock
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.BoundsTransform
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -11,6 +12,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -45,11 +47,15 @@ import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ComposeScreen
 import app.mailcrane.ui.compose.DraftRequest
+import app.mailcrane.ui.compose.LeftSendsViewModel
+import app.mailcrane.ui.compose.ReplyAllConfirmViewModel
+import app.mailcrane.ui.compose.ReplyAllDialog
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
-import app.mailcrane.ui.compose.shareTextCutNote
+import app.mailcrane.ui.compose.nextLeftOutcome
+import app.mailcrane.ui.compose.shareNotes
 import app.mailcrane.ui.compose.shareToOpen
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.InviteOutcome
@@ -72,6 +78,8 @@ fun MailHome(
     accountId: Long,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onSwitchAccount: (Long) -> Unit = {},
+    /** Opens folder [Long] of account [Long] (#1856), for "Go to" on a message of another account. */
+    onOpenAccountFolder: (Long, Long) -> Unit = { _, _ -> },
     onAddAccount: () -> Unit = {},
     onRemoveAccount: (Long) -> Unit = {},
     onAccountsChanged: () -> Unit = {},
@@ -122,6 +130,22 @@ fun MailHome(
     // (#1130 review). Saved, so a rotation doesn't lose one.
     val undoNotes = rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val undoer: UndoSendViewModel = hiltViewModel()
+    val replyAll: ReplyAllConfirmViewModel = hiltViewModel()
+    val replyToOpen by replyAll.open.collectAsStateWithLifecycle()
+    LaunchedEffect(replyToOpen) {
+        replyToOpen?.let {
+            openCompose(newReply = it)
+            replyAll.opened()
+        }
+    }
+    replyAll.asking.collectAsStateWithLifecycle().value?.let { ask ->
+        ReplyAllDialog(
+            count = ask.count,
+            onReplyAll = replyAll::replyAll,
+            onSenderOnly = replyAll::senderOnly,
+            onDismiss = replyAll::cancel,
+        )
+    }
     UndoSendOffers(
         offer = undoable,
         snackbar = undoSnackbar,
@@ -161,7 +185,7 @@ fun MailHome(
         val share = shareToOpen(shareRequest, composing) ?: return@LaunchedEffect
         openCompose(newPrefill = share)
         // Said on the snackbar that shows over Compose, like Undo's notes.
-        if (share.textCut) undoNotes.value += shareTextCutNote(resources)
+        undoNotes.value += shareNotes(share, resources)
         opened()
     }
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
@@ -183,11 +207,19 @@ fun MailHome(
         if (result is ComposeResult.Scheduled) {
             notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
         }
-        if (result is ComposeResult.Queued) {
-            notice = resources.getString(R.string.compose_queued)
-        }
+        queuedNotice(result)?.let { notice = resources.getString(it) }
         if (result is ComposeResult.SavedDraft) {
             notice = resources.getString(R.string.compose_draft_saved)
+        }
+        if (result is ComposeResult.LeftWithoutFiles) {
+            // A second Back while files were still read (#2041): said here, as the screen that could is gone.
+            val text =
+                if (result.draftSaved) {
+                    R.string.compose_left_without_files_saved
+                } else {
+                    R.string.compose_left_without_files
+                }
+            notice = resources.getString(text)
         }
     }
     // An unsubscribe email sent from a message's dialog (#1057): its outcome is said here, which outlives the
@@ -199,6 +231,19 @@ fun MailHome(
         val result = outcome.result
         if (result != null) showResult(result) else notice = resources.getString(R.string.unsubscribe_send_failed)
         unsubscribes.results.shown(outcome)
+    }
+    // The outcome of a message whose Compose screen left without closing it (#1997): an account switch or the app
+    // lock ended it, so its Undo or its rejected recipients are said here, one at a time and once each.
+    val leftSends: LeftSendsViewModel = hiltViewModel()
+    val leftPending by leftSends.results.pending.collectAsStateWithLifecycle()
+    val undoOffered = undoable.value != null
+    LaunchedEffect(leftPending, notice, undoOffered, composing) {
+        // Its Undo window may have closed while it waited behind another: then it is only said as sent (#1997).
+        val saying =
+            nextLeftOutcome(leftPending, notice != null, undoOffered, composing, SystemClock.elapsedRealtime())
+                ?: return@LaunchedEffect
+        showResult(saying.result)
+        leftSends.results.shown(saying.outcome)
     }
     // A calendar invite's answer (#263): offered for Undo with the sends' own snackbar, which outlives the message
     // screen, so leaving the message or moving to the next one keeps the Undo, and a tap is never lost (#1135).
@@ -245,6 +290,7 @@ fun MailHome(
                     accountId = accountId,
                     accounts = accounts,
                     onSwitchAccount = onSwitchAccount,
+                    onOpenAccountFolder = onOpenAccountFolder,
                     onAddAccount = onAddAccount,
                     onRemoveAccount = onRemoveAccount,
                     onAccountsChanged = onAccountsChanged,
@@ -257,15 +303,14 @@ fun MailHome(
                     onCompose = {
                         openCompose()
                     },
-                    onReply = {
-                        openCompose(newReply = it)
-                    },
+                    // A Reply all to many people asks first (#3020); every other reply opens at once.
+                    onReply = replyAll::request,
                     onOpenDraft = {
                         openCompose(newDraft = it)
                     },
                     onComposeTo = {
                         // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
-                        if (openCompose(newPrefill = it) && it.textCut) undoNotes.value += shareTextCutNote(resources)
+                        if (openCompose(newPrefill = it)) undoNotes.value += shareNotes(it, resources)
                     },
                     composeFabModifier = shared,
                     notice = notice,
@@ -274,6 +319,7 @@ fun MailHome(
             },
         )
         // Just above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
+        // navigationBarsPadding first: imePadding then pads only what the keyboard adds beyond the bar (#1982).
         UndoSendSnackbarHost(
             snackbar = undoSnackbar,
             offer = undoable,
@@ -281,6 +327,7 @@ fun MailHome(
             modifier =
                 Modifier
                     .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
                     .imePadding()
                     .padding(bottom = if (composing) 8.dp else 88.dp),
         )
@@ -462,3 +509,12 @@ internal data class PendingSend(
     /** What is left at [now] of the wait; 0 once the message is on its way (#656). */
     fun timeLeft(now: Long): Long = undoTimeLeft(sentAt, now, seconds * 1_000L)
 }
+
+/** The notice for a queued [result] (#2928): a locked secret store says so, not "back online"; null otherwise. */
+@StringRes
+internal fun queuedNotice(result: ComposeResult): Int? =
+    when (result) {
+        ComposeResult.Queued -> R.string.compose_queued
+        ComposeResult.QueuedLocked -> R.string.compose_queued_locked
+        else -> null
+    }

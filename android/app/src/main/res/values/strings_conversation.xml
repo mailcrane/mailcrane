@@ -49,4 +49,29 @@
     <string name="message_render_gone">This message couldn’t be shown.</string>
     <!-- #2250: under a very long plain-text message, shown after its first part; each tap shows the next part. -->
     <string name="message_show_rest">Show the rest of this message</string>
+    <!-- #2931: a row above the oldest message a conversation shows, when the app left %d older messages out (it
+         reads the newest 500 and older unread ones first). A tap reads up to 250 more. -->
+    <plurals name="conversation_older_messages">
+        <item quantity="one">Show %d older message</item>
+        <item quantity="other">Show %d older messages</item>
+    </plurals>
+    <!-- #2931: what TalkBack says a tap on conversation_older_messages does. -->
+    <string name="conversation_show_older">Show older messages</string>
+    <!-- #2931: in place of conversation_older_messages once the app has read the most pages of older messages it
+         reads in one visit; %d are still left out, and the row does nothing. -->
+    <plurals name="conversation_older_not_shown">
+        <item quantity="one">%d older message isn’t shown here</item>
+        <item quantity="other">%d older messages aren’t shown here</item>
+    </plurals>
+    <!-- #2931: in place of conversation_older_messages when reading them failed; a tap tries again. -->
+    <string name="conversation_older_failed">Couldn’t load older messages. Tap to try again.</string>
+    <!-- #3020: asked before a Reply all that reaches many people (10 or more unless the user changed it in the account's settings). %1$d is how many. -->
+    <plurals name="reply_all_confirm_title">
+        <item quantity="one">Reply to %1$d person?</item>
+        <item quantity="other">Reply to %1$d people?</item>
+    </plurals>
+    <!-- #3020: the button in reply_all_confirm_title's dialog that replies to everyone, as asked. -->
+    <string name="reply_all_confirm_all">Reply all</string>
+    <!-- #3020: the button in reply_all_confirm_title's dialog that replies to the sender only instead. -->
+    <string name="reply_all_confirm_sender">Reply to sender only</string>
 </resources>

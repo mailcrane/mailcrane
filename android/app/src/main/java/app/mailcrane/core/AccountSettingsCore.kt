@@ -86,6 +86,33 @@ interface AccountSettingsCore {
         kind: TrustKind,
         value: String,
     ): Unit = throw TrustedImagesFailure.Storage()
+
+    /** The outside-recipient note and Reply all settings (#3020). A fake without them fails, so their row is left out. */
+    suspend fun getRecipientChecks(accountId: Long): RecipientCheckSettings = throw SettingsFailure.Storage()
+
+    /** [input] as a domain the own-domain list would keep (#3020), or null when it isn't one. */
+    fun cleanOwnDomain(input: String): String? = null
+
+    /**
+     * Saves the account's own domains (#3020); null goes back to the default from its address. Returns them as saved.
+     * @throws SettingsFailure, for example [SettingsFailure.InvalidDomain] or [SettingsFailure.TooManyDomains].
+     */
+    suspend fun setOwnDomains(
+        accountId: Long,
+        domains: List<String>?,
+    ): RecipientCheckSettings = throw SettingsFailure.Storage()
+
+    /** Turns Compose's outside-recipient note on or off (#3020). @throws SettingsFailure */
+    suspend fun setOutsideNote(
+        accountId: Long,
+        on: Boolean,
+    ): Unit = throw SettingsFailure.Storage()
+
+    /** How many people a Reply all reaches before the app asks (#3020); 0 never asks. @throws SettingsFailure */
+    suspend fun setReplyAllThreshold(
+        accountId: Long,
+        threshold: Int,
+    ): Unit = throw SettingsFailure.Storage()
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -157,4 +184,24 @@ class UniffiAccountSettingsCore(
         kind: TrustKind,
         value: String,
     ) = withContext(io) { trustImageSender(dbPath, accountId, kind, value) }
+
+    override suspend fun getRecipientChecks(accountId: Long): RecipientCheckSettings =
+        withContext(io) { getRecipientChecks(dbPath, accountId) }
+
+    override fun cleanOwnDomain(input: String): String? = app.mailcrane.core.cleanOwnDomain(wellFormedUtf16(input))
+
+    override suspend fun setOwnDomains(
+        accountId: Long,
+        domains: List<String>?,
+    ): RecipientCheckSettings = withContext(io) { setOwnDomains(dbPath, accountId, domains?.map(::wellFormedUtf16)) }
+
+    override suspend fun setOutsideNote(
+        accountId: Long,
+        on: Boolean,
+    ) = withContext(io) { setOutsideNote(dbPath, accountId, on) }
+
+    override suspend fun setReplyAllThreshold(
+        accountId: Long,
+        threshold: Int,
+    ) = withContext(io) { setReplyAllThreshold(dbPath, accountId, threshold.coerceAtLeast(0).toUInt()) }
 }

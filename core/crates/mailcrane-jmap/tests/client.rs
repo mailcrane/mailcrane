@@ -5,6 +5,7 @@
 
 use mailcrane_jmap::{
     call, discover, get_mailboxes, Auth, ClientConfig, JmapError, MailboxRole, MethodCall,
+    MAX_CALL_RESPONSE_BYTES, MAX_MAILBOX_RESPONSE_BYTES,
 };
 use mailcrane_testkit::FakeJmap;
 use serde_json::json;
@@ -327,4 +328,57 @@ async fn a_redirect_on_the_entered_port_keeps_the_credentials() {
     );
     let requests = server.requests().await;
     assert!(requests.iter().all(|r| r.authorized), "{requests:?}");
+}
+
+/// An account of 10,000 folders (the most read) whose names take `chars`
+/// characters of three bytes each, and the size of its `Mailbox/get` list.
+async fn many_folders(chars: usize) -> (FakeJmap, usize) {
+    let mut builder = FakeJmap::builder();
+    let mut rows = Vec::new();
+    for n in 0..10_000 {
+        let id = format!("mb-{n:05}");
+        let name = format!("{n:05} {}", "\u{65E5}".repeat(chars));
+        rows.push(
+            json!({"id": id, "name": name, "role": null, "parentId": null,
+            "totalEmails": 0, "unreadEmails": 0, "sortOrder": 0}),
+        );
+        builder = builder.mailbox(&id, &name, None, None);
+    }
+    let size = serde_json::to_vec(&rows).expect("json").len();
+    (builder.start().await.expect("server"), size)
+}
+
+/// #2455: the folder list has its own cap (`MAX_MAILBOX_RESPONSE_BYTES`,
+/// 8 MiB), since it can't be split into calls: 10,000 folders with long
+/// names, about 6 MiB, all come in where the 4 MiB call cap refused them;
+/// the same folders with longer names, over 8 MiB, are still `TooLarge`.
+#[tokio::test]
+async fn a_folder_list_over_the_call_cap_is_read_up_to_its_own_cap() {
+    let (server, size) = many_folders(180).await;
+    assert!(
+        size > MAX_CALL_RESPONSE_BYTES + MAX_CALL_RESPONSE_BYTES / 2
+            && size < MAX_MAILBOX_RESPONSE_BYTES,
+        "{size}"
+    );
+    let cfg = config(&server);
+    let session = discover(&server.base_url(), &alice(), &cfg)
+        .await
+        .expect("session");
+    let (_, mailboxes) = get_mailboxes(&session, &alice(), &cfg)
+        .await
+        .expect("mailboxes");
+    assert_eq!(mailboxes.len(), 10_000);
+    assert_eq!(mailboxes[9_999].id, "mb-09999");
+    assert!(mailboxes[9_999].name.starts_with("09999 \u{65E5}"));
+
+    let (server, size) = many_folders(290).await;
+    assert!(size > MAX_MAILBOX_RESPONSE_BYTES, "{size}");
+    let cfg = config(&server);
+    let session = discover(&server.base_url(), &alice(), &cfg)
+        .await
+        .expect("session");
+    assert_eq!(
+        get_mailboxes(&session, &alice(), &cfg).await.map(|_| ()),
+        Err(JmapError::TooLarge)
+    );
 }

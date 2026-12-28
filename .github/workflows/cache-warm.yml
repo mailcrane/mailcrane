@@ -14,10 +14,11 @@
 #
 # prune then deletes main's superseded cache entries: every push to main saves a new Gradle User
 # Home entry per Android job, and older Rust entries stay after a Cargo.lock change, until GitHub's
-# eviction. It keeps the newest Gradle User Home entry per job and the newest Rust entry per job,
-# runner and toolchain. The Gradle entries only an old home entry used are then restored by nobody,
-# so GitHub's least-recently-used eviction takes them before anything warmed here. It never touches
-# another branch's caches or another kind of key.
+# eviction. It keeps the newest Gradle User Home entry per job, the newest Rust entry per job,
+# runner and toolchain, and the Gradle build-cache and dependencies entries a job still restores (every job saves its
+# own, so they are kept by last read and age, never by count: #2895); scripts/ci/prune_caches.py picks them. It also
+# runs after each CI run on main (workflow_run), so the 10 GB limit doesn't evict the dependencies
+# entries between two scheduled runs. It never touches another branch's caches or another kind of key.
 #
 # What it trusts (rule 96): only this repository's own events and cache list. A pull request can't
 # write a cache main reads: its caches belong to its own ref, and this workflow runs only on main.
@@ -29,12 +30,23 @@ on:
   schedule:
     - cron: "41 */6 * * *"
   workflow_dispatch:
+  # After each finished CI run of a push to main, whatever its result (the merge queue's own runs are on another branch), only prune runs (#2895): the warm jobs below skip this event.
+  # Main's Gradle dependencies entries were evicted by the 10 GB limit between two 6-hourly runs, so a merge group
+  # downloaded the jars again and met Maven Central's 429s; pruning right after the push that saved a new build-cache
+  # entry keeps the superseded 4 GB one from pushing them out. The workflow runs from main's own copy of this file.
+  # zizmor: ignore[dangerous-triggers] `branches: [main]` matches only the run's head branch name, so a fork pull request from a branch called main passes it; the prune job's `if` therefore also requires event == push and a head repository equal to this one, and the workflow file and scripts/ci it checks out are main's own, so no pull request code runs and the job only reads and deletes main's cache entries.
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: cache-warm
+  # A prune-only run after main's CI has its own group, so it neither waits behind a 30-minute warm build nor displaces
+  # a queued warm run (a group keeps one pending run). The prune job's own group, below, is the one every event shares.
+  group: cache-warm-${{ github.event_name == 'workflow_run' && 'after-ci' || 'warm' }}
   # A run saves only when its jobs end, so a second run queues rather than throw a cold build away.
   cancel-in-progress: false
 
@@ -49,7 +61,7 @@ jobs:
   # test, lint and windows copy their cargo commands from core/xtask/src/main.rs (its test and clippy
   # steps): a feature or flag changed there must change here too, or these warm a different build.
   test:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -82,7 +94,7 @@ jobs:
 
   # ci.yml's lint job: xtask's two clippy runs.
   lint:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -130,7 +142,7 @@ jobs:
 
   # ci.yml's windows job: the lint job's clippy and the test job's builds, on Windows.
   windows:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -170,7 +182,7 @@ jobs:
   # ci.yml's android-lint and android-test jobs, whose caches were evicted the same way (rule 72).
   # Their Rust and Gradle builds come from Gradle's own tasks, so each runs its job's command itself.
   android-lint:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -189,7 +201,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
   android-test:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -211,13 +223,32 @@ jobs:
   # After the builds above saved their caches (rust-cache saves in its post step, at each job's end).
   prune:
     needs: [test, lint, windows, android-lint, android-test]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    # Any finished CI run of a push to this repository's main saved new entries, even one with a failed job. A fork pull
+    # request from a branch named main passes the trigger's `branches: [main]`, hence the event and repository checks.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (
+      github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.conclusion != 'cancelled'
+      && github.event.workflow_run.conclusion != 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One prune at a time for every event: two would each work through the same oldest-first list at a delete a second
+    # (rule 128's pacing) and half of the calls would fail on entries the other deleted. The warm jobs keep the workflow's group.
+    concurrency:
+      group: cache-warm-prune
+      cancel-in-progress: false
     permissions:
-      # Only to delete cache entries; nothing here checks out or runs repository code.
+      # To delete cache entries, and to check out scripts/ci (main's own, never a pull request's).
       actions: write
+      contents: read
     steps:
+      # Main's own copy of the selection script (this workflow runs only on main, rule 96); nothing else is checked out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
       - name: Delete main's superseded cache entries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -228,30 +259,10 @@ jobs:
           usage() { gh api "repos/$REPO/actions/cache/usage" --jq '"\(.active_caches_count) entries, \(.active_caches_size_in_bytes / 1048576 | floor) MB"'; }
           echo "before: $(usage)"
           gh api --paginate --slurp "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" > "$t/caches.json"
-          # CodeQL's and maestro's jobs no longer save a Gradle home (#2784), so the entries they saved
-          # earlier are never replaced: each restore refreshes their last-access time and they would never
-          # age out, with ever more dependencies fetched from Maven Central. Those jobs' entries all go.
-          # Keep the newest per group, by when it was created; return the rest. Gradle User Home
-          # entries group by job (the key minus its "[instance]" and commit SHA, so entries saved
-          # before android-setup fixed the instance go too); Rust entries by job, runner and
-          # toolchain (the key minus its Cargo.lock hash), so open pull requests still on the old
-          # toolchain keep theirs. setup-gradle's other entries (dependencies, transforms, build
-          # cache) are shared between home entries, and the list can't say which a kept one needs,
-          # so they're left to GitHub's least-recently-used eviction.
-          # shellcheck disable=SC2016
-          jq -r '
-            def superseded(group): group_by(group) | map(sort_by(.created_at) | .[:-1][]);
-            [.[].actions_caches[]] as $all
-            | ($all | map(select(.key | startswith("gradle-home-v2|")))) as $homes
-            | ($homes | map(select(.key | test("[|](codeql|flows|flows-mail)\\[")))) as $frozen
-            | ($homes | map(select(.key | test("[|](codeql|flows|flows-mail)\\[") | not))
-                    | superseded(.key | sub("\\[[^]]*\\]-[0-9a-f]{40}$"; ""))) as $kept
-            | ($kept + $frozen) as $home
-            | ($all | map(select(.key | startswith("v0-rust-")))
-                    | superseded(.key | sub("-[0-9a-f]{8}$"; ""))) as $rust
-            | ($home + $rust) | sort_by(.created_at) | .[]
-            | "\(.id)\t\(.size_in_bytes / 1048576 | floor)\t\(.key)"
-          ' "$t/caches.json" > "$t/delete.tsv"
+          # What goes, and why (the newest of each group stays): scripts/ci/prune_caches.py, with its tests. The Gradle
+          # home pointers per job, the Rust entries per job, runner and toolchain, the codeql, flows and flows-mail
+          # homes (#2784), the build-cache and dependencies entries no job has read since the oldest kept home was made (#2895).
+          python3 -I scripts/ci/prune_caches.py "$t/caches.json" > "$t/delete.tsv"
           echo "$(wc -l < "$t/delete.tsv") superseded entries"
           # Paced (rule 128): one delete a second, at most 100 a run; the next run takes the rest.
           n=0

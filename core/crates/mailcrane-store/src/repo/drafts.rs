@@ -46,6 +46,9 @@ pub struct DraftFields {
     /// Ask for a read receipt (#264): the message is sent with
     /// `Disposition-Notification-To` naming its sender (RFC 8098 §2.1).
     pub request_read_receipt: bool,
+    /// Send attached photos as they are, with their location, camera and
+    /// owner details (#3013). `false`, the default, removes them.
+    pub keep_photo_details: bool,
     /// The formatting (M2-09), as mailcrane-core writes it; `None` for plain
     /// text. `body` holds the plain version either way.
     pub rich_json: Option<String>,
@@ -71,6 +74,11 @@ pub struct DraftFields {
 /// the outbox message so Undo and Edit bring it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DraftSecurity {
+    /// Whether the user made a choice, even all off (#2492): `false` is "no
+    /// choice", and the other fields are then their defaults. Without it a
+    /// deliberate "Encrypt off" with Sign off reads back as no choice, and
+    /// the Autocrypt recommendation turns Encrypt on again.
+    pub chosen: bool,
     pub sign: bool,
     pub encrypt: bool,
     /// Which scheme signs and encrypts (#668). The columns `sign` and
@@ -187,6 +195,8 @@ pub struct DraftUploadLeftover {
     pub message_id_header: String,
     /// As [`DraftUploadFloor::hashes`].
     pub hashes: Vec<[u8; 32]>,
+    /// As [`DraftUploadFloor::field_hashes`] (#2823).
+    pub field_hashes: Vec<[u8; 32]>,
     /// Upload passes whose copies came back unread (#2478): the
     /// server answered without the body, or refused it. Starts at 0.
     pub unread_passes: u32,
@@ -213,7 +223,7 @@ const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, i
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
     next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of, \
     pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded, request_read_receipt, \
-    security_scheme";
+    security_scheme, security_chosen, keep_photo_details";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -236,12 +246,14 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             references: references.split_whitespace().map(str::to_owned).collect(),
             priority: crate::Priority::parse(&r.get::<_, String>(18)?),
             request_read_receipt: r.get(26)?,
+            keep_photo_details: r.get(29)?,
             rich_json: r.get(19)?,
             forward_of,
             forward_excluded,
             // Read by `with_attachments`.
             attachments: Vec::new(),
             security: DraftSecurity {
+                chosen: r.get(28)?,
                 sign: r.get(21)?,
                 encrypt: r.get(22)?,
                 scheme: SecurityScheme::from_column(r.get(27)?)?,
@@ -351,6 +363,7 @@ fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
         references,
         priority,
         request_read_receipt,
+        keep_photo_details,
         rich_json,
         forward_of,
         forward_excluded,
@@ -373,6 +386,7 @@ fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
             .eq(references.split_whitespace())
         && stored.priority == *priority
         && stored.request_read_receipt == *request_read_receipt
+        && stored.keep_photo_details == *keep_photo_details
         && stored.rich_json == *rich_json
         && stored.forward_of == *forward_of
         && stored.forward_excluded == *forward_excluded
@@ -451,6 +465,25 @@ pub(crate) fn retire_message_in_tx(
     )?)
 }
 
+/// Message `message` of op `old` moves to op `new` (a half-done op split,
+/// #2238): the drafts marked as going with `old` whose copy is that message's
+/// go with `new`. Called before the message's row changes op.
+pub(crate) fn repoint_retired_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old: i64,
+    new: i64,
+    message: i64,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        &format!(
+            "UPDATE drafts SET retired_by_op = ?2 WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = d.retired_by_op WHERE o.id = ?1 AND {})",
+            owns_op_copy("pm.message_id = ?3")
+        ),
+        params![old, new, message],
+    )?)
+}
+
 /// Writes a new dirty draft inside `tx`, which the caller commits: on its
 /// own ([`Store::create_draft`]) or with the outbox row it replaces
 /// ([`Store::outbox_to_draft`], #1151).
@@ -465,9 +498,10 @@ pub(crate) fn insert_draft(
         "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
          in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
          priority, rich_json, forward_of, pgp_sign, pgp_encrypt, identity_id, identity_email, \
-         forward_excluded, request_read_receipt, security_scheme) \
+         forward_excluded, request_read_receipt, security_scheme, security_chosen, \
+         keep_photo_details) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
-         ?19, ?20)",
+         ?19, ?20, ?21, ?22)",
         params![
             account.0,
             join_lines(&fields.to),
@@ -488,7 +522,9 @@ pub(crate) fn insert_draft(
             fields.identity_email,
             excluded_to_column(&fields.forward_excluded),
             fields.request_read_receipt,
-            fields.security.scheme.to_column()
+            fields.security.scheme.to_column(),
+            fields.security.chosen,
+            fields.keep_photo_details
         ],
     )?;
     let id = DraftId(tx.last_insert_rowid());
@@ -625,7 +661,8 @@ impl Store {
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
              rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
              identity_id = ?15, identity_email = ?16, forward_excluded = ?17, retired_by_op = NULL, \
-             request_read_receipt = ?18, security_scheme = ?19 WHERE id = ?1",
+             request_read_receipt = ?18, security_scheme = ?19, security_chosen = ?20, \
+             keep_photo_details = ?21 WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -645,7 +682,9 @@ impl Store {
                 fields.identity_email,
                 excluded_to_column(&fields.forward_excluded),
                 fields.request_read_receipt,
-                fields.security.scheme.to_column()
+                fields.security.scheme.to_column(),
+                fields.security.chosen,
+                fields.keep_photo_details
             ],
         )?;
         // The new version's attachments replace the old ones, as many as fit.
@@ -1076,9 +1115,11 @@ impl Store {
     ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO draft_upload_leftovers \
-             (account_id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes) \
+             (account_id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
+             field_hashes) \
              SELECT account_id, upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
-             message_id_header, coalesce(upload_hashes, x'') FROM drafts \
+             message_id_header, coalesce(upload_hashes, x''), \
+             coalesce(upload_field_hashes, x'') FROM drafts \
              WHERE id = ?1 AND upload_folder_id IS NOT NULL \
              AND upload_uidvalidity IS NOT NULL AND upload_first_uidnext IS NOT NULL",
             params![id.0],
@@ -1140,7 +1181,8 @@ impl Store {
     ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header, hashes, \
-             unread_passes FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
+             unread_passes, field_hashes FROM draft_upload_leftovers \
+             WHERE account_id = ?1 ORDER BY id",
         )?;
         let mut rows = stmt.query(params![account.0])?;
         let mut out = Vec::new();
@@ -1153,6 +1195,7 @@ impl Store {
                 message_id_header: r.get(4)?,
                 hashes: hashes_from(&r.get::<_, Vec<u8>>(5)?),
                 unread_passes: narrow(r.get(6)?, "unread_passes")?,
+                field_hashes: hashes_from(&r.get::<_, Vec<u8>>(7)?),
             });
         }
         Ok(out)

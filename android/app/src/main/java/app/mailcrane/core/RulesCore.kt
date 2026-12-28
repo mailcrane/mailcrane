@@ -62,6 +62,12 @@ interface RulesCore {
         folderId: Long,
         limit: Int,
     ): RulePreview = RulePreview(0u, emptyList())
+
+    /**
+     * What a rule made from message [messageId] starts with, of whatever account the message belongs to (#2334);
+     * null when the message is gone. Writes nothing. @throws RulesFailure
+     */
+    suspend fun rulePrefillForMessage(messageId: Long): RulePrefill? = null
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -110,4 +116,7 @@ class UniffiRulesCore(
         limit: Int,
     ): RulePreview =
         withContext(io) { previewRule(dbPath, rule.wellFormed(), folderId, limit.coerceAtLeast(0).toUInt()) }
+
+    override suspend fun rulePrefillForMessage(messageId: Long): RulePrefill? =
+        withContext(io) { rulePrefillForMessage(dbPath, messageId) }
 }

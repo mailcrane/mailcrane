@@ -4,7 +4,10 @@
 
 use super::messages::{from_row, listed_in, one_copy_each};
 use super::{narrow, woken_rows};
-use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
+use crate::{
+    AccountId, ArrivalKey, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId,
+    ThreadMessages, ThreadRead,
+};
 use rusqlite::params;
 
 /// Most (name, address) pairs a conversation row carries. Far more than the
@@ -58,6 +61,15 @@ pub struct ThreadSummary {
     /// the conversation's colour flags (#262): the union of its messages'.
     pub keywords_json: Vec<String>,
 }
+
+/// When a message arrived, the order [`Store::thread_messages`] picks a
+/// conversation's newest by (#2905 review): the server's arrival time (IMAP
+/// `INTERNALDATE`), which no sender writes, or the `Date:` header when none is
+/// known. The sender writes `Date:`, so ranked by it a flood dated 2099 would
+/// push every real reply out of the read, and a reply dated 1970 would never
+/// get in. `Date:` only orders what is shown. [`MessageHeader::arrival`] is
+/// the same key in Rust.
+const ARRIVAL: &str = "CASE WHEN internal_date > 0 THEN internal_date ELSE date END";
 
 impl Store {
     /// Runs `f` in one transaction: committed if it returns `Ok`, rolled
@@ -376,56 +388,194 @@ impl Store {
     /// to move back into it. Any other origin, or one that isn't a folder of
     /// the thread's account (removed by a sync, say), reads as with none, so a
     /// stale id never empties an open conversation (#785).
+    ///
+    /// At most `read.newest` of those messages, the newest by arrival
+    /// ([`ARRIVAL`], then id), so a conversation of thousands never reads in
+    /// whole (#2905); with them, the newest `read.older` of the older unread
+    /// ones (#2905 review), so an unread message is never left out while fewer
+    /// than that many are, and every older one in `read.keep`, so one the
+    /// caller shows never leaves when it is read (the caller bounds how many
+    /// it passes). Kept by message: a kept row's copy, shown in its place
+    /// once its body is downloaded, is kept too. Unread as listed: a woken
+    /// message to be marked unread counts as unread. Still oldest first by
+    /// date. Copies are folded into one before the bounds count, so they count
+    /// messages, not rows.
+    ///
+    /// More than `read.older` older unread ones: the oldest of them are left
+    /// out of this read like older read ones, and reached by paging
+    /// ([`Store::thread_messages_before`], #2923, #2931).
     pub fn thread_messages(
         &self,
         thread: ThreadId,
         origin: Option<FolderId>,
+        read: ThreadRead<'_>,
     ) -> Result<Vec<MessageHeader>, StoreError> {
-        let origin = match origin {
-            Some(folder) => self.trash_or_spam_of_thread(folder, thread)?,
-            None => None,
+        Ok(self.read_thread(thread, origin, read)?.messages)
+    }
+
+    /// [`Store::thread_messages`], with how many messages it left out and
+    /// where the next page of older ones starts (#2935, #2931), from the same
+    /// query, so the count and the messages always agree.
+    pub fn read_thread(
+        &self,
+        thread: ThreadId,
+        origin: Option<FolderId>,
+        read: ThreadRead<'_>,
+    ) -> Result<ThreadMessages, StoreError> {
+        // `u` numbers the unread ones (a woken row by the `seen` its listing
+        // shows, not its hidden row's) newest first, among those past the
+        // newest. `total` counts the whole conversation, before the bounds.
+        let origin = self.origin_of(thread, origin)?;
+        let sql = format!(
+            "{ranked} SELECT * FROM (\
+               SELECT r.*, ROW_NUMBER() OVER (\
+                 PARTITION BY r.unread AND r.n > ?4 ORDER BY r.n) AS u, \
+                 COUNT(*) OVER () AS total \
+               FROM r) \
+             WHERE n <= ?4 OR kept OR (unread AND u <= ?5) \
+             ORDER BY date, id",
+            ranked = ranked_thread(origin.is_some()),
+        );
+        let (messages, ranks, total) = self.query_ranked(
+            &sql,
+            thread,
+            origin,
+            read.keep,
+            &[i64::from(read.newest), i64::from(read.older)],
+        )?;
+        let left_out = total.saturating_sub(i64::try_from(messages.len()).unwrap_or(i64::MAX));
+        // Where the read stops being whole: the last of the messages it has
+        // from the newest down without a gap. Each one left out is older.
+        let next = if left_out > 0 {
+            let mut ranks: Vec<(i64, usize)> =
+                ranks.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+            ranks.sort_unstable();
+            let mut last = None;
+            for (expected, (n, i)) in (1..).zip(ranks) {
+                if n != expected {
+                    break;
+                }
+                last = Some(i);
+            }
+            Some(match last.and_then(|i| messages.get(i)) {
+                Some(m) => ArrivalKey::of(m),
+                // Not even the newest is in it: page from the top.
+                None => ArrivalKey {
+                    arrival: i64::MAX,
+                    id: MessageId(i64::MAX),
+                },
+            })
+        } else {
+            None
         };
-        let sql = match origin {
-            // The origin folder's rows only, so its copies are ranked among
-            // themselves: a copy in the Inbox never takes the place of the
-            // one in Trash.
-            Some(_) => one_copy_each(
-                &format!(
-                    "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
-                     WHERE m.thread_id = ?1 AND m.deleted = 0 \
-                     AND ((m.folder_id = ?2 AND m.hidden = 0) \
-                       OR m.id IN (SELECT id FROM ({woken})))",
-                    woken = woken_rows("w.dest = ?2", true),
-                ),
-                "ORDER BY m.date, m.id",
-            ),
-            None => one_copy_each(
-                &format!(
-                    "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
-                     WHERE m.thread_id = ?1 AND m.deleted = 0 \
-                     AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
-                     AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
-                    // `spam` is the role a Spam folder is stored with
-                    // (`FolderRole::Spam`); `junk` was never written (#2150).
-                    woken = woken_rows(
-                        "w.dest IN (SELECT t.id FROM folders t \
-                         WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam'))",
-                        true
-                    ),
-                ),
-                "ORDER BY m.date, m.id",
-            ),
+        Ok(ThreadMessages {
+            messages,
+            left_out: saturate(left_out),
+            next,
+        })
+    }
+
+    /// The next page of a conversation's older messages (#2931): the newest
+    /// `limit` of those strictly older than `before` in its arrival order
+    /// (newest first by [`ARRIVAL`], then id), leaving out the ones in `keep`
+    /// (those the caller already shows), oldest first by date, as
+    /// [`Store::thread_messages`] reads them: the same folder rules, the same
+    /// `origin`, copies folded first. A keyset page, not an offset: mail that
+    /// arrives meanwhile is newer than `before` and never shifts it, and a
+    /// `before` whose message has gone still marks the same place.
+    /// `left_out` counts the older ones still to page, `next` is where they
+    /// start.
+    pub fn thread_messages_before(
+        &self,
+        thread: ThreadId,
+        origin: Option<FolderId>,
+        before: ArrivalKey,
+        limit: u32,
+        keep: &[MessageId],
+    ) -> Result<ThreadMessages, StoreError> {
+        // `p` numbers the older ones not kept, newest first; `total` counts
+        // them.
+        let origin = self.origin_of(thread, origin)?;
+        let sql = format!(
+            "{ranked} SELECT * FROM (\
+               SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.kept ORDER BY r.n) AS p, \
+                 COUNT(*) OVER (PARTITION BY r.kept) AS total \
+               FROM r WHERE r.arr < ?5 OR (r.arr = ?5 AND r.id < ?6)) \
+             WHERE NOT kept AND p <= ?4 \
+             ORDER BY date, id",
+            ranked = ranked_thread(origin.is_some()),
+        );
+        let (messages, _, total) = self.query_ranked(
+            &sql,
+            thread,
+            origin,
+            keep,
+            &[i64::from(limit), before.arrival, before.id.0],
+        )?;
+        let left_out = total.saturating_sub(i64::try_from(messages.len()).unwrap_or(i64::MAX));
+        let next = if left_out > 0 {
+            Some(
+                messages
+                    .iter()
+                    .map(ArrivalKey::of)
+                    .min_by_key(|k| (k.arrival, k.id.0))
+                    .unwrap_or(before),
+            )
+        } else {
+            None
         };
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = match origin {
-            Some(folder) => stmt.query(params![thread.0, folder.0])?,
-            None => stmt.query(params![thread.0])?,
-        };
-        let mut out = Vec::new();
+        Ok(ThreadMessages {
+            messages,
+            left_out: saturate(left_out),
+            next,
+        })
+    }
+
+    /// Runs a statement built on [`ranked_thread`] with `origin` resolved:
+    /// its messages, each one's `n`, and its `total` (0 with no row).
+    fn query_ranked(
+        &self,
+        sql: &str,
+        thread: ThreadId,
+        origin: Option<FolderId>,
+        keep: &[MessageId],
+        rest: &[i64],
+    ) -> Result<(Vec<MessageHeader>, Vec<i64>, i64), StoreError> {
+        // A JSON array of ids, for `json_each`.
+        let keep = format!(
+            "[{}]",
+            keep.iter()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&thread.0];
+        let origin_id = origin.map(|f| f.0);
+        bound.push(&origin_id);
+        bound.push(&keep);
+        bound.extend(rest.iter().map(|v| v as &dyn rusqlite::ToSql));
+        let mut rows = stmt.query(bound.as_slice())?;
+        let (mut messages, mut ranks, mut total) = (Vec::new(), Vec::new(), 0);
         while let Some(r) = rows.next()? {
-            out.push(from_row(r)?);
+            messages.push(from_row(r)?);
+            ranks.push(r.get::<_, i64>("n")?);
+            total = r.get::<_, i64>("total")?;
         }
-        Ok(out)
+        Ok((messages, ranks, total))
+    }
+
+    /// `origin` as a read uses it: the thread account's Trash or Spam folder,
+    /// else none (#2150, #785).
+    fn origin_of(
+        &self,
+        thread: ThreadId,
+        origin: Option<FolderId>,
+    ) -> Result<Option<FolderId>, StoreError> {
+        match origin {
+            Some(folder) => self.trash_or_spam_of_thread(folder, thread),
+            None => Ok(None),
+        }
     }
 
     /// `folder`, when it is a Trash or Spam folder of `thread`'s account
@@ -445,6 +595,84 @@ impl Store {
             None => None,
         })
     }
+}
+
+/// SQL: `keep_set` and `r`, a conversation's messages as
+/// [`Store::thread_messages`] counts them, each with `n` (its place newest
+/// first by arrival, `id` breaking a tie so two reads agree), `arr` (its
+/// arrival), `unread` and `kept`. The statement binds `?1` the thread,
+/// `?2` the origin (resolved by [`Store::origin_of`]; NULL when none,
+/// and then unused) and `?3` the kept ids as a JSON array; the caller's
+/// own start at `?4`.
+fn ranked_thread(origin: bool) -> String {
+    let woken = if origin {
+        woken_rows("w.dest = ?2", true)
+    } else {
+        // `spam` is the role a Spam folder is stored with
+        // (`FolderRole::Spam`); `junk` was never written (#2150).
+        woken_rows(
+            "w.dest IN (SELECT t.id FROM folders t \
+             WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam'))",
+            true,
+        )
+    };
+    let sql = if origin {
+        // The origin folder's rows only, so its copies are ranked among
+        // themselves: a copy in the Inbox never takes the place of the
+        // one in Trash.
+        one_copy_each(
+            &format!(
+                "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 WHERE m.thread_id = ?1 AND m.deleted = 0 \
+                 AND ((m.folder_id = ?2 AND m.hidden = 0) \
+                   OR m.id IN (SELECT id FROM ({woken})))",
+            ),
+            "",
+        )
+    } else {
+        one_copy_each(
+            &format!(
+                "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 WHERE m.thread_id = ?1 AND m.deleted = 0 \
+                 AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
+                 AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
+            ),
+            "",
+        )
+    };
+    // `kept` marks a message in `keep`, by any of its copies (same
+    // Message-ID, date and size, as `one_copy_each` folds them). The extra
+    // columns come last, after the ones `from_row` reads. `keep_set`
+    // resolves `keep` once, not per row (#2905 review): the `IN`s over it
+    // aren't correlated, so each is built once and looked up by index. No
+    // NULL header on either side of the copies' `IN`, which would make
+    // SQLite scan the whole set to tell NULL from false. A kept id whose
+    // row was deleted (the message moved, #2940) is found in `gone_copies`,
+    // so its copy in the new folder is still kept.
+    format!(
+        "WITH keep_set AS (\
+           SELECT k.id, k.message_id_header, k.date, k.size \
+           FROM json_each(?3) j JOIN messages k ON k.id = j.value \
+           UNION ALL \
+           SELECT g.id, g.message_id_header, g.date, g.size \
+           FROM json_each(?3) j JOIN gone_copies g ON g.id = j.value), \
+         r AS (\
+           SELECT c.*, \
+             ROW_NUMBER() OVER (ORDER BY {ARRIVAL} DESC, c.id DESC) AS n, \
+             {ARRIVAL} AS arr, \
+             (c.seen = 0 OR c.id IN (SELECT id FROM ({woken}) WHERE seen = 0)) AS unread, \
+             IFNULL(c.id IN (SELECT id FROM keep_set) \
+               OR (c.message_id_header IS NOT NULL \
+                 AND (c.message_id_header, c.date, c.size) IN \
+                   (SELECT message_id_header, date, size FROM keep_set \
+                    WHERE message_id_header IS NOT NULL)), 0) AS kept \
+           FROM ({sql}) c)"
+    )
+}
+
+/// `n` as a count the apps take: never negative, at most `u32::MAX`.
+fn saturate(n: i64) -> u32 {
+    u32::try_from(n.max(0)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

@@ -125,7 +125,8 @@ impl World {
             rich: None,
             priority: Default::default(),
             request_read_receipt: false,
-            security,
+            keep_photo_details: false,
+            security: Some(security),
             identity: None,
         }
     }
@@ -269,10 +270,10 @@ async fn a_missing_recipient_key_refuses_the_send_unless_the_user_confirms() {
     );
 
     let confirmed = ComposeDraft {
-        security: ComposeSecurity {
+        security: Some(ComposeSecurity {
             allow_unencrypted: true,
             ..BOTH
-        },
+        }),
         ..draft
     };
     let id = w.enqueue(&confirmed, 0).unwrap();
@@ -325,13 +326,14 @@ async fn undo_and_edit_decrypt_the_message_and_need_the_key() {
     assert_eq!(
         saved.fields.security,
         mailcrane_store::DraftSecurity {
+            chosen: true,
             sign: true,
             encrypt: true,
             scheme: mailcrane_store::SecurityScheme::OpenPgp,
         }
     );
     let again = mailcrane_core::drafts::compose_of_fields(w.account, saved.fields.clone());
-    assert!(again.security.sign && again.security.encrypt);
+    assert!(again.protection().sign && again.protection().encrypt);
     assert!(w.store.get_outbox(id).unwrap().is_none());
     assert!(
         w.store.outbox_bcc_copies(id).unwrap().is_empty(),
@@ -379,7 +381,6 @@ async fn a_retry_sends_only_the_bcc_copies_not_yet_accepted() {
             bcc_refused: vec![],
         },
         NOW,
-        &|_| (),
     )
     .await
     .unwrap();
@@ -590,7 +591,6 @@ async fn a_retry_counts_the_copies_an_earlier_attempt_delivered() {
             bcc_refused: vec![],
         },
         NOW,
-        &|_| (),
     )
     .await
     .unwrap();
@@ -652,7 +652,6 @@ async fn a_retry_reports_a_copy_refused_earlier_and_doesnt_send_it_again() {
             bcc_refused: vec![0],
         },
         NOW,
-        &|_| (),
     )
     .await
     .unwrap();
@@ -668,4 +667,48 @@ async fn a_retry_reports_a_copy_refused_earlier_and_doesnt_send_it_again() {
     assert_eq!(to, ["bob@example.org"]);
     let row = w.store.get_outbox(id).unwrap().unwrap();
     assert_eq!(row.rejected, ["carol@example.org"]);
+}
+
+/// #3013, path 8: the photo loses its details before the message is signed
+/// and encrypted, so the recipient's decrypted copy has none of them; Undo
+/// gives back the draft's choice.
+#[tokio::test]
+async fn strip_photo_details_before_signing_and_encrypting() {
+    let w = world().await;
+    let path = format!(
+        "{}/../../../tests/fixtures/photos/gps-camera-owner.jpg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let original = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut draft = w.draft(&["bob@example.org"], &[], BOTH);
+    draft.attachments.push(mailcrane_mime::OutgoingAttachment {
+        filename: "beach.jpg".into(),
+        mime_type: "image/jpeg".into(),
+        bytes: original,
+    });
+    let id = w.enqueue(&draft, NOW + 60).unwrap();
+    let raw = w.store.get_outbox(id).unwrap().unwrap().raw;
+    let opened = w.open_as(&raw, "bob@example.org");
+    let inner = opened.content.as_ref().expect("opened").bytes.to_vec();
+    let files = mailcrane_mime::attachments_of(&inner).unwrap();
+    assert_eq!(files.len(), 1);
+    for detail in [
+        "ExampleCam",
+        "Ann Example",
+        "owner@example.org",
+        "12.345678",
+    ] {
+        assert!(!contains(&files[0].bytes, detail), "{detail} was signed in");
+    }
+    let back = undo_send_protected(&w.store, &w.kw, id, NOW)
+        .unwrap()
+        .expect("in time");
+    assert!(
+        !w.store
+            .get_draft(back)
+            .unwrap()
+            .unwrap()
+            .fields
+            .keep_photo_details
+    );
 }
