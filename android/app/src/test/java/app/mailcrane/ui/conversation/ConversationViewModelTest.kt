@@ -1429,4 +1429,125 @@ class ConversationViewModelTest {
             assertEquals(emptyList<MessageSummary>(), vm.messages.value)
             assertEquals(UndoOffer(4, SwipeAction.DELETE, 0), vm.undo.value.offer)
         }
+
+    /** A save-as document that records what was copied into it and whether it was removed (#1871 review). */
+    private class RecordingTarget(
+        private val copies: Boolean = true,
+    ) : app.mailcrane.ui.message.SaveTarget {
+        val copied = mutableListOf<java.io.File>()
+        var removed = false
+
+        override suspend fun copy(file: java.io.File): Boolean {
+            copied += file
+            return copies
+        }
+
+        override suspend fun remove() {
+            removed = true
+        }
+    }
+
+    /** A conversation whose core writes part "2" of message 4, as the real one does, and nothing else. */
+    private fun savingCore(): MailboxCore =
+        object : MailboxCore by FakeThreadCore() {
+            override suspend fun saveAttachment(
+                messageId: Long,
+                partId: String,
+                destDir: String,
+            ): String {
+                if (messageId != 4L || partId != "2") {
+                    throw app.mailcrane.core.AttachmentFailure
+                        .NotFound()
+                }
+                return java.io
+                    .File(destDir, "a.pdf")
+                    .apply { writeText("part") }
+                    .path
+            }
+        }
+
+    private fun attachment(partId: String) =
+        app.mailcrane.core.AttachmentInfo(name = "a.pdf", mimeType = "application/pdf", size = 4u, partId = partId)
+
+    private fun tempDir() =
+        kotlin.io.path
+            .createTempDirectory("save")
+            .toFile()
+            .also { it.deleteOnExit() }
+
+    /** #1871 review: a composed card gets the result, so its view model saves it (and asks for the lock there). */
+    @Test
+    fun aSaveAsResultGoesToItsComposedCard() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val handed = mutableListOf<Pair<String, app.mailcrane.ui.message.SaveTarget>>()
+            val card: CardSave = { a, t -> handed += a.partId to t }
+            vm.cardSavers.register(4, card)
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("2"), tempDir(), target)
+            assertEquals(listOf("2" to target), handed.map { it.first to it.second })
+            assertFalse(target.removed)
+            assertTrue(target.copied.isEmpty())
+        }
+
+    /** #1871 review: with its card not composed (collapsed after a restore), a plain part is still saved. */
+    @Test
+    fun aPlainPartSavesWithNoCard() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("2"), tempDir(), target)
+            assertEquals(listOf("part"), target.copied.map { it.readText() })
+            assertFalse(target.removed)
+            assertEquals(R.string.attachment_saved, vm.notices.first())
+        }
+
+    /** #1871 review: a part the core can't write says so, and the empty document goes (#2764). */
+    @Test
+    fun aPartTheCoreCantWriteSaysSoAndRemovesTheDocument() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("9"), tempDir(), target)
+            assertTrue(target.copied.isEmpty())
+            assertTrue(target.removed)
+            assertEquals(R.string.attachment_cant_save, vm.notices.first())
+        }
+
+    /** A copy that fails says so and removes the document, as the card does. */
+    @Test
+    fun aFailedCopySaysSoAndRemovesTheDocument() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget(copies = false)
+            vm.saveAttachment(4, attachment("2"), tempDir(), target)
+            assertTrue(target.removed)
+            assertEquals(R.string.attachment_cant_save, vm.notices.first())
+        }
+
+    /** #1871 review: a decrypted part waits for its card, and goes to it once the card is composed again. */
+    @Test
+    fun aDecryptedPartWaitsForItsCard() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("pgp/1"), tempDir(), target)
+            assertFalse(target.removed)
+            val handed = mutableListOf<String>()
+            vm.cardSavers.register(4, { a, _ -> handed += a.partId })
+            assertEquals(listOf("pgp/1"), handed)
+            assertFalse(target.removed)
+        }
+
+    /** #1871 review: a decrypted part whose card never comes back says it can't save, never silence. */
+    @Test
+    fun aDecryptedPartWithNoCardSaysItCantSave() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("pgp/1"), tempDir(), target, waitMs = 0)
+            assertTrue(target.copied.isEmpty())
+            assertTrue(target.removed)
+            assertEquals(R.string.attachment_cant_save, vm.notices.first())
+        }
 }

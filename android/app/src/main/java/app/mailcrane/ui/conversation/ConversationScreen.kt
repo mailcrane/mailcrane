@@ -112,6 +112,7 @@ import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.DeleteThisForGoodDialog
+import app.mailcrane.ui.message.DocumentTarget
 import app.mailcrane.ui.message.GONE_KINDS
 import app.mailcrane.ui.message.LaidOut
 import app.mailcrane.ui.message.LinkPreviewDialog
@@ -121,12 +122,17 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MessageWebView
 import app.mailcrane.ui.message.MoveDialog
+import app.mailcrane.ui.message.PendingSave
+import app.mailcrane.ui.message.SaveTarget
 import app.mailcrane.ui.message.actionRefusalText
+import app.mailcrane.ui.message.attachmentCacheDir
 import app.mailcrane.ui.message.attachmentNoticeText
 import app.mailcrane.ui.message.followLink
+import app.mailcrane.ui.message.isProtectedPart
 import app.mailcrane.ui.message.openAttachment
 import app.mailcrane.ui.message.quoteHeader
 import app.mailcrane.ui.message.rememberAttachmentHandlers
+import app.mailcrane.ui.message.rememberSaveAs
 import app.mailcrane.ui.messagelist.FollowOpenRow
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
@@ -154,6 +160,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -167,6 +174,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.ZonedDateTime
 import java.util.Locale
 import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
@@ -278,6 +286,59 @@ class ConversationViewModel
          * a message archived while expanded comes back expanded after an Undo.
          */
         val expanded: StateFlow<Set<Long>> = _expanded.asStateFlow()
+
+        /** The composed cards' Save as (#1871 review): here, so a result after a recreate finds the cards again. */
+        internal val cardSavers = CardSavers()
+
+        /**
+         * The conversation's save-as result (#1871 review): [attachment] of [messageId] goes into the picked
+         * document [target]. Its card's view model saves it when the card is composed, asking for the screen lock
+         * there if the key needs it (#2764). With no card, the core writes a plain part from the message and part
+         * alone; a decrypted part needs its card's keys and prompt, so it waits [waitMs] for the card to be composed
+         * again, or says it can't save. Whenever nothing is copied here, [target] is removed, as the card does.
+         */
+        fun saveAttachment(
+            messageId: Long,
+            attachment: AttachmentInfo,
+            dir: java.io.File,
+            target: SaveTarget,
+            waitMs: Long = CARD_RETURN_WAIT_MS,
+        ) {
+            viewModelScope.launch {
+                // The document is the card's once handed to it, or kept once copied into.
+                var kept = false
+                try {
+                    val protected = isProtectedPart(attachment.partId)
+                    val card = cardSavers.now(messageId) ?: if (protected) cardSavers.await(messageId, waitMs) else null
+                    when {
+                        card != null -> {
+                            card(attachment, target)
+                            kept = true
+                        }
+                        protected -> notices.post(R.string.attachment_cant_save)
+                        else -> {
+                            kept = plainFile(messageId, attachment.partId, dir)?.let { target.copy(it) } == true
+                            notices.post(if (kept) R.string.attachment_saved else R.string.attachment_cant_save)
+                        }
+                    }
+                } finally {
+                    if (!kept) withContext(NonCancellable) { target.remove() }
+                }
+            }
+        }
+
+        /** A plain (not decrypted) part written into [dir] by the core, with no card; null if it couldn't be. */
+        private suspend fun plainFile(
+            messageId: Long,
+            partId: String,
+            dir: java.io.File,
+        ): java.io.File? =
+            try {
+                dir.mkdirs()
+                java.io.File(core.saveAttachment(messageId, partId, dir.path))
+            } catch (_: app.mailcrane.core.AttachmentFailure) {
+                null
+            }
 
         private val _revealedFolds = MutableStateFlow<Set<Long>>(emptySet())
 
@@ -995,6 +1056,18 @@ fun ConversationScreen(
     val resources = LocalResources.current
     // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
     CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
+    // One save-as picker for every card, so a result after a process death that left its card collapsed still
+    // saves, or says it can't (#1871 review). The application's context: the copy may outlast this activity.
+    val saveContext = LocalContext.current.applicationContext
+    val saveAs =
+        rememberSaveAs { pending, uri ->
+            viewModel.saveAttachment(
+                pending.messageId,
+                pending.attachment,
+                attachmentCacheDir(saveContext),
+                DocumentTarget(saveContext, uri),
+            )
+        }
     // The newest offer only, for what is left of its own window: one left over from an earlier visit past
     // its window isn't shown (#572 review), and a same-frame Undo tap is never lost (#656, #679).
     LaunchedEffect(viewModel) {
@@ -1077,6 +1150,7 @@ fun ConversationScreen(
                 onOpenMessage = onOpenMessage,
                 conversation = viewModel,
                 store = cards ?: checkNotNull(LocalViewModelStoreOwner.current),
+                saveAs = saveAs,
             )
         }
     ConversationContent(
@@ -1585,6 +1659,8 @@ private fun ExpandedMessageBody(
     conversation: ConversationViewModel,
     /** The conversation's own view model store, cleared with it (#1383 review). */
     store: ViewModelStoreOwner,
+    /** The conversation's save-as picker (#1871 review). */
+    saveAs: (PendingSave) -> Unit,
 ) {
     LoadWhenVisible(shown = shown, visible = visible, onLaidOut = onLaidOut) { loadingHeight ->
         LoadedMessageBody(
@@ -1599,6 +1675,7 @@ private fun ExpandedMessageBody(
             onOpenMessage,
             conversation,
             store,
+            saveAs,
         )
     }
 }
@@ -1650,6 +1727,7 @@ private fun LoadedMessageBody(
     onOpenMessage: (Long) -> Unit,
     conversation: ConversationViewModel,
     store: ViewModelStoreOwner,
+    saveAs: (PendingSave) -> Unit,
 ) {
     val viewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -1712,7 +1790,17 @@ private fun LoadedMessageBody(
             composeTo = composeTo,
         )
     }
-    val attachments = rememberAttachmentHandlers(viewModel)
+    // The conversation's picker hands a result back to this card's view model while it is composed (#1871 review).
+    val cardSave: CardSave =
+        remember(viewModel) {
+            val app = context.applicationContext
+            { a, target -> viewModel.saveAttachment(a, attachmentCacheDir(app), target) }
+        }
+    DisposableEffect(conversation, message.id, cardSave) {
+        conversation.cardSavers.register(message.id, cardSave)
+        onDispose { conversation.cardSavers.unregister(message.id, cardSave) }
+    }
+    val attachments = rememberAttachmentHandlers(viewModel, save = { a -> saveAs(PendingSave(message.id, a)) })
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     val copyFailedScope = rememberCoroutineScope()
     linkPreview?.let { preview ->
