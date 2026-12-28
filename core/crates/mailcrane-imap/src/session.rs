@@ -2256,11 +2256,8 @@ mod search_answer_tests {
                     "beside an empty answer, {case}"
                 );
                 assert_eq!(
-                    done(vec![
-                        bad_search(),
-                        esearch(Some("A0001"), true, &[(4, 5)])
-                    ])
-                    .search_answer(caps, must_hold),
+                    done(vec![bad_search(), esearch(Some("A0001"), true, &[(4, 5)])])
+                        .search_answer(caps, must_hold),
                     SearchAnswer::Hits(vec![4, 5]),
                     "beside our esearch, {case}"
                 );

@@ -2047,7 +2047,11 @@ async fn an_empty_search_of_a_window_below_exists_is_unanswered() {
 /// claims nothing about the windows below.
 #[tokio::test]
 async fn a_search_hit_of_zero_does_not_end_the_scan_as_complete() {
-    for first in ["* SEARCH 0\r\n", "* SEARCH 9000 0\r\n", "* SEARCH 0 9000\r\n"] {
+    for first in [
+        "* SEARCH 0\r\n",
+        "* SEARCH 9000 0\r\n",
+        "* SEARCH 0 9000\r\n",
+    ] {
         // 9,000 messages: windows 4905:*, 809:4904 and 1:808.
         let (mut session, written) = scan_script(&[first, "* SEARCH 5\r\n", "* SEARCH 1\r\n"]);
         let scan = session
