@@ -10,6 +10,7 @@ use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod held;
 mod rewriting;
 mod rewritten;
 
