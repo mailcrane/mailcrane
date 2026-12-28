@@ -1,0 +1,22 @@
+Authentication-Results: mx1.example.org;
+	spf=pass smtp.mailfrom=bounce@news.example.net;
+	dkim=pass (2048-bit key) header.d=example.net header.s=s1;
+	dmarc=pass (p=reject) header.from=example.net
+Received: from out.example.net (out.example.net [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F1; Mon, 28 Dec 2026 08:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.net; s=s1;
+	h=from:to:subject:date:message-id;
+	bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA
+From: Example News <news@example.net>
+To: Bob <bob@example.org>
+Subject: One-click whose signature leaves out the unsubscribe fields
+Date: Mon, 28 Dec 2026 08:01:00 +0000
+Message-ID: <unsubscribe-oneclick-unsigned-fields@example.net>
+List-Unsubscribe: <https://unsubscribe.example.invalid/u/3>, <mailto:unsub@example.net?subject=unsubscribe>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This week's news. The DKIM signature passes for the From domain but
+doesn't cover List-Unsubscribe or List-Unsubscribe-Post (RFC 8058 section 4),
+so the app offers the email and the page, never one-click.

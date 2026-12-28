@@ -1,6 +1,36 @@
 use super::*;
 
+/// A `DKIM-Signature` value for `d=` `domain`, signing the header fields `h`
+/// (RFC 6376 §3.5). The `b=` and `bh=` are never checked here: the provider's
+/// `Authentication-Results` says whether it passed.
+fn signature(domain: &str, h: &str) -> String {
+    format!("v=1; a=rsa-sha256; c=relaxed/relaxed; d={domain}; s=s1; h={h}; bh=AAAA; b=BBBB")
+}
+
+/// The header fields a list sender signs (RFC 8058 §4 asks for both unsubscribe fields).
+const SIGNED: &str = "from:to:subject:list-unsubscribe:list-unsubscribe-post";
+
+/// [`raw_signed`] with one signature covering [`SIGNED`] for each domain that `auth` says passed
+/// DKIM: the sender signed what RFC 8058 §4 asks for.
 fn raw(auth: Option<&str>, from: &str, list: &str, post: Option<&str>) -> Vec<u8> {
+    let sigs: Vec<String> = auth
+        .map(dkim_pass_domains)
+        .unwrap_or_default()
+        .iter()
+        .map(|d| signature(d, SIGNED))
+        .collect();
+    raw_signed(auth, from, list, post, &sigs)
+}
+
+/// A message whose provider added the results `auth`, signed with `signatures` (each a
+/// `DKIM-Signature` value, as the sender's server adds them above the message's own fields).
+fn raw_signed(
+    auth: Option<&str>,
+    from: &str,
+    list: &str,
+    post: Option<&str>,
+    signatures: &[String],
+) -> Vec<u8> {
     // The provider's results sit above its own Received header, where the
     // message entered it (M5-07: only those can be trusted).
     let mut m = String::new();
@@ -18,6 +48,9 @@ fn raw(auth: Option<&str>, from: &str, list: &str, post: Option<&str>) -> Vec<u8
     m.push_str(
         "Received: from sender.example.net by out.example.net; Wed, 25 Nov 2026 07:59:00 +0000\r\n",
     );
+    for sig in signatures {
+        m.push_str(&format!("DKIM-Signature: {sig}\r\n"));
+    }
     m.push_str(&format!(
         "From: News <{from}>\r\nTo: alice@example.org\r\nSubject: Weekly\r\n"
     ));
@@ -181,9 +214,11 @@ fn one_click_in_the_postfix_layout_needs_the_accounts_authserv_id() {
         "Received: from out.example.net by mx2.example.org with ESMTPS; \
          Wed, 25 Nov 2026 08:00:00 +0000\r\n\
          Authentication-Results: mx2.example.org; dkim=pass header.d=example.net\r\n\
+         DKIM-Signature: {sig}\r\n\
          From: News <news@example.net>\r\nTo: alice@example.org\r\nSubject: Weekly\r\n\
          List-Unsubscribe: {LIST}\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
-         \r\nHello\r\n"
+         \r\nHello\r\n",
+        sig = signature("example.net", SIGNED)
     );
     let without = options_from_raw(m.as_bytes()).expect("options");
     assert_eq!(without.one_click, None);
@@ -289,6 +324,10 @@ fn a_google_account_trusts_gmails_own_header_for_one_click() {
         if forged {
             m.push_str("Authentication-Results: mx.google.com; dkim=pass header.d=example.net\r\n");
         }
+        m.push_str(&format!(
+            "DKIM-Signature: {}\r\n",
+            signature("example.net", SIGNED)
+        ));
         m.push_str(
             "From: News <news@example.net>\r\nTo: alice@example.org\r\nSubject: Weekly\r\n\
              List-Unsubscribe: <https://example.net/u/1>\r\n\
@@ -597,4 +636,179 @@ fn the_one_click_qa_fixtures_offer_one_click() {
         assert_eq!(o.one_click.as_deref(), Some(url), "{name}");
         assert_eq!(o.mailto.map(|m| m.address).as_deref(), mailto, "{name}");
     }
+}
+
+/// #3185: RFC 8058 §4 asks for a DKIM signature that covers both `List-Unsubscribe` and
+/// `List-Unsubscribe-Post`. A pass for the From's domain whose signature leaves either out vouches
+/// for neither, so one-click falls back to the prepared email and the page, as for a message with no
+/// pass at all.
+#[test]
+fn one_click_needs_a_signature_that_covers_both_unsubscribe_fields() {
+    let ok = Some("mx.example.org; dkim=pass header.d=example.net");
+    let one_click = |sigs: &[String]| {
+        let o = options_from_raw(&raw_signed(ok, "news@example.net", LIST, POST, sigs))
+            .expect("options");
+        assert!(
+            o.mailto.is_some() && o.web.is_some(),
+            "falls back: {sigs:?}"
+        );
+        o.one_click
+    };
+    let offered = Some("https://example.net/u/1".to_owned());
+    let sig = |d: &str, h: &str| signature(d, h);
+
+    assert_eq!(one_click(&[sig("example.net", SIGNED)]), offered);
+    // Header names in h= are case-insensitive and may be folded (RFC 6376 §3.5, §5.4); so is d=.
+    assert_eq!(
+        one_click(&[sig(
+            "Example.NET.",
+            "From : List-Unsubscribe:\r\n\tLIST-UNSUBSCRIBE-POST"
+        )]),
+        offered
+    );
+    // Over-signed (listed twice, so none can be added unnoticed): still covered.
+    assert_eq!(
+        one_click(&[sig(
+            "example.net",
+            "from:list-unsubscribe:list-unsubscribe:list-unsubscribe-post:list-unsubscribe-post"
+        )]),
+        offered
+    );
+
+    for sigs in [
+        // No signature at all beside the pass.
+        vec![],
+        // One of the two left out.
+        vec![sig("example.net", "from:to:subject:list-unsubscribe")],
+        vec![sig("example.net", "from:to:subject:list-unsubscribe-post")],
+        vec![sig("example.net", "from:to:subject")],
+        // Names that only contain the right ones.
+        vec![sig(
+            "example.net",
+            "from:x-list-unsubscribe:list-unsubscribe-post2",
+        )],
+        // Both covered, but by another domain's signature: the aligned pass isn't that one.
+        vec![
+            sig("esp.example", SIGNED),
+            sig("example.net", "from:to:subject"),
+        ],
+        // Two signatures for the passing domain and only one covers both: the results don't say
+        // which one passed, and a covering one can be added above the real one by anyone.
+        vec![
+            sig("example.net", SIGNED),
+            sig("example.net", "from:to:subject"),
+        ],
+        // Tag names are case-sensitive (RFC 6376 §3.2): `H=` isn't the h= tag.
+        vec!["v=1; d=example.net; s=s1; H=list-unsubscribe:list-unsubscribe-post; b=B".to_owned()],
+        // A tag given twice makes the signature invalid (RFC 6376 §3.2).
+        vec![format!("{}; h=from", sig("example.net", SIGNED))],
+        vec![format!("{}; d=example.net", sig("example.net", SIGNED))],
+    ] {
+        assert_eq!(one_click(&sigs), None, "{sigs:?}");
+    }
+}
+
+/// #3185: the fixture's DKIM pass is aligned with From but its signature leaves out both
+/// unsubscribe fields, so it offers the mailto and the page, never one-click.
+#[test]
+fn the_uncovered_signature_fixture_offers_no_one_click() {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/unsubscribe-oneclick-unsigned-fields.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let o = options_from_raw(&raw).expect("options");
+    assert_eq!(o.one_click, None);
+    assert_eq!(
+        o.web.as_deref(),
+        Some("https://unsubscribe.example.invalid/u/3")
+    );
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("unsub@example.net")
+    );
+}
+
+/// #3185 review: the provider may name the passing signature by `header.i=` alone (Gmail does),
+/// whose domain is a subdomain of the signature's `d=` (RFC 6376 §3.5), and an IDN in U-labels
+/// while `d=` holds A-labels. Both still find the sender's signature.
+#[test]
+fn the_signature_is_found_by_header_i_and_by_an_idn_in_u_labels() {
+    let by_i = Some("mx.example.org; dkim=pass header.i=@news.example.net");
+    let o = options_from_raw(&raw_signed(
+        by_i,
+        "news@example.net",
+        LIST,
+        POST,
+        &[signature("example.net", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+    // Its parent's signature still has to cover both fields.
+    let o = options_from_raw(&raw_signed(
+        by_i,
+        "news@example.net",
+        LIST,
+        POST,
+        &[signature("example.net", "from:to:subject")],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click, None);
+    // A domain that only ends in the same letters isn't a parent.
+    let o = options_from_raw(&raw_signed(
+        by_i,
+        "news@example.net",
+        LIST,
+        POST,
+        &[signature("ws.example.net", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click, None);
+
+    let idn = Some("mx.example.org; dkim=pass header.d=b\u{fc}cher.example");
+    let o = options_from_raw(&raw_signed(
+        idn,
+        "news@b\u{fc}cher.example",
+        "<https://xn--bcher-kva.example/u>",
+        POST,
+        &[signature("xn--bcher-kva.example", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(
+        o.one_click.as_deref(),
+        Some("https://xn--bcher-kva.example/u")
+    );
+}
+
+/// #3185 review: in internationalised mail `d=` may be in U-labels (RFC 8616 §5). The sender's
+/// `d=b\u{fc}cher.example` signature that leaves the fields out is the same domain as an A-label
+/// one a relay added that covers them, so one-click is not offered; a U-label signature that
+/// covers both is enough on its own.
+#[test]
+fn a_u_label_signature_is_the_same_domain_as_its_a_labels() {
+    let pass = Some("mx.example.org; dkim=pass header.d=xn--bcher-kva.example");
+    let o = options_from_raw(&raw_signed(
+        pass,
+        "news@xn--bcher-kva.example",
+        "<https://xn--bcher-kva.example/u>",
+        POST,
+        &[
+            signature("xn--bcher-kva.example", SIGNED),
+            signature("b\u{fc}cher.example", "from:to:subject"),
+        ],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click, None);
+    let o = options_from_raw(&raw_signed(
+        pass,
+        "news@xn--bcher-kva.example",
+        "<https://xn--bcher-kva.example/u>",
+        POST,
+        &[signature("b\u{fc}cher.example", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(
+        o.one_click.as_deref(),
+        Some("https://xn--bcher-kva.example/u")
+    );
 }

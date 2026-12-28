@@ -428,6 +428,80 @@ pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     !d.is_empty() && d == f && !is_public_suffix(&d)
 }
 
+/// Whether the `DKIM-Signature` values `signatures` (RFC 6376 §3.5) hold at
+/// least one for `domain` and every one for it signs each header field in
+/// `fields` (named in its `h=` tag, case-insensitively, §3.5 and §5.4).
+///
+/// A signature is for `domain` when its `d=` is `domain` or a parent of it:
+/// the provider may name the passing signature by `header.i=` (RFC 8601
+/// §2.7.1), whose domain is `d=` or a subdomain of it (RFC 6376 §3.5).
+/// `domain` and each `d=` are compared after `to_ascii` (IDNA, to A-labels):
+/// `d=` is in A-labels (§3.5) except in internationalised mail, where RFC
+/// 8616 §5 has it in U-labels, and the provider may name either. A `d=` that
+/// `to_ascii` refuses may be this domain's, so it counts as one that signs
+/// nothing (#3185 review). The provider says that a signature for `domain` passed but
+/// not which one when there are several, and anyone who relays the message
+/// can add one above it, so all of them must sign the fields (#3185, RFC 8058
+/// §4). A signature without exactly one `d=` and one `h=` tag is invalid
+/// (§3.2, §3.5) and can't be the one that passed: it is skipped. Tag names
+/// are case-sensitive (§3.2).
+pub fn dkim_signs(
+    signatures: &[String],
+    domain: &str,
+    fields: &[&str],
+    to_ascii: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let ascii = |d: &str| to_ascii(d.trim_end_matches('.')).map(|a| a.to_lowercase());
+    let Some(domain) = ascii(domain) else {
+        return false;
+    };
+    let covers = |d: &str| {
+        !d.is_empty()
+            && (domain == d || domain.strip_suffix(d).is_some_and(|sub| sub.ends_with('.')))
+    };
+    let mut found = false;
+    for (d, h) in signatures.iter().filter_map(|s| signature_d_h(s)) {
+        let Some(d) = ascii(&d) else {
+            return false;
+        };
+        if !covers(&d) {
+            continue;
+        }
+        found = true;
+        if !fields
+            .iter()
+            .all(|f| h.iter().any(|n| n.eq_ignore_ascii_case(f)))
+        {
+            return false;
+        }
+    }
+    found
+}
+
+/// The `d=` (as written, IDNA is the caller's) and the `h=` header names of
+/// one `DKIM-Signature` value, with folding whitespace taken out (RFC 6376
+/// §3.2). `None` when either tag is missing or given twice.
+fn signature_d_h(value: &str) -> Option<(String, Vec<String>)> {
+    let (mut d, mut h) = (None, None);
+    for tag in value.split(';') {
+        let Some((name, val)) = tag.split_once('=') else {
+            continue;
+        };
+        let slot = match name.trim() {
+            "d" => &mut d,
+            "h" => &mut h,
+            _ => continue,
+        };
+        let val: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+        if slot.replace(val).is_some() {
+            return None;
+        }
+    }
+    let d = d?;
+    let h = h?.split(':').map(str::to_owned).collect();
+    Some((d, h))
+}
+
 /// The `by` host of a Received header value (RFC 5321 §4.4), lowercase.
 pub fn received_by(received: &str) -> Option<String> {
     let text = strip_comments(received);
