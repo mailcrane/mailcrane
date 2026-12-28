@@ -821,7 +821,7 @@ fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, S
 /// runners: `m/n` runs nextest's `--partition hash:m/n` of the workspace tests and of each
 /// fixture lib run (#2543), and the doctests only in the last part, so every test runs in
 /// exactly one part. The last, because the slowest test (colour_flags_hold_their_invariants,
-/// 4 to 5 minutes on Windows) hashes to part 1 of 2. The fixture runs are split too: all of
+/// 394 to 444 s on Windows with 96 cases before #3178 cut CI to 32) hashes to part 1 of 2. The fixture runs are split too: all of
 /// them in the last part took 15 minutes there. Unset or empty runs every test.
 const TEST_PARTITION_VAR: &str = "MAILCRANE_TEST_PARTITION";
 
