@@ -90,12 +90,16 @@ $fakeGradle = Join-Path $dir 'gradlew.bat'
     '>> "%MAILCRANE_FAKE_CARGO_LOG%" echo RUSTC_WRAPPER=[%RUSTC_WRAPPER%] CARGO_BUILD_RUSTC_WRAPPER=[%CARGO_BUILD_RUSTC_WRAPPER%]',
     'exit /b 0'
 ) | Set-Content -Encoding ascii $fakeGradle
+# Another installed wrapper (#3189): heavy.ps1 drops a wrapper whose program it can't find, so `ccache` must be
+# there to keep meaning "another wrapper, kept". It is never run: cargo and Gradle here are fakes.
+@('@echo off', 'exit /b 0') | Set-Content -Encoding ascii (Join-Path $dir 'ccache.bat')
 # A decoy `find` first on PATH, as Git's GNU find is under Git Bash: the fake sccache must not run it (#2586).
 @('@echo off', 'exit /b 9') | Set-Content -Encoding ascii (Join-Path $dir 'find.bat')
 
 function Read-Log([string] $Path) { if (Test-Path $Path) { @(Get-Content $Path | ForEach-Object { $_.TrimEnd() }) } else { @() } }
 # One heavy.ps1 run from a clean slate: no logs, no job records, the given environment.
-function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepStamp) {
+# -PathDir: the folder put first on PATH instead of the fakes' (#3189: a case with no sccache on PATH).
+function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepStamp, [string] $PathDir = $dir) {
     Remove-Item -Force $sccacheLog, $probeCount, $cargoLog, $envLog, $probeLog -ErrorAction SilentlyContinue
     if (-not $KeepStamp) { Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).sccache-skip" -ErrorAction SilentlyContinue }
     Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*' | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -105,7 +109,7 @@ function Invoke-Case([hashtable] $EnvVars, [string[]] $Command, [switch] $KeepSt
     }
     if (-not $EnvVars.ContainsKey('MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS')) { $env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = $longProbe }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:\$k" $EnvVars[$k] }
-    $env:PATH = "$dir;$savedPath"
+    $env:PATH = "$PathDir;$savedPath"
     # The fake sccache.bat must win over the fake server's sccache.exe (same folder) when heavy.ps1 looks it up.
     $env:PATHEXT = '.BAT;.CMD;.EXE;.COM'
     $started = Get-Date

@@ -1017,7 +1017,22 @@ if ($noSccache) {
     Write-Host 'heavy: running without sccache (MAILCRANE_HEAVY_NO_SCCACHE=1).'
 }
 
-if ($isCargo -and -not $noSccache -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+# A wrapper whose program isn't installed (#3189): a seat started while sccache was installed keeps
+# RUSTC_WRAPPER=sccache after it's removed, and every cargo run would fail. Dropped from this process (and so
+# from the job it starts) only, checked again on each run, so a wrapper installed later comes back. A dropped
+# wrapper is not replaced with sccache below: the seat asked for that wrapper, not for ours.
+. (Join-Path $PSScriptRoot 'rustc-wrapper.ps1')
+$wrapperDropped = $false
+if ($isCargo -or $isGradle) {
+    foreach ($name in @(Get-MissingRustcWrapper)) {
+        $shown = ConvertTo-PrintableWrapper ([Environment]::GetEnvironmentVariable($name))
+        Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
+        $wrapperDropped = $true
+        Write-Host "heavy: $name='$shown' is not installed; running without it."
+    }
+}
+
+if ($isCargo -and -not $noSccache -and -not $wrapperDropped -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
     # The main checkout, also from a worktree: the cache is shared by every seat. Outside a repository
     # git writes to stderr, which must not stop the run.
     $ErrorActionPreference = 'Continue'

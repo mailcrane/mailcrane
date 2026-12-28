@@ -31,9 +31,12 @@ try {
     Check ($r.Sccache.Count -eq 0) 'the switch: sccache is never called' (Format-Case $r)
     Check ($r.Out -match [regex]::Escape('heavy: running without sccache (MAILCRANE_HEAVY_NO_SCCACHE=1).')) 'the switch: the log says it runs without sccache' (Format-Case $r)
 
-    # 2. The switch with another wrapper: that wrapper is kept.
-    $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'C:\x\other.exe' } @($fakeCargo, 'build')
-    Check ($r.Code -eq 0 -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[C:\x\other.exe] CARGO_BUILD_RUSTC_WRAPPER=[]' -and $r.Sccache.Count -eq 0) 'the switch keeps a wrapper that is not sccache' (Format-Case $r)
+    # 2. The switch with another wrapper: that wrapper is kept (an installed one: #3189 drops a missing one).
+    $otherExe = Join-Path $dir 'x\other.exe'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $otherExe) | Out-Null
+    Set-Content -Encoding ascii -LiteralPath $otherExe 'x'
+    $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = $otherExe } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq "RUSTC_WRAPPER=[$otherExe] CARGO_BUILD_RUSTC_WRAPPER=[]" -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'is not installed') 'the switch keeps a wrapper that is not sccache' (Format-Case $r)
 
     # 3. (#1850) The switch on a Gradle command: the same as for cargo.
     $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'assembleDebug')
