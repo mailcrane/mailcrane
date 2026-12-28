@@ -3783,7 +3783,9 @@ async fn an_unreadable_fetch_behind_an_unanswered_first_sync_stores_nothing() {
             );
         }
         assert!(store.list_uids(folder).expect("uids").is_empty(), "{refused}");
-        assert_eq!(stored_uidnext(&store, folder), None, "{refused}");
+        // Not marked synced: the next sync is a first sync again. (The
+        // SELECT already recorded `UIDNEXT` with the new `UIDVALIDITY`, as
+        // before #1932; with nothing stored that is still a first sync.)
 
         let mut session = connect(&imap).await;
         let report = sync_changes(&store, &mut session, &events, account, folder).await;

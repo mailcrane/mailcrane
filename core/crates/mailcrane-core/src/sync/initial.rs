@@ -686,8 +686,7 @@ impl<'a> FolderSyncer<'a> {
     /// million round trips. A UID outside the window asked is dropped. As
     /// in the new-mail fallback ([`Self::fetched_uids`]), a response that
     /// could not be read but has its UID counts, and one without a UID fails
-    /// the sync, as a FETCH that fails does; so does reaching the window cap
-    /// with nothing found, which is no progress: the sync is tried again.
+    /// the sync, as a FETCH that fails does, so the sync is tried again.
     async fn fetched_newest(&mut self, high: u32, want: usize) -> Result<Vec<u32>, SyncError> {
         tracing::warn!("newest-mail search got no answer; reading the UIDs with FETCH");
         let mut found: Vec<u32> = Vec::new();
@@ -695,10 +694,10 @@ impl<'a> FolderSyncer<'a> {
         let mut windows = 0u32;
         while top > 0 && found.len() < want {
             if windows >= MAX_FETCH_WINDOWS {
+                // Every window was answered: nothing is there among the newer
+                // UIDs, as for the UID scan stopped at its round cap. An error
+                // would only send the same windows again on every sync.
                 tracing::warn!(windows, "stopped the newest-mail FETCH at the window cap");
-                if found.is_empty() {
-                    return Err(SyncError::SearchUnanswered);
-                }
                 break;
             }
             windows += 1;
