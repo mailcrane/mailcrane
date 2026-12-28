@@ -184,7 +184,9 @@ jobs:
   android-lint:
     if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 40, not 30 (#3197): a green run takes up to 13 min, and a 429 storm adds two failed attempts (about 6 and 3 min)
+    # and the 120 s + 300 s floor waits before the attempt that passes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -199,11 +201,14 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
   android-test:
     if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 40, not 30 (#3197): a green run takes up to 13 min, and a 429 storm adds two failed attempts (about 6 and 3 min)
+    # and the 120 s + 300 s floor waits before the attempt that passes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -219,6 +224,7 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-test
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
   # After the builds above saved their caches (rust-cache saves in its post step, at each job's end).
   prune:

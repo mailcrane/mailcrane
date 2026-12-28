@@ -82,6 +82,24 @@ foreach ($pair in @(@('ci.yml', $ci), @('cache-warm.yml', $warm))) {
     Check ($all -eq $wrapped) "$($pair[0]): $all --only android-* uses, $wrapped wrapped"
 }
 
+# Every wrapped android step of ci.yml (4) and cache-warm.yml (2) waits out a 429 with the nightly's floors (#3197):
+# its env block holds GRADLE_RETRY_429_FLOORS with the value release.yml's nightly passes (#3134), not one taken from
+# the files under test.
+$nightly = [regex]::Matches($text, 'GRADLE_RETRY_429_FLOORS=(\S+) bash ')
+$floors = @($nightly | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+Check ($nightly.Count -ge 2 -and $floors.Count -eq 1) "release.yml's nightly passes one floors value (got $($floors -join ' | '))"
+$want = 'GRADLE_RETRY_429_FLOORS: "' + $floors[0] + '"'
+foreach ($spec in @(@('ci.yml', $ci, 4), @('cache-warm.yml', $warm, 2))) {
+    $name = $spec[0]
+    $steps = [regex]::Matches($spec[1], '(?m)^[^#\n]*gradle-retry\.sh \d+ -- cargo xtask ci [^\n]*--only (android-[a-z]+)[^\n]*\n( +)env:[ ]*\n((?:\2 +\S[^\n]*\n)*)')
+    $wrapped = [regex]::Matches($spec[1], '(?m)^[^#\n]*gradle-retry\.sh \d+ -- cargo xtask ci [^\n]*--only android-').Count
+    Check ($steps.Count -eq $spec[2] -and $wrapped -eq $spec[2]) "$name has $($spec[2]) wrapped android steps with an env block (got $($steps.Count) with env, $wrapped wrapped)"
+    foreach ($s in $steps) {
+        $envLines = @($s.Groups[3].Value -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        Check ($envLines -contains $want) "${name}: the $($s.Groups[1].Value) step sets $want in its env block"
+    }
+}
+
 # Part 2: the script, with a fake gradlew.
 $bash = @(Get-Command bash -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $bash) {

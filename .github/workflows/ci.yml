@@ -879,7 +879,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 40, not 30 (#3197): a green run takes up to 13 min, and a 429 storm adds two failed attempts (about 6 and 3 min)
+    # and the 120 s + 300 s floor waits before the attempt that passes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -895,13 +897,16 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
 
   android-test:
     needs: changes
     if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 40, not 30 (#3197): a green run takes up to 13 min, and a 429 storm adds two failed attempts (about 6 and 3 min)
+    # and the 120 s + 300 s floor waits before the attempt that passes.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -919,6 +924,7 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-test
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
       # A screenshot diff (#605): the compared, actual and diff images, for review and QA.
       - if: failure()
@@ -934,7 +940,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.apk == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 60, not 30 (#3197): a green merge_group/push run takes up to 26 min (android-apk then android-release), and a
+    # 429 storm on each of the two steps adds two failed attempts (about 6 and 3 min) and 7 min of floor waits.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -951,6 +959,7 @@ jobs:
       - run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-apk
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
       # So the app can be installed on a phone without building it. QA
       # downloads it by this name. Uploaded before the release step, so a release-only failure still
@@ -1062,6 +1071,7 @@ jobs:
         run: bash scripts/ci/gradle-retry.sh 60 -- cargo xtask ci --strict --only android-release
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          GRADLE_RETRY_429_FLOORS: "120,300"
 
 
   # The core on Windows, in four parallel jobs (#1617): one job ran fmt, clippy, the test build
