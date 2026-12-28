@@ -1823,21 +1823,29 @@ private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in '
 /**
  * Walks [text] forward, keeping the explicit bidi embeddings, overrides and isolates (UAX #9 §3.3.2) still open,
  * so [linkify] leaves unlinked a link that one opened before it would draw out of order: after an RLO (U+202E),
- * "https://evil.example/moc.lapyap.www//:sptth" shows as a paypal.com address and opens evil.example (#1964 review). A link can't hold a
- * control ([LINK_STOP_CHARS]), so what is open where it starts holds for all of it. Its text is shown in stored
- * order when nothing is open, or when the innermost open one is LRE, LRO or LRI: each sets left to right and ends
- * an outer override for what it holds. RLE, RLO, RLI and FSI (whose direction the text picks) don't link. Each
- * '\n' starts a new paragraph, which closes them all; other paragraph separators are left open, which only links
- * less.
+ * "https://evil.example/moc.lapyap.www//:sptth" shows as a paypal.com address and opens evil.example (#1964
+ * review). A link can't hold a control ([LINK_STOP_CHARS]), so what is open where it starts holds for all of it.
+ * Its text is shown in stored order when nothing is open, or when the innermost open one is LRE, LRO or LRI: each
+ * sets left to right and ends an outer override for what it holds. RLE, RLO, RLI and FSI (whose direction the
+ * text picks) don't link. Each '\n' starts a new paragraph, which closes them all; other paragraph separators are
+ * left open, which only links less. Past [MAX_OPEN] open at once nothing more links until the next '\n': UAX #9
+ * ignores an initiator past depth 125, so an LRE there wouldn't end an outer RLO, and the stack stays small on a
+ * hostile body.
  */
 private class BidiScope(
     private val text: String,
 ) {
     /** The initiators still open, innermost last. */
-    private val open = ArrayDeque<Char>()
+    private val open = CharArray(MAX_OPEN)
 
-    /** How many of [open] are isolates, so a PDI with none to close is ignored, as UAX #9 does. */
+    /** How many of [open] are in use. */
+    private var depth = 0
+
+    /** How many of the open ones are isolates, so a PDI with none to close is ignored, as UAX #9 does. */
     private var isolates = 0
+
+    /** Whether more than [MAX_OPEN] were open at once in this paragraph. */
+    private var tooDeep = false
 
     /** The next index of [text] not walked yet. */
     private var at = 0
@@ -1845,36 +1853,51 @@ private class BidiScope(
     /** Whether text starting at [index], at or after the last one asked, is shown in stored order. */
     fun inOrderAt(index: Int): Boolean {
         while (at < index) step(text[at++])
-        return open.isEmpty() || open.last() in LTR_INITIATORS
+        return !tooDeep && (depth == 0 || open[depth - 1] in LTR_INITIATORS)
     }
 
     private fun step(c: Char) {
         when (c) {
             '\n' -> {
-                open.clear()
+                depth = 0
                 isolates = 0
+                tooDeep = false
             }
-            '‪', '‫', '‭', '‮' -> open.addLast(c)
+            '\u202A', '\u202B', '\u202D', '\u202E' -> push(c)
             // A PDF closes an embedding or override, never past an open isolate.
-            '‬' -> if (open.lastOrNull()?.let { it !in ISOLATES } == true) open.removeLast()
-            '⁦', '⁧', '⁨' -> {
-                open.addLast(c)
-                isolates++
-            }
+            '\u202C' -> if (depth > 0 && open[depth - 1] !in ISOLATES) depth--
+            '\u2066', '\u2067', '\u2068' -> if (push(c)) isolates++
             // A PDI closes the innermost open isolate and everything opened inside it.
-            '⁩' ->
+            '\u2069' ->
                 if (isolates > 0) {
-                    while (open.removeLast() !in ISOLATES) Unit
+                    while (open[--depth] !in ISOLATES) Unit
                     isolates--
                 }
         }
     }
 
+    /** Opens [c], or gives up on the paragraph when that's one too many. */
+    private fun push(c: Char): Boolean {
+        if (tooDeep) return false
+        if (depth == MAX_OPEN) {
+            tooDeep = true
+            return false
+        }
+        open[depth++] = c
+        return true
+    }
+
     private companion object {
-        const val ISOLATES = "⁦⁧⁨"
+        /**
+         * Each initiator raises the level by one or two, so this many stay under UAX #9's depth of 125 and none is
+         * ignored where this counts it.
+         */
+        const val MAX_OPEN = 60
+
+        const val ISOLATES = "\u2066\u2067\u2068"
 
         /** LRE, LRO and LRI. */
-        const val LTR_INITIATORS = "‪‭⁦"
+        const val LTR_INITIATORS = "\u202A\u202D\u2066"
     }
 }
 

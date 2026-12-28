@@ -214,6 +214,18 @@ class LinkifyTest {
     }
 
     @Test
+    fun too_many_open_at_once_links_nothing_until_the_next_line() {
+        val ok = listOf("https://example.org" to "https://example.org")
+        val lre = "\u202A"
+        assertEquals(ok, links(lre.repeat(60) + "https://example.org"))
+        assertTrue(links(lre.repeat(61) + "https://example.org").isEmpty())
+        // Past UAX #9's depth of 125 an LRE is ignored, so the RLO before it would still reverse the link.
+        assertTrue(links("\u202B\u202A".repeat(62) + "\u202E\u202Ahttps://evil.example/moc.lapyap.www").isEmpty())
+        assertTrue(links(lre.repeat(61) + "\u202C".repeat(61) + " https://example.org").isEmpty())
+        assertEquals(ok, links(lre.repeat(1000) + "\nhttps://example.org"))
+    }
+
+    @Test
     fun a_zero_width_joiner_or_non_joiner_keeps_the_link_whole() {
         val persian = "https://fa.wikipedia.org/wiki/\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645"
         assertEquals(listOf(persian to persian), links("$persian ok"))
