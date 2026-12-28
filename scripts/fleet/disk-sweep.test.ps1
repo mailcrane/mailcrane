@@ -663,6 +663,9 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     Remove-Item Env:DISK_SWEEP_FAKE_GH_FAIL
     foreach ($n in $hAll) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h, gh failing: $n kept" }
     Assert-Equal $true ($o.text -match 'kept \.worktrees/helper-12-old: PR state unknown \(gh failed\)') "case 3h, gh failing: the reason (got: $($o.text))"
+    # After the first refusal no more gh calls: each could only end "PR state unknown" and re-trip a rate limit (rule 128).
+    $ghCalls = @(Get-Content -LiteralPath $hLog -Encoding utf8 -ErrorAction SilentlyContinue | Where-Object { $_ -like 'gh *' })
+    Assert-Equal 1 $ghCalls.Count "case 3h, gh failing: one gh call, then none (got: $($ghCalls -join ' / '))"
     Remove-Item -LiteralPath $hLog -ErrorAction SilentlyContinue
 
     # -SkipAgentWorktrees (disk-watch's hourly run): no gh call, nothing removed.
@@ -675,7 +678,8 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     # the least recently active are checked; the report says how many waited.
     $oc = & powershell -NoProfile -File $sweep -WorktreesDir $rh.wt -AgentWorktreesDir $rh.cw -Crates 'mailcrane-r' -Targets none -CargoOnly -FreeGB 100 -TargetsGB 0 -ProcessesFile $ph -HeavyLockFile (Join-Path $rh.base 'none.lock') -HelperWorktreeCap 2 *>&1
     $oc = @($oc | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal $true ($oc -match '12 of 14 helper worktrees not checked this run \(cap 2, -HelperWorktreeCap\); the next run checks them first') "case 3h: the cap is reported (got: $oc)"
+    Assert-Equal $true ($oc -match '12 of 14 helper worktrees not checked this run \(cap 2, -HelperWorktreeCap\)') "case 3h: the cap is reported (got: $oc)"
+    Assert-Equal $false ($oc -match 'checks them first') "case 3h: a dry run changes no turn, so it promises none (got: $oc)"
     Assert-Equal 6 @([regex]::Matches($oc, '(?m)^\s+(would remove|kept) \.worktrees/')).Count "case 3h: the four file-check keeps plus two checked under the cap (got: $oc)"
     foreach ($n in 'helper-junc', 'helper-stale', 'fixci-nogit', 'helper-locked') {
         Assert-Equal $true ($oc -match "kept \.worktrees/$n`: ") "case 3h: $n kept by the file checks, outside the cap (got: $oc)"
@@ -688,14 +692,20 @@ param($Sweep, $Wt, $Cw, $Procs, $Lock)
     Save-Procs $pBusy @(
         @{ ProcessId = 804; ParentProcessId = 1; Name = 'bash.exe'; CommandLine = 'bash -c "' + ((@($hAll | Where-Object { $_ -match '^(?i)(helper|fixci)-' }) | ForEach-Object { "ls $wtSlash/$_" }) -join '; ') + '"' }
     )
-    $capRun = { & powershell -NoProfile -File $sweep -WorktreesDir $rh.wt -AgentWorktreesDir $rh.cw -Crates 'mailcrane-r' -Targets none -CargoOnly -FreeGB 100 -TargetsGB 0 -ProcessesFile $pBusy -HeavyLockFile (Join-Path $rh.base 'none.lock') -HelperWorktreeCap 2 -Apply *>&1 | Out-Null }
-    & $capRun
-    $first = @(Get-Content -LiteralPath $hOrder -Encoding utf8 -ErrorAction SilentlyContinue)
-    Assert-Equal 2 $first.Count "case 3h: a capped -Apply run remembers the two it checked (got: $($first -join ', '))"
-    & $capRun
-    $second = @(Get-Content -LiteralPath $hOrder -Encoding utf8 -ErrorAction SilentlyContinue)
-    Assert-Equal 2 $second.Count "case 3h: the next capped run checks two (got: $($second -join ', '))"
-    Assert-Equal 0 @($second | Where-Object { $_ -in $first }).Count "case 3h: the next capped run checks two others (first: $($first -join ', '); second: $($second -join ', '))"
+    $capRun = { @(& powershell -NoProfile -File $sweep -WorktreesDir $rh.wt -AgentWorktreesDir $rh.cw -Crates 'mailcrane-r' -Targets none -CargoOnly -FreeGB 100 -TargetsGB 0 -ProcessesFile $pBusy -HeavyLockFile (Join-Path $rh.base 'none.lock') -HelperWorktreeCap 2 -Apply *>&1 | ForEach-Object { "$_" }) -join "`n" }
+    # 14 helpers past the file checks, cap 2, all kept (busy): seven capped runs reach every one, newest included,
+    # rather than going back and forth between the oldest two pairs (review of #3208).
+    $seen = New-Object 'System.Collections.Generic.List[string]'
+    for ($i = 1; $i -le 7; $i++) {
+        $ot = & $capRun
+        $got = @([regex]::Matches($ot, '(?m)kept \.worktrees/(\S+?):') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notin 'helper-junc', 'helper-stale', 'fixci-nogit', 'helper-locked' })
+        Assert-Equal 2 $got.Count "case 3h, capped run $i checks two (got: $ot)"
+        Assert-Equal 0 @($got | Where-Object { $seen.Contains($_) }).Count "case 3h, capped run $i checks two not checked yet (run: $($got -join ', '); before: $($seen -join ', '))"
+        foreach ($g in $got) { $seen.Add($g) }
+        if ($i -eq 1) { Assert-Equal $true ($ot -match 'the next -Apply run checks them first') "case 3h: a capped -Apply run's plan line (got: $ot)" }
+    }
+    Assert-Equal 14 @($seen | Select-Object -Unique).Count "case 3h: seven capped runs check all 14, the newest included (got: $($seen -join ', '))"
+    Assert-Equal $true ($seen -contains 'helper-young') 'case 3h: the most recently active helper is reached'
     foreach ($n in $hAll) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $rh.wt $n)) "case 3h, capped busy runs: $n kept" }
 
     # A process naming a helper or its target that starts mid-run keeps it.

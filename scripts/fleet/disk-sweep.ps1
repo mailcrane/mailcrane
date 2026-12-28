@@ -36,8 +36,9 @@ per category, and with -Apply deletes:
    job names, or that was written within -AgentIdleHours, keeps the worktree too; a junction stays (the cargo
    rules report it). A target folder whose worktree is already gone is left to the rules of 0 and 1. At most
    -HelperWorktreeCap (60) past the file checks (junction, no .git, stale, locked) are checked per run, least
-   recently active first and those the last capped -Apply run checked last (.worktrees\.disk-sweep-helpers-
-   checked); the report says how many waited. gh failing for any branch keeps every agent and helper worktree
+   recently checked by a capped -Apply run last, then least recently active first (.worktrees\.disk-sweep-
+   helpers-checked, a check time per helper), so capped runs take turns through all of them; the report says
+   how many waited. After gh fails once, no more gh calls that run. gh failing for any branch keeps every agent and helper worktree
    this run. `git worktree remove` runs with `-c core.longpaths=true` for paths past 260 characters (2 and 2b).
 3. QA: *.apk files in .worktrees/qa-artifacts/<pr>-*/ whose PR is merged or
    closed, and main-* APKs older than the newest; and screenshots, videos and logs older than -QaKeepDays (7)
@@ -822,6 +823,9 @@ function Get-UnsafeReason([string] $Path, [string] $Head, [string] $Branch) {
         if ($LASTEXITCODE -eq 0 -and $refs.Count -gt 0) { return '' }
         return 'unreachable commits (a detached HEAD no ref holds)'
     }
+    # Once gh has failed, no more calls this run: each could only end the same way, and calls that keep coming
+    # re-trip a rate limit (rule 128).
+    if ($script:ghDown) { return 'PR state unknown (gh failed)' }
     $prs = Get-BranchPrs $Branch
     if (-not $prs.ok) { $script:ghDown = $true; return 'PR state unknown (gh failed)' }
     $open = @($prs.prs | Where-Object { "$($_.state)" -eq 'OPEN' })
@@ -984,22 +988,35 @@ if ($sweepHelpers) {
         $why = Get-AgentKeepReason $path -Cheap
         if ($why) { Add-Kept $path $why } else { $toCheck += $wt }
     }
-    # Least recently active first, so the cap leaves the newest (most likely still in use) for later; those the
-    # last capped -Apply run checked go after the rest, so dirty or open-PR ones can't hold the cap for good.
+    # Never checked by a capped -Apply run first, then the longest since checked, then least recently active, so
+    # the cap leaves the newest (most likely still in use) for later and dirty or open-PR ones can't hold it for
+    # good. .worktrees\.disk-sweep-helpers-checked holds "<name><TAB><UTC ticks>" for each one a capped run checked.
     $orderFile = Join-Path $worktrees '.disk-sweep-helpers-checked'
-    $lastChecked = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($n in @(Get-Content -LiteralPath $orderFile -Encoding UTF8 -ErrorAction SilentlyContinue)) { if ("$n".Trim()) { [void]$lastChecked.Add("$n".Trim()) } }
-    $toCheck = @($toCheck | Sort-Object @{ Expression = { $lastChecked.Contains($_.Name) } }, @{ Expression = { Get-AdminWrite $_.FullName } }, Name)
+    $lastChecked = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($l in @(Get-Content -LiteralPath $orderFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        $parts = "$l".Split("`t")
+        [long] $ticks = 0
+        if ($parts.Count -eq 2 -and $parts[0].Trim() -and [long]::TryParse($parts[1].Trim(), [ref] $ticks)) { $lastChecked[$parts[0].Trim()] = $ticks }
+    }
+    $toCheck = @($toCheck | Sort-Object @{ Expression = { if ($lastChecked.ContainsKey($_.Name)) { $lastChecked[$_.Name] } else { [long]0 } } }, @{ Expression = { Get-AdminWrite $_.FullName } }, Name)
     $cap = [Math]::Max(0, $HelperWorktreeCap)
     $waiting = [Math]::Max(0, $toCheck.Count - $cap)
     if ($waiting -gt 0) {
-        $plans.Add("$waiting of $($toCheck.Count) helper worktrees not checked this run (cap $HelperWorktreeCap, -HelperWorktreeCap); the next run checks them first")
+        # A dry run changes no turn, so only an -Apply run says who goes next.
+        $next = if ($Apply) { '; the next -Apply run checks them first' } else { '' }
+        $plans.Add("$waiting of $($toCheck.Count) helper worktrees not checked this run (cap $HelperWorktreeCap, -HelperWorktreeCap)$next")
+        $all = $toCheck
         $toCheck = @($toCheck | Select-Object -First $cap)
     }
     if ($Apply) {
-        # Remembered only while the cap leaves some waiting; a run that checks them all starts the order afresh.
-        if ($waiting -gt 0) { [IO.File]::WriteAllLines($orderFile, [string[]]@($toCheck | ForEach-Object { $_.Name })) }
-        elseif (Test-Path -LiteralPath $orderFile -PathType Leaf) { Remove-Item -LiteralPath $orderFile -Force -ErrorAction SilentlyContinue }
+        # Kept only while the cap leaves some waiting; a run that checks them all starts the turns afresh. Merged,
+        # not replaced, and only for helpers still there.
+        if ($waiting -gt 0) {
+            $nowTicks = [datetime]::UtcNow.Ticks
+            foreach ($wt in $toCheck) { $lastChecked[$wt.Name] = $nowTicks }
+            $lines = @($all | Where-Object { $lastChecked.ContainsKey($_.Name) } | ForEach-Object { "$($_.Name)`t$($lastChecked[$_.Name])" })
+            [IO.File]::WriteAllLines($orderFile, [string[]]$lines)
+        } elseif (Test-Path -LiteralPath $orderFile -PathType Leaf) { Remove-Item -LiteralPath $orderFile -Force -ErrorAction SilentlyContinue }
     }
     $helperCutoff = [datetime]::UtcNow.AddHours(-$AgentIdleHours)
     foreach ($wt in $toCheck) {
