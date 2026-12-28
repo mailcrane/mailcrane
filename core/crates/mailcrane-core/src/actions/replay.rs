@@ -4,8 +4,10 @@ use crate::events::{ActionKind, CoreEvent, EventListener, SyncErrorKind};
 use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{
-    AccountId, DroppedOp, FolderId, MessageId, OpKind, OpTarget, PendingOp, Store,
+    AccountId, DroppedOp, FolderId, HalfDoneMessage, HalfDoneOp, MessageId, OpId, OpKind, OpTarget,
+    PendingOp, Store,
 };
+use std::collections::{HashMap, HashSet};
 
 /// The first retry waits this long.
 const FIRST_RETRY_SECS: i64 = 5;
@@ -351,6 +353,10 @@ pub(crate) async fn finish_half_done(
     // a step-0 move's destination step that loses the connection on every
     // pass can't hold them up for good (#2204 self-review).
     ops.sort_by_key(|op| op.step < STEP_COPIED);
+    // Destination copies taken by a message, per destination and
+    // UIDVALIDITY, for the whole loop (#2995): one found for a message of an
+    // op finished or dropped earlier in it is still that message's.
+    let mut claims = Claims::default();
     let mut done = 0usize;
     for (at, op) in ops.iter().enumerate() {
         let mut op = op.clone();
@@ -372,7 +378,8 @@ pub(crate) async fn finish_half_done(
         // Which messages reached the destination: all of them once a step
         // was saved; for a step-0 move, those with a copy found there.
         let copied = if step_0_move {
-            let copied = match copies_before_renumber(store, session, &op).await {
+            let copied = match copies_before_renumber(store, session, &op, &ops, &mut claims).await
+            {
                 Ok(copied) => copied,
                 Err(e) => {
                     if !matches!(e, ChangeError::Imap(ImapError::Store(_))) {
@@ -511,24 +518,92 @@ pub(crate) async fn finish_half_done(
 /// folder again): that is never taken as no copy, which would leave a
 /// duplicate (#2204 self-review). A local database error is always
 /// returned.
+///
+/// A copy another message already has is not this one's (#2995): one
+/// recorded for a message of any move into the destination, one found
+/// earlier in this loop ([`Claims`]), and the copies of the moves of `ops`
+/// already past their copy into the same destination, which are looked for
+/// first and given to their own messages.
 async fn copies_before_renumber(
     store: &Store,
     session: &mut Session,
-    op: &mailcrane_store::HalfDoneOp,
+    op: &HalfDoneOp,
+    ops: &[HalfDoneOp],
+    claims: &mut Claims,
 ) -> Result<Vec<bool>, ChangeError> {
     let none = vec![false; op.messages.len()];
     let Some(target) = op.target else {
         return Ok(none);
     };
-    let dest = match op.dest_folder_id {
-        Some(id) => store
-            .get_folder(id)
-            .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?,
-        None => None,
+    let Some(dest_id) = op.dest_folder_id else {
+        return Ok(none);
     };
+    let dest = store
+        .get_folder(dest_id)
+        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     let Some(dest) = dest else {
         return Ok(none);
     };
+    let claimed = claims.of(store, dest_id, target.uidvalidity)?;
+    // The copies recorded for the loop's moves into this destination, as
+    // read when the loop started: an op finished or dropped earlier in it
+    // took its records out of the store with its rows, but the copy is still
+    // its message's (#2995 review).
+    claimed.uids.extend(
+        ops.iter()
+            .filter(|o| {
+                o.kind == OpKind::Move
+                    && o.dest_folder_id == Some(dest_id)
+                    && o.target
+                        .is_some_and(|t| t.uidvalidity == target.uidvalidity)
+            })
+            .flat_map(|o| o.messages.iter().filter_map(|m| m.copied_uid)),
+    );
+    // The messages of the moves past their copy into the same destination
+    // that share a Message-ID with one of this op's, their copy not yet
+    // known: they have one there, so it is theirs, not this op's.
+    let headers: HashSet<&str> = op
+        .messages
+        .iter()
+        .filter_map(|m| m.message_id_header.as_deref())
+        .collect();
+    let mut claimants: Vec<Claimant<'_>> = Vec::new();
+    for other in ops.iter().filter(|o| {
+        o.id != op.id
+            && o.kind == OpKind::Move
+            && o.step >= STEP_COPIED
+            && o.dest_folder_id == Some(dest_id)
+    }) {
+        let Some(floor) = other
+            .target
+            .filter(|t| t.uidvalidity == target.uidvalidity)
+            .map(|t| t.uidnext)
+        else {
+            continue;
+        };
+        for row in &other.messages {
+            let shares = row
+                .message_id_header
+                .as_deref()
+                .is_some_and(|h| headers.contains(h));
+            if shares
+                && row.copied_uid.is_none()
+                && !claimed.settled.contains(&(other.id, row.message_id))
+            {
+                claimants.push(Claimant {
+                    op: other.id,
+                    row,
+                    floor,
+                });
+            }
+        }
+    }
+    let siblings = claimants.len();
+    claimants.extend(op.messages.iter().map(|row| Claimant {
+        op: op.id,
+        row,
+        floor: target.uidnext,
+    }));
     let mut selected = false;
     // A copy was found, whatever fails after (selecting the op's folder
     // again): never taken as no copy, which would leave a duplicate.
@@ -540,7 +615,17 @@ async fn copies_before_renumber(
                 tracing::info!("destination renumbered too; the move is dropped");
                 return Ok(none.clone());
             }
-            let copied = copied_since(session, &op.messages, target.uidnext, op.attempts).await?;
+            let copied =
+                copied_since(store, session, &claimants, &mut claimed.uids, op.attempts).await?;
+            // Looked for: not again for a later op of the loop. One whose
+            // search failed is looked for again then.
+            claimed.settled.extend(
+                claimants
+                    .iter()
+                    .take(siblings)
+                    .map(|c| (c.op, c.row.message_id)),
+            );
+            let copied = copied.get(siblings..).unwrap_or_default().to_vec();
             found_copy = copied.contains(&true);
             Ok(copied)
         })
@@ -610,7 +695,7 @@ async fn same_size(
         .iter()
         .find(|m| m.uid == Some(uid))
         .and_then(|m| m.size);
-    Ok(matches!((theirs, size), (Some(a), Some(b)) if i64::try_from(a).ok() == Some(b)))
+    Ok(same_known_size(theirs, size))
 }
 
 /// The rest of [`delete_for_good`] for `uids` found again after a renumber:
@@ -1079,7 +1164,7 @@ async fn not_yet_copied(
 ) -> Result<Vec<u32>, ChangeError> {
     let all: Vec<u32> = op.messages.iter().map(|m| m.uid).collect();
     let rows = store
-        .op_message_ids(op.folder_id, &op.messages)
+        .op_message_ids(op.id, op.folder_id, &op.messages)
         .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     let mut selected = false;
     let found = session
@@ -1103,7 +1188,26 @@ async fn not_yet_copied(
                 }
                 return Ok(all.clone());
             };
-            let copied = copied_since(session, &rows, floor, op.attempts).await?;
+            // Copies another queued move's message has are not this op's
+            // (#2995).
+            let mut claimed: HashSet<u32> = match op.dest_folder_id {
+                Some(dest) => store
+                    .claimed_copies(dest, target.uidvalidity)
+                    .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?
+                    .into_iter()
+                    .collect(),
+                None => HashSet::new(),
+            };
+            let claimants: Vec<Claimant<'_>> = rows
+                .iter()
+                .map(|row| Claimant {
+                    op: op.id,
+                    row,
+                    floor,
+                })
+                .collect();
+            let copied =
+                copied_since(store, session, &claimants, &mut claimed, op.attempts).await?;
             Ok(op
                 .messages
                 .iter()
@@ -1134,53 +1238,214 @@ async fn not_yet_copied(
     }
 }
 
-/// For each of `rows`, whether the selected folder holds its copy at
-/// `floor` or above (#2197): a hit of [`copies_since`] with the message's
-/// own `RFC822.SIZE`. Messages sharing one Message-ID each need a hit of
-/// their own. A message without a Message-ID has none.
-async fn copied_since(
-    session: &mut Session,
-    rows: &[mailcrane_store::HalfDoneMessage],
+/// The destination copies taken by a message in one [`finish_half_done`]
+/// loop, per destination folder and `UIDVALIDITY` (#2995).
+#[derive(Default)]
+struct Claims(HashMap<(FolderId, u32), Claimed>);
+
+/// The copies taken in one destination at one `UIDVALIDITY`.
+#[derive(Default)]
+struct Claimed {
+    /// Their UIDs: the ones recorded in the store when first asked for, and
+    /// every one found since.
+    uids: HashSet<u32>,
+    /// The messages of other ops already looked for, so each is given a
+    /// copy once (see [`copies_before_renumber`]).
+    settled: HashSet<(OpId, MessageId)>,
+}
+
+impl Claims {
+    /// The copies taken in `dest` at `uidvalidity`, read from the store the
+    /// first time.
+    fn of(
+        &mut self,
+        store: &Store,
+        dest: FolderId,
+        uidvalidity: u32,
+    ) -> Result<&mut Claimed, ChangeError> {
+        let claimed = match self.0.entry((dest, uidvalidity)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let uids = store
+                    .claimed_copies(dest, uidvalidity)
+                    .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+                entry.insert(Claimed {
+                    uids: uids.into_iter().collect(),
+                    settled: HashSet::new(),
+                })
+            }
+        };
+        Ok(claimed)
+    }
+}
+
+/// A message whose copy is looked for in the selected destination: one of
+/// `op`'s, copied at `floor` or above.
+struct Claimant<'a> {
+    op: OpId,
+    row: &'a HalfDoneMessage,
     floor: u32,
+}
+
+/// For each of `claimants`, in order, whether the selected folder holds its
+/// copy at its floor or above (#2197): a hit of [`copies_since`] with the
+/// message's own `RFC822.SIZE`. Messages sharing one Message-ID each need a
+/// hit of their own. A message without a Message-ID has none.
+///
+/// A copy is given to one message only (#2995): `claimed` holds the UIDs
+/// other messages have already (those recorded in the store for any move
+/// into this folder, and those found earlier), and every copy found here is
+/// added to it. A message whose copy was recorded is checked by that UID,
+/// in one `UID FETCH` for all of them, instead of searched for: its copy is
+/// still there when that UID is, not flagged `\Deleted`, with the message's
+/// size; otherwise it has none and the record is cleared. One the server
+/// gave no answer for (the FETCH refused, or its answer unreadable) is
+/// unknown, never no copy: that message is searched for, and its recorded
+/// UID still counts as its own. The copies found
+/// by search are recorded with their messages, in one transaction, before
+/// this returns; if the app stops first, the next pass finds them again by
+/// search. With nothing recorded, the only commands are the searches, one
+/// per Message-ID, as before.
+async fn copied_since(
+    store: &Store,
+    session: &mut Session,
+    claimants: &[Claimant<'_>],
+    claimed: &mut HashSet<u32>,
     attempts: u32,
 ) -> Result<Vec<bool>, ChangeError> {
-    // Per Message-ID, the UIDs at or above the floor not yet taken for one
-    // of the messages.
-    let mut unclaimed: Vec<(&str, Vec<u32>)> = Vec::new();
-    let mut copied = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(header) = row.message_id_header.as_deref() else {
-            copied.push(false);
-            continue;
-        };
-        let index = match unclaimed.iter().position(|(h, _)| *h == header) {
-            Some(index) => index,
-            None => {
-                let hits = copies_since(session, header, floor, attempts).await?;
-                unclaimed.push((header, hits));
-                unclaimed.len() - 1
+    let mut copied = vec![false; claimants.len()];
+    // What to write down: (op, message, its copy, or `None` to clear one).
+    let mut records: Vec<(OpId, MessageId, Option<u32>)> = Vec::new();
+    let recorded: Vec<u32> = claimants.iter().filter_map(|c| c.row.copied_uid).collect();
+    // Whether each recorded copy was found still there or gone: one the
+    // server gave no answer for is looked for by search below, as if
+    // unrecorded (#2995 self-review).
+    let mut checked = vec![false; claimants.len()];
+    if !recorded.is_empty() {
+        let live = live_sizes(session, &recorded).await?;
+        for ((c, copied), checked) in claimants
+            .iter()
+            .zip(copied.iter_mut())
+            .zip(checked.iter_mut())
+        {
+            let Some(uid) = c.row.copied_uid else {
+                continue;
+            };
+            let Some(live) = live.as_ref().filter(|live| live.answered(uid)) else {
+                continue;
+            };
+            *checked = true;
+            let still = uid >= c.floor
+                && live
+                    .live
+                    .iter()
+                    .any(|(u, size)| *u == uid && same_known_size(*size, c.row.size));
+            if still {
+                *copied = true;
+                claimed.insert(uid);
+            } else {
+                // Gone, or flagged `\Deleted`: no copy now.
+                records.push((c.op, c.row.message_id, None));
             }
-        };
-        let mut claimed = None;
-        if let Some((_, hits)) = unclaimed.get(index) {
-            for (at, uid) in hits.iter().enumerate() {
-                // Another message with the same Message-ID (a list's copy
-                // with a footer) is not this move's copy.
-                if same_size(session, *uid, row.size).await? {
-                    claimed = Some(at);
-                    break;
-                }
-            }
-        }
-        match (claimed, unclaimed.get_mut(index)) {
-            (Some(at), Some((_, hits))) => {
-                hits.remove(at);
-                copied.push(true);
-            }
-            _ => copied.push(false),
         }
     }
+    // Per Message-ID, its live hits in the folder.
+    let mut hits_of: Vec<(&str, Vec<u32>)> = Vec::new();
+    for ((c, copied), checked) in claimants
+        .iter()
+        .zip(copied.iter_mut())
+        .zip(checked.iter().copied())
+    {
+        if checked {
+            continue;
+        }
+        let Some(header) = c.row.message_id_header.as_deref() else {
+            continue;
+        };
+        let index = match hits_of.iter().position(|(h, _)| *h == header) {
+            Some(index) => index,
+            None => {
+                let hits = copies_since(session, header, 0, attempts).await?;
+                hits_of.push((header, hits));
+                hits_of.len() - 1
+            }
+        };
+        let hits = hits_of
+            .get(index)
+            .map(|(_, hits)| hits.clone())
+            .unwrap_or_default();
+        for uid in hits {
+            // Its own recorded copy, unchecked, is still its own.
+            if uid < c.floor || (claimed.contains(&uid) && Some(uid) != c.row.copied_uid) {
+                continue;
+            }
+            // Another message with the same Message-ID (a list's copy
+            // with a footer) is not this move's copy.
+            if same_size(session, uid, c.row.size).await? {
+                claimed.insert(uid);
+                *copied = true;
+                records.push((c.op, c.row.message_id, Some(uid)));
+                break;
+            }
+        }
+    }
+    store
+        .record_copied_uids(&records)
+        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     Ok(copied)
+}
+
+/// What one `UID FETCH` of recorded copies told (#2995).
+struct LiveCopies {
+    /// The UID and `RFC822.SIZE` of each one still in the selected folder
+    /// and not flagged `\Deleted`.
+    live: Vec<(u32, Option<u64>)>,
+    /// The answers that could not be read (see
+    /// [`mailcrane_imap::FetchedHeaders::skipped`]), by UID where known.
+    unread: Vec<Option<u32>>,
+}
+
+impl LiveCopies {
+    /// Whether the answer tells about `uid`: every answer was read, or none
+    /// of those not read was `uid`'s.
+    fn answered(&self, uid: u32) -> bool {
+        self.unread.iter().all(|u| u.is_some_and(|u| u != uid))
+    }
+}
+
+/// The recorded copies `uids` still in the selected folder (#2995), in one
+/// `UID FETCH`; `None` when the server refused it. A transient failure is
+/// returned.
+async fn live_sizes(
+    session: &mut Session,
+    uids: &[u32],
+) -> Result<Option<LiveCopies>, ChangeError> {
+    let fetched = match session.uid_fetch_headers(uids).await {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            let e = ChangeError::Imap(e);
+            return if e.is_transient() { Err(e) } else { Ok(None) };
+        }
+    };
+    let live = fetched
+        .messages
+        .iter()
+        .filter(|m| {
+            !m.flags
+                .as_ref()
+                .is_some_and(|flags| flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
+        })
+        .filter_map(|m| m.uid.map(|uid| (uid, m.size)))
+        .collect();
+    Ok(Some(LiveCopies {
+        live,
+        unread: fetched.skipped,
+    }))
+}
+
+/// Whether a size the server sent is `size`; unknown on either side is not.
+fn same_known_size(theirs: Option<u64>, size: Option<i64>) -> bool {
+    matches!((theirs, size), (Some(a), Some(b)) if i64::try_from(a).ok() == Some(b))
 }
 
 /// The UIDs in the selected folder, at `floor` or above, of messages with
