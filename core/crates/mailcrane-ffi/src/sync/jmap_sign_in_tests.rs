@@ -501,40 +501,72 @@ fn an_upload_failure_that_is_not_a_401_keeps_the_jmap_account_signed_in() {
     assert!(!prompted(&listener, account));
 }
 
+/// The folder changes a JMAP account makes, each as the app calls it.
+#[derive(Clone, Copy, Debug)]
+enum FolderChange {
+    Create,
+    Rename,
+    Delete,
+}
+
 /// #3218: a folder change the server rejects with 401 records the
-/// sign-out and asks the app to sign in, as a sync does.
+/// sign-out and asks the app to sign in, as a sync does: creating,
+/// renaming and deleting alike.
 #[test]
 fn a_password_rejected_on_a_jmap_folder_change_marks_the_account_for_sign_in() {
-    let runtime = runtime_for_fakes();
-    let server = runtime.block_on(async {
-        FakeJmap::builder()
-            .user("ana@example.org", "pw")
-            .open_session()
-            .mailbox("mb-work", "Work", None, None)
-            .start()
-            .await
-            .expect("fake jmap")
-    });
-    let dir = tempfile::tempdir().expect("tempdir");
-    let listener = Arc::new(Collect::default());
-    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
-    engine.refresh_folders(account.0).expect("folders");
-    let work = Store::open(&path)
-        .expect("store")
-        .list_folders(account)
-        .expect("folders")
-        .into_iter()
-        .find(|f| f.details.display_name == "Work")
-        .expect("Work");
-    // The session still loads; the Mailbox/set call gets 401.
-    server.revoke_password();
+    for change in [
+        FolderChange::Create,
+        FolderChange::Rename,
+        FolderChange::Delete,
+    ] {
+        let runtime = runtime_for_fakes();
+        let server = runtime.block_on(async {
+            FakeJmap::builder()
+                .user("ana@example.org", "pw")
+                .open_session()
+                .mailbox("mb-work", "Work", None, None)
+                .start()
+                .await
+                .expect("fake jmap")
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = Arc::new(Collect::default());
+        let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+        engine.refresh_folders(account.0).expect("folders");
+        let work = Store::open(&path)
+            .expect("store")
+            .list_folders(account)
+            .expect("folders")
+            .into_iter()
+            .find(|f| f.details.display_name == "Work")
+            .expect("Work");
+        // The session still loads; the Mailbox/set call gets 401.
+        server.revoke_password();
 
-    assert!(matches!(
-        engine.rename_folder(work.id.0, "Projects".into()),
-        Err(super::folder_admin::FolderFailure::Sync {
-            kind: SyncErrorKind::SignInAgain
-        })
-    ));
-    assert!(signed_out(&path, account), "a 401 must record the sign-out");
-    assert_eq!(prompts(&listener, account), 1, "one sign-in prompt");
+        let failed = match change {
+            FolderChange::Create => engine
+                .create_folder(account.0, None, "Projects".into())
+                .map(|_| ()),
+            FolderChange::Rename => engine.rename_folder(work.id.0, "Projects".into()),
+            FolderChange::Delete => engine.delete_folder(work.id.0),
+        };
+        assert!(
+            matches!(
+                failed,
+                Err(super::folder_admin::FolderFailure::Sync {
+                    kind: SyncErrorKind::SignInAgain
+                })
+            ),
+            "{change:?}: {failed:?}"
+        );
+        assert!(
+            signed_out(&path, account),
+            "{change:?}: a 401 must record the sign-out"
+        );
+        assert_eq!(
+            prompts(&listener, account),
+            1,
+            "{change:?}: one sign-in prompt"
+        );
+    }
 }
