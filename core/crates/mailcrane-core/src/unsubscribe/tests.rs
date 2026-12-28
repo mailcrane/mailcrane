@@ -472,9 +472,18 @@ fn a_line_added_above_the_signed_one_is_never_preferred() {
     let added = "<https://evil.example/x>\r\nList-Unsubscribe: <mailto:u@example.net>";
     let o = options_from_raw(&raw(ok, "news@example.net", added, POST)).expect("options");
     assert_eq!(o.one_click, None);
+    // The page is the only one there is; the confirmation names its host before it opens.
+    assert_eq!(o.web.as_deref(), Some("https://evil.example/x"));
     assert_eq!(
         o.mailto.map(|m| m.address).as_deref(),
         Some("u@example.net")
+    );
+    // The signed line's http page beats an https one added above it.
+    let added = "<https://evil.example/x>\r\nList-Unsubscribe: <http://example.net/u>";
+    let o = options_from_raw(&raw(ok, "news@example.net", added, POST)).expect("options");
+    assert_eq!(
+        (o.one_click, o.web.as_deref()),
+        (None, Some("http://example.net/u"))
     );
     // One line with the same aligned pass: one-click, as before.
     let o = options_from_raw(&raw(

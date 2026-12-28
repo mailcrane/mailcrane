@@ -102,8 +102,9 @@ pub fn options_from_raw_with(
 /// Each `List-Unsubscribe` line is parsed on its own (#3160), the last one
 /// first: that is the instance a DKIM signature covers (RFC 6376 §5.4.2), and
 /// a relay adds lines above it, so its ways come ahead of the others'. The web
-/// page is the first `https:` URI, else the first `http:` one; one-click only
-/// ever names an `https:` URI from the last line (RFC 8058 §3.1, §4).
+/// page is the last line's first `https:` URI, else its first `http:` one,
+/// else the same from the other lines; one-click only ever names an `https:`
+/// URI from the last line (RFC 8058 §3.1, §4).
 pub fn options_from_raw_for(
     raw: &[u8],
     provider_authserv_id: Option<&str>,
@@ -145,10 +146,14 @@ pub fn options_from_raw_for(
     // full-width solidus, can be neither posted to nor named by `check_link`, so offering it would
     // leave a confirmation with nothing to confirm and hide the mailto behind it.
     let parses = |uris: &[String]| uris.iter().find(|u| url::Url::parse(u).is_ok()).cloned();
-    // The browser page: the first https one, else the first http one (#3160), which the
-    // confirmation names with its "Not secure" warning. One-click stays https only (RFC 8058
-    // §3.1): an http page is never posted to.
-    let web = parses(&list.https).or_else(|| parses(&list.http));
+    // The browser page: the last line's https one, else its http one, and only then another
+    // line's, so a line added above can't replace the sender's page (#3160 review). An http page
+    // is named by the confirmation with its "Not secure" warning. One-click stays https only (RFC
+    // 8058 §3.1): an http page is never posted to.
+    let web = parses(&signed.https)
+        .or_else(|| parses(&signed.http))
+        .or_else(|| parses(&list.https))
+        .or_else(|| parses(&list.http));
     let options = UnsubscribeOptions {
         sender,
         // Only a URI from the last line, the one the DKIM pass can cover: a line added above it
