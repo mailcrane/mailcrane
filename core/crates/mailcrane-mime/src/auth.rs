@@ -429,20 +429,29 @@ pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
 }
 
 /// Whether the `DKIM-Signature` values `signatures` (RFC 6376 §3.5) hold at
-/// least one with `d=` `domain` and every one with that `d=` signs each header
-/// field in `fields` (named in its `h=` tag, case-insensitively, §3.5 and
-/// §5.4). The provider's `Authentication-Results` says that a signature for
-/// `domain` passed but not which one when there are several, and anyone who
-/// relays the message can add one above it, so all of them must sign the
-/// fields (#3185, RFC 8058 §4). A signature without exactly one `d=` and one
-/// `h=` tag is invalid (§3.2, §3.5) and can't be the one that passed: it is
-/// skipped. Tag names are case-sensitive (§3.2).
+/// least one for `domain` and every one for it signs each header field in
+/// `fields` (named in its `h=` tag, case-insensitively, §3.5 and §5.4).
+///
+/// A signature is for `domain` when its `d=` is `domain` or a parent of it:
+/// the provider may name the passing signature by `header.i=` (RFC 8601
+/// §2.7.1), whose domain is `d=` or a subdomain of it (RFC 6376 §3.5).
+/// `domain` is compared as written, so give it in ASCII (A-labels, as `d=`
+/// must be, §3.5). The provider says that a signature for `domain` passed but
+/// not which one when there are several, and anyone who relays the message
+/// can add one above it, so all of them must sign the fields (#3185, RFC 8058
+/// §4). A signature without exactly one `d=` and one `h=` tag is invalid
+/// (§3.2, §3.5) and can't be the one that passed: it is skipped. Tag names
+/// are case-sensitive (§3.2).
 pub fn dkim_signs(signatures: &[String], domain: &str, fields: &[&str]) -> bool {
     let domain = domain.trim_end_matches('.').to_lowercase();
+    let covers = |d: &str| {
+        !d.is_empty()
+            && (domain == d || domain.strip_suffix(d).is_some_and(|sub| sub.ends_with('.')))
+    };
     let mut theirs = signatures
         .iter()
         .filter_map(|s| signature_d_h(s))
-        .filter(|(d, _)| *d == domain)
+        .filter(|(d, _)| covers(d))
         .peekable();
     theirs.peek().is_some()
         && theirs.all(|(_, h)| {

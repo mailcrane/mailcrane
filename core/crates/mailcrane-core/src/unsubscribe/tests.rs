@@ -728,3 +728,54 @@ fn the_uncovered_signature_fixture_offers_no_one_click() {
         Some("unsub@example.net")
     );
 }
+
+/// #3185 review: the provider may name the passing signature by `header.i=` alone (Gmail does),
+/// whose domain is a subdomain of the signature's `d=` (RFC 6376 §3.5), and an IDN in U-labels
+/// while `d=` holds A-labels. Both still find the sender's signature.
+#[test]
+fn the_signature_is_found_by_header_i_and_by_an_idn_in_u_labels() {
+    let by_i = Some("mx.example.org; dkim=pass header.i=@news.example.net");
+    let o = options_from_raw(&raw_signed(
+        by_i,
+        "news@example.net",
+        LIST,
+        POST,
+        &[signature("example.net", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.net/u/1"));
+    // Its parent's signature still has to cover both fields.
+    let o = options_from_raw(&raw_signed(
+        by_i,
+        "news@example.net",
+        LIST,
+        POST,
+        &[signature("example.net", "from:to:subject")],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click, None);
+    // A domain that only ends in the same letters isn't a parent.
+    let o = options_from_raw(&raw_signed(
+        by_i,
+        "news@example.net",
+        LIST,
+        POST,
+        &[signature("ws.example.net", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(o.one_click, None);
+
+    let idn = Some("mx.example.org; dkim=pass header.d=b\u{fc}cher.example");
+    let o = options_from_raw(&raw_signed(
+        idn,
+        "news@b\u{fc}cher.example",
+        "<https://xn--bcher-kva.example/u>",
+        POST,
+        &[signature("xn--bcher-kva.example", SIGNED)],
+    ))
+    .expect("options");
+    assert_eq!(
+        o.one_click.as_deref(),
+        Some("https://xn--bcher-kva.example/u")
+    );
+}
