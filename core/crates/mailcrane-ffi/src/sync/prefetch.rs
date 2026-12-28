@@ -811,13 +811,17 @@ impl Link<'_> {
     }
 
     /// Indexes one batch's text (#2052): the text parts over IMAP, the
-    /// `textBody` values over JMAP. Blocking, as [`Self::batch`].
+    /// `textBody` values over JMAP. Blocking, as [`Self::batch`]. An email
+    /// over `max_size` bytes is never downloaded for its text (#2454).
+    // The gate hook and the size limit take it past seven (#2458, #2454).
+    #[allow(clippy::too_many_arguments)]
     fn text_batch(
         &mut self,
         runtime: &tokio::runtime::Runtime,
         job: &PrefetchJob,
         store: &Store,
         batch: &[Candidate],
+        max_size: u32,
         received: &Arc<AtomicU64>,
         between: &mut impl AsyncFnMut() -> bool,
     ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
@@ -829,7 +833,7 @@ impl Link<'_> {
             Link::Jmap(syncer, _) => {
                 return runtime.block_on(mailcrane_jmap::counting_reads(
                     received.clone(),
-                    syncer.text_batch_between(batch, between),
+                    syncer.text_batch_between(batch, max_size, between),
                 ));
             }
         };
@@ -1086,7 +1090,15 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
                     })
                     .await
             };
-            open.text_batch(&runtime, job, &store, batch, &received, &mut between)
+            open.text_batch(
+                &runtime,
+                job,
+                &store,
+                batch,
+                limits.max_size,
+                &received,
+                &mut between,
+            )
         } else {
             open.batch(&runtime, job, &store, batch, limits.max_size, &received)
         };

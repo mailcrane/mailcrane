@@ -517,12 +517,15 @@ impl<'a> JmapSyncer<'a> {
     /// skips it (#2156 review). [`TEXT_ONE_BY_ONE`] such failures with no
     /// answer are the server's: the error is returned. When a call fails for
     /// now nothing more is written, and the rest stay for a later run. Sends
-    /// no events.
+    /// no events. An email whose text is read from its download (#2454) may
+    /// be of any size up to [`mailcrane_jmap::MAX_RESPONSE_BYTES`]; the
+    /// background job passes the user's limit to [`Self::text_batch_between`].
     pub async fn text_batch(
         &mut self,
         batch: &[super::prefetch::Candidate],
     ) -> Result<super::prefetch::BatchOutcome, SyncError> {
-        self.text_batch_between(batch, &mut async || true).await
+        self.text_batch_between(batch, u32::MAX, &mut async || true)
+            .await
     }
 
     /// [`Self::text_batch`] with a hook run before every `Email/get` after
@@ -533,10 +536,13 @@ impl<'a> JmapSyncer<'a> {
     /// counted as tried, and no error is reported. The batch's calls share
     /// one kept connection ([`mailcrane_jmap::JmapConn`]), dropped when it
     /// ends. The hook must hold again what it released when it returns,
-    /// whatever it answers, so the rows are written under it.
+    /// whatever it answers, so the rows are written under it. An email over
+    /// `max_size` bytes (the background download's limit) is never
+    /// downloaded for its text: it has no text, as before #2454.
     pub async fn text_batch_between(
         &mut self,
         batch: &[super::prefetch::Candidate],
+        max_size: u32,
         between: &mut impl AsyncFnMut() -> bool,
     ) -> Result<super::prefetch::BatchOutcome, SyncError> {
         let conn = mailcrane_jmap::JmapConn::new();
@@ -603,27 +609,37 @@ impl<'a> JmapSyncer<'a> {
                 }
                 let (text, snippet, state) = if reply.needs_download.contains(email_id) {
                     // Over the call cap whatever the size asked for (#2454):
-                    // read it from the message, for a few per batch.
-                    if hook_stopped || downloads >= TEXT_BLOB_FALLBACKS {
-                        unasked.insert(*message);
-                        continue;
-                    }
-                    if !between().await {
-                        hook_stopped = true;
-                        unasked.insert(*message);
-                        continue;
-                    }
-                    match self.text_from_download(*message).await? {
-                        Some(read) => {
-                            downloads = downloads.saturating_add(1);
-                            read
-                        }
-                        // Refused for this email: no state, and only this
-                        // run skips it. A refused one doesn't use a slot,
-                        // but ends the downloads of the batch.
-                        None => {
-                            downloads = TEXT_BLOB_FALLBACKS;
+                    // read it from the message, for a few per batch. One
+                    // over the background download's limit isn't downloaded
+                    // and has no text, as before #2454.
+                    let over_size = self
+                        .store
+                        .get_message_header(*message)?
+                        .is_some_and(|h| h.details.size > i64::from(max_size));
+                    if over_size {
+                        (String::new(), String::new(), TextState::NoText)
+                    } else {
+                        if hook_stopped || downloads >= TEXT_BLOB_FALLBACKS {
+                            unasked.insert(*message);
                             continue;
+                        }
+                        if !between().await {
+                            hook_stopped = true;
+                            unasked.insert(*message);
+                            continue;
+                        }
+                        match self.text_from_download(*message, max_size).await? {
+                            Some(read) => {
+                                downloads = downloads.saturating_add(1);
+                                read
+                            }
+                            // Refused for this email: no state, and only this
+                            // run skips it. A refused one doesn't use a slot,
+                            // but ends the downloads of the batch.
+                            None => {
+                                downloads = TEXT_BLOB_FALLBACKS;
+                                continue;
+                            }
                         }
                     }
                 } else {
@@ -687,18 +703,23 @@ impl<'a> JmapSyncer<'a> {
     /// message (#2454), as [`Self::prefetch_batch`] downloads it, but not
     /// stored. An email the server no longer has, one over the download cap
     /// ([`mailcrane_jmap::MAX_RESPONSE_BYTES`]) and one with no readable
-    /// text have no text. `None` when the server refuses this one download.
+    /// text have no text, as has one that turns out over `max_size` bytes
+    /// once downloaded (the caller leaves out those the store already knows
+    /// are). `None` when the server refuses this one download.
     async fn text_from_download(
         &self,
         message: MessageId,
+        max_size: u32,
     ) -> Result<Option<(String, String, TextState)>, SyncError> {
         let none = || Some((String::new(), String::new(), TextState::NoText));
         let Some(row) = self.store.jmap_row(message)? else {
             return Ok(none());
         };
+        let limit = usize::try_from(max_size).unwrap_or(usize::MAX);
         match mailcrane_jmap::download_blob(&self.session, &self.auth, &self.config, &row.blob_id)
             .await
         {
+            Ok(raw) if raw.len() > limit => Ok(none()),
             Ok(raw) => Ok(Some(super::text_index::raw_text(&raw))),
             Err(JmapError::Http(404) | JmapError::TooLarge) => Ok(none()),
             Err(JmapError::BlobForbidden) => Ok(None),
@@ -3423,10 +3444,12 @@ where
 /// Keeps the texts of the smaller ask ([`text_bodies_between`]) that came
 /// whole, and names the emails with a value cut at that size in
 /// [`TextReply::needs_download`]: indexed as they are, a word past the cut
-/// could never be found (#2454).
+/// could never be found (#2454). So is one with text left out (more text
+/// parts than are read), which the download reads whole. An encrypted one
+/// is kept as it is: it is never downloaded, and has no text.
 fn keep_whole_texts(reply: &mut TextReply, texts: Vec<mailcrane_jmap::EmailText>) {
     for text in texts {
-        if text.parts.iter().any(|p| p.truncated) {
+        if !text.encrypted && (text.incomplete || text.parts.iter().any(|p| p.truncated)) {
             reply.needs_download.push(text.id);
         } else {
             reply.texts.push(text);
@@ -3478,8 +3501,11 @@ where
                     reply.answered = true;
                     reply.needs_download = ids.to_vec();
                 }
+                // Answered about (over the cap): the failure is the email's.
                 Err(e) if lasting(&e) => {
+                    reply.answered = true;
                     reply.failed = ids.to_vec();
+                    reply.followed = 1;
                     reply.fault = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -3521,10 +3547,12 @@ where
                         reply.needs_download.push(id.clone());
                         true
                     }
+                    // The server answered about it (over the cap), so the
+                    // failure is this email's: no text, as before #2454.
                     Err(e) if lasting(&e) => {
                         reply.failed.push(id.clone());
                         reply.fault.get_or_insert(e);
-                        false
+                        true
                     }
                     Err(e) if reply.asked == 0 => return Err(e),
                     Err(e) => {
@@ -3606,6 +3634,68 @@ mod text_tests {
             parts: Vec::new(),
             incomplete: false,
         }
+    }
+
+    /// #2454 self-review: of the smaller ask's texts, one with a cut value
+    /// or with text left out goes to the download, an encrypted one never
+    /// does, and a whole one is kept.
+    #[test]
+    fn the_smaller_ask_keeps_whole_texts_and_downloads_the_rest() {
+        let cut = mailcrane_jmap::EmailText {
+            parts: vec![mailcrane_jmap::TextValue {
+                html: false,
+                value: "abc".into(),
+                truncated: true,
+            }],
+            ..text("cut")
+        };
+        let left_out = mailcrane_jmap::EmailText {
+            incomplete: true,
+            ..text("left-out")
+        };
+        let encrypted = mailcrane_jmap::EmailText {
+            encrypted: true,
+            incomplete: true,
+            ..text("encrypted")
+        };
+        let mut reply = TextReply::default();
+        keep_whole_texts(&mut reply, vec![cut, left_out, encrypted, text("whole")]);
+        assert_eq!(reply.needs_download, ["cut", "left-out"]);
+        let kept: Vec<&str> = reply.texts.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(kept, ["encrypted", "whole"]);
+    }
+
+    /// #2454 self-review: an email over the cap whose smaller ask then fails
+    /// with a lasting error was answered about, so the failure is its own
+    /// (no text, as before #2454), not one of a run of failures that would
+    /// end the batch as the server's.
+    #[tokio::test]
+    async fn a_failed_smaller_ask_after_an_answer_over_the_cap_is_the_emails() {
+        let small_fails = |_: &[String]| async { Err(JmapError::Http(500)) };
+        // Alone.
+        let ids = vec!["e0".to_owned()];
+        let r = text_bodies_between(
+            &ids,
+            |_| async { Err(JmapError::TooLarge) },
+            small_fails,
+            &mut async || true,
+        )
+        .await
+        .expect("ok");
+        assert!(r.answered);
+        assert_eq!((r.failed.len(), r.followed, r.asked), (1, 1, 1));
+        // One by one, after a first call over the cap together.
+        let ids: Vec<String> = (0..3).map(|i| format!("e{i}")).collect();
+        let r = text_bodies_between(
+            &ids,
+            |_| async { Err(JmapError::TooLarge) },
+            small_fails,
+            &mut async || true,
+        )
+        .await
+        .expect("ok");
+        assert!(r.answered);
+        assert_eq!((r.failed.len(), r.followed, r.asked), (3, 3, 3));
     }
 
     /// #2458: the hook runs before each one-by-one call, none before the

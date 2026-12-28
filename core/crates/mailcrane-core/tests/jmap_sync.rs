@@ -5143,6 +5143,27 @@ async fn at_most_four_emails_per_batch_are_downloaded_for_their_text() {
     }
 }
 
+/// #2454 self-review: an email over the background download's size limit
+/// is never downloaded for its text, whatever the call cap: it has no
+/// text, as before #2454, and isn't asked for again.
+#[tokio::test]
+async fn an_email_over_the_download_limit_is_not_downloaded_for_its_text() {
+    use mailcrane_core::sync::text_index::candidates;
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let (s, inbox) = text_setup(vec![long_text_email("o1", "narwhal", "pangolin")]).await;
+    s.server.pad_email("o1", MAX_CALL_RESPONSE_BYTES + 1);
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let outcome = j
+        .text_batch_between(&todo, 1024, &mut async || true)
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (1, 1));
+    assert_eq!(downloads(&s).await, 0);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert!(text_found(&s.store, inbox, "narwhal").is_empty());
+}
+
 /// Four emails with a word of their own each, one `Email/get` apiece.
 async fn four_text_calls() -> (Setup, FolderId) {
     let words = ["aardvark", "bonobo", "caracal", "dingo"];
@@ -5203,7 +5224,7 @@ async fn the_text_batch_hook_runs_before_each_call_after_the_first() {
             .count()
     };
     let outcome = j
-        .text_batch_between(&todo, &mut async || {
+        .text_batch_between(&todo, u32::MAX, &mut async || {
             asked_when_called.borrow_mut().push(calls());
             true
         })
@@ -5224,7 +5245,7 @@ async fn a_stop_at_the_hook_ends_the_text_batch_cleanly() {
     let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
     let mut allowed = 1;
     let outcome = j
-        .text_batch_between(&todo, &mut async || {
+        .text_batch_between(&todo, u32::MAX, &mut async || {
             let go = allowed > 0;
             allowed -= 1;
             go
