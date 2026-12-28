@@ -103,8 +103,8 @@ class LinkPreviewDialogTest {
     }
 
     @Test
-    fun theUrlIsShownAndCopiedWithoutBidiControls() {
-        // #1964: an override in the URL can't reorder what the dialog shows, and Copy gives the same text.
+    fun theUrlIsShownWithoutBidiControlsAndCopiedAsItOpens() {
+        // #1964: an override in the URL can't reorder what the dialog shows; Copy gives the URL Open goes to.
         var copied: String? = null
         show(
             "https://evil.example/\u202Emoc.lapyap.www//:sptth",
@@ -116,6 +116,6 @@ class LinkPreviewDialogTest {
         assertTrue(texts().contains("https://evil.example/moc.lapyap.www//:sptth"))
         assertTrue(texts().none { '\u202E' in it })
         compose.onNodeWithText("Copy link").performClick()
-        assertEquals("https://evil.example/moc.lapyap.www//:sptth", copied)
+        assertEquals("https://evil.example/\u202Emoc.lapyap.www//:sptth", copied)
     }
 }

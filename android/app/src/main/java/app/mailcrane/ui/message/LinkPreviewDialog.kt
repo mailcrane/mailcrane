@@ -44,9 +44,8 @@ fun LinkPreviewDialog(
     val context = LocalContext.current
     // Both cut (#3127): a sender's link, and so its host, can be of any length.
     val host = shownLink(preview.check.displayHost)
-    // No bidi control or zero-width character reorders or hides part of the URL (#1964).
-    val clean = shownLinkUrl(preview.url)
-    val shown = shownLink(clean)
+    // No bidi control or zero-width character reorders or hides part of the URL shown (#1964).
+    val shown = shownLink(shownLinkUrl(preview.url))
     // Over the cap, the app's own warning replaces the core's milder "very long" one (#3127).
     val warnings = if (preview.tooLong) preview.check.warnings - LinkWarning.TooLong else preview.check.warnings
     AlertDialog(
@@ -93,8 +92,8 @@ fun LinkPreviewDialog(
             Column {
                 if (!preview.tooLong) {
                     TextButton(onClick = {
-                        // The whole URL, without the characters the dialog drops (#1964).
-                        val copied = copy(context, clean)
+                        // The URL Open goes to, as it is: a pasted link opens the same page (#1964 self-review).
+                        val copied = copy(context, preview.url)
                         onDismiss()
                         if (!copied) onCopyFailed()
                     }) { Text(stringResource(R.string.link_preview_copy)) }
