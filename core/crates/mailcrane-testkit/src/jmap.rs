@@ -135,6 +135,8 @@ struct State {
     /// Blobs whose download answers HTTP 403 (#814).
     refused_blobs: BTreeSet<String>,
     lost_blobs: BTreeSet<String>,
+    /// Blobs whose download answers the given HTTP status (#2454 review).
+    failing_blobs: std::collections::BTreeMap<String, u16>,
     /// Whether uploads answer HTTP 403 (#814).
     refuse_uploads: bool,
     /// Whether every request answers HTTP 401, as after the user revoked
@@ -808,6 +810,19 @@ impl FakeJmap {
     /// (#1026: one missing download isn't proof the email is gone).
     pub fn lose_blob(&self, blob_id: &str) {
         lock(&self.state).lost_blobs.insert(blob_id.to_owned());
+    }
+
+    /// From now on, downloading blob `blob_id` answers HTTP `status`, as a
+    /// server failing for now on that one file would (#2454 review).
+    pub fn fail_download(&self, blob_id: &str, status: u16) {
+        lock(&self.state)
+            .failing_blobs
+            .insert(blob_id.to_owned(), status);
+    }
+
+    /// Ends [`Self::fail_download`] for `blob_id`.
+    pub fn heal_download(&self, blob_id: &str) {
+        lock(&self.state).failing_blobs.remove(blob_id);
     }
 
     /// From now on, every request that checks the password answers HTTP
@@ -2143,6 +2158,11 @@ async fn jmap_response(
             }
             if blob.is_some_and(|b| state.lost_blobs.contains(b)) {
                 return Ok(reply(StatusCode::NOT_FOUND, String::new(), None));
+            }
+            if let Some(status) = blob.and_then(|b| state.failing_blobs.get(b)) {
+                let status =
+                    StatusCode::from_u16(*status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                return Ok(reply(status, String::new(), None));
             }
             let raw = state
                 .emails

@@ -79,6 +79,15 @@ const TEXT_ONE_BY_ONE: usize = 4;
 /// state and a later batch asks for them again.
 const TEXT_BLOB_FALLBACKS: usize = 4;
 
+/// The largest email the background job downloads to read its text when
+/// its text answer is over the call cap even at
+/// [`mailcrane_jmap::TEXT_VALUE_RETRY_BYTES`] (#2454 review). Its own cap,
+/// not the body download's [`super::prefetch::PrefetchLimits::max_size`]
+/// (1 MiB): an email whose text alone is over the 4 MiB call cap is always
+/// over that. The download itself stops at
+/// [`mailcrane_jmap::MAX_RESPONSE_BYTES`] (32 MiB).
+pub const TEXT_DOWNLOAD_MAX_BYTES: u32 = 16 * 1024 * 1024;
+
 /// Refused downloads in a row after which a prefetch batch stops (#886 review).
 const PREFETCH_REFUSALS_STOP: usize = 3;
 
@@ -537,8 +546,8 @@ impl<'a> JmapSyncer<'a> {
     /// one kept connection ([`mailcrane_jmap::JmapConn`]), dropped when it
     /// ends. The hook must hold again what it released when it returns,
     /// whatever it answers, so the rows are written under it. An email over
-    /// `max_size` bytes (the background download's limit) is never
-    /// downloaded for its text: it has no text, as before #2454.
+    /// `max_size` bytes ([`TEXT_DOWNLOAD_MAX_BYTES`] for the background job)
+    /// is never downloaded for its text: it has no text, as before #2454.
     pub async fn text_batch_between(
         &mut self,
         batch: &[super::prefetch::Candidate],
@@ -610,8 +619,8 @@ impl<'a> JmapSyncer<'a> {
                 let (text, snippet, state) = if reply.needs_download.contains(email_id) {
                     // Over the call cap whatever the size asked for (#2454):
                     // read it from the message, for a few per batch. One
-                    // over the background download's limit isn't downloaded
-                    // and has no text, as before #2454.
+                    // over `max_size` isn't downloaded and has no text, as
+                    // before #2454.
                     let over_size = self
                         .store
                         .get_message_header(*message)?
@@ -633,9 +642,10 @@ impl<'a> JmapSyncer<'a> {
                                 downloads = downloads.saturating_add(1);
                                 read
                             }
-                            // Refused for this email: no state, and only this
-                            // run skips it. A refused one doesn't use a slot,
-                            // but ends the downloads of the batch.
+                            // Refused, or failed for now, for this email: no
+                            // state, and only this run skips it. It doesn't
+                            // use a slot, but ends the downloads of the batch
+                            // (#2454 review).
                             None => {
                                 downloads = TEXT_BLOB_FALLBACKS;
                                 continue;
@@ -705,7 +715,11 @@ impl<'a> JmapSyncer<'a> {
     /// ([`mailcrane_jmap::MAX_RESPONSE_BYTES`]) and one with no readable
     /// text have no text, as has one that turns out over `max_size` bytes
     /// once downloaded (the caller leaves out those the store already knows
-    /// are). `None` when the server refuses this one download.
+    /// are). `None` when the server refuses this one download, or it fails
+    /// for now (a timeout, a lost connection, a 408, 425 or 502 to 504):
+    /// that email is skipped for this run, not the batch ended (#2454
+    /// review). A refused account, a rate limit or a TLS failure is still
+    /// reported.
     async fn text_from_download(
         &self,
         message: MessageId,
@@ -726,6 +740,12 @@ impl<'a> JmapSyncer<'a> {
             // A lasting failure of this one download is this email's, not
             // the batch's: no state, and only this run skips it.
             Err(e) if is_lasting(&e) && !about_the_account(&e) => Ok(None),
+            // A passing failure of this one download: skipped for this run
+            // too, so a large email whose download keeps timing out on a slow
+            // link doesn't stop the text of the rest of the inbox.
+            Err(
+                JmapError::Network | JmapError::Timeout | JmapError::Http(408 | 425 | 502..=504),
+            ) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

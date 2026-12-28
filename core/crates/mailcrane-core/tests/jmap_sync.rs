@@ -5164,6 +5164,71 @@ async fn an_email_over_the_download_limit_is_not_downloaded_for_its_text() {
     assert!(text_found(&s.store, inbox, "narwhal").is_empty());
 }
 
+/// #2454 review: the background job downloads an email for its text up to
+/// its own cap, [`TEXT_DOWNLOAD_MAX_BYTES`], not the body download's
+/// 1 MiB default: an email whose text is over the call cap is always over
+/// that, so with it the download never ran.
+///
+/// [`TEXT_DOWNLOAD_MAX_BYTES`]: mailcrane_core::sync::TEXT_DOWNLOAD_MAX_BYTES
+#[tokio::test]
+async fn an_email_over_the_body_limit_is_downloaded_for_its_text_at_the_jobs_cap() {
+    use mailcrane_core::sync::prefetch::PrefetchLimits;
+    use mailcrane_core::sync::text_index::candidates;
+    use mailcrane_core::sync::TEXT_DOWNLOAD_MAX_BYTES;
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let body_limit = PrefetchLimits::default().max_size;
+    let filler = "filler words for the text part ".repeat(40_000);
+    let raw = format!("From: ana@example.org\r\nSubject: Big\r\n\r\nnarwhal {filler}\r\n");
+    assert!(
+        raw.len() > body_limit as usize,
+        "over the body download's limit"
+    );
+    assert!(raw.len() < TEXT_DOWNLOAD_MAX_BYTES as usize);
+    let (s, inbox) = text_setup(vec![email_raw("o1", &raw)]).await;
+    s.server.pad_email("o1", MAX_CALL_RESPONSE_BYTES + 1);
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let outcome = j
+        .text_batch_between(&todo, TEXT_DOWNLOAD_MAX_BYTES, &mut async || true)
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (1, 1));
+    assert_eq!(downloads(&s).await, 1);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    assert_eq!(text_found(&s.store, inbox, "narwhal"), ["Subject o1"]);
+}
+
+/// #2454 review: a download for text that fails for now (here a 503) skips
+/// only that email for this run, with no state: the batch goes on, the
+/// other email is indexed, and a later run asks for it again.
+#[tokio::test]
+async fn a_download_for_text_failing_for_now_skips_only_that_email() {
+    use mailcrane_core::sync::text_index::candidates;
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    let (s, inbox) = text_setup(vec![
+        long_text_email("o1", "alpaca", "unused"),
+        email_raw("o3", "From: ana@example.org\r\nSubject: S\r\n\r\ncivet\r\n"),
+    ])
+    .await;
+    s.server.pad_email("o1", MAX_CALL_RESPONSE_BYTES + 1);
+    s.server.fail_download("blob-o1", 503);
+    let mut j = syncer(&s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let outcome = j
+        .text_batch(&todo)
+        .await
+        .expect("not an error for the batch");
+    assert_eq!(outcome.tried.len(), 2);
+    assert_eq!(text_found(&s.store, inbox, "civet").len(), 1);
+    assert!(text_found(&s.store, inbox, "alpaca").is_empty());
+    assert_eq!(unsearched(&s.store, inbox), 1);
+    // Once the server answers again, a later run reads it.
+    s.server.heal_download("blob-o1");
+    index_text(&s, inbox).await;
+    assert_eq!(text_found(&s.store, inbox, "alpaca").len(), 1);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
 /// Four emails with a word of their own each, one `Email/get` apiece.
 async fn four_text_calls() -> (Setup, FolderId) {
     let words = ["aardvark", "bonobo", "caracal", "dingo"];
