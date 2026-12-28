@@ -5,8 +5,8 @@
 //!
 //! Senders write the header loosely (#3160), so it is read leniently but
 //! never guessed at: `http:` pages are kept (for the browser only, never
-//! posted to), bare URIs are read when the header has no angle brackets at
-//! all, and a `mailto:` with several addresses keeps its first valid one.
+//! posted to), bare URIs are read when the header line has no angle
+//! brackets at all, and a `mailto:` with several addresses keeps its first valid one.
 
 /// Longest URI accepted from the header.
 const MAX_URI: usize = 2048;
@@ -50,9 +50,11 @@ impl ListUnsubscribe {
 
 /// Parses `List-Unsubscribe` and `List-Unsubscribe-Post`. Never fails:
 /// anything that isn't a usable `https:`, `http:` or `mailto:` URI is
-/// skipped. Several header lines come joined with `, ` in header order; for
-/// `post`, one-click is offered when any comma-separated value is
-/// `List-Unsubscribe=One-Click`. A
+/// skipped. `header` is one `List-Unsubscribe` line: a message with several
+/// has each parsed on its own, so that bracket or bare mode, and an unclosed
+/// `<`, stay within their line (#3160). `post` may hold several
+/// `List-Unsubscribe-Post` lines joined with `, `: one-click is offered when
+/// any comma-separated value is `List-Unsubscribe=One-Click`. A
 /// non-ASCII (IDN) domain in a `mailto:` is dropped, since this crate has no
 /// IDNA; [`parse_list_unsubscribe_with`] takes a conversion.
 pub fn parse_list_unsubscribe(header: &str, post: Option<&str>) -> ListUnsubscribe {

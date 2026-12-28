@@ -252,7 +252,7 @@ fn loosely_written_headers_keep_their_ways() {
             vec![mailto("c@example.org", None, None)],
             false,
         ),
-        // Two header lines, joined by the message parser: either Post line may say One-Click.
+        // Two Post lines, joined by the message parser: either may say One-Click.
         (
             "<mailto:u@example.org>, <https://example.org/u>",
             Some("List-Unsubscribe=Yes, List-Unsubscribe=One-Click"),
@@ -534,8 +534,9 @@ proptest::proptest! {
     }
 }
 
-/// #3160: every `List-Unsubscribe` and `List-Unsubscribe-Post` line is read, in header order, not
-/// only one of them; an empty or garbage line leaves the others working.
+/// #3160: every `List-Unsubscribe` line is kept on its own, in header order, and every
+/// `List-Unsubscribe-Post` line is read, not only one of them; an empty or garbage line leaves the
+/// others working.
 #[test]
 fn every_unsubscribe_header_line_is_read() {
     let message = |lines: &str| {
@@ -552,15 +553,12 @@ fn every_unsubscribe_header_line_is_read() {
          List-Unsubscribe-Post: something else\r\n",
     );
     assert_eq!(
-        m.list_unsubscribe.as_deref(),
-        Some("<mailto:u@example.org>, <https://example.org/u>")
+        m.list_unsubscribe,
+        ["<mailto:u@example.org>", "<https://example.org/u>"]
     );
-    assert_eq!(m.list_unsubscribe_lines, 2);
-    let got = parse_list_unsubscribe(
-        m.list_unsubscribe.as_deref().unwrap_or_default(),
-        m.list_unsubscribe_post.as_deref(),
-    );
+    let got = parse_list_unsubscribe(&m.list_unsubscribe[0], m.list_unsubscribe_post.as_deref());
     assert_eq!(got.mailto, [mailto("u@example.org", None, None)]);
+    let got = parse_list_unsubscribe(&m.list_unsubscribe[1], m.list_unsubscribe_post.as_deref());
     assert_eq!(got.https, ["https://example.org/u"]);
     assert!(got.one_click, "{:?}", m.list_unsubscribe_post);
 
@@ -570,22 +568,13 @@ fn every_unsubscribe_header_line_is_read() {
          List-Unsubscribe-Post: something else\r\n\
          List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
     );
-    let got = parse_list_unsubscribe(
-        m.list_unsubscribe.as_deref().unwrap_or_default(),
-        m.list_unsubscribe_post.as_deref(),
-    );
+    let got = parse_list_unsubscribe(&m.list_unsubscribe[0], m.list_unsubscribe_post.as_deref());
     assert!(got.one_click, "{:?}", m.list_unsubscribe_post);
 
-    // An empty or garbage second line: the first still works.
-    for second in ["List-Unsubscribe:\r\n", "List-Unsubscribe: <<<garbage\r\n"] {
-        let m = message(&format!(
-            "List-Unsubscribe: <mailto:u@example.org>\r\n{second}"
-        ));
-        let got = parse_list_unsubscribe(m.list_unsubscribe.as_deref().unwrap_or_default(), None);
-        assert_eq!(
-            got.mailto,
-            [mailto("u@example.org", None, None)],
-            "{second:?}"
-        );
-    }
+    // An empty second line is not kept; a garbage one is, and gives nothing.
+    let m = message("List-Unsubscribe: <mailto:u@example.org>\r\nList-Unsubscribe:\r\n");
+    assert_eq!(m.list_unsubscribe, ["<mailto:u@example.org>"]);
+    let m = message("List-Unsubscribe: <mailto:u@example.org>\r\nList-Unsubscribe: <<<garbage\r\n");
+    assert_eq!(m.list_unsubscribe, ["<mailto:u@example.org>", "<<<garbage"]);
+    assert!(parse_list_unsubscribe(&m.list_unsubscribe[1], None).is_empty());
 }

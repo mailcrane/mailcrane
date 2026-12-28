@@ -97,23 +97,36 @@ pub fn options_from_raw_with(
 }
 
 /// [`options_from_raw_with`] for an account that may be Gmail (#441): the
-/// trusted header is chosen by `crate::phishing::trusted_header`. The web page
-/// is the first `https:` URI, else the first `http:` one (#3160); one-click
-/// only ever names an `https:` one (RFC 8058 §3.1), and only when the message
-/// has one `List-Unsubscribe` line: with several, the DKIM pass may cover
-/// another line than the one holding the URI.
+/// trusted header is chosen by `crate::phishing::trusted_header`.
+///
+/// Each `List-Unsubscribe` line is parsed on its own (#3160), the last one
+/// first: that is the instance a DKIM signature covers (RFC 6376 §5.4.2), and
+/// a relay adds lines above it, so its ways come ahead of the others'. The web
+/// page is the first `https:` URI, else the first `http:` one; one-click only
+/// ever names an `https:` URI from the last line (RFC 8058 §3.1, §4).
 pub fn options_from_raw_for(
     raw: &[u8],
     provider_authserv_id: Option<&str>,
     gmail: bool,
 ) -> Option<UnsubscribeOptions> {
     let parsed = parse_message(raw).ok()?;
-    let header = parsed.list_unsubscribe.as_deref()?;
     // An IDN domain becomes its A-labels, so the address passes compose's check (#1057).
-    let list = parse_list_unsubscribe_with(header, parsed.list_unsubscribe_post.as_deref(), |d| {
+    let to_ascii = |d: &str| {
         let ascii = url::quirks::domain_to_ascii(d);
         (!ascii.is_empty()).then_some(ascii)
-    });
+    };
+    let post = parsed.list_unsubscribe_post.as_deref();
+    // Bottom-most line first. Lines are parsed apart, so a malformed one (an unclosed `<`) can't
+    // swallow the next line's URI, and bracket or bare mode is chosen per line.
+    let mut lines = parsed.list_unsubscribe.iter().rev();
+    let signed = parse_list_unsubscribe_with(lines.next()?, post, to_ascii);
+    let mut list = signed.clone();
+    for line in lines {
+        let more = parse_list_unsubscribe_with(line, post, to_ascii);
+        list.https.extend(more.https);
+        list.http.extend(more.http);
+        list.mailto.extend(more.mailto);
+    }
     if list.is_empty() {
         return None;
     }
@@ -132,15 +145,16 @@ pub fn options_from_raw_for(
     // full-width solidus, can be neither posted to nor named by `check_link`, so offering it would
     // leave a confirmation with nothing to confirm and hide the mailto behind it.
     let parses = |uris: &[String]| uris.iter().find(|u| url::Url::parse(u).is_ok()).cloned();
-    let first_https = parses(&list.https);
     // The browser page: the first https one, else the first http one (#3160), which the
     // confirmation names with its "Not secure" warning. One-click stays https only (RFC 8058
     // §3.1): an http page is never posted to.
-    let web = first_https.clone().or_else(|| parses(&list.http));
+    let web = parses(&list.https).or_else(|| parses(&list.http));
     let options = UnsubscribeOptions {
         sender,
-        one_click: if list.one_click && authenticated && parsed.list_unsubscribe_lines == 1 {
-            first_https.clone()
+        // Only a URI from the last line, the one the DKIM pass can cover: a line added above it
+        // is never posted to.
+        one_click: if signed.one_click && authenticated {
+            parses(&signed.https)
         } else {
             None
         },
