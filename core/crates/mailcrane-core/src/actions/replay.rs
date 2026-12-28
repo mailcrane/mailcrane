@@ -1019,7 +1019,7 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
                 }
                 if !missing.is_empty() {
                     let made = session.uid_copy_mapped(&missing, &to).await?;
-                    record_copies_made(store, op, made)?;
+                    record_copies_made(store, op, made);
                 }
                 set_step(store, op, STEP_COPIED)?;
             }
@@ -1495,13 +1495,9 @@ async fn copies_since(
 /// Without `COPYUID` (no UIDPLUS) nothing is recorded, and a later pass
 /// finds the copies by search as before. The store keeps them only under
 /// the destination numbering recorded on the op.
-fn record_copies_made(
-    store: &Store,
-    op: &PendingOp,
-    made: Option<CopyUids>,
-) -> Result<(), ChangeError> {
+fn record_copies_made(store: &Store, op: &PendingOp, made: Option<CopyUids>) {
     let Some(made) = made else {
-        return Ok(());
+        return;
     };
     let copies: Vec<(MessageId, u32)> = made
         .pairs
@@ -1513,9 +1509,11 @@ fn record_copies_made(
                 .map(|m| (m.message_id, *copy))
         })
         .collect();
-    store
-        .record_copies_made(op.id, made.uidvalidity, &copies)
-        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))
+    // The copies are made: a failed write must not fail the move. Left
+    // unrecorded, they are as a copy without `COPYUID`.
+    if let Err(e) = store.record_copies_made(op.id, made.uidvalidity, &copies) {
+        tracing::warn!(error = %e, "couldn't record the copies a move made");
+    }
 }
 
 fn set_step(store: &Store, op: &PendingOp, step: u8) -> Result<(), ChangeError> {

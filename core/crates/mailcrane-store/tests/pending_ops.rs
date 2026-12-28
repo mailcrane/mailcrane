@@ -750,11 +750,11 @@ fn a_copy_found_for_a_message_is_kept_until_its_action_ends_or_the_folder_renumb
 }
 
 #[test]
-fn a_claimed_copy_outlives_its_move_until_reported_renumbered_or_no_move_is_left() -> R {
+fn a_claimed_copy_outlives_its_move_until_renumbered_or_no_move_is_left() -> R {
     // #3167: a copy made (COPYUID) or found for a move stays claimed for
-    // its destination after the move ends, while a move into that folder
-    // is queued; a move refused or dropped gives its claims up, and so do
-    // a new UIDVALIDITY and the last move into the folder ending.
+    // its destination after the move ends, done or refused, while a move
+    // into that folder is queued; a new UIDVALIDITY and the last move into
+    // the folder ending give the claims up.
     let f = fixture(Store::open_in_memory()?)?;
     let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
     let (a, b, c) = (f.messages[0], f.messages[1], f.messages[2]);
@@ -799,7 +799,8 @@ fn a_claimed_copy_outlives_its_move_until_reported_renumbered_or_no_move_is_left
         .record_copied_uids(&[(second, b.message_id, None)])?;
     assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40]);
 
-    // Refused and reported: its own claims go, not the others'.
+    // Refused and reported: its copy is still in Archive, so it stays
+    // claimed.
     f.store
         .record_copied_uids(&[(second, b.message_id, Some(41))])?;
     let d = OpMessage {
@@ -808,7 +809,7 @@ fn a_claimed_copy_outlives_its_move_until_reported_renumbered_or_no_move_is_left
     };
     let fourth = queue(d, f.archive)?;
     f.store.fail_op(second)?;
-    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40]);
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40, 41]);
 
     // A new UIDVALIDITY of the destination releases the old numbering.
     f.store.set_op_target(
@@ -828,10 +829,11 @@ fn a_claimed_copy_outlives_its_move_until_reported_renumbered_or_no_move_is_left
 }
 
 #[test]
-fn a_folder_reset_releases_the_claims_of_the_moves_it_drops() -> R {
-    // #3167: moves dropped and reported with a reset of their folder give
-    // their claims up; a finished one keeps its claim while a move into the
-    // folder is queued, and after many moves and the reset none is left.
+fn a_folder_reset_leaves_no_claim_once_no_move_into_the_folder_is_left() -> R {
+    // #3167: moves dropped and reported with a reset of their folder keep
+    // their claims, as their copies stay in the destination, while a move
+    // into that folder is queued; after many moves, the reset and the last
+    // move none is left (bounded).
     let f = fixture(Store::open_in_memory()?)?;
     let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
     let target = mailcrane_store::OpTarget {
@@ -865,11 +867,7 @@ fn a_folder_reset_releases_the_claims_of_the_moves_it_drops() -> R {
         .reset_folder_reporting(f.inbox, 2, 10)?
         .ok_or("reset")?;
     assert_eq!(dropped.len(), 2);
-    assert_eq!(
-        f.store.claimed_copies(f.archive, 7)?,
-        [40],
-        "the finished one's"
-    );
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40, 41, 42]);
     f.store.complete_op(from_work, false)?;
     assert!(f.store.claimed_copies(f.archive, 7)?.is_empty());
     assert_eq!(f.store.count_pending_ops(f.account)?, 0);

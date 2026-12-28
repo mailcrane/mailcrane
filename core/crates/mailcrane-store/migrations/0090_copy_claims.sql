@@ -7,9 +7,10 @@
 -- UIDs are never reused within one UIDVALIDITY (RFC 9051 §2.3.1.1), so a row naming a copy
 -- since expunged blocks nothing.
 --
--- Released: the rows of a folder at an older uidvalidity when a move sees a new one; a
--- reported (dropped) move's own rows; and every row of a folder once no queued move into it
--- is left (the trigger), since any later move records its floor (0064) above these copies.
+-- Released: the rows of a folder at an older uidvalidity when a move sees a new one, and
+-- every row of a folder once no queued move into it is left (the trigger), since any later
+-- move records its floor (0064) above these copies. A move refused or dropped keeps its rows
+-- until then: its copies stay in the folder, and a twin taking one would lose a message.
 -- The folder's removal takes its rows with it. A later migration that rebuilds pending_ops
 -- drops this trigger with the old table and must create it again.
 CREATE TABLE copy_claims (

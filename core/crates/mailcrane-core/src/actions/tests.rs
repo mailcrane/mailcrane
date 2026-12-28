@@ -2406,7 +2406,13 @@ async fn a_copy_made_with_copyuid_in_an_earlier_pass_is_not_counted_for_a_twin()
 /// the Work message's: it is copied, and both messages end in Archive.
 #[tokio::test]
 async fn a_copy_made_for_a_twin_from_another_folder_is_not_counted_for_it() {
-    let (imap, s, events) = twins_in_inbox(&[Fault::DropAfterCommandOnce("+FLAGS".into())]).await;
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("+FLAGS".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
     imap.mailbox()
         .replace_folder("Work", vec![with_id(1)])
         .await;
@@ -2449,7 +2455,8 @@ async fn a_copy_made_for_a_twin_from_another_folder_is_not_counted_for_it() {
 
 /// #3167: without UIDPLUS there is no `COPYUID`, so a copy made with an OK
 /// is found again by its search in the next pass, as before: one copy in
-/// Archive, the original expunged.
+/// Archive, the original flagged `\Deleted` (no UID EXPUNGE without
+/// UIDPLUS).
 #[tokio::test]
 async fn a_copy_without_copyuid_is_found_again_as_before() {
     let imap = fake_with_ids(
@@ -2468,7 +2475,7 @@ async fn a_copy_without_copyuid_is_found_again_as_before() {
     let second = replay_now(&imap, &s, &events, NOW + 10_000).await;
     assert_eq!((second.done, second.failed, second.remaining), (1, 0, 0));
     assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "not copied again");
-    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+    assert!(flagged_deleted(&imap, "INBOX", 1).await);
     assert!(reported(&events).is_empty());
 }
 

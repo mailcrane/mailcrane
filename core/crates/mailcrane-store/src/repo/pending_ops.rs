@@ -1816,7 +1816,6 @@ pub(crate) fn take_folder_ops(
             .into_iter()
             .map(|m| m.message_id)
             .collect();
-        release_claims(tx, OpId(id))?;
         delete_op(tx, OpId(id))?;
         dropped.push(DroppedOp {
             kind,
@@ -1885,7 +1884,6 @@ pub(crate) fn take_ops_into(
                 shown.push(m);
             }
         }
-        release_claims(tx, OpId(id))?;
         delete_op(tx, OpId(id))?;
         if kind == OpKind::Move && step >= STEP_COPIED && !shown.is_empty() {
             apply_and_queue_in_tx(
@@ -1994,22 +1992,6 @@ fn set_copied_uid(
             params![op.0, uid],
         )?;
     }
-    Ok(())
-}
-
-/// Gives up the claims of `op`'s recorded copies (#3167), for a move
-/// dropped or refused and so reported to the user: its copies are no
-/// longer kept from another move. A move that finishes keeps them (see
-/// migration 0090).
-fn release_claims(tx: &Transaction<'_>, op: OpId) -> Result<(), StoreError> {
-    tx.execute(
-        "DELETE FROM copy_claims WHERE EXISTS (SELECT 1 FROM pending_op_messages pm \
-         JOIN pending_ops o ON o.id = pm.op_id \
-         WHERE pm.op_id = ?1 AND copy_claims.dest_folder_id = o.dest_folder_id \
-         AND copy_claims.uidvalidity = o.target_uidvalidity \
-         AND copy_claims.uid = pm.copied_uid)",
-        params![op.0],
-    )?;
     Ok(())
 }
 
@@ -2369,7 +2351,6 @@ impl Store {
                 reverted.push(m.message_id);
             }
         }
-        release_claims(&tx, op)?;
         delete_op(&tx, op)?;
         tx.commit()?;
         Ok(reverted)
