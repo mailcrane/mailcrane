@@ -62,7 +62,8 @@ function Get-MissingRustcWrapper {
     }
 }
 
-# A value as it can be printed: control characters (an ANSI escape's ESC among them) become '?'.
+# A value as it can be printed: control characters (an ANSI escape's ESC among them), format characters (bidi
+# overrides, zero-width ones) and line or paragraph separators become '?'.
 function ConvertTo-PrintableWrapper([string] $Value) {
-    return ($Value -replace '\p{Cc}', '?')
+    return ($Value -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '?')
 }

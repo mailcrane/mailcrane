@@ -2926,6 +2926,8 @@ try {
     $env:RUSTC_WRAPPER = 'sccache-3189-not-installed'
     Check ((Get-SeatCacheText $true "C:\it's\cache") -eq "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = 'C:\it''s\cache'; `$env:SCCACHE_CACHE_SIZE = '8G'") 'sccache installed: the shared cache as before'
     Check ($sfSrc -match [regex]::Escape('$cacheText = Get-SeatCacheText $useSccache $sccacheDir') -and $sfSrc -match [regex]::Escape('$dryCache = Get-SeatCacheText $useSccache $sccacheDir')) 'the launch and the dry run (-Restart -DryRun too) both take the cache line from Get-SeatCacheText'
+    $odd = 'a' + [char]27 + '[31m' + [char]0x202E + 'b' + [char]0x200B + 'c' + [char]0x2028 + 'd'
+    Check ((ConvertTo-PrintableWrapper $odd) -eq 'a?[31m?b?c?d') "a printed wrapper value has no control, bidi, zero-width or line separator characters (got '$(ConvertTo-PrintableWrapper $odd)')"
     Check (($sfSrc -split [regex]::Escape("RUSTC_WRAPPER = 'sccache'")).Count -eq 2) "start-fleet.ps1 exports RUSTC_WRAPPER = 'sccache' in one place only"
 } finally {
     foreach ($n in $wrapSaved.Keys) { if ($null -eq $wrapSaved[$n]) { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue } else { Set-Item "Env:\$n" $wrapSaved[$n] } }
