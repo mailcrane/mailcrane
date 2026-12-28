@@ -1735,7 +1735,8 @@ jobs:
           output_of() {
             case "$1" in
               lint | advisories) echo lint ;;
-              test | android-lint | android-test) echo linux ;;
+              test) echo rust ;;
+              android-lint | android-test) echo linux ;;
               android-apk) echo apk ;;
               windows | windows-lint) echo windows ;;
               fleet) echo fleet ;;
