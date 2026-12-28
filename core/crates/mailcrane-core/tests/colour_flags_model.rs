@@ -616,6 +616,8 @@ impl Harness {
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+             DROP TABLE headers_owed;
+             ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
              DROP TABLE jmap_paging;

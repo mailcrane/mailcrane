@@ -1698,7 +1698,7 @@ mod tests {
              INSERT INTO pending_op_messages (op_id, message_id, uid) VALUES (5, 10, 7);",
         )?;
         run(&mut conn, MIGRATIONS)?;
-        assert_eq!(user_version(&conn)?, at + 1);
+        assert!(user_version(&conn)? > at);
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let row: (i64, i64, i64, Option<i64>) = conn.query_row(
             "SELECT op_id, message_id, uid, copied_uid FROM pending_op_messages",
