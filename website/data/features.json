@@ -19,10 +19,11 @@
         },
         {
           "title": "Remote images off by default",
-          "text": "Pictures stored on the sender's server stay hidden until you tap “Show images” for that message. They then load without cookies or a referrer.",
+          "text": "Pictures stored on the sender's server stay hidden until you tap “Show images” for that message. They then load without cookies or a referrer. You can always show pictures from senders you trust.",
           "screens": [
             "message-light.png"
-          ]
+          ],
+          "new": "Senders you trust have their own page, “Pictures from senders you trust”, in Privacy & security and in each account's settings. Removing one offers Undo."
         },
         {
           "title": "See where a link really goes",
@@ -57,6 +58,10 @@
           ]
         },
         {
+          "title": "Photos sent without hidden details",
+          "text": "Photos you attach (JPEG, PNG, WebP, HEIC, HEIF and AVIF) are sent without their location, camera and owner details. The picture, its colours and which way up it shows stay the same, and the file on your phone keeps its details."
+        },
+        {
           "title": "App lock",
           "text": "Ask for your fingerprint, face or screen lock before your mail shows. While it's on, screenshots and the recent-apps preview are blocked.",
           "shots": [
@@ -72,7 +77,7 @@
         },
         {
           "title": "End-to-end encryption",
-          "text": "OpenPGP is being built: reading and sending encrypted and signed mail, and Autocrypt. Secret keys are stored wrapped by a key in Android's Keystore. Recipients aren't encrypted (they can't be, in any OpenPGP app), and neither is the subject yet. S/MIME comes after. It isn't in the alpha.",
+          "text": "OpenPGP and S/MIME are being built: reading and sending encrypted and signed mail, and Autocrypt. Secret keys are stored wrapped by a key in Android's Keystore. Recipients aren't encrypted (they can't be, in any OpenPGP app), and neither is the subject yet. Both are unfinished: their screens are on only in the nightly test build, for testing, and they aren't ready to rely on.",
           "soon": true
         }
       ]
@@ -95,8 +100,8 @@
         },
         {
           "title": "JMAP",
-          "text": "Full support for the modern JMAP protocol used by Fastmail, Stalwart and others: read, act on and send mail like any other account.",
-          "new": "Send from any of your JMAP addresses: pick one under From when you write.",
+          "text": "Full support for the modern JMAP protocol used by Fastmail, Stalwart and others: read, act on and send mail like any other account, and send from any of your JMAP addresses.",
+          "new": "Fastmail signs in with an API token: setup's “Password or API token” field takes one.",
           "shots": [
             "from-picker"
           ]
@@ -153,7 +158,8 @@
           "text": "Replies are grouped with the message they answer, including your own from the Sent folder. Turn it off if you prefer single messages.",
           "shots": [
             "conversation"
-          ]
+          ],
+          "new": "A conversation shows its messages one under the other: the newest and the unread ones open, the older ones folded to a line you tap to open. Each open message has Reply, Forward, Archive and more."
         },
         {
           "title": "Quoted text folded",
@@ -171,15 +177,23 @@
           ]
         },
         {
+          "title": "Calendar invites",
+          "text": "An invitation shows a card at the top of the message: the event, its time in your time zone, the place and the organiser. Answer Accept, Maybe or Decline (with Undo send), or add it to your calendar app."
+        },
+        {
+          "title": "Read receipts on your terms",
+          "text": "When a sender asks for a read receipt, the message says so, and nothing is sent unless you tap Send receipt. Opening a message never sends one. Set an account to Never to stop being asked, or ask for a receipt yourself when you write."
+        },
+        {
           "title": "Instant search, even offline",
-          "text": "Search subjects, people, message text and attachment names on your phone, accents ignored, with chips for sender, attachments, unread, flagged, colour, date and account.",
+          "text": "Search subjects, people, message text and attachment names on your phone, accents ignored, with chips for sender, attachments, unread, flagged, colour, date and account. It finds drafts too, and older mail whose text was never downloaded. When nothing on the phone matches, Search the server looks for the rest.",
           "highlight": true,
           "shots": [
             "search-results",
             "drafts-search",
             "search-server"
           ],
-          "new": "Search also finds drafts saved on this phone. When nothing on the phone matches, Search the server looks for the rest, and lists every match the server finds."
+          "new": "From All inboxes, Search the servers asks every account's server at once and lists the matches under each account. Search also says how many older messages have no search text on the phone."
         },
         {
           "title": "Select several",
@@ -267,13 +281,18 @@
         },
         {
           "title": "Formatting, attachments and signatures",
-          "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices.",
+          "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices. If a file can't be attached, compose says which one and why.",
           "shots": [
             "compose",
             "attach-notice",
             "signature"
           ],
-          "new": "If a file can't be attached, compose says which one and why: attachments can add up to 35 MB. The signature has its own screen."
+          "new": "A forward shows the original's attachments, and you can remove the ones you don't want to send."
+        },
+        {
+          "title": "Checks before you send",
+          "text": "Compose asks “Forgot the attachment?” when your text mentions one and nothing is attached, marks recipients outside your organisation, and asks before a Reply all to 10 people or more. Sending is never blocked, and each account sets its own checks.",
+          "highlight": true
         },
         {
           "title": "Smart recipients",
@@ -281,6 +300,15 @@
           "shots": [
             "compose-recipient"
           ]
+        },
+        {
+          "title": "Priority",
+          "text": "Mail the sender marked High priority shows an exclamation mark in the list and the message. When you write, More options › Priority sends yours as High, Normal or Low."
+        },
+        {
+          "title": "Templates and canned replies",
+          "text": "Save text you send often, with a name and a subject, and drop it into a message while you write. The screens to save and insert templates come in an alpha update.",
+          "soon": true
         }
       ]
     },
@@ -305,7 +333,8 @@
           "shots": [
             "rule-editor",
             "rules-list"
-          ]
+          ],
+          "new": "Create rule from a message opens a short sheet: pick what to match and what to do, see how many Inbox messages match, and apply it to them now. The full editor suggests senders, subjects and mailing lists from your mail and shows what a rule matches before you save it."
         },
         {
           "title": "Colour flags",
@@ -319,8 +348,7 @@
         },
         {
           "title": "Rules on your server",
-          "text": "If your provider supports ManageSieve, your rules run on the server, so mail is sorted even while your phone is off. A rule the server can't run stays on your phone. If the server already runs another filter, Mailcrane leaves it on and keeps your rules on the phone, unless you choose Use on server: that turns the other filter off but keeps it, so you can turn it back on in your provider's settings.",
-          "highlight": true
+          "text": "If your provider supports ManageSieve, your rules run on the server, so mail is sorted even while your phone is off. A rule the server can't run stays on your phone. If the server already runs another filter, Mailcrane leaves it on and keeps your rules on the phone, unless you choose Use on server: that turns the other filter off but keeps it, so you can turn it back on in your provider's settings."
         },
         {
           "title": "One-tap unsubscribe",
@@ -329,6 +357,16 @@
           "shots": [
             "unsubscribe-dialog"
           ]
+        },
+        {
+          "title": "Block a sender",
+          "text": "Block a person or a whole domain, and their mail goes straight to the Trash with no notification, on every kind of account. Where the server runs filters, the block runs there too. The screens to block and unblock come in an alpha update.",
+          "soon": true
+        },
+        {
+          "title": "Import mail",
+          "text": "Bring mail from an mbox file or .eml files into a folder of any account, keeping each message's date and its read and flagged state. The import screen comes in an alpha update.",
+          "soon": true
         }
       ]
     },
