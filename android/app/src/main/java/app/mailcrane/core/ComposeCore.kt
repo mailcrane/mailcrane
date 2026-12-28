@@ -55,6 +55,31 @@ interface ComposeCore {
     ): List<ForwardedFile>? = null
 
     /**
+     * Whether to ask "Forgot the attachment?" before sending [draft] (#3019): its subject or its own text (not a
+     * quote, signature or forwarded message) mentions a file and it carries none. False when that can't be told.
+     */
+    suspend fun forgotAttachment(draft: ComposeDraft): Boolean = false
+
+    /**
+     * [accountId]'s own domains for Compose's outside note (#3020), as Settings shows them; empty when the note is
+     * off for the account or it has none (a free-mail address by default). @throws SettingsFailure when unreadable.
+     */
+    suspend fun outsideNoteDomains(accountId: Long): List<String> = emptyList()
+
+    /** The [to] and [cc] entries outside [ownDomains] (#3020), each once, in order; Bcc is never checked. */
+    fun outsideRecipients(
+        ownDomains: List<String>,
+        to: List<String>,
+        cc: List<String>,
+    ): List<String> = emptyList()
+
+    /**
+     * How many people a Reply all to [messageId] reaches when that is at or above its account's threshold (#3020),
+     * so the app asks first; null when it doesn't ask or that can't be read.
+     */
+    suspend fun replyAllToConfirm(messageId: Long): Int? = null
+
+    /**
      * A JMAP account's identities as the last sync stored them, in the server's order (#1661, RFC 8621 §6); empty
      * for an IMAP account or one not synced yet. @throws SyncFailure when the database can't be read.
      */
@@ -235,6 +260,25 @@ class UniffiComposeCore(
         messageId: Long,
         own: List<ComposeAttachment>,
     ): List<ForwardedFile>? = withContext(io) { app.mailcrane.core.forwardAttachments(dbPath, messageId, own) }
+
+    override suspend fun forgotAttachment(draft: ComposeDraft): Boolean =
+        withContext(io) { composeForgotAttachment(dbPath, draft) }
+
+    override suspend fun outsideNoteDomains(accountId: Long): List<String> =
+        withContext(io) { getRecipientChecks(dbPath, accountId).takeIf { it.outsideNote }?.ownDomains.orEmpty() }
+
+    override fun outsideRecipients(
+        ownDomains: List<String>,
+        to: List<String>,
+        cc: List<String>,
+    ): List<String> = composeOutsideRecipients(ownDomains, to.map(::wellFormedUtf16), cc.map(::wellFormedUtf16))
+
+    override suspend fun replyAllToConfirm(messageId: Long): Int? =
+        withContext(io) {
+            app.mailcrane.core
+                .replyAllToConfirm(dbPath, messageId)
+                ?.toInt()
+        }
 
     override suspend fun listIdentities(accountId: Long): List<IdentitySummary> =
         withContext(io) { app.mailcrane.core.listIdentities(dbPath, accountId) }

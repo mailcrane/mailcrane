@@ -24,6 +24,7 @@
 //! a large image (`direction:rtl`, floats with huge widths, inherited spacing)
 //! are out of scope.
 
+mod ancestors;
 mod colour;
 mod css_number;
 mod hidden;
@@ -78,13 +79,27 @@ const MAX_ATTR_PAIR_WORK: usize = 6_000_000;
 /// every start and end tag, those in CDATA or raw text in SVG included.
 /// ammonia and the passes after it do a little at each tag however shallow
 /// it is, 0.2 to 1.3 us depending on the tag, so this bounds the time of
-/// the cheap tags the walk doesn't charge. At the cap, `<br>` takes 0.26 s
-/// in a release build on a desktop and `</b>` 0.1 s, at any depth; 400,000
-/// `<table>`s at the top level 0.52 s. That is over the 50 ms the other
-/// caps keep to, but under a flat 4 MB of `<br>` before #2162 (0.64 s),
-/// and the cap can't go lower: the layout fixtures repeated to 1 MB have
-/// 37,000 tags, and the fixtures keep ten times that in hand.
-const MAX_NESTING_TAGS: usize = 400_000;
+/// the cheap tags the walk doesn't charge. Before #2166 the cap was 400,000
+/// tags, where `<br>` took 0.33 s, `</b>` 0.09 s and `<table>` 0.61 s in a
+/// release build on a desktop, at any depth: over the 50 ms the other caps
+/// keep to, but under a flat 4 MB of `<br>` before #2162 (0.64 s). The
+/// layout fixtures repeated to 1 MB have 37,000 tags, and the fixtures keep
+/// ten times that in hand.
+///
+/// #2166: the cap is in units of a `<br>`, about 0.8 us in a release build
+/// on a desktop, and is 600,000, so the flat table of 70,000 rows (3 MB,
+/// 560,000 tags) stays HTML (about 0.4 s) as it did before #2162. A
+/// `<table>` start tag and any tag in an open link are charged one unit more
+/// each (1.5 and 1.2 us; a table in a link is three), so 300,000 `<table>`s
+/// take about 0.45 s, and 600,000 `<br>` about 0.5 s, `</b>` 0.13 s. The
+/// dearest shape measured is 290,000 `<p>x</p>` after a `<font>` (0.52 to
+/// 0.61 s, which html5ever reconstructs for and the charge doesn't weight):
+/// the worst case at the cap is about what it was before (0.61 s), not
+/// lower. That is
+/// over the 50 ms the other caps keep to: the time of a tag is ammonia's, so
+/// 50 ms would allow 60,000 tags and send a 35,000-row table (1.5 MB, 0.2 s,
+/// HTML today) to plain text.
+const MAX_NESTING_TAGS: usize = 600_000;
 
 /// Most attributes on one tag that is sanitised as HTML (#1533).
 /// html5ever's tokenizer compares each new attribute's name with every
@@ -1265,8 +1280,8 @@ fn without_hex_colours(value: &str) -> Cow<'_, str> {
 /// which can be as tall as `MAX_REACHABLE_PX`, so more than one is out of
 /// reach. `None` for anything that isn't a length.
 ///
-/// The other table, [`dimension_px`], is a lower bound (a 16 px font, a
-/// 400 px phone) for "is this tiny?": the two mustn't be mixed up.
+/// The other table, [`dimension_px_at`], is a lower bound (the element's font, a
+/// 320 px viewport) for "is this tiny?": the two mustn't be mixed up.
 fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
@@ -1301,10 +1316,32 @@ fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<
 /// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
 /// height (#1118 review). `auto` (0 for an image outside flex and grid),
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
-/// unknown doesn't hold a 1px image open either.
-fn holds_open(value: &str, axis: &str) -> bool {
+/// unknown doesn't hold a 1px image open either. `em` and its kin are shares
+/// of the element's own font `font_px` (#2944): `min-width:1em` under
+/// `font-size:0` is 0 px and holds nothing open. A viewport unit is priced at
+/// [`policy::MIN_SIZE_VIEWPORT_PX`] (400 px), as before #2939, not the size
+/// check's 320 px: `min-width:0.6vw` (2.4 px) still holds an image open,
+/// while a minimum no larger than a 400 px phone's 2 px, such as
+/// `min-width:0.5vw` under `width:0.5vw`, can't let a tracker through
+/// (#2939 self-review).
+fn holds_open(value: &str, axis: &str, font_px: f32) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
+    let px = |d: &css_number::Dimension| {
+        if is_viewport_unit(&d.unit) {
+            Some(css_number::saturate(
+                d.value * policy::MIN_SIZE_VIEWPORT_PX / 100.0,
+            ))
+        } else if matches!(d.unit.as_str(), "ex" | "ch" | "cap" | "ic") {
+            // A minimum is read at its largest (#2953 review): these can be
+            // as wide as an `em`, where the size table takes half.
+            Some(css_number::saturate(d.value * font_px))
+        } else if matches!(d.unit.as_str(), "rex" | "rch" | "rcap" | "ric") {
+            Some(css_number::saturate(d.value * 16.0))
+        } else {
+            dimension_px_at(d, font_px)
+        }
+    };
     let v = value.trim().to_ascii_lowercase();
     // The container's size: it may be large (#1123, the lead's decision).
     if matches!(
@@ -1324,12 +1361,12 @@ fn holds_open(value: &str, axis: &str) -> bool {
     {
         return css_number::single(inner)
             .filter(|d| d.unit != "%")
-            .and_then(|d| dimension_px(&d))
+            .and_then(|d| px(&d))
             .is_some_and(|px| px > max);
     }
     match css_number::single(&v) {
         Some(d) if d.unit == "%" => axis == "width" && d.value > 0.0,
-        Some(d) => dimension_px(&d).is_some_and(|px| px > max),
+        Some(d) => px(&d).is_some_and(|px| px > max),
         None => false,
     }
 }
@@ -1580,20 +1617,19 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A CSS length of at most [`policy::TRACKER_MAX_PX`] pixels, in any unit
-/// (#1003 self-review: `max-width:0`, `width:0em` and `0.1in` shrink an image
-/// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
-/// phone.
-/// A style size in pixels (any CSS length unit, a viewport-sized `%`), or
-/// `None` for anything else. Finite for a clamped number (#1105).
-fn css_size_px(value: &str) -> Option<f32> {
-    dimension_px(&css_number::single(value)?)
-}
-
-/// One number and unit in pixels, by the same table as `css_size_px`: a lower
-/// bound (a 16 px font, a 400 px phone), right for "is this tiny?". The reach
-/// cap wants an upper bound and uses [`reach_px`] (#1123).
-fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
+/// One number and unit in pixels for an element whose font is `font_px`
+/// (#2932), a lower bound, right for "is this tiny?". The reach cap wants an
+/// upper bound and uses [`reach_px`] (#1123). `em`, `ex`, `ch`, `cap` and
+/// `ic` are shares of it (`ex`, `ch`, `cap` and `ic` at half an `em`, the
+/// lower bound), `rem` and the other root units stay at 16 px (a message
+/// can't set the root's font). Every viewport unit, with its `s`, `l` and
+/// `d` forms, is a share of [`policy::TRACKER_VIEWPORT_PX`] (#2939: `1vw` is
+/// 3.2 px). A `%` with nothing to resolve against keeps its old reading, 4 px
+/// a percent. A zero is 0 px in any unit that is a length, so `0lh` and
+/// `0cqw` are as tiny as `0px`; a non-zero value of one the table can't
+/// price (a line height, a container unit: a container can be any size)
+/// stays `None` (not tiny).
+fn dimension_px_at(d: &css_number::Dimension, font_px: f32) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
         "" | "px" => n,
@@ -1603,36 +1639,69 @@ fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
         "cm" => n * 96.0 / 2.54,
         "mm" => n * 96.0 / 25.4,
         "q" => n * 96.0 / 101.6,
-        "em" | "rem" => n * 16.0,
-        "ex" | "ch" => n * 8.0,
-        "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
+        "em" => n * font_px,
+        "rem" => n * 16.0,
+        "ex" | "ch" | "cap" | "ic" => n * font_px / 2.0,
+        "rex" | "rch" | "rcap" | "ric" => n * 8.0,
+        "%" => n * 4.0,
+        unit if is_viewport_unit(unit) => n * policy::TRACKER_VIEWPORT_PX / 100.0,
+        "lh" | "rlh" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" if n == 0.0 => 0.0,
         _ => return None,
     };
     Some(css_number::saturate(px))
 }
 
-/// A style size at or below the tracker limit. A negative size is invalid in
-/// CSS, so a browser ignores it and the image keeps its own size: not tiny
-/// (#1109 review: `width:-1e39px` isn't a tracker).
-fn tiny_length(value: &str) -> bool {
-    #[allow(clippy::cast_precision_loss)]
-    let max = policy::TRACKER_MAX_PX as f32;
-    css_size_px(value).is_some_and(|px| (0.0..=max).contains(&px))
+/// A viewport unit (CSS Values 4 §6.1.2), with its small, large and dynamic
+/// forms, lowercase as `css_number` gives it.
+fn is_viewport_unit(unit: &str) -> bool {
+    let unit = unit
+        .strip_prefix(['s', 'l', 'd'])
+        .filter(|u| u.starts_with('v'))
+        .unwrap_or(unit);
+    matches!(unit, "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax")
 }
 
-/// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
+/// A style size at or below the tracker limit, for an `axis` (`width` or
+/// `height`) of an image inside `parent`, in any unit (#1003 self-review:
+/// `max-width:0`, `width:0em` and `0.1in` shrink an image as surely as
+/// `width:1px`). `em` and its kin are shares of the image's own font
+/// `font_px`. A `%` is a share of the nearest ancestor's definite size on that
+/// axis (#2933); with none, a `%` width keeps its old reading (4 px a percent,
+/// a lower bound for a 400 px phone) and a `%` height is not a size at all:
+/// against an auto-height parent it computes to `auto` (#1013 review). A
+/// negative size is invalid in CSS, so a browser ignores it and the image
+/// keeps its own size: not tiny (#1109 review: `width:-1e39px` isn't a
+/// tracker).
+fn tiny_length(value: &str, axis: &str, parent: ancestors::Context, font_px: f32) -> bool {
+    #[allow(clippy::cast_precision_loss)]
+    let max = policy::TRACKER_MAX_PX as f32;
+    let Some(d) = css_number::single(value) else {
+        return false;
+    };
+    let px = if d.unit == "%" {
+        let of = if axis == "height" {
+            parent.height_px
+        } else {
+            parent.width_px
+        };
+        match of {
+            Some(of) => Some(css_number::saturate(d.value * of / 100.0)),
+            None if axis == "height" => None,
+            None => dimension_px_at(&d, font_px),
+        }
+    } else {
+        dimension_px_at(&d, font_px)
+    };
+    px.is_some_and(|px| (0.0..=max).contains(&px))
+}
+
+/// An HTML `width`/`height` attribute is read by HTML's rules for parsing
 /// dimension values (HTML §2.3.4.4; #1100 review): leading ASCII whitespace
 /// skipped, an optional `+`, digits with an optional fraction, and whatever
 /// follows ignored, so `0.5&nbsp;`, `1px` and `2pt` are 0.5, 1 and 2 pixels.
-/// A percentage isn't a size in pixels: `None`, as is no leading number. The
-/// CSS reader (`css_number`) is for style values, whose rules differ.
-fn html_dimension_px(value: &str) -> Option<f32> {
-    html_dimension(value).and_then(|(n, percent)| (!percent).then_some(n))
-}
-
-/// An HTML dimension value (HTML §2.3.4.4) as its number and whether it is a
-/// percentage: the number as [`html_dimension_px`] reads it, a percentage
-/// when a `%` follows it, or follows a `.` with no digits after (`800.%`),
+/// The CSS reader (`css_number`) is for style values, whose rules differ.
+///
+/// Returns the number and whether it is a percentage: a `%` follows it, or follows a `.` with no digits after (`800.%`),
 /// whatever comes after the `%` (#1123 self-review).
 fn html_dimension(value: &str) -> Option<(f32, bool)> {
     let v = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -1684,7 +1753,7 @@ fn list_number(value: &str) -> Option<i32> {
 
 /// Why an `<img>` is a tracker, if it is one: a known service first, then
 /// the size and visibility rules.
-fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
+fn tracker_hit(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<TrackerHit> {
     let src = attrs
         .iter()
         .find(|(name, _)| *name == "src")
@@ -1693,29 +1762,144 @@ fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
     if let Some(hit) = known_tracker(&src) {
         return Some(hit);
     }
-    let kind = size_or_visibility(attrs)?;
+    let kind = size_or_visibility(attrs, parent)?;
     let domain = host_and_path(&src)
         .map(|(host, _)| host)
         .unwrap_or_default();
     Some(TrackerHit { domain, kind })
 }
 
-/// Whether an image with these attributes is tracker-sized or hidden, as the
-/// tracker test reads them: the quote split doesn't count it as content (#1376).
-pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)]) -> bool {
-    size_or_visibility(attrs).is_some()
+/// What a child of an open element inherits or resolves its size against,
+/// for the quote split, which keeps its own stack of open elements (#2939).
+pub(crate) use ancestors::Context as SizeContext;
+
+/// Raw attributes, `width`, `height` and `style` at least, as the tracker
+/// pass reads them after cleaning (#2939): only those the element may keep,
+/// each as the attribute filter leaves it, so a style value it drops
+/// (`calc()`, `min()`, `var()`) prices nothing here either. A style's hidden
+/// mark is taken off, as `hidden::drop_hidden` takes it off before the
+/// tracker pass. Escaped again, as the cleaned output is, for the readers'
+/// `unescape`. Only the first copy of a repeated attribute counts, as the
+/// HTML parser keeps only that one (HTML §13.2.5.33); when the filter drops
+/// it, the attribute is absent, never read from a later copy.
+fn read_as_cleaned<R>(
+    element: &str,
+    attrs: &[(&str, &str)],
+    read: impl FnOnce(&[(&str, &str)]) -> R,
+) -> R {
+    let element = element.to_ascii_lowercase();
+    let own = policy::TAG_ATTRIBUTES
+        .iter()
+        .find(|(tag, _)| *tag == element)
+        .map_or(&[] as &[&str], |(_, attrs)| *attrs);
+    // Distinct names seen so far: few (the quote split passes four kinds), so
+    // a long run of copies costs one short scan each.
+    let mut seen: Vec<&str> = Vec::new();
+    let cleaned: Vec<(&str, String)> = attrs
+        .iter()
+        .filter(|(name, _)| {
+            let first = !seen.iter().any(|s| s.eq_ignore_ascii_case(name));
+            if first {
+                seen.push(name);
+            }
+            first
+        })
+        .filter(|(name, _)| policy::GENERIC_ATTRIBUTES.contains(name) || own.contains(name))
+        .filter_map(|&(name, raw)| {
+            let decoded = unescape(raw);
+            let value = filter_attribute(&element, name, &decoded, None)?;
+            let value = value
+                .strip_prefix(hidden::HIDDEN_MARK)
+                .or_else(|| value.strip_prefix(hidden::VISIBILITY_MARK))
+                .unwrap_or(&value);
+            Some((name, escape(value)))
+        })
+        .collect();
+    let view: Vec<(&str, &str)> = cleaned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    read(&view)
 }
 
-fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
+/// The context element `name` with these raw attributes gives its children
+/// inside `parent`, as the tracker pass reads it (#2939). An element the
+/// sanitiser strips (not in `policy::TAGS`) gives none of its own: its
+/// children are the parent's.
+pub(crate) fn size_context(name: &str, attrs: &[(&str, &str)], parent: SizeContext) -> SizeContext {
+    if !policy::TAGS
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+    {
+        return parent;
+    }
+    read_as_cleaned(name, attrs, |attrs| {
+        ancestors::context_of(name, attrs, parent)
+    })
+}
+
+/// How the sanitiser hides an element, for the quote split (#2961).
+pub(crate) use hidden::Hiding;
+
+/// Whether the sanitiser removes an element named `name` with everything in
+/// it (`policy::CLEAN_CONTENT_TAGS`), for the quote split (#2961).
+pub(crate) fn cleans_content(name: &str) -> bool {
+    policy::CLEAN_CONTENT_TAGS.contains(&name)
+}
+
+/// How the inline style of element `name`, with these raw attributes, hides
+/// it with all its content, as the sanitiser reads it (#1188), for the quote
+/// split (#2961). Only an element the sanitiser keeps keeps its style, and
+/// only the first `style` counts, as html5ever keeps only that one. A value
+/// with a character reference isn't read (`No`, fail safe): the attribute
+/// filter sees it decoded.
+pub(crate) fn hiding(name: &str, attrs: &[(&str, &str)]) -> Hiding {
+    if !policy::TAGS.contains(&name) {
+        return Hiding::No;
+    }
+    match attrs.iter().find(|(attr, _)| *attr == "style") {
+        Some((_, value)) if !value.contains('&') => hidden::hides_element(name, value),
+        _ => Hiding::No,
+    }
+}
+
+/// Whether a `style` attribute with this raw value could undo a
+/// `visibility:hidden` above it, as the sanitiser reads it (#1188), for the
+/// quote split (#2961). One with a character reference may (fail safe).
+pub(crate) fn may_unhide(style: &str) -> bool {
+    style.contains('&') || hidden::may_unhide(style)
+}
+
+/// Whether an image with these raw attributes inside `parent` is
+/// tracker-sized or hidden, as the tracker pass reads it: the quote split
+/// doesn't count it as content (#1376, #2939).
+pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)], parent: SizeContext) -> bool {
+    read_as_cleaned("img", attrs, |attrs| {
+        size_or_visibility(attrs, parent).is_some()
+    })
+}
+
+/// The size and visibility rules for one image's attributes inside `parent`,
+/// the context its open ancestors give (#2932, #2933): the tracker pass's
+/// stack, or the quote split's (#2939).
+fn size_or_visibility(attrs: &[(&str, &str)], parent: ancestors::Context) -> Option<TrackerKind> {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
-    let tiny = |v: &str| html_dimension_px(v).is_some_and(|px| px <= max);
+    // The image's own font, for its `em` sizes: its `font-size` is relative to the parent's.
+    let font_px = ancestors::context_of("img", attrs, parent).font_px;
+    // `width="100%"` is a share of the nearest ancestor's definite width or height.
+    let tiny = |axis: &str, v: &str| match html_dimension(v) {
+        Some((n, false)) => n <= max,
+        Some((n, true)) => match axis {
+            "width" => parent.width_px,
+            _ => parent.height_px,
+        }
+        .is_some_and(|of| css_number::saturate(n * of / 100.0) <= max),
+        None => false,
+    };
     for (name, raw) in attrs {
         let value = unescape(raw);
         match *name {
             // `width="0.5"` too (#1013 review): an attribute's number is pixels, read by HTML's
             // rules, not CSS's (#1100 review: `0.5&nbsp;` is 0.5px to a browser).
-            "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
+            "width" | "height" if tiny(name, &value) => return Some(TrackerKind::Tiny),
             "style" => {
                 // Split as a browser splits (#2459): a `;` inside a quoted string
                 // doesn't end a declaration, and one left open is dropped, as the
@@ -1730,7 +1914,7 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     declarations.iter().any(|d| {
                         d.split_once(':').is_some_and(|(p, v)| {
                             p.trim().eq_ignore_ascii_case(&min)
-                                && holds_open(split_important(v.trim()).0, axis)
+                                && holds_open(split_important(v.trim()).0, axis, font_px)
                         })
                     })
                 };
@@ -1751,13 +1935,11 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                         "height" => held_height,
                         _ => false,
                     };
-                    let auto_height = axis == "height" && val.trim_end().ends_with('%');
                     if matches!(
                         prop.as_str(),
                         "width" | "height" | "max-width" | "max-height"
-                    ) && tiny_length(val)
+                    ) && tiny_length(val, axis, parent, font_px)
                         && !held_open
-                        && !auto_height
                     {
                         return Some(TrackerKind::Tiny);
                     }
@@ -1780,9 +1962,14 @@ fn process_images(
 ) -> String {
     let mut out = String::with_capacity(html.len());
     let mut pos = 0;
+    // The open elements, for the size an image resolves against (#2932, #2933).
+    let mut open = ancestors::Stack::default();
     while let Some(rel) = html.get(pos..).and_then(|rest| rest.find('<')) {
         let lt = pos.saturating_add(rel);
         out.push_str(html.get(pos..lt).unwrap_or_default());
+        if let Some(name) = close_tag_name(html, lt) {
+            open.close(name);
+        }
         let Some(tag) = parse_tag(html, lt) else {
             // Not a tag we understand; keep the `<` and move on.
             out.push('<');
@@ -1793,9 +1980,11 @@ fn process_images(
         pos = tag.end;
         if !tag.name.eq_ignore_ascii_case("img") {
             out.push_str(whole);
+            let context = ancestors::context_of(tag.name, &tag.attrs, open.top());
+            open.open(tag.name, context);
             continue;
         }
-        if let Some(hit) = tracker_hit(&tag.attrs) {
+        if let Some(hit) = tracker_hit(&tag.attrs, open.top()) {
             counts.trackers = counts.trackers.saturating_add(1);
             push_unique(&mut counts.hits, hit);
             continue;
@@ -1833,6 +2022,18 @@ fn process_images(
     }
     out.push_str(html.get(pos..).unwrap_or_default());
     out
+}
+
+/// The name in a close tag (`</div>`) starting at `lt`, if it is one.
+fn close_tag_name(html: &str, lt: usize) -> Option<&str> {
+    let rest = html.get(lt.checked_add(2)?..)?;
+    if html.as_bytes().get(lt.checked_add(1)?) != Some(&b'/') {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    rest.get(..end).filter(|name| !name.is_empty())
 }
 
 /// The content id inside a `cid:` URL, without `cid:` or angle brackets. The
@@ -1999,7 +2200,7 @@ mod tests {
         );
         assert_eq!(kept, "width:1px;height:1px");
         assert_eq!(
-            size_or_visibility(&[("style", kept.as_str())]),
+            size_or_visibility(&[("style", kept.as_str())], ancestors::Context::ROOT),
             Some(TrackerKind::Tiny)
         );
     }
@@ -2061,10 +2262,13 @@ mod tests {
             let style = format!("font-family:'x{nl};width:1px;height:1px");
             assert_eq!(filter_style(&style, true), "width:1px;height:1px", "{nl:?}");
             assert!(
-                is_tracker_sized(&[
-                    ("src", "https://example.com/p.gif"),
-                    ("style", style.as_str())
-                ]),
+                is_tracker_sized(
+                    &[
+                        ("src", "https://example.com/p.gif"),
+                        ("style", style.as_str())
+                    ],
+                    SizeContext::ROOT
+                ),
                 "{nl:?}"
             );
             // Escaped, the newline is part of the string, which stays open.
@@ -2095,7 +2299,10 @@ mod tests {
         ] {
             assert_eq!(split(style), Some((3, false)), "{style}");
             assert!(
-                is_tracker_sized(&[("src", "https://example.com/p.gif"), ("style", style)]),
+                is_tracker_sized(
+                    &[("src", "https://example.com/p.gif"), ("style", style)],
+                    SizeContext::ROOT
+                ),
                 "{style}"
             );
         }
@@ -2135,14 +2342,17 @@ mod tests {
             assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
             assert!(!out.html.contains("<img"), "{style}: {}", out.html);
             assert_eq!(
-                size_or_visibility(&[("style", style)]),
+                size_or_visibility(&[("style", style)], ancestors::Context::ROOT),
                 Some(TrackerKind::Tiny),
                 "{style}"
             );
         }
         // A real `min-` beside the string still holds the image open.
         let style = "font-family:'a;b';width:1px;height:1px;min-width:50px;min-height:50px";
-        assert_eq!(size_or_visibility(&[("style", style)]), None);
+        assert_eq!(
+            size_or_visibility(&[("style", style)], ancestors::Context::ROOT),
+            None
+        );
     }
 
     /// #2459: an escaped quote doesn't end a string in the splitter, and the
@@ -2177,14 +2387,18 @@ mod tests {
             assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
             assert!(!out.html.contains("<img"), "{style}: {}", out.html);
         }
-        // The quote check reads the raw attributes: a comment in the value
-        // still reads as the size before it, as before.
+        // The quote check reads the attributes as the style filter leaves
+        // them (#2939): a comment in the value still reads as the size before
+        // it.
         for style in [
             "width:1px;height:1px;color:red/*x*/",
             "width:1px;height:1px/**/",
         ] {
             assert!(
-                is_tracker_sized(&[("src", "https://example.com/p.gif"), ("style", style)]),
+                is_tracker_sized(
+                    &[("src", "https://example.com/p.gif"), ("style", style)],
+                    SizeContext::ROOT
+                ),
                 "{style}"
             );
         }
@@ -3292,13 +3506,25 @@ mod tests {
     fn a_long_image_style_checks_in_linear_time() {
         let style = "color:red;".repeat(20_000);
         let start = std::time::Instant::now();
-        assert!(tracker_hit(&[("src", "cid:a"), ("style", &style)]).is_none());
+        assert!(tracker_hit(
+            &[("src", "cid:a"), ("style", &style)],
+            ancestors::Context::ROOT
+        )
+        .is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         // A held-open size still counts once, wherever the `min-` is.
         let style = format!("width:1px;{}min-width:200px", "color:red;".repeat(20_000));
-        assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_none());
+        assert!(tracker_hit(
+            &[("src", "https://t.example/p"), ("style", &style)],
+            ancestors::Context::ROOT
+        )
+        .is_none());
         let style = format!("{}width:1px", "color:red;".repeat(20_000));
-        assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_some());
+        assert!(tracker_hit(
+            &[("src", "https://t.example/p"), ("style", &style)],
+            ancestors::Context::ROOT
+        )
+        .is_some());
     }
 
     /// #1267: the issue's whole message opens quickly.
@@ -3841,6 +4067,90 @@ mod tests {
         stays_html("20 attributes", &twenty_attributes(3_000));
     }
 
+    /// #2166: a flat table of 70,000 rows (3 MB, 560,000 tags) is under the
+    /// tag cap, so it stays HTML (the scan decides it; the whole sanitiser at
+    /// that size is [`flat_table_in_release`]); the same with `colspan` and
+    /// `style` on each cell is under the attribute-pair class too. A table of
+    /// rows past the cap, and one of 300,000 `<table>`s at two units each, fall back.
+    #[test]
+    fn a_large_flat_table_is_under_the_cap() {
+        let row = "<tr><td>cell one</td><td>cell two</td></tr>";
+        let table = |rows: usize| format!("<table>{}</table>", row.repeat(rows));
+        let work = nesting::work_classes(&table(70_000));
+        assert_eq!(work.tags, 2 + 70_000 * 6 + 1, "one `<table>` is two units");
+        assert!(!nesting::over_budget(&table(70_000), &LIMITS.budget));
+        let styled = "<tr><td colspan=2 style=\"color:red\">a</td><td style=\"x:y\">b</td></tr>";
+        let html = format!("<table>{}</table>", styled.repeat(70_000));
+        assert!(!nesting::over_budget(&html, &LIMITS.budget));
+        // 600,000 units: 99,999 rows are 599,994 + 3, 100,000 are over.
+        assert!(!nesting::over_budget(&table(99_999), &LIMITS.budget));
+        assert!(nesting::over_budget(&table(100_000), &LIMITS.budget));
+        // The `<table>` start tags cost two: 300,000 are at the cap.
+        assert!(!nesting::over_budget(
+            &"<table>".repeat(300_000),
+            &LIMITS.budget
+        ));
+        assert!(nesting::over_budget(
+            &"<table>".repeat(300_001),
+            &LIMITS.budget
+        ));
+    }
+
+    /// #2166: the tag cap's boundary with the charge by weight, through the
+    /// whole sanitiser at a small cap: `<br>` is one unit, a `<table>` start
+    /// tag two, a tag in an open link two; n stays HTML, n + 1 falls back.
+    #[test]
+    fn the_tag_charge_by_weight_is_the_boundary() {
+        let small = 2_000;
+        let limits = limits_with(nesting::Work {
+            tags: small,
+            ..LIMITS.budget.work
+        });
+        let cases: [(&str, String, String, usize); 4] = [
+            ("<br>", String::new(), "<br>".into(), 1),
+            ("<table>", String::new(), "<table>".into(), 2),
+            (
+                "tags in an open link",
+                "<a href=\"https://example.org/\">".into(),
+                "<span>t</span>".into(),
+                4,
+            ),
+            // html5ever opens the link again at the first `<br>`: the model's
+            // `at` has lost it, but it is pending, so each is charged two.
+            (
+                "<br> in a link opened again",
+                "<p><a href=\"https://example.org/\"></p>".into(),
+                "<br>".into(),
+                2,
+            ),
+        ];
+        for (label, head, tag, units) in cases {
+            let head_units = nesting::work_classes(&head).tags;
+            let n = (small - head_units) / units;
+            let html = |n: usize| format!("{head}{}", tag.repeat(n));
+            stays_html_within(label, &html(n), &limits);
+            falls_back_within(label, &html(n + 1), &limits);
+        }
+    }
+
+    /// #2166: a table of 70,000 rows through the whole sanitiser, and the
+    /// shapes at the real cap, in release: `cargo test -p mailcrane-mime
+    /// --release --lib flat_table_in_release -- --ignored`.
+    #[test]
+    #[ignore = "release only: cap-sized inputs"]
+    fn flat_table_in_release() {
+        let row = "<tr><td>cell one</td><td>cell two</td></tr>";
+        stays_html(
+            "70,000 rows",
+            &format!("<table>{}</table>", row.repeat(70_000)),
+        );
+        falls_back(
+            "100,000 rows",
+            &format!("<table>{}</table>", row.repeat(100_000)),
+        );
+        falls_back("300,001 tables", &"<table>".repeat(300_001));
+    }
+
     /// #2162: the link pass's `Visibility::close` looks for the closer's
     /// element from the top of its stack (`rposition`), which costs a
     /// walk only when the closer isn't the top. ammonia's output is a
@@ -3882,6 +4192,75 @@ mod tests {
                 pos = lt + 1;
             }
             assert!(stack.is_empty(), "{html}: {out}");
+        }
+    }
+
+    /// #2166: `sanitize_html`'s wall time (best of 3) for the shapes of the issue
+    /// at the current caps, and a flat table of 70,000 rows. Run by hand in a
+    /// release build: `cargo test -p mailcrane-mime --release -- --ignored
+    /// profile_2166 --nocapture`.
+    #[test]
+    #[ignore = "timing table for #2166, run by hand in a release build"]
+    fn profile_2166() {
+        use std::time::Instant;
+        let row = "<tr><td>cell one</td><td>cell two</td></tr>";
+        let shapes: Vec<(&str, String)> = vec![
+            ("<br> x590000", "<br>".repeat(590_000)),
+            ("</b> x590000", "</b>".repeat(590_000)),
+            ("<table> x295000", "<table>".repeat(295_000)),
+            (
+                "<br> in open <a> x295000",
+                format!(
+                    "<a href=\"https://example.org/\">{}",
+                    "<br>".repeat(295_000)
+                ),
+            ),
+            (
+                "<span>t</span> in open <a> x147000",
+                format!(
+                    "<a href=\"https://example.org/\">{}",
+                    "<span>t</span>".repeat(147_000)
+                ),
+            ),
+            (
+                "<table> in open <a> x195000",
+                format!(
+                    "<a href=\"https://example.org/\">{}",
+                    "<table>".repeat(195_000)
+                ),
+            ),
+            (
+                "<p>x</p> x290000 after <font>",
+                format!("<font>{}", "<p>x</p>".repeat(290_000)),
+            ),
+            (
+                "flat table 70000 rows",
+                format!("<table>{}</table>", row.repeat(70_000)),
+            ),
+            (
+                "flat table 35000 rows",
+                format!("<table>{}</table>", row.repeat(35_000)),
+            ),
+            (
+                "flat table 10000 rows",
+                format!("<table>{}</table>", row.repeat(10_000)),
+            ),
+            ("<br> x80000", "<br>".repeat(80_000)),
+        ];
+        println!("| shape | bytes | ms | plain text |");
+        println!("|---|---|---|---|");
+        for (label, html) in &shapes {
+            let u = UnsanitisedHtml::new(html.clone());
+            let mut out = None;
+            let ms = (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    out = Some(sanitize_html(&u, &opts(true)));
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::MAX, f64::min);
+            let fell = out.is_some_and(|o| o.html.starts_with("<pre>"));
+            println!("| {label} | {} | {ms:.0} | {fell} |", html.len());
         }
     }
 

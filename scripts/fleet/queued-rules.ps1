@@ -23,20 +23,33 @@ $script:QueuedRulesDir = $PSScriptRoot
 # body (the template's) are dropped before matching. The pattern is self-review.pattern, which pr_checks.py and
 # auto-ready read too (#1200). A missing or empty file refuses, as auto-ready does: an empty pattern would match any
 # body (#1223). -cnotmatch: case-sensitive, as Python and grep -E read the pattern.
-function Get-SelfReviewProblem([string] $Body, [bool] $Renovate, [string[]] $Files, [bool] $ListFull) {
+function Get-SelfReviewProblem([string] $Body, [bool] $Renovate, [string[]] $Files, [bool] $ListFull, [string] $Repo = '') {
     if ($Renovate) { return $null }
     $Body = Remove-BodyBom $Body
     $files = @($Files | Where-Object { $_ })
     $docsOnly = $files.Count -gt 0 -and $ListFull -and
         @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
     if ($docsOnly) { return $null }
-    $patternFile = Join-Path $script:QueuedRulesDir 'self-review.pattern'
-    $pattern = if (Test-Path -LiteralPath $patternFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $patternFile)".Trim() } else { '' }
+    # The pattern is main's copy, as auto-ready reads it, so a pattern change that just merged counts before this
+    # checkout has pulled it, and a PR branch can't loosen its own rule (#1620). Tests swap gh
+    # for a fake. Unreadable or empty: this checkout's file, and a refusal says so; an
+    # unreadable main copy never refuses a PR by itself.
+    $pattern = ''
+    $fromMain = $false
+    if ($Repo) {
+        $raw = Invoke-Gh @('api', "repos/$Repo/contents/scripts/fleet/self-review.pattern?ref=main", '-H', 'Accept: application/vnd.github.raw')
+        if ($raw) { $pattern = ("$raw" -replace '^\uFEFF', '').Trim() }
+    }
+    if ($pattern) { $fromMain = $true } else {
+        $patternFile = Join-Path $script:QueuedRulesDir 'self-review.pattern'
+        $pattern = if (Test-Path -LiteralPath $patternFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $patternFile)".Trim() } else { '' }
+    }
     if (-not $pattern) {
         return "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
     }
     if (("$Body" -replace '(?s)<!--.*?-->', '') -cnotmatch "(?m)$pattern") {
-        return "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form: run /code-review on the whole diff, push the fixes, then fill it in; remarks go on the next line (#981, #1200)."
+        $staleHint = if (-not $fromMain) { " (this checkout's pattern copy, main's couldn't be read; pull and retry if the line looks right)" } else { '' }
+        return "its body has no 'Self-review: done (<level>, <n> findings, <m> fixed)' line of its own, for example 'Self-review: done (medium, 4 findings, 4 fixed)' (the level is the one /code-review ran at: low, medium, high, xhigh, max or ultra; the older form without a level is accepted too): once the /code-review fixes are committed, fill the line in BEFORE you push them, because a body edit starts no CI run; remarks go on the next line; on a PR that is already pushed, edit the body and run gh pr ready (#981, #1200).$staleHint"
     }
     return $null
 }
@@ -110,7 +123,7 @@ function Get-QueuedProblems($Pr, [string] $Repo, [scriptblock] $Window, [string[
         $resolved = Resolve-PrFiles $Repo ([int]$Pr.Number) @($Pr.Files) ([int]$Pr.Total)
         # A file list cut short (the REST read failed) can't show a docs-only PR: the gate counts that against it, auto-queue
         # leaves the PR as it is.
-        $sr = if ($resolved.Full -or $FailClosed) { Get-SelfReviewProblem $body $false $resolved.Files $resolved.Full } else { $null }
+        $sr = if ($resolved.Full -or $FailClosed) { Get-SelfReviewProblem $body $false $resolved.Files $resolved.Full $Repo } else { $null }
         if ($sr) { Add-Problem 'self-review' $sr }
         $refs = Test-IssueRefs $body $Repo
         if ($refs) { Add-Problem 'issue-refs' $refs }

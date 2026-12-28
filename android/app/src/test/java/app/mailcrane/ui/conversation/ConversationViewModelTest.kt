@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.ArrivalKey
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
@@ -15,6 +16,7 @@ import app.mailcrane.core.SearchFlag
 import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.ThreadMessageList
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
@@ -83,12 +85,17 @@ internal class FakeThreadCore : MailboxCore {
     /** The origin folder of each read. */
     val originsAsked = mutableListOf<Long?>()
 
+    /** The ids each read was asked to keep (#2905). */
+    val keepsAsked = mutableListOf<List<Long>>()
+
     override suspend fun listThreadMessages(
         threadId: Long,
         originFolderId: Long?,
+        keep: List<Long>,
     ): List<MessageSummary> {
         readFailure?.let { throw it }
         originsAsked += originFolderId
+        keepsAsked += keep
         val seen =
             when {
                 threadId != THREAD -> emptyList()
@@ -97,6 +104,57 @@ internal class FakeThreadCore : MailboxCore {
             }
         if (reads++ == 0) firstReadGate?.await()
         return seen
+    }
+
+    /**
+     * The older messages the core leaves out of a read (#2935, #2931), unless kept: counted, and paged in 250 at
+     * a time from where the read's run from the newest ends, as the core does.
+     */
+    var leftOutOfRead: List<MessageSummary> = emptyList()
+
+    /** Where each page was asked to start, and the ids it was asked to leave out (#2931). */
+    val pagesAsked = mutableListOf<Pair<ArrivalKey, List<Long>>>()
+
+    /** When set, a page fails as a busy database would (#2931). */
+    var pageFailure: SyncFailure? = null
+
+    /** When set, a page waits for this, as a slow one would (#2931 self-review). */
+    var pageGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
+    override suspend fun readConversation(
+        threadId: Long,
+        originFolderId: Long?,
+        keep: List<Long>,
+    ): ThreadMessageList {
+        val read = listThreadMessages(threadId, originFolderId, keep)
+        val kept = keep.toHashSet()
+        val out = leftOutOfRead.filter { it.id !in kept }
+        val all = (read + leftOutOfRead.filter { it.id in kept }).sortedWith(compareBy({ it.date }, { it.id }))
+        val next = all.minWithOrNull(compareBy({ it.arrival }, { it.id }))?.takeIf { out.isNotEmpty() }
+        return ThreadMessageList(all, out.size.toUInt(), next?.let { ArrivalKey(it.arrival, it.id) })
+    }
+
+    override suspend fun listOlderThreadMessages(
+        threadId: Long,
+        originFolderId: Long?,
+        before: ArrivalKey,
+        keep: List<Long>,
+    ): ThreadMessageList {
+        pageGate?.await()
+        pageFailure?.let { throw it }
+        pagesAsked += before to keep
+        val kept = keep.toHashSet()
+        val older =
+            leftOutOfRead
+                .filter { it.id !in kept && !arrivedAfter(it, before) && it.id != before.id }
+                .sortedWith(compareBy<MessageSummary>({ it.arrival }, { it.id }).reversed())
+        val page = older.take(OLDER_PAGE)
+        val next = page.lastOrNull()?.takeIf { older.size > page.size }?.let { ArrivalKey(it.arrival, it.id) }
+        return ThreadMessageList(
+            page.sortedWith(compareBy({ it.date }, { it.id })),
+            (older.size - page.size).toUInt(),
+            next,
+        )
     }
 
     /** When set, a swipe's core call throws it: not a refusal the app knows, such as a cancel (#1612). */
@@ -195,6 +253,9 @@ internal class FakeThreadCore : MailboxCore {
     ) = query
 }
 
+/** A page of older messages (`OLDER_PAGE` in `mailcrane-ffi`, #2931). */
+private const val OLDER_PAGE = 250
+
 internal fun threadMessage(
     id: Long,
     folder: Long = INBOX,
@@ -262,6 +323,19 @@ class ConversationViewModelTest {
             vm.undoOnce(offer)
             assertEquals(listOf(2L), core.undoAsked)
             assertNull("not offered again after a rotation", vm.undo.value.offer)
+        }
+
+    /** #1870 review: Undo of an applied archive gives the card back at once, not when the hold's timer ends. */
+    @Test
+    fun anUndoLetsGoOfTheHoldAtOnce() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.archiveInline(threadMessage(2))
+            assertEquals("archived, its row waits to drop", setOf(2L), vm.held.value)
+            vm.undoOnce(vm.undo.value.offer!!)
+            testScheduler.runCurrent()
+            assertTrue("undone: the card is back before the timer", vm.held.value.isEmpty())
         }
 
     @Test
@@ -359,6 +433,54 @@ class ConversationViewModelTest {
             vm.retryLoad()
             assertTrue("loaded", !vm.messages.value.isNullOrEmpty())
             assertTrue(!vm.loadFailed.value)
+        }
+
+    /** #2005: a reopen whose reread fails shows the list from before the close, with the notice, not the error. */
+    @Test
+    fun aFailedRereadOnAReopenKeepsTheListFromBeforeTheClose() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val before = vm.messages.value
+            assertTrue("loaded", !before.isNullOrEmpty())
+            vm.close()
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.shown()
+            assertEquals("the list from before the close", before, vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            assertFalse("not this visit's read: an empty one would never close it (#1846)", vm.readThisVisit.value)
+            assertEquals(R.string.sync_error_busy, vm.notices.first())
+            core.readFailure = null
+            vm.retryLoad()
+            assertTrue(vm.readThisVisit.value)
+            assertFalse(vm.loadFailed.value)
+        }
+
+    /** #2005: a reopen whose reread succeeds shows the new list, as #1612 has it. */
+    @Test
+    fun aReopenThatReadsAgainShowsTheNewList() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.close()
+            core.thread = core.thread + threadMessage(99)
+            vm.shown()
+            assertEquals(core.thread, vm.messages.value)
+            assertFalse(vm.loadFailed.value)
+        }
+
+    /** #2005: an empty list is not put back: a failed reread shows the error and Try again, never a blank screen. */
+    @Test
+    fun anEmptyListIsNotPutBackAfterAFailedReread() =
+        runTest {
+            val core = FakeThreadCore().apply { thread = emptyList() }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.close()
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.shown()
+            assertNull(vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            assertFalse(vm.readThisVisit.value)
         }
 
     /** #987: the newest read wins from the first one on: a slow first read can't overwrite a newer list. */
@@ -484,6 +606,326 @@ class ConversationViewModelTest {
             core.thread = listOf(threadMessage(1), threadMessage(2)) + core.thread.drop(1)
             core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
             assertEquals("2 comes back collapsed, as it was", setOf(1L, 4L, 6L), vm.expanded.value)
+        }
+
+    /**
+     * #2905 self-review: in a conversation read at the cap, one leaving lets an older, unread message into the
+     * read. It never showed, but it didn't arrive, so it isn't expanded; a reply that does arrive still is.
+     */
+    @Test
+    fun aReadAtTheCapExpandsNoOlderMessageItRefillsWith() =
+        runTest {
+            val core = FakeThreadCore()
+            core.thread = (101L..600L).map { threadMessage(it) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val atOpen = vm.expanded.value
+
+            // 550 is deleted; the read refills with 100, older than everything shown. Read: an unread one would
+            // have been read already, with the older unread ones.
+            core.thread = listOf(threadMessage(100)) + core.thread.filter { it.id != 550L }
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
+            assertEquals("nothing arrived", atOpen, vm.expanded.value)
+
+            // A reply arrives; the read drops 100 again to stay at 500.
+            core.thread = core.thread.drop(1) + threadMessage(601).copy(isSeen = false)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(atOpen + 601L, vm.expanded.value)
+        }
+
+    /**
+     * #2905 review: the core keeps a conversation's newest by when each arrived, not by the date the list is in.
+     * The shown 500 are dated 2099 and seen; a reply dated tomorrow arrives last and sorts first by date: it is
+     * expanded. A message that leaves lets in one that arrived before all the others, dated later than them all:
+     * it sorts last, but didn't arrive, so it stays collapsed.
+     */
+    @Test
+    fun aReadAtTheCapGoesByArrivalNotByDate() =
+        runTest {
+            val y2099 = 4_070_908_800L
+            val now = 1_800_000_000L
+
+            fun flood(id: Long) = threadMessage(id).copy(date = y2099 + id, arrival = now + id)
+
+            // 99, read, dated after everything but which arrived before it all: the core leaves it out (#2931).
+            val refill = threadMessage(99).copy(date = y2099 + 10_000, arrival = now - 1)
+            val core = FakeThreadCore()
+            core.thread = (101L..600L).map(::flood)
+            core.leftOutOfRead = listOf(refill)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val atOpen = vm.expanded.value
+
+            // A reply dated tomorrow, which arrived last: by date it is first, and 101, the first to arrive, leaves.
+            val reply = threadMessage(601).copy(date = now + 86_400, arrival = now + 1_000, isSeen = false)
+            core.thread = listOf(reply) + core.thread.filter { it.id != 101L }
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(CONVERSATION_READ_CAP, vm.messages.value?.size)
+            assertEquals("the reply arrived", atOpen + 601L, vm.expanded.value)
+
+            // 300 is deleted; the read takes in 99, and leaves nothing out.
+            core.thread = core.thread.filter { it.id != 300L } + refill
+            core.leftOutOfRead = emptyList()
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            val listed = vm.messages.value.orEmpty()
+            assertEquals(99L, listed.last().id)
+            assertEquals("99 didn't arrive", atOpen + 601L, vm.expanded.value)
+        }
+
+    /**
+     * #2905 self-review: each read after the first asks the core to keep what the screen shows, so an older unread
+     * message read at the cap doesn't leave it.
+     */
+    @Test
+    fun aReadKeepsWhatTheScreenShows() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val listed = vm.messages.value.orEmpty()
+            val shown = listed.map { it.id }.toSet()
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(listOf(emptyList<Long>()), core.keepsAsked.take(1))
+            assertEquals(shown, core.keepsAsked[1].toSet())
+
+            // A card that followed its message to a copy after a move keeps the copy, not yet listed.
+            vm.followed(5, 99, ARCHIVE)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertTrue(99L in core.keepsAsked.last())
+        }
+
+    /**
+     * #2905 self-review: an unread message from before the floor that the last read, not full, didn't hold came back
+     * (another client moved it back, keeping its arrival time): it arrived, and is expanded.
+     */
+    @Test
+    fun anUnreadOneMovedBackAtTheCapArrives() =
+        runTest {
+            val core = FakeThreadCore()
+            core.thread = (101L..600L).map { threadMessage(it).copy(arrival = it) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val atOpen = vm.expanded.value
+
+            core.thread = listOf(threadMessage(50).copy(arrival = 50, isSeen = false)) + core.thread
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(atOpen + 50L, vm.expanded.value)
+        }
+
+    /** #2931: after a key is by arrival, then by id, as the core orders a conversation's newest. */
+    @Test
+    fun arrivedAfterGoesByArrivalThenId() {
+        val key = ArrivalKey(arrival = 50, id = 7)
+        assertTrue(arrivedAfter(threadMessage(1).copy(arrival = 51), key))
+        assertTrue(arrivedAfter(threadMessage(8).copy(arrival = 50), key))
+        assertFalse(arrivedAfter(threadMessage(7).copy(arrival = 50), key))
+        assertFalse(arrivedAfter(threadMessage(9).copy(arrival = 49), key))
+    }
+
+    /** A conversation of [shown] newest messages and [leftOut] older ones the core leaves out, by arrival. */
+    private fun flooded(
+        shown: Int,
+        leftOut: Int,
+        unread: (Long) -> Boolean = { false },
+    ): FakeThreadCore {
+        fun one(id: Long) = threadMessage(id).copy(arrival = id, isSeen = !unread(id))
+        return FakeThreadCore().apply {
+            leftOutOfRead = (1L..leftOut.toLong()).map(::one)
+            thread = (leftOut + 1L..(leftOut + shown).toLong()).map(::one)
+        }
+    }
+
+    /** #2935: a conversation of exactly 500 leaves nothing out: no row, and nothing to page. */
+    @Test
+    fun exactly500LeaveNothingOut() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 0)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(OlderMessages(), vm.older.value)
+            vm.loadOlder()
+            assertTrue(core.pagesAsked.isEmpty())
+        }
+
+    /** #2935, #2931: 501 leave one out; a page brings it in first, from where the newest 500 end. */
+    @Test
+    fun the501stIsPagedIn() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 1)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(1, vm.older.value.leftOut)
+            val shown = (2L..501L).toList()
+            assertEquals(shown, vm.messages.value?.map { it.id })
+            vm.loadOlder()
+            assertEquals(ArrivalKey(2, 2) to shown, core.pagesAsked.single())
+            assertEquals((1L..501L).toList(), vm.messages.value?.map { it.id })
+            assertEquals(OlderMessages(leftOut = 0, pages = 1), vm.older.value)
+        }
+
+    /**
+     * #2931: 1,200 page in as 250, 250 and 200, oldest first, each page leaving out what is shown; a later read
+     * keeps them all, and a reopen starts at the newest 500 again.
+     */
+    @Test
+    fun pagesOf1200AreKeptUntilTheConversationCloses() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 700)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(700, vm.older.value.leftOut)
+            for ((size, left) in listOf(750 to 450, 1_000 to 200, 1_200 to 0)) {
+                vm.loadOlder()
+                assertEquals(size, vm.messages.value?.size)
+                assertEquals(left, vm.older.value.leftOut)
+            }
+            assertEquals((1L..1_200L).toList(), vm.messages.value?.map { it.id })
+            assertEquals(3, core.pagesAsked.size)
+            assertEquals(ArrivalKey(451, 451), core.pagesAsked[1].first)
+
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(1_200, vm.messages.value?.size)
+            assertEquals(0, vm.older.value.leftOut)
+
+            vm.close()
+            vm.shown()
+            assertEquals(500, vm.messages.value?.size)
+            assertEquals(OlderMessages(leftOut = 700), vm.older.value)
+        }
+
+    /**
+     * #2923: an unread message the first read left out (past its 250 older unread ones) comes in with a page,
+     * expanded as unread ones are at open; a later read doesn't count it as arrived.
+     */
+    @Test
+    fun anOldUnreadOnePagedInIsExpanded() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 300, unread = { it == 10L })
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.loadOlder()
+            assertFalse(10L in vm.expanded.value)
+            vm.loadOlder()
+            assertTrue(10L in vm.expanded.value)
+            val expanded = vm.expanded.value
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(expanded, vm.expanded.value)
+        }
+
+    /**
+     * #2931 self-review: a read that finishes while a page is on its way isn't undone by the page: a message that
+     * left meanwhile stays gone, and one that arrived stays.
+     */
+    @Test
+    fun aReadDuringAPageIsKept() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 10)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            core.pageGate = gate
+            vm.loadOlder()
+            core.thread = core.thread.filter { it.id != 300L } + threadMessage(601).copy(arrival = 601)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            gate.complete(Unit)
+            val ids =
+                vm.messages.value
+                    .orEmpty()
+                    .map { it.id }
+            assertFalse(300L in ids)
+            assertTrue(601L in ids)
+            assertEquals((1L..10L).toList(), ids.take(10))
+            assertEquals(510, ids.size)
+            assertEquals(0, vm.older.value.leftOut)
+        }
+
+    /** #2931: 20 pages, then no more: the row says how many are left. */
+    @Test
+    fun pagingStopsAfter20Pages() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = CONVERSATION_MAX_PAGES * OLDER_PAGE + 100)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            repeat(CONVERSATION_MAX_PAGES + 1) { vm.loadOlder() }
+            assertEquals(CONVERSATION_MAX_PAGES, core.pagesAsked.size)
+            assertEquals(OlderMessages(leftOut = 100, pages = CONVERSATION_MAX_PAGES), vm.older.value)
+        }
+
+    /**
+     * #3115 review: a reopen whose reread fails puts back the last visit's pages with their count, so the cap
+     * still holds: no 21st page once the next read works.
+     */
+    @Test
+    fun aFailedRereadPutsThePagesBackWithTheirCount() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = CONVERSATION_MAX_PAGES * OLDER_PAGE + 100)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            repeat(CONVERSATION_MAX_PAGES) { vm.loadOlder() }
+            val shown = vm.messages.value
+            vm.close()
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.shown()
+            assertEquals(shown, vm.messages.value)
+            assertEquals(OlderMessages(leftOut = 100, pages = CONVERSATION_MAX_PAGES), vm.older.value)
+            core.readFailure = null
+            vm.retryLoad()
+            vm.loadOlder()
+            assertEquals(CONVERSATION_MAX_PAGES, core.pagesAsked.size)
+            assertEquals(OlderMessages(leftOut = 100, pages = CONVERSATION_MAX_PAGES), vm.older.value)
+            assertEquals(500 + CONVERSATION_MAX_PAGES * OLDER_PAGE, vm.messages.value?.size)
+        }
+
+    /** #2931: a page that fails says so, keeps what is shown, and a tap tries again. */
+    @Test
+    fun aFailedPageCanBeTriedAgain() =
+        runTest {
+            val core = flooded(shown = 500, leftOut = 10)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            core.pageFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            vm.loadOlder()
+            assertEquals(OlderMessages(leftOut = 10, failed = true), vm.older.value)
+            assertEquals(500, vm.messages.value?.size)
+            core.pageFailure = null
+            vm.loadOlder()
+            assertEquals(OlderMessages(leftOut = 0, pages = 1), vm.older.value)
+            assertEquals(510, vm.messages.value?.size)
+        }
+
+    /**
+     * #2905 review: with 750 shown, a followed copy and an expanded card still come within the core's first 750,
+     * and an expanded id no longer shown takes no shown one's place.
+     */
+    @Test
+    fun theKeepListPutsFollowedAndExpandedFirst() {
+        val cap = CONVERSATION_READ_CAP + CONVERSATION_OLDER_UNREAD
+        val shown = (1L..cap.toLong()).toList()
+        val keep = conversationKeep(shown, followed = listOf(9_000L), expanded = setOf(700L, 8_000L))
+        assertEquals(listOf(9_000L, 700L), keep.take(2))
+        assertFalse(8_000L in keep)
+        assertEquals(cap + 1, keep.size)
+        assertEquals(setOf(9_000L) + shown, keep.toSet())
+        // What the core keeps: the first 750.
+        assertTrue(keep.take(cap).containsAll(listOf(9_000L, 700L)))
+        // A followed copy that is also shown and expanded comes once.
+        assertEquals(listOf(5L, 1L, 2L), conversationKeep(listOf(1L, 2L, 5L), listOf(5L), setOf(5L)))
+    }
+
+    /**
+     * #2905 self-review: a read that drops the original's row before listing the copy its card followed still asks
+     * to keep the copy, first, until a read lists it.
+     */
+    @Test
+    fun aFollowedCopyIsKeptFirstUntilAReadListsIt() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.toggle(1)
+            vm.followed(1, 9, INBOX)
+            // The original left; the copy hasn't synced yet.
+            core.thread = listOf(threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals(9L, core.keepsAsked.last().first())
+            // Listed now: kept as a shown one from then on.
+            core.thread = listOf(threadMessage(9), threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertTrue(9L in core.keepsAsked.last())
+            core.thread = listOf(threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertFalse(9L in core.keepsAsked.last())
         }
 
     @Test
@@ -865,6 +1307,70 @@ class ConversationViewModelTest {
             assertFalse("a rotation: still on", vm.cardOn(2))
             vm.cardOff(2)
             assertTrue("back after leaving", vm.cardOn(2))
+        }
+
+    /** #1869: a card not composed again after a rotation counts as back later; one that was composed is kept. */
+    @Test
+    fun aCardLeftOffAfterARotationIsBackLater() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            assertTrue(vm.cardOn(1))
+            assertTrue(vm.cardOn(2))
+            vm.cardsRotated()
+            assertFalse("composed again straight after the rotation: kept, no reread", vm.cardOn(1))
+            vm.rotationSettled()
+            assertTrue("not composed after the rotation, so back", vm.cardOn(2))
+            assertFalse("still on screen", vm.cardOn(1))
+        }
+
+    /** #1869: two rotations before any scroll keep the cards of the first one that the second one didn't compose. */
+    @Test
+    fun twoRotationsInARowKeepWhatWasOnBeforeBoth() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(1)
+            vm.cardOn(2)
+            vm.cardsRotated()
+            assertFalse(vm.cardOn(1))
+            vm.cardsRotated()
+            assertFalse("first rotation's card 2, still before the first frame", vm.cardOn(2))
+            assertFalse(vm.cardOn(1))
+            vm.rotationSettled()
+        }
+
+    /** #1869: a card collapsed while rotated is off for good, so expanded again it is back. */
+    @Test
+    fun aCardCollapsedAfterARotationIsBackWhenExpanded() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            assertFalse(vm.cardOn(2))
+            vm.rotationSettled()
+            vm.cardOff(2)
+            assertTrue(vm.cardOn(2))
+        }
+
+    /** #1869 self-review: a card collapsed before the new composition settles is back when expanded again. */
+    @Test
+    fun aCardCollapsedBeforeTheRotationSettlesIsBackWhenExpanded() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            vm.cardOff(2)
+            assertTrue(vm.cardOn(2))
+        }
+
+    /** #1869: a close empties the bookkeeping, as on any close. */
+    @Test
+    fun aCloseWhileRotatedForgetsTheCards() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardOn(2)
+            vm.cardsRotated()
+            vm.close()
+            assertTrue(vm.cardOn(2))
         }
 
     /** #2150: a conversation held only in Trash, opened from its Trash row, shows the Trash messages. */

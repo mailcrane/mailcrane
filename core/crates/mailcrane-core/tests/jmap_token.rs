@@ -351,6 +351,7 @@ async fn a_token_account_syncs_and_sends() {
         security: Default::default(),
         priority: Default::default(),
         request_read_receipt: false,
+        keep_photo_details: false,
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -466,4 +467,192 @@ async fn update_password_takes_a_token_when_the_old_secret_is_unreadable() {
         .expect("read")
         .expect("saved");
     assert_eq!(saved.expose(), TOKEN.as_bytes());
+}
+
+/// A secret store whose writes fail, noting at the write how the account's
+/// kind is stored, read through a connection of its own (#1854).
+struct KindAtPut {
+    inner: MemorySecretStore,
+    db: std::path::PathBuf,
+    account: std::sync::OnceLock<mailcrane_store::AccountId>,
+    kind_at_put: std::sync::Mutex<Option<bool>>,
+}
+
+impl SecretStore for KindAtPut {
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+    fn put(&self, _: &SecretKey, _: &Secret) -> Result<(), mailcrane_core::secrets::SecretError> {
+        let account = *self.account.get().expect("account");
+        let kind = Store::open(&self.db)
+            .expect("store")
+            .jmap_signs_in_with_token(account)
+            .expect("kind");
+        *self.kind_at_put.lock().expect("lock") = Some(kind);
+        Err(mailcrane_core::secrets::SecretError::Unavailable)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1854 point 1: Update password writes the kind before the secret, so a
+/// crash between them can't leave the new secret with the old kind; a secret
+/// that can't be written puts the old kind back and keeps the old secret.
+#[tokio::test]
+async fn update_password_writes_the_kind_before_the_secret() {
+    use mailcrane_core::account::setup::SetupOptions;
+    use mailcrane_core::account::stored::update_password;
+    let server = bearer_only(TOKEN).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("mail.db");
+    let store = Store::open(&db).expect("store");
+    let secrets = KindAtPut {
+        inner: MemorySecretStore::new(),
+        db,
+        account: std::sync::OnceLock::new(),
+        kind_at_put: std::sync::Mutex::new(None),
+    };
+    let account = token_account(&server, &store, &secrets.inner).await;
+    secrets.account.set(account).expect("set once");
+    // A password account, as set up before the token.
+    let key = SecretKey::account_password(account.0);
+    secrets
+        .inner
+        .put(&key, &secret("old-password"))
+        .expect("old secret");
+    store
+        .set_jmap_signs_in_with_token(account, false)
+        .expect("kind");
+    let setup = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+
+    let refused = update_password(&store, &secrets, account, &secret(TOKEN), &setup).await;
+
+    assert_eq!(refused, Err(AddAccountError::SaveFailed));
+    assert_eq!(
+        *secrets.kind_at_put.lock().expect("lock"),
+        Some(true),
+        "the new kind is stored before the secret is written"
+    );
+    assert!(
+        !store.jmap_signs_in_with_token(account).expect("read"),
+        "the old kind is put back"
+    );
+    let kept = secrets.inner.get(&key).expect("read").expect("kept");
+    assert_eq!(kept.expose(), b"old-password");
+}
+
+/// A secret store whose first write waits for the test, after telling it the
+/// write has started (#1854).
+struct GatedSecrets {
+    inner: MemorySecretStore,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl SecretStore for GatedSecrets {
+    fn shared(&self) -> Option<std::sync::Arc<dyn SecretStore>> {
+        None
+    }
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        if let Some(entered) = self.entered.lock().expect("lock").take() {
+            entered.send(()).expect("test listens");
+            self.release
+                .lock()
+                .expect("lock")
+                .recv()
+                .expect("test releases");
+        }
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1854 point 2: a swap on one account doesn't hold up reads for another,
+/// and a read for the same account waits for it and sees both new values.
+#[tokio::test]
+async fn a_swap_holds_up_only_its_own_account() {
+    use mailcrane_core::account::jmap::read_secret_and_kind;
+    use mailcrane_core::account::setup::SetupOptions;
+    use mailcrane_core::account::stored::update_password;
+    use std::sync::{mpsc, Arc};
+    let server = bearer_only(TOKEN).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("mail.db");
+    let store = Store::open(&db).expect("store");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let secrets = Arc::new(GatedSecrets {
+        inner: MemorySecretStore::new(),
+        entered: std::sync::Mutex::new(None),
+        release: std::sync::Mutex::new(release_rx),
+    });
+    let account = token_account(&server, &store, &secrets.inner).await;
+    let key = SecretKey::account_password(account.0);
+    secrets
+        .inner
+        .put(&key, &secret("old-password"))
+        .expect("old secret");
+    store
+        .set_jmap_signs_in_with_token(account, false)
+        .expect("kind");
+    *secrets.entered.lock().expect("lock") = Some(entered_tx);
+    let other = mailcrane_store::AccountId(account.0 + 1000);
+
+    let seen = Arc::clone(&secrets);
+    let controller = std::thread::spawn(move || {
+        entered_rx.recv().expect("the swap started");
+        // Another account's read, while the swap is held mid-write.
+        let (other_tx, other_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            other_tx
+                .send(read_secret_and_kind(other, || 1))
+                .expect("listening");
+        });
+        let other_read = other_rx.recv_timeout(HANG_GUARD).is_ok();
+        // The same account's read, which must wait for the swap.
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let store = Store::open(&db).expect("store");
+            let both = read_secret_and_kind(account, || {
+                (
+                    store.jmap_signs_in_with_token(account).expect("kind"),
+                    seen.inner.get(&key).expect("read").expect("secret"),
+                )
+            });
+            done_tx.send(()).expect("listening");
+            both
+        });
+        let waited = done_rx.recv_timeout(Duration::from_millis(300)).is_err();
+        release_tx.send(()).expect("swap listens");
+        (other_read, waited, reader.join().expect("reader"))
+    });
+
+    let setup = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    update_password(&store, &*secrets, account, &secret(TOKEN), &setup)
+        .await
+        .expect("updated");
+    let (other_read, waited, (token, secret_seen)) = controller.join().expect("controller");
+    assert!(other_read, "another account's read isn't held up");
+    assert!(waited, "the same account's read waits for the swap");
+    assert!(token, "it sees the new kind");
+    assert_eq!(secret_seen.expose(), TOKEN.as_bytes(), "and the new secret");
 }

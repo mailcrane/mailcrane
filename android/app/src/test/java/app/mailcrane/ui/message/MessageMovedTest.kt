@@ -38,29 +38,31 @@ class MessageMovedTest {
     private fun show(
         kind: SyncErrorKind,
         movedTo: Long,
-        opened: MutableList<Long>,
+        opened: MutableList<Pair<Long?, Long>>,
+        account: Long? = null,
+        shown: List<FolderSummary> = folders,
     ) = compose.setContent {
         MailcraneTheme {
             MessageContent(
-                state = MessageState.Failed(kind, movedTo),
+                state = MessageState.Failed(kind, movedTo, account),
                 onBack = {},
                 onRetry = {},
                 onLoadRemoteImages = {},
                 inlinePart = { null },
                 onOpenLink = {},
-                folders = folders,
-                onOpenFolder = { opened += it },
+                folders = shown,
+                onOpenFolder = { account, folder -> opened += account to folder },
             )
         }
     }
 
     @Test
     fun movedToTrashNamesTrashAndGoesToItsList() {
-        val opened = mutableListOf<Long>()
+        val opened = mutableListOf<Pair<Long?, Long>>()
         show(SyncErrorKind.MESSAGE_IN_TRASH, 6, opened)
         compose.onNodeWithText("This message was moved to \u2068Trash\u2069.").assertIsDisplayed()
         compose.onNodeWithText("Go to \u2068Trash\u2069").performClick()
-        assertEquals(listOf(6L), opened)
+        assertEquals(listOf<Pair<Long?, Long>>(null to 6L), opened)
     }
 
     @Test
@@ -71,10 +73,31 @@ class MessageMovedTest {
 
     @Test
     fun movedToAFolderItCantBeOpenedFromNamesIt() {
-        val opened = mutableListOf<Long>()
+        val opened = mutableListOf<Pair<Long?, Long>>()
         show(SyncErrorKind.MESSAGE_MOVED, 5, opened)
         compose.onNodeWithText("This message was moved to \u2068Archive\u2069.").assertIsDisplayed()
         compose.onNodeWithText("Go to \u2068Archive\u2069").performClick()
-        assertEquals(listOf(5L), opened)
+        assertEquals(listOf<Pair<Long?, Long>>(null to 5L), opened)
+    }
+
+    @Test
+    fun movedToAnotherAccountsFolderGoesThereWithThatAccount() {
+        // #1856: B's message moved to B's folder 21, which the mailbox of A doesn't have: its list is the one shown.
+        val boFolders =
+            listOf(
+                FolderSummary(20, "INBOX", FolderRole.INBOX, 0u, 0u),
+                FolderSummary(21, "Lists", null, 0u, 0u),
+            )
+        val opened = mutableListOf<Pair<Long?, Long>>()
+        show(SyncErrorKind.MESSAGE_MOVED, 21, opened, account = 2, shown = boFolders)
+        compose.onNodeWithText("This message was moved to \u2068Lists\u2069.").assertIsDisplayed()
+        compose.onNodeWithText("Go to \u2068Lists\u2069").performClick()
+        assertEquals(listOf<Pair<Long?, Long>>(2L to 21L), opened)
+    }
+
+    @Test
+    fun aFolderTheMessagesAccountDoesNotHaveShowsTheGenericError() {
+        show(SyncErrorKind.MESSAGE_MOVED, 21, mutableListOf(), account = 2, shown = emptyList())
+        compose.onNodeWithText("Go to \u2068Lists\u2069").assertDoesNotExist()
     }
 }

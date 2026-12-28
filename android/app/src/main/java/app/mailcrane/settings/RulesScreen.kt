@@ -74,6 +74,7 @@ import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
+import app.mailcrane.core.RulePrefill
 import app.mailcrane.core.RuleRunsOn
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
@@ -85,6 +86,7 @@ import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.folders.unnamedIfBlank
 import app.mailcrane.ui.text.hasVisibleCharacter
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
@@ -239,6 +241,21 @@ data class RuleDraft(
         /** "Create rule from this message": from this sender, move to … (the user picks). */
         fun fromSender(address: String): RuleDraft =
             RuleDraft(name = address, conditions = listOf(ConditionDraft(ConditionKind.FROM, address)))
+
+        /**
+         * The quick sheet's rule (#2334): [match] of [prefill]'s message, doing [action], for the message's own
+         * account. Unnamed, so Save makes the name up; a value the message lacks leaves the field empty, which the
+         * sheet never offers.
+         */
+        fun fromPrefill(
+            prefill: RulePrefill,
+            match: QuickMatch,
+            action: ActionDraft,
+        ): RuleDraft =
+            RuleDraft(
+                conditions = listOf(match.condition(prefill)),
+                actions = listOf(action),
+            )
 
         /**
          * Whether "Create rule from this message" can use [address] as shown (#2585). A sender whose address
@@ -498,6 +515,17 @@ class RulesViewModel
         /** Values from stored mail for the condition field that last asked (#2333). */
         val suggestions: StateFlow<RuleSuggestions?> = _suggestions.asStateFlow()
 
+        private val _quick = MutableStateFlow<QuickSave>(QuickSave.Idle)
+
+        /** The quick sheet's save (#2334): state, so a rotation keeps it and a second tap makes no second rule. */
+        val quick: StateFlow<QuickSave> = _quick.asStateFlow()
+
+        /** The quick sheet's save, which outlives a sheet closed while it runs (#2860 review). */
+        private var quickJob: Job? = null
+
+        /** Counts the quick sheets closed: a save's note goes only to the sheet that asked for it. */
+        private var quickSheet = 0
+
         init {
             viewModelScope.launch { reloadAll() }
             viewModelScope.launch { previews() }
@@ -611,6 +639,91 @@ class RulesViewModel
                 core.saveRule(draft.id, input)
             }
             return true
+        }
+
+        /**
+         * The quick sheet's Save (#2334): stores [draft] as a new rule, and with [applyNow] runs the saved rule on
+         * the inbox [inboxId] (the count, then the run, as Run now does; the run is skipped when the rule saved is
+         * not the one the sheet built, #1391). Ends in [QuickSave.Done] with what to say, or back in
+         * [QuickSave.Idle] after a refusal, said through [results]. A second tap while it runs, or after it, does
+         * nothing.
+         */
+        fun saveQuick(
+            draft: RuleDraft,
+            applyNow: Boolean,
+            inboxId: Long?,
+            madeUpName: String = "",
+        ) {
+            // A save left running by a sheet that closed still counts (#2860 review): a second rule would be made.
+            if (_quick.value != QuickSave.Idle || quickJob?.isActive == true) return
+            val input = draft.toInput(accountId, madeUpName) ?: return
+            val sheet = quickSheet
+            _quick.value = QuickSave.Saving
+            quickJob =
+                viewModelScope.launch {
+                    val id =
+                        try {
+                            core.saveRule(null, input)
+                        } catch (_: RulesFailure.TargetCantTakeMessages) {
+                            results.post(R.string.rules_target_refused to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        } catch (_: RulesFailure.RuleGone) {
+                            results.post(R.string.rules_gone to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        } catch (_: RulesFailure.Invalid) {
+                            results.post(R.string.rules_incomplete to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        } catch (_: RulesFailure) {
+                            results.post(R.string.rules_failed to -1)
+                            _quick.value = QuickSave.Idle
+                            return@launch
+                        }
+                    val note =
+                        if (applyNow && inboxId != null) {
+                            applyQuick(id, input, inboxId)
+                        } else {
+                            R.string.rules_quick_saved to -1
+                        }
+                    // The sheet may have closed while this ran: then nothing waits for the note, and a later sheet's
+                    // state is its own (#2860 review).
+                    if (_quick.value == QuickSave.Saving) {
+                        _quick.value = if (sheet == quickSheet) QuickSave.Done(note) else QuickSave.Idle
+                    }
+                    reload()
+                }
+        }
+
+        /** Runs the just-saved rule [id] on the inbox, and says what happened (#2334). */
+        private suspend fun applyQuick(
+            id: Long,
+            input: RuleInput,
+            inboxId: Long,
+        ): Pair<Int, Int> =
+            try {
+                val saved = core.listRules().firstOrNull { it.id == id }
+                // The name is left out (#2860 review): the core cleans it (hidden and control characters), so a
+                // name made from a subject or folder may come back different with the rule unchanged.
+                val stored = saved?.let { RuleDraft.of(it).toInput(accountId) }
+                if (stored?.copy(name = input.name) != input) {
+                    R.string.rules_quick_saved_changed to -1
+                } else if (mailbox.countRuleMatches(id, inboxId) == 0) {
+                    R.string.rules_quick_saved_none to -1
+                } else {
+                    R.plurals.rules_ran to mailbox.runRuleOnExisting(id, inboxId, accountId)
+                }
+            } catch (_: RulesFailure) {
+                R.string.rules_quick_saved_not_run to -1
+            }
+
+        /** The quick sheet closed, or finished: a later one starts fresh (#2334). */
+        fun quickClosed() {
+            quickSheet++
+            // A save still running stays Saving (#2860 self-review): the next sheet shows it, rather than a Save
+            // that does nothing, and is Idle once it ends.
+            if (quickJob?.isActive != true) _quick.value = QuickSave.Idle
         }
 
         fun delete(id: Long) = act { core.deleteRule(id) }
@@ -751,6 +864,18 @@ class RulesViewModel
             _runConfirm.value = null
         }
     }
+
+/** The quick sheet's save (#2334). */
+sealed interface QuickSave {
+    data object Idle : QuickSave
+
+    data object Saving : QuickSave
+
+    /** Saved, and run if asked: [note] is a string resource and a count (or -1) for the screen to say. */
+    data class Done(
+        val note: Pair<Int, Int>,
+    ) : QuickSave
+}
 
 /** The preview waits this long after the last edit (#2333). */
 internal const val PREVIEW_DEBOUNCE_MS = 400L
@@ -1085,7 +1210,11 @@ internal fun RulesList(
                             // Turned off because its folder was removed (#323).
                             rule.missingFolder?.let { folder ->
                                 Text(
-                                    text = stringResource(R.string.rules_missing_folder, isolate(folder)),
+                                    text =
+                                        stringResource(
+                                            R.string.rules_missing_folder,
+                                            isolate(unnamedIfBlank(folder) { stringResource(R.string.folder_unnamed) }),
+                                        ),
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.testTag("rule-missing-folder-${rule.id}"),
                                 )

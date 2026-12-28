@@ -223,6 +223,20 @@ fn a_very_long_look_alike_name_is_dropped() {
     assert_eq!(shown_sender_name(&hidden, REAL), "");
 }
 
+/// #2723 review: the reader and the reply share one rule, so a name padded in front of the claim with spaces, NBSP
+/// or combining marks past the check's cap is dropped here as it is from a reply's entries.
+#[test]
+fn a_look_alike_name_padded_with_blanks_or_marks_is_dropped() {
+    for pad in [" ", "\u{A0}", "\u{301}", "\u{301} "] {
+        let padded = format!("{}{LOOK_ALIKE}", pad.repeat(5_000));
+        assert!(
+            phishing::name_claims_other(&padded, REAL),
+            "padded with {pad:?}"
+        );
+        assert_eq!(shown_sender_name(&padded, REAL), "", "padded with {pad:?}");
+    }
+}
+
 /// #2575 review: an address padded past the shown line's cut, in a quoted
 /// local part, still has its domain checked.
 #[test]
@@ -568,6 +582,18 @@ fn an_address_claiming_a_domain_by_itself_is_no_sender() {
         })
         .collect();
     assert_eq!(rule_senders, ["", "", REAL]);
+    // The crypto banner names no address the reader hides (#2702 review): a
+    // key stored for one (Autocrypt) would otherwise show it in a trusted,
+    // maybe positive, banner.
+    let crypto_senders: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            crate::messages::get_message(path.clone(), id.0, false)
+                .expect("message")
+                .crypto_sender
+        })
+        .collect();
+    assert_eq!(crypto_senders, ["", "", REAL]);
 }
 
 /// #2672 review: a hidden character after the last `@` makes the domain
@@ -675,6 +701,8 @@ fn the_reader_shows_the_real_domain_of_an_address_claim() {
         let m = crate::messages::get_message(path.clone(), id.0, false).expect("message");
         assert_eq!(m.from.email, "attacker.example");
         assert_eq!(m.rule_sender, CLAIM);
+        // The banner names neither the claim nor its domain (#2861 review).
+        assert_eq!(m.crypto_sender, "");
         let w = m
             .sender_check
             .and_then(|c| c.display_name_warning)
@@ -946,10 +974,14 @@ fn a_reply_keeps_the_warning_free_quote_line() {
     }
     let forward =
         prepare_reply(path, id, ReplyKind::Forward, "Forwarded message".into()).expect("forward");
+    // #2864: a forward's quoted From writes the bare address for a name that claims another organisation.
     assert!(
-        forward
-            .body_text
-            .contains(&format!("From: \"{LOOK_ALIKE}\" <{REAL}>")),
+        forward.body_text.contains(&format!("\nFrom: {REAL}\n")),
+        "{}",
+        forward.body_text
+    );
+    assert!(
+        !forward.body_text.contains("yourbank"),
         "{}",
         forward.body_text
     );
@@ -1001,7 +1033,8 @@ fn the_readers_recipients_drop_a_look_alike_name() {
     );
     // Reply-all takes its recipients from the stored header, not from
     // `MessageDetail`: each look-alike entry is still addressed to its real
-    // address (#2718 paths).
+    // address (#2718 paths), as the address alone: the name is dropped by
+    // the same rule (#2723).
     let all = crate::compose::prepare_reply(
         path,
         id.0,
@@ -1016,8 +1049,58 @@ fn the_readers_recipients_drop_a_look_alike_name() {
         "z@attacker.example",
     ] {
         assert!(
-            addressed.iter().any(|e| e.contains(&format!("<{real}>"))),
+            addressed.iter().any(|e| e == real),
             "{real} in {addressed:?}"
+        );
+    }
+}
+
+/// #2702 review: the banner names the address the key was checked against
+/// exactly, or no one; never one cut short (which could drop the real domain
+/// at its end) or with a hidden character shown as U+FFFD. #2861 review: nor
+/// a claim of another organisation, nor one padded with visible whitespace.
+#[test]
+fn the_crypto_banner_names_the_checked_address_or_no_one() {
+    assert_eq!(crypto_addr("ana@example.org"), "ana@example.org");
+    let claim = "security@yourbank.example@attacker.example";
+    assert_eq!(crypto_addr(claim), "");
+    assert_eq!(crypto_addr("security@yourbank.example@"), "");
+    assert_eq!(crypto_addr(""), "");
+    let padded = format!(
+        "security@yourbank.example{}@attacker.example",
+        "x".repeat(mailcrane_mime::limits::MAX_SHOWN_CHARS)
+    );
+    assert_eq!(crypto_addr(&padded), "");
+    assert_eq!(crypto_addr("ceo@compa\u{1b}ny.example.com"), "");
+    // Visible padding under the length cap (#2861 review, finding 2).
+    for pad in [" ", "\u{3000}"] {
+        let padded = format!(
+            "\"security@yourbank.example{}\"@attacker.example",
+            pad.repeat(300)
+        );
+        assert!(padded.chars().count() < mailcrane_mime::limits::MAX_SHOWN_CHARS);
+        assert_eq!(crypto_addr(&padded), "", "{pad:?}");
+        let quoted = format!("\"ana{}smith\"@example.org", pad.repeat(300));
+        assert_eq!(crypto_addr(&quoted), "", "{pad:?}");
+    }
+}
+
+/// #2723: the reader's names and the names a reply carries go by one rule,
+/// core's `phishing::name_claims_other`.
+#[test]
+fn the_shown_name_follows_the_rule_a_reply_uses() {
+    for (name, addr) in [
+        ("YourBank.Example.", "y@attacker.example"),
+        ("ceo@example.com", "z@attacker.example"),
+        ("security@yourbank.example", ""),
+        ("Ann Lee", "ann@example.com"),
+        ("Example Corp", "a@example.com"),
+        ("a@example.com", "a@example.com"),
+    ] {
+        assert_eq!(
+            shown_sender_name(name, addr).is_empty(),
+            phishing::name_claims_other(name, addr),
+            "{name} <{addr}>"
         );
     }
 }

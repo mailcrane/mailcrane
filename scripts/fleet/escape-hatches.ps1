@@ -114,6 +114,15 @@ function Get-PrepushForceDays([string] $Path, [datetime] $FromUtc, [datetime] $T
     return $days
 }
 
+# The auto-cancel log (#2826): $env:MAILCRANE_PREPUSH_CANCEL_LOG, else the main checkout's .worktrees/prepush-cancel.log.
+# Same line shape as the force log, so Get-PrepushForceDays counts it. '' when unknown.
+function Get-PrepushCancelLogPath {
+    if ($env:MAILCRANE_PREPUSH_CANCEL_LOG) { return $env:MAILCRANE_PREPUSH_CANCEL_LOG }
+    $common = "$(& git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() -replace '\\', '/'
+    if ($common -notmatch '/\.git$') { return '' }
+    return ($common -replace '/\.git$', '') + '/.worktrees/prepush-cancel.log'
+}
+
 # The start-fleet force log (#2300): $env:MAILCRANE_START_FORCE_LOG, else the main checkout's
 # .worktrees/start-fleet-force.log. '' when unknown.
 function Get-StartForceLogPath {

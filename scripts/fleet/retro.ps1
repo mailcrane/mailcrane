@@ -596,6 +596,9 @@ $forcedQa = Get-ForcedQaDays @($prs | ForEach-Object { $_.comments.nodes }) $fle
 $forcedPush = Get-PrepushForceDays (Get-PrepushForceLogPath) $fromUtc $nowUtc
 $lines.Add("- qa-pass -Force (the fleet account's verdicts saying it was recorded with -Force, per UTC day): $(Format-Days $forcedQa)")
 $lines.Add("- Forced prepush (MAILCRANE_PREPUSH_FORCE=1 or -Force, from this machine's .worktrees/prepush-force.log, per UTC day): $(Format-Days $forcedPush)")
+# #2826: a queued CI run cancelled by prepush-queue instead of the push being refused; not an escape hatch, but a runner backlog's cost.
+$autoCancels = Get-PrepushForceDays (Get-PrepushCancelLogPath) $fromUtc $nowUtc
+$lines.Add("- Queued CI runs cancelled by prepush-queue (rule 130, from this machine's .worktrees/prepush-cancel.log, per UTC day): $(Format-Days $autoCancels)")
 # #2300: the fleet PRs include those into website (merge.ps1 refuses a PR without the fleet label), so the query above sees them.
 $forcedWorkflow = Get-ForcedWorkflowDays @($prs | ForEach-Object { $_.comments.nodes }) $fleetLogin $fromUtc $nowUtc
 $forcedStart = Get-StartForceDays (Get-StartForceLogPath) $fromUtc $nowUtc

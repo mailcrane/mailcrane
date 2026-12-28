@@ -87,6 +87,15 @@ impl Store {
             params![account.0],
             |r| r.get(0),
         )?;
+        // With a block list, a message waits until the rules have looked at
+        // it (#3017): a blocked sender's mail never notifies before it goes
+        // to the Trash. Nor is one hidden by a queued move or delete (the
+        // block list's move to the Trash, held for replay while offline):
+        // undone, it shows again and is returned then. Only for returning
+        // it: the "no longer qualifying" update below must not ack one that
+        // is merely waiting.
+        const RULES_RAN: &str = "AND m.hidden = 0 AND (m.rules_done = 1 OR NOT EXISTS \
+             (SELECT 1 FROM blocked_senders b WHERE b.account_id = ?4))";
         let condition = format!(
             "m.folder_id = ?1 AND m.seen = 0 AND m.deleted = 0 AND m.draft = 0 \
              AND m.internal_date >= ?2 \
@@ -121,7 +130,7 @@ impl Store {
         let found = if primed {
             let mut stmt = tx.prepare(&format!(
                 "SELECT m.id, m.subject, m.from_name, m.from_addr, m.internal_date, {KEY} \
-                 FROM messages m WHERE {condition} \
+                 FROM messages m WHERE {condition} {RULES_RAN} \
                  ORDER BY m.internal_date ASC, m.id ASC LIMIT ?5"
             ))?;
             let rows = stmt.query_map(

@@ -1,0 +1,34 @@
+From MAILER-DAEMON Mon Jan  1 10:00:00 2024
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: First
+Date: Mon, 1 Jan 2024 09:59:00 +0000
+Message-ID: <one@example.org>
+Status: RO
+X-Status: A
+
+Hello
+>From the start
+>>From quoted twice
+
+From MAILER-DAEMON Tue Jan  2 10:00:00 2024
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Second
+Date: Tue, 2 Jan 2024 09:59:00 +0000
+Message-ID: <two@example.org>
+Status: O
+X-Status: F
+
+From me to you, a body line and no separator
+
+From MAILER-DAEMON Wed Jan  3 10:00:00 2024
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.net>
+Subject: Third
+Date: Wed, 3 Jan 2024 09:59:00 +0000
+Message-ID: <three@example.org>
+X-Status: Q
+
+Unread, with an unknown X-Status letter.
+

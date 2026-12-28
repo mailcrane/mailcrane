@@ -822,3 +822,38 @@ fn copies_of_key_match_the_keys_the_take_gives() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn with_a_block_list_new_mail_waits_for_the_rules() -> R {
+    // #3017: a blocked sender's mail must never notify before the rules
+    // have moved it to the Trash.
+    let f = fixture()?;
+    assert!(f.take()?.is_empty()); // first look
+    let id = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<b@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    f.store
+        .block_sender(f.account, BlockKind::Domain, "example.com", NOW)?;
+    assert!(f.take()?.is_empty(), "the rules haven't run yet");
+    // Not acked meanwhile: once the rules have run, it is new mail.
+    f.store
+        .mark_rules_done(f.account, id, Some("<b@example.net>"))?;
+    assert_eq!(f.take_acked()?.len(), 1);
+
+    // Without a block list nothing waits for the rules.
+    f.store
+        .unblock_sender(f.account, BlockKind::Domain, "example.com")?;
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        3,
+        Some("<c@example.net>"),
+        "carol@example.net",
+        NOW - 20,
+    ))?;
+    assert_eq!(f.take_acked()?.len(), 1);
+    Ok(())
+}

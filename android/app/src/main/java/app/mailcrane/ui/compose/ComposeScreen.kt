@@ -3,6 +3,7 @@ package app.mailcrane.ui.compose
 import android.Manifest
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +61,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -112,6 +116,12 @@ fun ComposeScreen(
             viewModel.reset()
             onDone(it)
         }
+    }
+    // Gone for good without closing (an account switch, the app lock): a send still running is said by the host
+    // when it ends, not when the next Compose opens (#2853 review). A rotation keeps the message.
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel, session) {
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.screenGone(session) }
     }
     BackHandler(onBack = viewModel::requestClose)
     val askPermission =
@@ -208,6 +218,12 @@ fun ComposeScreen(
                 onSign = viewModel::setSign,
                 onSendUnencrypted = viewModel::sendUnencrypted,
                 onCancelMissingKeys = viewModel::cancelMissingKeys,
+                onSendWithoutAttachment = viewModel::sendWithoutAttachment,
+                onAddForgottenAttachment = {
+                    viewModel.cancelForgotAttachment()
+                    pickFiles.launch(arrayOf("*/*"))
+                },
+                onCancelForgotAttachment = viewModel::cancelForgotAttachment,
                 onConfirmPlainReply = viewModel::confirmPlainReply,
                 onKeepEncrypted = viewModel::keepEncrypted,
             ),
@@ -258,6 +274,12 @@ data class ComposeActions(
     val onSendUnencrypted: () -> Unit = {},
     /** Cancel, or the dialog dismissed, after recipients with no key (#529): nothing is sent. */
     val onCancelMissingKeys: () -> Unit = {},
+    /** "Send anyway" after "Forgot the attachment?" (#3019): sends, or schedules, as it was going to. */
+    val onSendWithoutAttachment: () -> Unit = {},
+    /** "Add attachment" after "Forgot the attachment?" (#3019): nothing is sent; the file picker opens. */
+    val onAddForgottenAttachment: () -> Unit = {},
+    /** "Forgot the attachment?" dismissed (#3019): nothing is sent. */
+    val onCancelForgotAttachment: () -> Unit = {},
     /** Encryption turned off on a reply to encrypted mail, as confirmed (#529). */
     val onConfirmPlainReply: () -> Unit = {},
     /** A reply to encrypted mail kept encrypted (#529). */
@@ -385,6 +407,7 @@ fun ComposeContent(
                     Recipient(RecipientField.BCC, R.string.compose_bcc, state, actions, editable)
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
+                OutsideNote(state.outsideRecipients, state.outsideOf)
                 // Why the draft doesn't sync (#2574): not dismissable; it goes once the address is fixed or removed.
                 state.unsyncedRecipient()?.let { label ->
                     Text(
@@ -473,12 +496,48 @@ fun ComposeContent(
             },
         )
     }
+    if (state.forgotAttachment != null) {
+        ForgotAttachmentDialog(
+            onSendAnyway = actions.onSendWithoutAttachment,
+            onAdd = actions.onAddForgottenAttachment,
+            onCancel = actions.onCancelForgotAttachment,
+        )
+    }
     if (CryptoUi.enabled) {
         state.missingKeys?.let { MissingKeysDialog(it, actions.onSendUnencrypted, actions.onCancelMissingKeys) }
         if (state.confirmingPlainReply) {
             PlainReplyDialog(actions.onConfirmPlainReply, actions.onKeepEncrypted, state.originalEncrypted)
         }
     }
+}
+
+/**
+ * "Forgot the attachment?" (#3019): the text mentions a file and none is attached. Adding one is the default button;
+ * the title is a heading, so TalkBack starts there, and the buttons keep their 48 dp touch targets.
+ */
+@Composable
+internal fun ForgotAttachmentDialog(
+    onSendAnyway: () -> Unit,
+    onAdd: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = {
+            Text(
+                stringResource(R.string.compose_forgot_attachment_title),
+                Modifier.semantics { heading() },
+            )
+        },
+        text = { Text(stringResource(R.string.compose_forgot_attachment_text)) },
+        confirmButton = {
+            TextButton(onClick = onAdd) { Text(stringResource(R.string.compose_forgot_attachment_add)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onSendAnyway) { Text(stringResource(R.string.compose_forgot_attachment_send)) }
+        },
+        modifier = Modifier.testTag("compose-forgot-attachment"),
+    )
 }
 
 /**
@@ -631,6 +690,42 @@ internal fun priorityLabel(priority: Priority): Int =
         Priority.LOW -> R.string.compose_priority_low
     }
 
+/**
+ * The recipients outside the From account's own domains (#3020), next to the fields: information only, Send is never
+ * held back. At most three are named, then how many more. Said when it changes (a polite live region), and its text
+ * names the addresses, so the chips' tint is never the only sign. Nothing shows with none outside.
+ */
+@Composable
+internal fun OutsideNote(
+    outside: List<String>,
+    ownDomains: List<String>,
+) {
+    if (outside.isEmpty()) return
+    val named = outside.take(OUTSIDE_NAMED).joinToString(", ") { ltrIsolate(it) }
+    val more = outside.size - OUTSIDE_NAMED
+    val list =
+        if (more > 0) pluralStringResource(R.plurals.compose_outside_more, more, named, more) else named
+    val text =
+        ownDomains.singleOrNull()?.let { stringResource(R.string.compose_outside_domain, ltrIsolate(it), list) }
+            ?: stringResource(R.string.compose_outside_domains, list)
+    Text(
+        text,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .testTag("compose-outside-note"),
+    )
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+}
+
+/** How many outside recipients the note names before "and N more" (#3020). */
+private const val OUTSIDE_NAMED = 3
+
 @Composable
 private fun Recipient(
     which: RecipientField,
@@ -640,6 +735,8 @@ private fun Recipient(
     enabled: Boolean,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    // Bcc is never checked (#3020): nobody else sees it.
+    val outside = if (which == RecipientField.BCC) emptySet() else state.outsideSet
     RecipientField(
         label = stringResource(label),
         state = state.field(which),
@@ -652,6 +749,7 @@ private fun Recipient(
         trailing = trailing,
         // Whether each recipient has a key (#529), only behind the crypto flag.
         keyOf = { chip -> state.recipientKeys[chip.email.lowercase()].takeIf { CryptoUi.enabled } },
+        isOutside = { chip -> chip.email.lowercase() in outside },
     )
     if (state.suggestionsFor == which) {
         RecipientSuggestions(state.suggestions) { actions.onPickSuggestion(which, it) }

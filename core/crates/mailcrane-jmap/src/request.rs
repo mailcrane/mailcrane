@@ -1,7 +1,7 @@
 //! Method calls (RFC 8620 §3): one request with several calls, and the
 //! responses matched back by call id.
 
-use crate::http::{send, Auth, ClientConfig};
+use crate::http::{send, send_on, Auth, ClientConfig, JmapConn};
 use crate::session::Session;
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
 use hyper::Method;
@@ -17,7 +17,18 @@ use serde_json::{json, Value};
 /// 1 to 2 MiB (each email's addresses, subject and 256-character preview,
 /// RFC 8621 §4.1.4), and [`crate::get_text_bodies`] asks for few enough
 /// emails per call that their text values fit ([`crate::TEXT_BATCH`]).
+/// `Identity/get` leaves the HTML signatures to calls of a few identities
+/// each (#2455). Only the folder list, which can't be split, has a cap of
+/// its own, [`MAX_MAILBOX_RESPONSE_BYTES`].
 pub const MAX_CALL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest `Mailbox/get` answer read (#2455): the folder list can't be
+/// split into calls (RFC 8620 §5.1 has no paging for `/get`), and an
+/// account of 10,000 folders (the most read) with long names passes
+/// [`MAX_CALL_RESPONSE_BYTES`]. The session document has the same
+/// cap ([`crate::session::MAX_SESSION_BYTES`]), and the tree check
+/// ([`MAX_TREE_BYTES`]) applies as to every answer.
+pub const MAX_MAILBOX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Most memory the `serde_json::Value` tree of one answer (a method call's
 /// or the session's) may take, as [`tree_cost`] reckons it (#1519 review).
@@ -28,6 +39,7 @@ pub const MAX_TREE_BYTES: usize = 96 * 1024 * 1024;
 // The tree and the text it is parsed from, held together, stay under the
 // 150 MB the spec allows for one answer (#1519).
 const _: () = assert!(MAX_TREE_BYTES + MAX_CALL_RESPONSE_BYTES < 150_000_000);
+const _: () = assert!(MAX_TREE_BYTES + MAX_MAILBOX_RESPONSE_BYTES < 150_000_000);
 const _: () = assert!(MAX_TREE_BYTES + crate::session::MAX_SESSION_BYTES < 150_000_000);
 
 /// An upper bound on the memory `serde_json` takes to parse `body` into a
@@ -194,20 +206,103 @@ pub(crate) async fn call_using(
     using: &[&str],
     calls: &[MethodCall],
 ) -> Result<Vec<MethodResponse>, JmapError> {
+    call_over(
+        None,
+        session,
+        auth,
+        config,
+        using,
+        calls,
+        MAX_CALL_RESPONSE_BYTES,
+    )
+    .await
+}
+
+/// [`call`] with an answer cap of its own, `max_response_bytes`, for the
+/// one call that can't be split and may need more than
+/// [`MAX_CALL_RESPONSE_BYTES`]: the folder list
+/// ([`MAX_MAILBOX_RESPONSE_BYTES`], #2455).
+pub(crate) async fn call_capped(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    calls: &[MethodCall],
+    max_response_bytes: usize,
+) -> Result<Vec<MethodResponse>, JmapError> {
+    call_over(
+        None,
+        session,
+        auth,
+        config,
+        &[CAP_CORE, CAP_MAIL],
+        calls,
+        max_response_bytes,
+    )
+    .await
+}
+
+/// [`call`] over `conn`'s kept connection ([`JmapConn`], #2458). Only for
+/// calls that are safe to send twice (reads): a request that fails on a
+/// connection the server had closed is sent once more on a new one.
+pub(crate) async fn call_on(
+    conn: &JmapConn,
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    calls: &[MethodCall],
+) -> Result<Vec<MethodResponse>, JmapError> {
+    call_over(
+        Some(conn),
+        session,
+        auth,
+        config,
+        &[CAP_CORE, CAP_MAIL],
+        calls,
+        MAX_CALL_RESPONSE_BYTES,
+    )
+    .await
+}
+
+async fn call_over(
+    conn: Option<&JmapConn>,
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    using: &[&str],
+    calls: &[MethodCall],
+    limit: usize,
+) -> Result<Vec<MethodResponse>, JmapError> {
     let body = json!({
         "using": using,
         "methodCalls": calls.iter().map(|c| json!([c.name, c.args, c.id])).collect::<Vec<_>>(),
     });
     let bytes = serde_json::to_vec(&body).map_err(|_| JmapError::Malformed)?;
-    let r = send(
-        Method::POST,
-        &session.api_url,
-        Some(auth),
-        Some((bytes, "application/json")),
-        config,
-        MAX_CALL_RESPONSE_BYTES,
-    )
-    .await?;
+    let body = Some((bytes, "application/json"));
+    let r = match conn {
+        Some(conn) => {
+            send_on(
+                conn,
+                Method::POST,
+                &session.api_url,
+                Some(auth),
+                body,
+                config,
+                limit,
+            )
+            .await?
+        }
+        None => {
+            send(
+                Method::POST,
+                &session.api_url,
+                Some(auth),
+                body,
+                config,
+                limit,
+            )
+            .await?
+        }
+    };
     match r.status {
         200..=299 => parse_response(&r.body),
         401 => Err(JmapError::Unauthorized),

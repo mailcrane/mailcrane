@@ -56,6 +56,8 @@
     <string name="message_share_chooser">Share message</string>
     <!-- The print job's name for a message without a subject (#1407). -->
     <string name="message_print_untitled">Message</string>
+    <!-- Shown when a message took too long to get ready for printing and the print was dropped (#2908). -->
+    <string name="message_print_timed_out">Couldn\'t prepare the message for printing. Try again.</string>
     <!-- The header rows on top of a printed message (#1407): each label is followed by the message's own value. -->
     <string name="message_print_subject">Subject</string>
     <string name="message_print_from">From</string>
@@ -82,6 +84,14 @@
     <string name="invite_organiser_mismatch">Sent by %1$s, not by the organiser</string>
     <!-- In invite_organiser_mismatch, when the message has no From address. -->
     <string name="invite_unknown_sender">an unknown sender</string>
+    <!-- Under the organiser when the message's From is another address of the organiser's organisation (#2670), such as another account at one free-mail provider: the From address. -->
+    <string name="invite_sent_by">Sent by %1$s</string>
+    <!-- Under the organiser when the From is another organisation's address that the invite itself names as sending for the organiser (its SENT-BY, #2675): the From address. Only the sender says so. -->
+    <string name="invite_sent_for_organiser">Sent by %1$s for the organiser (the sender says so)</string>
+    <!-- Under the organiser when the organiser is a shared calendar's address, not a person's (#2675): the From address. Only the sender says so (anyone can name a shared calendar as organiser, #2902): the same hedge as invite_sent_for_organiser. -->
+    <string name="invite_sent_for_shared_calendar">Sent by %1$s; the organiser is a shared calendar (the sender says so)</string>
+    <!-- Under the organiser, as a warning, when the From is the organiser's own organisation or address but the provider's sender check failed for it (#2675): the From address. -->
+    <string name="invite_sender_check_failed">Sent by %1$s. The sender check failed for this address</string>
     <!-- The event's time as the invite gave it, when the phone's time zone differs: "9:00 AM New York". -->
     <string name="invite_original_time">%1$s (%2$s)</string>
     <string name="invite_all_day">%1$s, all day</string>
@@ -97,6 +107,8 @@
     <string name="invite_decline">Decline</string>
     <string name="invite_add_to_calendar">Add to calendar</string>
     <string name="invite_no_calendar">No calendar app can add this event</string>
+    <!-- #3127: the calendar app refused the event (a toast: 40 characters at most). -->
+    <string name="invite_cant_add">Couldn\'t add this event</string>
     <string name="invite_you_accepted">You accepted</string>
     <string name="invite_you_maybe">You said maybe</string>
     <string name="invite_you_declined">You declined</string>
@@ -145,4 +157,16 @@
     <!-- The reader's warning when the sender's address itself shows another organisation's address before its
          last @ (#2672). %1$s: the address it shows; %2$s: the domain it really came from. -->
     <string name="message_address_claim_warning">The address shows %1$s, but this message was sent from %2$s.</string>
+    <!-- An encrypted attachment whose key opens only after the screen lock (#2764): the prompt was cancelled, or the
+         key still asked for it after unlocking. -->
+    <string name="attachment_needs_unlock_open">Unlock your phone to open this attachment, then tap it again.</string>
+    <string name="attachment_needs_unlock_save">Unlock your phone to save this attachment, then try again.</string>
+    <!-- A tap that asks for the screen lock while another message's unlock prompt is still up (#2777). -->
+    <string name="unlock_busy">Another unlock is still open. Finish it, then try again.</string>
+    <!-- #3127: a web link over 8,192 characters. The link preview shows it cut short, with no Open or Copy. -->
+    <string name="link_warning_too_long_to_open">This link is too long to open safely.</string>
+    <!-- #3127: a tapped web link the phone couldn't open (no browser, or the system refused it). -->
+    <string name="link_cant_open">Couldn\'t open this link.</string>
+    <!-- #3127: the clipboard refused a link from the link preview's Copy link. -->
+    <string name="link_cant_copy">Couldn\'t copy this link.</string>
 </resources>

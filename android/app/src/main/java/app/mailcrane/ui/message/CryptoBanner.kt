@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -21,6 +23,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -30,6 +33,7 @@ import app.mailcrane.core.CryptoCoverage
 import app.mailcrane.core.CryptoEncryption
 import app.mailcrane.core.CryptoSignature
 import app.mailcrane.core.CryptoStatus
+import app.mailcrane.core.MessageDetail
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.LocalMailcraneExtendedColors
 import app.mailcrane.ui.theme.MailcraneExtendedColors
@@ -47,7 +51,18 @@ internal data class CryptoBannerModel(
     val titleArg: String? = null,
     @StringRes val detail: Int? = null,
     val fingerprint: String? = null,
+    /** The body's key opens after the screen lock: the banner offers Unlock (#2764). */
+    val unlockable: Boolean = false,
 )
+
+/**
+ * The banner for [message]'s protection: [cryptoBannerOf] naming the address its signature was checked against
+ * (`cryptoSender`, #2702). A key is on file for an address, so this is never `from.email`, which shows only the real
+ * domain, or nothing, for an address that claims another organisation. The core leaves `cryptoSender` blank for such
+ * an address (#2861 review), so the banner names no one and is never positive.
+ */
+internal fun cryptoBannerFor(message: MessageDetail): CryptoBannerModel? =
+    cryptoBannerOf(message.crypto, message.cryptoSender.trim())
 
 /**
  * The banner for [status] (#529's truth table and docs/encryption.md's reading rules), or null for a message with no
@@ -104,18 +119,25 @@ private fun signatureBanner(
                         detail = encryptedDetail(encrypted),
                         fingerprint = signature.fingerprint,
                     )
+                // No address to name (#2702): a title without one, never "Signed by " and nothing. And never
+                // positive (#2861 review): a blank sender is also one the reader hides or marks (a claim of another
+                // organisation, a hidden character, padding), which a green shield must not vouch for.
                 encrypted ->
                     CryptoBannerModel(
-                        CryptoTone.POSITIVE,
-                        R.string.pgp_banner_encrypted_signed,
-                        titleArg = sender,
+                        if (sender.isBlank()) CryptoTone.NEUTRAL else CryptoTone.POSITIVE,
+                        if (sender.isBlank()) {
+                            R.string.pgp_banner_encrypted_signed_no_sender
+                        } else {
+                            R.string.pgp_banner_encrypted_signed
+                        },
+                        titleArg = sender.takeUnless { it.isBlank() },
                         fingerprint = signature.fingerprint,
                     )
                 else ->
                     CryptoBannerModel(
                         CryptoTone.NEUTRAL,
-                        R.string.pgp_banner_signed,
-                        titleArg = sender,
+                        if (sender.isBlank()) R.string.pgp_banner_signed_no_sender else R.string.pgp_banner_signed,
+                        titleArg = sender.takeUnless { it.isBlank() },
                         fingerprint = signature.fingerprint,
                     )
             }
@@ -153,6 +175,7 @@ private fun cannotDecrypt(reason: CannotDecryptReason): CryptoBannerModel =
     CryptoBannerModel(
         CryptoTone.ERROR,
         R.string.pgp_banner_cannot_decrypt,
+        unlockable = reason == CannotDecryptReason.AUTHENTICATION_REQUIRED,
         detail =
             when (reason) {
                 CannotDecryptReason.NO_SECRET_KEY -> R.string.pgp_cannot_decrypt_no_secret_key
@@ -186,11 +209,17 @@ internal fun spokenFingerprint(hex: String): String = groupedFingerprint(hex).sp
 
 /**
  * The status of a protected message (#529), drawn outside the message's content, in native UI, so the content can't
- * imitate it. Shown only behind the crypto flag; [model] null shows nothing.
+ * imitate it. Shown only behind the crypto flag; [model] null shows nothing. A body whose key waits for the screen
+ * lock offers Unlock, [onUnlock] (#2764), when it's given; it's spoken with the banner and is its click action.
  */
 @Composable
-internal fun CryptoBanner(model: CryptoBannerModel?) {
+internal fun CryptoBanner(
+    model: CryptoBannerModel?,
+    onUnlock: (() -> Unit)? = null,
+) {
     if (model == null) return
+    val unlock = onUnlock?.takeIf { model.unlockable }
+    val unlockLabel = stringResource(R.string.pgp_unlock_action)
     val (container, content) =
         cryptoToneColors(model.tone, MaterialTheme.colorScheme, LocalMailcraneExtendedColors.current)
     val title =
@@ -218,6 +247,7 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
             title,
             detail,
             fingerprint?.let { stringResource(R.string.pgp_fingerprint_spoken, spokenFingerprint(it)) },
+            unlock?.let { unlockLabel },
         ).joinToString(". ")
     Surface(
         color = container,
@@ -228,7 +258,15 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .testTag(cryptoBannerTag(model.tone))
-                .clearAndSetSemantics { contentDescription = spoken },
+                .clearAndSetSemantics {
+                    contentDescription = spoken
+                    if (unlock != null) {
+                        onClick(label = unlockLabel) {
+                            unlock()
+                            true
+                        }
+                    }
+                },
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(16.dp)) {
             if (model.tone == CryptoTone.NEUTRAL) {
@@ -255,10 +293,21 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
                         fontFamily = FontFamily.Monospace,
                     )
                 }
+                // A text button keeps the 48 dp touch target (P8).
+                unlock?.let {
+                    TextButton(
+                        onClick = it,
+                        colors = ButtonDefaults.textButtonColors(contentColor = content),
+                        modifier = Modifier.testTag(CRYPTO_UNLOCK_TAG),
+                    ) { Text(unlockLabel) }
+                }
             }
         }
     }
 }
+
+/** The crypto banner's Unlock button (#2764). */
+internal const val CRYPTO_UNLOCK_TAG = "crypto-unlock"
 
 /** [tone]'s container and content colours. */
 internal fun cryptoToneColors(

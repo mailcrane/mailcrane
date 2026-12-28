@@ -43,6 +43,8 @@ function Assert-TrustedFolder([string] $Full, [string] $Repo, [string] $What) {
 # folder before PATH, and the current folder is the seat's checkout, where a branch can plant a git.exe. A PATH entry
 # inside the checkout (or a relative one, such as ".") is refused the same way.
 function Get-TrustedGitExe([string] $Repo) {
+    # A refs/replace/<sha> in the shared .git makes git read another tree for <sha> (#2888 review): every read here is of the real objects.
+    $env:GIT_NO_REPLACE_OBJECTS = '1'
     $cmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $cmd) { throw "git isn't on PATH" }
     $exe = [IO.Path]::GetFullPath($cmd.Source)
@@ -260,7 +262,7 @@ function Write-TrustedBlobs([string] $Repo, $Expected, [string] $Stage) {
 # already match is kept (only its stamp is rewritten), so the build cache stays warm and nothing is swapped under a
 # running dev-mail. Otherwise a new tree is made beside it and swapped in. Returns the commit the tree is now at.
 # Throws with a message; a tree in use (dev-mail runs from it) can't be swapped, and then the old one stays.
-function Update-TrustedSource([string] $Repo, [string] $SourceRoot, [string] $Ref = 'origin/main') {
+function Update-TrustedSource([string] $Repo, [string] $SourceRoot, [string] $Ref = 'refs/remotes/origin/main') {
     $root = [IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')
     Assert-TrustedFolder $root $Repo 'trusted source'
     $sha = "$(@(Invoke-TrustedGit $Repo @('rev-parse', '--verify', '--quiet', "$Ref^{commit}") "no $Ref to copy from")[0])".Trim()

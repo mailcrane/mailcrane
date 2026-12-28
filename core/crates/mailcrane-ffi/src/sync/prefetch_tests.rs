@@ -634,6 +634,230 @@ fn mail_too_big_to_download_is_text_indexed_under_the_same_conditions() {
     assert_eq!(runtime.block_on(imap.received_fetch_items()).len(), asked);
 }
 
+/// How many part fetches the fake server has seen.
+fn part_fetches(runtime: &tokio::runtime::Runtime, imap: &FakeImap) -> usize {
+    runtime
+        .block_on(imap.received_fetch_items())
+        .iter()
+        .filter(|items| items.contains("BODY.PEEK[1"))
+        .count()
+}
+
+/// Sets the dates and state of the messages by UID (#2124 tests).
+fn set_message(path: &str, uid: u32, internal_date: i64, reopen_text: bool) {
+    let db = rusqlite::Connection::open(path).expect("db");
+    db.execute(
+        "UPDATE messages SET internal_date = ?1 WHERE uid = ?2",
+        rusqlite::params![internal_date, uid],
+    )
+    .expect("date");
+    if reopen_text {
+        db.execute(
+            "UPDATE messages SET text_state = 0, text_dropped = 0 WHERE uid = ?1",
+            rusqlite::params![uid],
+        )
+        .expect("state");
+    }
+}
+
+/// #2124: while the account's text is full, a candidate older than all of it
+/// is not fetched (the server sees no fetch for it) and is marked dropped,
+/// and a newer one is fetched and pushes the oldest text out, so the newest
+/// mail stays searchable.
+#[test]
+fn a_full_text_budget_skips_older_mail_without_a_fetch_and_a_newer_one_evicts() {
+    const BUDGET: u64 = 30;
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder(
+                "INBOX",
+                vec![
+                    too_big_with_text("aardwolf"),
+                    too_big_with_text("okapi"),
+                    too_big_with_text("quokka"),
+                ],
+            )
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
+    assert_eq!(engine.sync_folder(folder.0), Ok(3));
+    for (uid, date) in [(1, 1000), (2, 2000), (3, 3000)] {
+        set_message(&path, uid, date, false);
+    }
+    // One message a batch: the newest (uid 3) is fetched first and fills the
+    // budget as far as the gate can tell (a text part may be 256 KiB).
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        batch: 1,
+        text_budget: BUDGET,
+        ..PrefetchLimits::default()
+    });
+    engine.set_device_conditions(on_wifi());
+    let idle = |engine: &SyncEngine| {
+        wait_while_progressing(
+            "text index",
+            Duration::from_millis(50),
+            || 0,
+            || engine.prefetch.wait(Duration::ZERO),
+        );
+    };
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(part_fetches(&runtime, &imap), 1, "only the newest is asked");
+    assert_eq!(found(&path, folder, "quokka"), [3]);
+    assert!(found(&path, folder, "okapi").is_empty());
+    assert!(found(&path, folder, "aardwolf").is_empty());
+    let store = Store::open(&path).expect("store");
+    let dropped = |uid: u32| -> (i64, i64) {
+        rusqlite::Connection::open(&path)
+            .expect("db")
+            .query_row(
+                "SELECT text_state, text_dropped FROM messages WHERE uid = ?1",
+                rusqlite::params![uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row")
+    };
+    assert_eq!(dropped(1), (3, 1));
+    assert_eq!(dropped(2), (3, 1));
+    assert_eq!(dropped(3).1, 0);
+    // A later run has nothing left to try.
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(part_fetches(&runtime, &imap), 1);
+
+    // A message newer than the indexed one is fetched, and the oldest text
+    // goes to keep the account within the budget.
+    set_message(&path, 1, 4000, true);
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(part_fetches(&runtime, &imap), 2);
+    assert_eq!(found(&path, folder, "aardwolf"), [1]);
+    assert!(found(&path, folder, "quokka").is_empty(), "evicted");
+    let account = store
+        .get_folder(folder)
+        .expect("f")
+        .expect("f")
+        .details
+        .account_id;
+    assert!(store.indexed_text_bytes(account).expect("sum") <= BUDGET);
+    assert_eq!(dropped(3), (3, 1));
+
+    // A run that finds nothing to fetch still brings an account that is
+    // over its budget (a run killed between a batch and its enforcement)
+    // back within it.
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        batch: 1,
+        text_budget: 0,
+        ..PrefetchLimits::default()
+    });
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(store.indexed_text_bytes(account).expect("sum"), 0);
+    assert!(found(&path, folder, "aardwolf").is_empty());
+    assert_eq!(part_fetches(&runtime, &imap), 2);
+}
+
+/// Stops the engine's downloads at the first `MessagesChanged` (#2891
+/// review test).
+#[derive(Default)]
+struct StopAtFirstChange(std::sync::OnceLock<Arc<Prefetcher>>);
+
+impl CoreEventListener for StopAtFirstChange {
+    fn on_event(&self, event: CoreEvent) {
+        if matches!(event, CoreEvent::MessagesChanged { .. }) {
+            if let Some(prefetch) = self.0.get() {
+                prefetch.stop();
+            }
+        }
+    }
+}
+
+/// #2891 review: an account far over its text budget is brought back one
+/// 500-row chunk a pass, under the account's lock, so a stop between two
+/// chunks ends the run (the rest waits for the next run) instead of every
+/// chunk running back to back after the run.
+#[test]
+fn a_stop_between_two_budget_chunks_ends_the_drop() {
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", Vec::new())
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(StopAtFirstChange::default());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, listener.clone());
+    assert_eq!(engine.sync_folder(folder.0), Ok(0));
+    let store = Store::open(&path).expect("store");
+    for uid in 1..=1_200u32 {
+        let id = store
+            .upsert_message_header(&mailcrane_store::NewMessageHeader {
+                folder_id: folder,
+                uid,
+                message_id_header: Some(format!("<m{uid}@example.org>")),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: format!("Subject {uid}"),
+                from_name: Some("Bob".into()),
+                from_addr: Some("bob@example.org".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: i64::from(uid),
+                internal_date: i64::from(uid),
+                size: 10,
+                flags: mailcrane_store::Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("header");
+        assert!(store
+            .index_text_part(id, "0123456789", mailcrane_store::TextState::TextPart)
+            .expect("text"));
+    }
+    let account = store
+        .get_folder(folder)
+        .expect("f")
+        .expect("f")
+        .details
+        .account_id;
+    assert_eq!(store.indexed_text_bytes(account).expect("sum"), 12_000);
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        batch: 1,
+        text_budget: 0,
+        ..PrefetchLimits::default()
+    });
+    assert!(listener.0.set(engine.prefetch.clone()).is_ok());
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    assert!(engine.prefetch.wait(Duration::from_secs(60)), "run ended");
+    // One chunk of 500 went before the stop; the other 700 rows keep their
+    // text for the next run.
+    assert_eq!(store.indexed_text_bytes(account).expect("sum"), 7_000);
+    let dropped: i64 = rusqlite::Connection::open(&path)
+        .expect("db")
+        .query_row(
+            "SELECT count(*) FROM messages WHERE text_dropped = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(dropped, 500);
+}
+
 #[test]
 fn search_may_ask_the_server_unasked_only_on_a_network_the_setting_allows() {
     // #2052 part D: the conditions last reported decide; none reported
@@ -854,6 +1078,123 @@ fn a_jmap_email_too_big_to_download_is_text_indexed_too() {
     assert_eq!(text_calls(), asked);
 }
 
+/// #2458: a call the user waits for, announced while the text pass is
+/// between two of its `Email/get` calls, gets the account's lock after the
+/// call in flight and before the next one, not after the whole batch; then
+/// the pass finishes with every email indexed. Ordered by the fake server's
+/// hold and the gate's queue, with no clock.
+#[test]
+fn a_call_the_user_waits_for_runs_between_two_text_calls_of_a_batch() {
+    use mailcrane_testkit::{FakeEmail, FakeJmap, Hold};
+    let runtime = runtime_for_fakes();
+    let hold = Hold::new();
+    let raw = String::from_utf8(too_big_with_text("aardwolf")).expect("ascii");
+    let server = runtime.block_on(async {
+        let mut builder =
+            FakeJmap::builder()
+                .user("ana@example.org", "pw")
+                .fault(Fault::HoldOnce {
+                    text: "fetchTextBodyValues".into(),
+                    hold: hold.clone(),
+                });
+        for n in 1..=4 {
+            builder = builder.email(FakeEmail {
+                id: format!("m{n}"),
+                mailbox_id: "mb-inbox".into(),
+                received_at: format!("2024-01-0{n}T10:00:00Z"),
+                subject: "Holiday photo".into(),
+                from: "bob@example.org".into(),
+                seen: false,
+                raw: raw.clone(),
+            });
+        }
+        builder.start().await.expect("fake jmap")
+    });
+    // One email per call: four text calls in the batch.
+    server.set_max_objects_in_get(1);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("j.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Ana".into(),
+                email: "ana@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "ana@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    drop(store);
+    let _lease = share_for_test();
+    let engine = SyncEngine::new(path.clone(), Arc::new(Collect::default()));
+    *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    let folder = FolderId(inbox);
+    assert_eq!(engine.sync_folder(inbox), Ok(4));
+    let gate = engine.account_lock(account);
+    let text_calls = {
+        let server = server.clone();
+        move || {
+            server
+                .api_bodies()
+                .iter()
+                .filter(|b| b.contains("fetchTextBodyValues"))
+                .count()
+        }
+    };
+
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    // The first text call is in flight, held by the server.
+    runtime.block_on(hold.reached());
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let foreground = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let guard = gate.lock();
+            let _ = seen_tx.send(text_calls());
+            drop(guard);
+        })
+    };
+    // It is announced and queued behind the batch, which still holds the
+    // lock for the call in flight.
+    until_gate_queued(&gate, 1);
+    assert!(seen_rx.try_recv().is_err(), "it took a held lock");
+    hold.release();
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(60)),
+        Ok(1),
+        "the call ran between the first text call and the second"
+    );
+    foreground.join().expect("foreground");
+    // The pass goes on to the end.
+    wait_while_progressing(
+        "text index",
+        Duration::from_millis(50),
+        || 0,
+        || engine.prefetch.wait(Duration::ZERO),
+    );
+    assert_eq!(found(&path, folder, "aardwolf").len(), 4);
+    assert_eq!(
+        server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("fetchTextBodyValues"))
+            .count(),
+        4
+    );
+}
+
 /// Waits until `gate` has queued `n` calls (#2470), failing after 60 s.
 fn until_gate_queued(gate: &super::prefetch::AccountGate, n: usize) {
     let until = Instant::now() + Duration::from_secs(60);
@@ -998,4 +1339,180 @@ fn the_lock_is_refused_inside_a_runtime_as_tokio_refuses_it() {
     assert!(refused.is_err(), "blocking inside a runtime is refused");
     drop(held);
     assert!(gate.is_free());
+}
+
+/// #2144: "Still indexing." is true only while a run covers a folder that
+/// holds a message the search has not looked into: a run for the inbox
+/// leaves the Archive's unsearched message as it is. The expected flag is
+/// stated per scenario; the messages are the ones this test inserts (the
+/// inbox's has its body stored, the Archive's has not).
+#[test]
+fn indexing_text_for_query_follows_the_folder_the_run_covers() {
+    use mailcrane_store::{Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, Security};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("i.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let account = |email: &str| {
+        store
+            .insert_account(&NewAccount {
+                display_name: email.into(),
+                email: email.into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: email.into(),
+            })
+            .expect("account")
+    };
+    let folder = |account_id, name: &str, role| {
+        store
+            .upsert_folder(&NewFolder {
+                account_id,
+                remote_name: name.into(),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role,
+                uidvalidity: Some(1),
+                uidnext: Some(10),
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder")
+    };
+    let message_with = |folder_id: FolderId, uid: u32, message_id: String| {
+        store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id,
+                uid,
+                message_id_header: Some(message_id),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Hello".into(),
+                from_name: None,
+                from_addr: Some("bob@example.net".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1_700_000_000,
+                internal_date: 1_700_000_000,
+                size: 10,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("message")
+    };
+    let message = |folder_id: FolderId, uid: u32| {
+        message_with(
+            folder_id,
+            uid,
+            format!("<{}-{uid}@example.org>", folder_id.0),
+        )
+    };
+    let ann = account("ann@example.org");
+    let ben = account("ben@example.com");
+    let cy = account("cy@example.org");
+    let ann_inbox = folder(ann, "INBOX", Some(FolderRole::Inbox));
+    let ann_archive = folder(ann, "Archive", Some(FolderRole::Archive));
+    let ben_inbox = folder(ben, "INBOX", Some(FolderRole::Inbox));
+    let read = message(ann_inbox, 1);
+    assert!(store
+        .store_body(read, b"Subject: x\r\n\r\nlunch\r\n", 1)
+        .expect("body"));
+    message(ann_archive, 1);
+    message(ben_inbox, 1);
+    // One message stored in two folders (a Gmail-style account): the Archive
+    // copy's text is searched, the inbox copy's is not (#2144).
+    let cy_inbox = folder(cy, "INBOX", Some(FolderRole::Inbox));
+    let cy_archive = folder(cy, "Archive", Some(FolderRole::Archive));
+    message_with(cy_inbox, 1, "<shared@example.org>".into());
+    let searched_copy = message_with(cy_archive, 1, "<shared@example.org>".into());
+    assert!(store
+        .store_body(searched_copy, b"Subject: x\r\n\r\nlunch\r\n", 1)
+        .expect("body"));
+    // An inbox whose one unsearched message had its text dropped for the
+    // budget (#2890): a run for it won't index that text.
+    let di = account("di@example.org");
+    let di_inbox = folder(di, "INBOX", Some(FolderRole::Inbox));
+    let dropped = message(di_inbox, 1);
+    assert_eq!(
+        store
+            .mark_text_over_budget(di_inbox, &[dropped])
+            .expect("over budget"),
+        1
+    );
+    drop(store);
+    let _lease = share_for_test();
+    let engine = SyncEngine::new(path, Arc::new(Collect::default()));
+    let any = |account_id: Option<i64>, query: &str| {
+        engine.indexing_text_for_query(account_id, query.into())
+    };
+
+    // Nothing runs: never "Still indexing.".
+    assert!(!any(Some(ann.0), "lunch"));
+    assert!(!any(None, "lunch"));
+
+    // The inbox's run, whose messages are all searched: the Archive's
+    // message stays unsearched, so the line says nothing about waiting.
+    let inbox_run = engine.prefetch.hold_for_test(ann, ann_inbox);
+    assert!(engine.downloading_in_background(Some(ann.0)));
+    assert!(!any(Some(ann.0), "lunch"));
+    // From the Unified Inbox the other account's unsearched inbox is not
+    // covered by that run either.
+    assert!(!any(None, "lunch"));
+    drop(inbox_run);
+
+    // The Archive's run covers the unsearched message.
+    let archive_run = engine.prefetch.hold_for_test(ann, ann_archive);
+    assert!(any(Some(ann.0), "lunch"));
+    assert!(any(None, "lunch"));
+    // The query's own filters narrow the folder's count: nothing of the
+    // Archive matches `in:INBOX`, and a query with no word counts nothing.
+    assert!(!any(Some(ann.0), "in:INBOX lunch"));
+    assert!(!any(Some(ann.0), "is:unread"));
+    // Another account's run for its own unsearched inbox counts from the
+    // Unified Inbox only.
+    let ben_run = engine.prefetch.hold_for_test(ben, ben_inbox);
+    assert!(any(Some(ben.0), "lunch"));
+    drop(archive_run);
+    wait_while_progressing(
+        "the archive run ending",
+        Duration::from_millis(10),
+        || 0,
+        || !engine.downloading_in_background(Some(ann.0)),
+    );
+    assert!(!any(Some(ann.0), "lunch"), "a run that ended says nothing");
+    assert!(any(None, "lunch"), "the other account's run still counts");
+    drop(ben_run);
+
+    // The inbox copy of a message whose Archive copy is searched is no
+    // unsearched text: the run for that inbox has nothing to index for the
+    // search, which already counts the message as searched.
+    let cy_run = engine.prefetch.hold_for_test(cy, cy_inbox);
+    assert!(!any(Some(cy.0), "lunch"), "the Archive copy is searched");
+    assert!(!any(None, "lunch"));
+    drop(cy_run);
+
+    // A dropped text is unsearched, but no run brings it while the budget
+    // is full: the line says nothing about getting it (#2890).
+    let path = engine.db_path.clone();
+    assert_eq!(
+        crate::search::search_unsearched_count(path.clone(), Some(di.0), None, "lunch".into()),
+        1
+    );
+    assert_eq!(
+        crate::search::search_budget_dropped_count(path, Some(di.0), None, "lunch".into()),
+        1
+    );
+    let di_run = engine.prefetch.hold_for_test(di, di_inbox);
+    assert!(!any(Some(di.0), "lunch"), "a dropped text isn't indexed");
+    assert!(!any(None, "lunch"));
+    drop(di_run);
 }

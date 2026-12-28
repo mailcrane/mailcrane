@@ -143,6 +143,8 @@ internal fun AboutContent(
                 .padding(padding)
                 .verticalScroll(rememberScrollState()),
         ) {
+            // The crane mark; seven quick taps fold it (#1060).
+            AboutLogo()
             ListItem(
                 headlineContent = { Text(stringResource(R.string.app_name)) },
                 supportingContent = {

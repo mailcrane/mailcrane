@@ -50,6 +50,14 @@ interface AppSettings {
 
     suspend fun setUndoSendSeconds(seconds: Int)
 
+    /**
+     * "Remind me about forgotten attachments" (#3019): Send and Schedule ask "Forgot the attachment?" when the text
+     * mentions a file and none is attached. On by default.
+     */
+    val attachmentReminder: Flow<Boolean>
+
+    suspend fun setAttachmentReminder(enabled: Boolean)
+
     /** Light, dark or as the system says. */
     val themeMode: Flow<ThemeMode>
 
@@ -326,6 +334,20 @@ data class AppLockSettings(
  */
 internal fun retryDelayMs(attempt: Long): Long = minOf(60_000L, 1_000L shl attempt.coerceIn(0, 6).toInt())
 
+/**
+ * The pause between reads while the settings file was never read (#2741): the app lock gives up waiting
+ * after ten seconds and opens on the defaults, so a lock that is on in the file must be found within a
+ * couple of seconds of the file working again, not at the next backoff read (up to a minute). Short for the
+ * first [UNREAD_FAST_ATTEMPTS] reads (about 30 s), then [UNREAD_SLOW_RETRY_MS], so a file that stays broken
+ * (corrupt, a full disk) costs a few reads a minute, not thirty.
+ */
+internal fun unreadRetryDelayMs(attempt: Long): Long =
+    if (attempt < UNREAD_FAST_ATTEMPTS) UNREAD_RETRY_MS else UNREAD_SLOW_RETRY_MS
+
+internal const val UNREAD_RETRY_MS = 2_000L
+private const val UNREAD_SLOW_RETRY_MS = 10_000L
+private const val UNREAD_FAST_ATTEMPTS = 15L
+
 // Not a setting, so outside DataStoreAppSettings and never written: marks the defaults emitted while the file was
 // never read (#2716).
 private val NOT_READ = booleanPreferencesKey("_not_read")
@@ -349,16 +371,24 @@ class DataStoreAppSettings(
             // The defaults only while nothing was read: a failure after a read keeps what was read, the
             // app lock and hiding among it (#2634 review).
             var emitted = false
+            var gotFile = false
             val read =
-                dataStore.data.onEach { emitted = true }.retryWhen { e, attempt ->
-                    if (e !is IOException) return@retryWhen false
-                    if (!emitted) {
+                dataStore.data
+                    .onEach {
                         emitted = true
-                        emit(NOTHING_READ)
+                        gotFile = true
+                    }.retryWhen { e, attempt ->
+                        if (e !is IOException) return@retryWhen false
+                        if (!emitted) {
+                            emitted = true
+                            emit(NOTHING_READ)
+                        }
+                        // Short pauses until the file was read once (#2741), the backoff after. The first reads keep the
+                        // backoff's own 1 s.
+                        val backoff = retryDelayMs(attempt)
+                        delay(if (gotFile) backoff else minOf(backoff, unreadRetryDelayMs(attempt)))
+                        true
                     }
-                    delay(retryDelayMs(attempt))
-                    true
-                }
             emitAll(read)
         }
 
@@ -485,6 +515,12 @@ class DataStoreAppSettings(
         dataStore.edit { it[UNDO_SEND] = seconds }
     }
 
+    override val attachmentReminder: Flow<Boolean> = prefs.map { it[ATTACHMENT_REMINDER] ?: true }
+
+    override suspend fun setAttachmentReminder(enabled: Boolean) {
+        dataStore.edit { it[ATTACHMENT_REMINDER] = enabled }
+    }
+
     override val mailboxDensity: Flow<MailboxDensity> =
         prefs.map { p -> MailboxDensity.entries.firstOrNull { it.name == p[DENSITY] } ?: MailboxDensity.COMFORTABLE }
 
@@ -591,6 +627,7 @@ class DataStoreAppSettings(
         val CONFIRM_LINKS = booleanPreferencesKey("confirm_links")
         val CONTACTS_PROMPT = booleanPreferencesKey("contacts_prompt_answered")
         val UNDO_SEND = intPreferencesKey("undo_send_seconds")
+        val ATTACHMENT_REMINDER = booleanPreferencesKey("attachment_reminder")
         val THEME = stringPreferencesKey("theme_mode")
         val DENSITY = stringPreferencesKey("mailbox_density")
         val CONTACT_PHOTOS = booleanPreferencesKey("contact_photos")
