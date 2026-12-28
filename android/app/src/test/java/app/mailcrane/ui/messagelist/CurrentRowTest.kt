@@ -163,8 +163,9 @@ class CurrentRowTest {
     }
 
     @Test
-    fun aThreadOfOneIsMarkedButALongerOneNever() {
-        // Thread 20's one message isn't loaded, so it shows as a conversation row.
+    fun aConversationRowIsMarkedWhenItsNewestMessageIsOpenWhateverItsLength() {
+        // #2336: the row is marked whichever of its messages is open, so a longer conversation is marked too (before,
+        // only a thread of one was). Thread 20's one message isn't loaded, so it shows as a conversation row.
         state =
             state.copy(
                 grouped = true,
@@ -172,10 +173,12 @@ class CurrentRowTest {
             )
         shown = 2
         showList()
-        thread(10).assertNotMarked()
+        thread(10).assertIsSelected()
+        thread(20).assertNotMarked()
         shown = 7
         compose.waitForIdle()
         thread(20).assertIsSelected()
+        thread(10).assertNotMarked()
     }
 
     @Test
