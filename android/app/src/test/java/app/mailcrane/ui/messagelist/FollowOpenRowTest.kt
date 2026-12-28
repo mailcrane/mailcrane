@@ -10,8 +10,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.test.SemanticsNodeInteraction
-import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.isSelected
@@ -299,7 +299,10 @@ class FollowOpenRowTest {
         assertWholeInList("t$longThread")
         // Brought to the top, so the second one's row is on screen too.
         compose.runOnIdle {
-            val index = listState.layoutInfo.visibleItemsInfo.first { it.key == "t$longThread" }.index
+            val index =
+                listState.layoutInfo.visibleItemsInfo
+                    .first { it.key == "t$longThread" }
+                    .index
             runBlocking { listState.scrollToItem(index) }
         }
         compose.waitForIdle()
