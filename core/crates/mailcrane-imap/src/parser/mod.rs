@@ -569,7 +569,7 @@ impl Cursor<'_> {
                 Ok(Untagged::Enabled(caps))
             }
             // RFC 9051 §7.3.2
-            "SEARCH" => self.search_response(),
+            "SEARCH" => Ok(self.search_response()),
             // RFC 9051 §7.3.4
             "ESEARCH" => Ok(self.esearch_response()),
             // RFC 7162 §3.2.10

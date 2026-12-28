@@ -6,7 +6,7 @@
 //! [`Untagged::FetchMalformed`] so one bad message does not spoil the rest
 //! of a batch.
 
-use super::{Cursor, ParseError, Untagged};
+use super::{is_atom_char, Cursor, ParseError, Untagged};
 
 /// Deepest nesting accepted in `ENVELOPE` and `BODYSTRUCTURE`.
 const MAX_DEPTH: usize = 32;
@@ -1067,17 +1067,34 @@ impl Cursor<'_> {
         }
     }
 
-    /// `* SEARCH 1 2 3` (RFC 9051 §7.3.2), after the keyword.
-    pub(super) fn search_response(&mut self) -> Result<Untagged, ParseError> {
+    /// `* SEARCH 1 2 3` (RFC 9051 §7.3.2), after the keyword. Each hit is an
+    /// `nz-number` (RFC 9051 §9, `mailbox-data =/ "SEARCH" *(SP nz-number)`)
+    /// read by [`nz_number`]'s rule. Never an error (#2734), like
+    /// [`Self::esearch_response`]: a line with a hit that isn't one (`0`,
+    /// `00`, `+5`, a word, more than `u32::MAX`) is [`Untagged::Other`] as a
+    /// whole. An error would poison the connection, and keeping the other
+    /// hits would let a `0` stand for "older than anything asked about" and
+    /// end a newest-first scan as complete.
+    pub(super) fn search_response(&mut self) -> Untagged {
+        self.search_items().unwrap_or_else(|| {
+            self.skip_to_end();
+            Untagged::Other {
+                name: "SEARCH".into(),
+            }
+        })
+    }
+
+    fn search_items(&mut self) -> Option<Untagged> {
         let mut uids = Vec::new();
         while self.eat(b' ') {
             if self.at_eol() {
                 break;
             }
-            uids.push(u32::try_from(self.number()?).map_err(|_| self.err())?);
+            let hit = nz_number(self.take_while(is_atom_char))?;
+            uids.push(hit);
         }
-        self.crlf()?;
-        Ok(Untagged::Search(uids))
+        self.crlf().ok()?;
+        Some(Untagged::Search(uids))
     }
 
     /// `* ESEARCH ..` after the keyword (RFC 9051 §7.3.4 and §9,
