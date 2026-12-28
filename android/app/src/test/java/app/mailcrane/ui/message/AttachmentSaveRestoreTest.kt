@@ -9,7 +9,9 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.core.app.ActivityOptionsCompat
@@ -51,6 +53,9 @@ class AttachmentSaveRestoreTest {
     /** Each picker's view model's saved state, which a recreate keeps. */
     private val handles = MutableList(2) { SavedStateHandle() }
 
+    /** Each picker's view model's waiting save, which outlives a recreate and is shared by its compositions. */
+    private val waiting = List(2) { WaitingSave(handles[it], "save-as-$it") }
+
     /** Where the picker is composed: the reader's place in one pane, or the detail pane beside the list. */
     private var layout = MailLayout.ONE_PANE
 
@@ -79,9 +84,12 @@ class AttachmentSaveRestoreTest {
 
     @Composable
     private fun Picker(index: Int) {
-        val waiting = remember(index) { WaitingSave(handles[index], "save-as-$index") }
         saves +=
-            rememberSaveAs(waiting, onUnclaimed = { unclaimed += it }, suggestedName = { it.name }) { pending, uri ->
+            rememberSaveAs(
+                waiting[index],
+                onUnclaimed = { unclaimed += it },
+                suggestedName = { it.name },
+            ) { pending, uri ->
                 picked += Triple(index, pending, uri)
             }
     }
@@ -226,6 +234,23 @@ class AttachmentSaveRestoreTest {
             assertEquals(emptyList<Any>(), picked)
             assertEquals(listOf(target), unclaimed)
         }
+    }
+
+    /** Self-review: one view model's picker composed twice for a moment; the one left still launches and saves. */
+    @Test
+    fun aPickerComposedTwiceStillWorksOnceOneLeaves() {
+        var both by mutableStateOf(true)
+        compose.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+                if (both) Picker(0)
+                Picker(0)
+            }
+        }
+        val remaining = compose.runOnIdle { saves[1] }
+        compose.runOnIdle { both = false }
+        compose.runOnIdle { remaining(save("2")) }
+        pick(target)
+        compose.runOnIdle { assertEquals(listOf(Triple(0, save("2"), target)), picked) }
     }
 
     @Test

@@ -65,6 +65,20 @@ internal class WaitingSave(
         set(value) {
             saved[key] = value?.let(::savedPendingSave)
         }
+
+    /**
+     * The compositions registered under [key] now. Two can overlap for a moment (a transition, or a move without a
+     * recreate), and the registry holds one registration per key: only the last to leave unregisters it, or the
+     * one still composed would launch an unregistered picker.
+     */
+    private var registrations = 0
+
+    internal fun registered() {
+        registrations++
+    }
+
+    /** True when the last registration left, so the key is unregistered. */
+    internal fun left(): Boolean = --registrations <= 0
 }
 
 /** Removes the picked document [target] if nothing was written into it (#1871 review), however the screen goes. */
@@ -108,9 +122,10 @@ internal fun rememberSaveAs(
                 }
             }
         launcher.value = registered
+        waiting.registered()
         onDispose {
             launcher.value = null
-            registered.unregister()
+            if (waiting.left()) registered.unregister()
         }
     }
     return remember(waiting, launcher) {
