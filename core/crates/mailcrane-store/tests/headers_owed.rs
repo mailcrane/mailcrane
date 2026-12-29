@@ -309,7 +309,9 @@ fn a_placeholder_read_at_last_meets_the_rules_and_keeps_a_queued_flag() -> R {
         s.mark_rules_done(acc, m.id, None)?;
     }
     assert!(s.take_rules_pending(acc)?.is_empty());
-    let id3 = row(&s, f, 3)?.ok_or(StoreError::Invalid { field: "row" })?.id;
+    let id3 = row(&s, f, 3)?
+        .ok_or(StoreError::Invalid { field: "row" })?
+        .id;
     s.queue_op(
         acc,
         OpKind::MarkUnread,

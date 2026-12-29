@@ -4250,10 +4250,7 @@ async fn a_placeholder_from_an_older_parser_is_read_again_after_an_update() {
         .expect("a later sync");
     assert!(attempts(&store).is_empty());
     assert!(placeholder(5));
-    assert_eq!(
-        store.list_uids(folder).expect("uids"),
-        [1, 2, 3, 4, 5, 6]
-    );
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3, 4, 5, 6]);
 }
 
 #[tokio::test]
