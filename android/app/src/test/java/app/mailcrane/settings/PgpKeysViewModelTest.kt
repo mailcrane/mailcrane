@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import android.app.Application
 import android.net.Uri
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.PgpFailure
@@ -9,8 +10,10 @@ import app.mailcrane.core.PgpKeySource
 import app.mailcrane.core.PgpSecretKind
 import app.mailcrane.core.PgpSecretState
 import app.mailcrane.security.AppLock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -358,6 +361,26 @@ class PgpKeysViewModelTest {
             vm.saveTo(saveUri)
             assertEquals("empty $empty, throws $throws", if (empty) listOf(saveUri) else emptyList(), files.discarded)
             assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
+        }
+    }
+
+    @Test
+    fun leavingTheScreenDuringASaveStillWritesTheKeyOrDiscardsTheDocument() {
+        // #2969 review: left while the size is asked for, the save goes on, so no empty key file stays behind.
+        for (works in listOf(true, false)) {
+            val gate = CompletableDeferred<Unit>()
+            files.empty = true
+            files.beforeEmpty = { gate.await() }
+            files.writeOk = works
+            files.written.clear()
+            files.discarded.clear()
+            val vm = viewModel()
+            vm.savePublic(pgpKey())
+            vm.saveTo(saveUri)
+            vm.viewModelScope.cancel()
+            gate.complete(Unit)
+            assertEquals("works $works", 1, files.written.size)
+            assertEquals("works $works", if (works) emptyList() else listOf(saveUri), files.discarded)
         }
     }
 

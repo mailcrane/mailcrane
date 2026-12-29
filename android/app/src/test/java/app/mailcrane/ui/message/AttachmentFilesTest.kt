@@ -1,12 +1,15 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import android.net.Uri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 // Whether an attachment asks before opening is the core's decision now (#1264), tested in Rust
@@ -131,4 +134,34 @@ class IntentMimeTypeTest {
             assertEquals(half, "application/octet-stream", intentMimeType(half))
         }
     }
+}
+
+/** [copyToDocument] through Robolectric's content resolver. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class CopyToDocumentTest {
+    @Test
+    fun aMissingFileNeverOpensTheDocument() =
+        kotlinx.coroutines.runBlocking {
+            // #2969 review: opening the document may empty a file the user chose to replace.
+            val context = RuntimeEnvironment.getApplication()
+            val uri = Uri.parse("content://test/report.pdf")
+            val out = java.io.ByteArrayOutputStream()
+            var opened = 0
+            shadowOf(context.contentResolver).registerOutputStreamSupplier(uri) {
+                opened++
+                out
+            }
+            val file = kotlin.io.path.createTempFile("copy").toFile()
+            try {
+                file.writeText("part")
+                assertTrue(copyToDocument(context, file, uri))
+                assertEquals("part", out.toString())
+                assertEquals(1, opened)
+            } finally {
+                file.delete()
+            }
+            assertFalse(copyToDocument(context, file, uri))
+            assertEquals("not opened again", 1, opened)
+        }
 }

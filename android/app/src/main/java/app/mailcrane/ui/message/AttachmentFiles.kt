@@ -199,10 +199,11 @@ suspend fun copyToDocument(
 ): Boolean =
     withContext(Dispatchers.IO) {
         try {
-            context.contentResolver.openOutputStream(target)?.use { out ->
-                file.inputStream().use { it.copyTo(out) }
-            } !=
-                null
+            // The source first (#2969 review): opening the document may empty a file the user chose to replace, which
+            // mustn't happen when there's nothing to copy (a decrypted file deleted as its message closed).
+            file.inputStream().use { source ->
+                context.contentResolver.openOutputStream(target)?.use { source.copyTo(it) } != null
+            }
         } catch (_: Exception) {
             false
         }

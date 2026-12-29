@@ -551,22 +551,27 @@ class PgpKeysViewModel
                 return
             }
             viewModelScope.launch {
-                // Asked before the write (#2969 review): only the picker's new, empty document may go after a failure.
-                var wasEmpty = false
+                // To its end even when the screen is left meanwhile (#2969 review), so no new file is left empty.
                 val ok =
-                    try {
-                        wasEmpty = files.isEmpty(uri)
-                        files.write(uri, bytes)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        false
-                    } finally {
-                        bytes.fill(0)
+                    withContext(NonCancellable) {
+                        // Asked before the write: only the picker's new, empty document may go after a failure.
+                        var wasEmpty = false
+                        val written =
+                            try {
+                                wasEmpty = files.isEmpty(uri)
+                                files.write(uri, bytes)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                false
+                            } finally {
+                                bytes.fill(0)
+                            }
+                        // A failed write leaves no empty or part-written new file behind (#2969); a file the user
+                        // chose to replace stays.
+                        if (!written) discardIf(uri) { wasEmpty }
+                        written
                     }
-                // A failed write leaves no empty or part-written new file behind (#2969); a file the user chose to
-                // replace stays. A cancelled one (the screen left for good) leaves it as it is.
-                if (!ok) discardIf(uri) { wasEmpty }
                 mutableState.update {
                     if (ok) {
                         it.copy(notice = notice(PgpNotice.Kind.Saved))
