@@ -254,7 +254,7 @@ pub struct BulkUndo {
 /// conversation row's visible messages in the selection's folder. More than
 /// [`actions::MAX_BULK`] of them, counted after the conversations are
 /// expanded, are refused (#1942).
-fn expand(
+pub(crate) fn expand(
     store: &mailcrane_store::Store,
     selection: BulkSelection,
 ) -> Result<Vec<MessageId>, ActionFailure> {

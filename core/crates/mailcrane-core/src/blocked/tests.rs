@@ -498,3 +498,200 @@ fn a_block_bins_only_mail_received_after_it() {
     assert_eq!(report.blocked, 2);
     assert_eq!(f.visible(f.inbox), [1, 2]);
 }
+
+fn choice(f: &Fixture, kind: BlockKind, value: &str, messages: &[MessageId]) -> BlockChoice {
+    BlockChoice {
+        entry: BlockEntry {
+            account: f.account,
+            kind,
+            value: value.into(),
+        },
+        messages: messages.to_vec(),
+    }
+}
+
+fn many(f: &Fixture, choices: &[BlockChoice]) -> Result<BlockedMany, BlockError> {
+    block_many(&f.store, choices, NOW, NOW + 6, &NoListener)
+}
+
+#[test]
+fn candidates_name_each_sender_once_by_address() {
+    let f = fixture(true);
+    let sub = folder(&f.store, f.account, "Sub", None);
+    let a = f.add(1, Some("Ann@Example.org"));
+    let b = f.add_in(sub, 2, Some("ann@example.org"));
+    let free = f.add(3, Some("cy@gmail.com"));
+    let none = f.add(4, None);
+    let idn = f.add(5, Some("dee@b\u{fc}cher.example"));
+    let hidden = f.add(6, Some("x\u{202e}y@example.org"));
+    let got = candidates(
+        &f.store,
+        &[a, free, b, none, a, idn, hidden, MessageId(9_999)],
+    )
+    .expect("candidates");
+    let rows: Vec<_> = got
+        .iter()
+        .map(|c| (c.address.as_str(), c.domain.as_deref(), c.messages.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("ann@example.org", Some("example.org"), vec![a, b]),
+            ("cy@gmail.com", None, vec![free]),
+            (
+                "dee@xn--bcher-kva.example",
+                Some("xn--bcher-kva.example"),
+                vec![idn]
+            ),
+        ]
+    );
+    assert!(candidates(&f.store, &[none]).expect("none").is_empty());
+}
+
+#[test]
+fn over_twenty_senders_offer_nothing() {
+    let f = fixture(true);
+    let mut ids: Vec<MessageId> = (1..=20)
+        .map(|i| f.add(i, Some(&format!("s{i}@example.org"))))
+        .collect();
+    // 100 messages from the same senders are still 20 candidates.
+    ids.extend((21..=100).map(|i| f.add(i, Some(&format!("s{}@example.org", i % 20 + 1)))));
+    assert_eq!(candidates(&f.store, &ids).expect("20").len(), 20);
+    ids.push(f.add(101, Some("one-more@example.org")));
+    assert!(candidates(&f.store, &ids).expect("21").is_empty());
+}
+
+#[test]
+fn block_many_moves_from_every_folder_and_undo_takes_all_back() {
+    let f = fixture(true);
+    let sub = folder(&f.store, f.account, "Sub", None);
+    let a = f.add(1, Some("ann@example.org"));
+    let b = f.add_in(sub, 2, Some("ann@example.org"));
+    let c = f.add(3, Some("cy@shop.example"));
+    f.block(BlockKind::Domain, "shop.example", &[])
+        .expect("blocked before");
+    let done = many(
+        &f,
+        &[
+            choice(&f, BlockKind::Address, "ann@example.org", &[a, b]),
+            choice(&f, BlockKind::Domain, "shop.example", &[c]),
+        ],
+    )
+    .expect("blocked");
+    assert_eq!(done.added.len(), 1, "one was blocked already");
+    assert_eq!(done.accounts, [f.account]);
+    assert_eq!(done.messages.len(), 3);
+    assert!(f.visible(f.inbox).is_empty());
+    assert!(f.visible(sub).is_empty());
+
+    let undone = undo_block(&f.store, &done, &NoListener).expect("undo");
+    assert_eq!((undone.undone, undone.too_late), (3, 0));
+    assert_eq!(f.visible(f.inbox), [1, 3]);
+    assert_eq!(f.visible(sub), [2]);
+    assert_eq!(f.entries(), ["shop.example"], "blocked before: stays");
+}
+
+#[test]
+fn block_many_is_all_or_nothing() {
+    let f = fixture(true);
+    let a = f.add(1, Some("ann@example.org"));
+    let me = f.add(2, Some(ME));
+    let ann = choice(&f, BlockKind::Address, "ann@example.org", &[a]);
+    for (bad, want) in [
+        (choice(&f, BlockKind::Address, ME, &[me]), "OwnAddress"),
+        (
+            choice(&f, BlockKind::Domain, "gmail.com", &[]),
+            "SharedDomain",
+        ),
+        (choice(&f, BlockKind::Address, "nobody", &[]), "Invalid"),
+        (
+            choice(&f, BlockKind::Address, "b@example.org", &[MessageId(999)]),
+            "Action(UnknownMessage)",
+        ),
+    ] {
+        let e = many(&f, &[ann.clone(), bad]).expect_err(want);
+        assert_eq!(format!("{e:?}"), want);
+    }
+    // The cap met half-way: the first entry is taken back.
+    for i in 0..MAX_BLOCKED_SENDERS - 1 {
+        f.store
+            .block_sender(
+                f.account,
+                BlockKind::Address,
+                &format!("s{i}@x.example"),
+                NOW,
+            )
+            .expect("insert");
+    }
+    let bea = choice(&f, BlockKind::Address, "bea@example.org", &[]);
+    let e = many(&f, &[ann, bea]);
+    assert!(matches!(e, Err(BlockError::TooMany)), "{e:?}");
+    assert!(!is_blocked(&f.store, f.account, "ann@example.org").expect("ok"));
+    assert_eq!(f.visible(f.inbox), [1, 2]);
+    assert_eq!(f.store.count_pending_ops(f.account).expect("ops"), 0);
+}
+
+#[test]
+fn block_many_without_a_trash_changes_nothing() {
+    let f = fixture(false);
+    let id = f.add(1, Some("ann@example.org"));
+    let e = many(
+        &f,
+        &[choice(&f, BlockKind::Address, "ann@example.org", &[id])],
+    );
+    assert!(matches!(e, Err(BlockError::NoTrash)), "{e:?}");
+    assert!(f.entries().is_empty());
+    let h = f.store.get_message_header(id).expect("get").expect("there");
+    assert!(!h.details.flags.seen);
+}
+
+#[test]
+fn a_message_already_in_the_trash_stays_and_its_sender_is_blocked() {
+    let f = fixture(true);
+    let bin = trash(&f.store, f.account).expect("ok").expect("trash");
+    let id = f.add_in(bin, 1, Some("ann@example.org"));
+    let done = many(
+        &f,
+        &[choice(&f, BlockKind::Address, "ann@example.org", &[id])],
+    )
+    .expect("blocked");
+    assert!(done.messages.is_empty());
+    assert_eq!(f.visible(bin), [1]);
+    assert_eq!(f.entries(), ["ann@example.org"]);
+}
+
+#[test]
+fn restore_keeps_the_entrys_place() {
+    let f = fixture(true);
+    for (value, at) in [("a@example.org", 10), ("b@example.org", 20)] {
+        f.store
+            .block_sender(f.account, BlockKind::Address, value, at)
+            .expect("insert");
+    }
+    unblock(&f.store, f.account, BlockKind::Address, "a@example.org").expect("unblock");
+    let entry = choice(&f, BlockKind::Address, "a@example.org", &[]).entry;
+    restore(&f.store, &entry, 10).expect("restored");
+    restore(&f.store, &entry, 10).expect("again: a no-op");
+    assert_eq!(f.entries(), ["a@example.org", "b@example.org"]);
+}
+
+#[test]
+fn an_entry_is_shown_in_unicode_only_when_it_reads_back() {
+    for (kind, value, want) in [
+        (
+            BlockKind::Domain,
+            "xn--bcher-kva.example",
+            "b\u{fc}cher.example",
+        ),
+        (
+            BlockKind::Address,
+            "a@xn--bcher-kva.example",
+            "a@b\u{fc}cher.example",
+        ),
+        (BlockKind::Address, "ann@example.org", "ann@example.org"),
+        // Not valid punycode: as stored.
+        (BlockKind::Domain, "xn--a.example", "xn--a.example"),
+    ] {
+        assert_eq!(display(kind, value), want);
+    }
+}
