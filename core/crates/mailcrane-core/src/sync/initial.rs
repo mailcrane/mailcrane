@@ -37,6 +37,11 @@ pub struct SyncConfig {
     /// first retry is on the next sync. Default 15 minutes; tests set zero
     /// to retry on every sync.
     pub header_retry_gap: std::time::Duration,
+    /// The header parser's revision (#3222): on the first sync under a new
+    /// one, every placeholder row is read again. Default
+    /// [`mailcrane_imap::HEADER_PARSER_REVISION`]; tests raise it to stand
+    /// for an app update.
+    pub header_parser_revision: u32,
 }
 
 impl Default for SyncConfig {
@@ -46,6 +51,7 @@ impl Default for SyncConfig {
             batch_size: 50,
             session_clock_ahead: std::time::Duration::ZERO,
             header_retry_gap: std::time::Duration::from_secs(15 * 60),
+            header_parser_revision: mailcrane_imap::HEADER_PARSER_REVISION,
         }
     }
 }

@@ -175,6 +175,14 @@ impl FolderSyncer<'_> {
         &mut self,
         folder: FolderId,
     ) -> Result<SyncReport, SyncError> {
+        // After an update to the header parser, placeholders are owed again
+        // (#3222). Best effort: a failure leaves the step due next sync.
+        if let Err(e) = self
+            .store
+            .reowe_placeholders_once(self.config.header_parser_revision, unix_now())
+        {
+            tracing::warn!(error = %e, "placeholders not owed a re-read yet");
+        }
         // Owed before this sync: one this sync's own read just owed isn't
         // read again in the same sync (#3214).
         let owed_before = self.store.headers_owed_due(

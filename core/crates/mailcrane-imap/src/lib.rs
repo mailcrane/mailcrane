@@ -56,7 +56,7 @@ pub use fetch::{
 };
 pub use idle::IdleOutcome;
 pub use parser::{
-    parse_response, Envelope, EnvelopeAddress, FetchData, Limits, RawAttachmentName, TextLocation,
+    parse_response, Envelope, HEADER_PARSER_REVISION, EnvelopeAddress, FetchData, Limits, RawAttachmentName, TextLocation,
     TextPart, MAX_ATTACHMENT_KEY_BYTES, MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
     MAX_ATTACHMENT_NAME_PARAMS, MAX_ATTACHMENT_PARAMS,
 };

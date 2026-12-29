@@ -19,6 +19,13 @@ pub use fetch::{
     MAX_ATTACHMENT_NAME_PARAMS, MAX_ATTACHMENT_PARAMS,
 };
 
+/// Which revision of the header reading this is (#3222): the `ENVELOPE`,
+/// `BODYSTRUCTURE` and header-field parsing whose failure leaves a message as
+/// an unreadable placeholder row (#3214). Add one when a change lets it read
+/// an answer it couldn't before: on the first sync after the update, every
+/// placeholder is read again, once.
+pub const HEADER_PARSER_REVISION: u32 = 1;
+
 /// Size limits applied while reading responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

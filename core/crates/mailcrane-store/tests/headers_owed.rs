@@ -227,3 +227,72 @@ fn resetting_the_folder_clears_what_it_owed() -> R {
     assert!(owed(&s, f)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn placeholders_are_owed_again_once_per_parser_revision() -> R {
+    // #3222: a parser fix may read what an older one couldn't.
+    let (s, f) = setup()?;
+    s.store_header_batch(f, &[header(f, 2, 200)], &[], &[])?;
+    s.owe_headers(f, &[3], true, 0)?;
+    s.owe_headers(f, &[5], false, 0)?;
+    s.store_unreadable_placeholders(f, &[3, 5], 5_000)?;
+    assert!(owed(&s, f)?.is_empty());
+
+    assert_eq!(s.reowe_placeholders_once(1, 6_000)?, 2);
+    let again = |by_search_3| {
+        vec![
+            OwedHeader {
+                uid: 5,
+                attempts: 0,
+                by_search: false,
+                next_attempt_at: 6_000,
+            },
+            OwedHeader {
+                uid: 3,
+                attempts: 0,
+                by_search: by_search_3,
+                next_attempt_at: 6_000,
+            },
+        ]
+    };
+    // Nothing counted yet, and a search row's placeholder is owed as one.
+    assert_eq!(owed(&s, f)?, again(true));
+    // The real rows are untouched, and the placeholders stay listed.
+    assert!(!owed(&s, f)?.iter().any(|o| o.uid == 2));
+    assert!(row(&s, f, 3)?.is_some_and(|m| m.unreadable));
+
+    // Once per revision: the same one again owes nothing.
+    s.drop_headers_owed(f, &[3, 5])?;
+    assert_eq!(s.reowe_placeholders_once(1, 7_000)?, 0);
+    assert!(owed(&s, f)?.is_empty());
+
+    // A sync never owes a placeholder; the next revision does.
+    s.owe_headers(f, &[5], false, 0)?;
+    assert!(owed(&s, f)?.is_empty());
+    assert_eq!(s.reowe_placeholders_once(2, 6_000)?, 2);
+    assert_eq!(s.headers_still_unreadable(f, &[5], 0)?, [(5, 1)]);
+    assert_eq!(s.reowe_placeholders_once(2, 6_000)?, 0);
+    assert_eq!(owed(&s, f)?.first().map(|o| o.attempts), Some(1));
+    // One still owed when a later revision comes starts its count again.
+    assert_eq!(s.reowe_placeholders_once(3, 8_000)?, 2);
+    assert_eq!(owed(&s, f)?, {
+        let mut a = again(true);
+        for o in &mut a {
+            o.next_attempt_at = 8_000;
+        }
+        a
+    });
+    Ok(())
+}
+
+#[test]
+fn a_database_without_placeholders_marks_the_revision_done() -> R {
+    let (s, f) = setup()?;
+    assert_eq!(s.reowe_placeholders_once(1, 0)?, 0);
+    s.owe_headers(f, &[3], false, 0)?;
+    s.store_unreadable_placeholders(f, &[3], 5_000)?;
+    // Made under this revision: already read by its parser.
+    assert_eq!(s.reowe_placeholders_once(1, 0)?, 0);
+    assert!(owed(&s, f)?.is_empty());
+    Ok(())
+}
