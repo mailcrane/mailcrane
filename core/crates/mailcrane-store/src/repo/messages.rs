@@ -267,8 +267,13 @@ impl Store {
         conn: &rusqlite::Connection,
         m: &NewMessageHeader,
     ) -> Result<MessageId, StoreError> {
+        // A placeholder read at last (#3222 review): the rules see its real
+        // sender for the first time, and a flag change queued on it while it
+        // was a placeholder stays until it is replayed, as the flag sync
+        // holds one back (#632).
+        let held = format!("messages.unreadable = 1 AND {HAS_QUEUED_OP}");
         let (id, no_body): (i64, bool) = conn.query_row(
-            "INSERT INTO messages (folder_id, uid, message_id_header, in_reply_to, \
+            &format!("INSERT INTO messages (folder_id, uid, message_id_header, in_reply_to, \
              references_json, thread_id, subject, from_name, from_addr, to_json, cc_json, date, \
              internal_date, size, seen, flagged, answered, draft, deleted, keywords_json, \
              has_attachments, snippet) \
@@ -280,16 +285,21 @@ impl Store {
                from_addr = excluded.from_addr, to_json = excluded.to_json, \
                cc_json = excluded.cc_json, date = excluded.date, \
                internal_date = excluded.internal_date, size = excluded.size, \
-               seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered, \
-               draft = excluded.draft, deleted = excluded.deleted, \
-               keywords_json = excluded.keywords_json, \
+               seen = CASE WHEN {held} THEN messages.seen ELSE excluded.seen END, \
+               flagged = CASE WHEN {held} THEN messages.flagged ELSE excluded.flagged END, \
+               answered = CASE WHEN {held} THEN messages.answered ELSE excluded.answered END, \
+               draft = CASE WHEN {held} THEN messages.draft ELSE excluded.draft END, \
+               deleted = CASE WHEN {held} THEN messages.deleted ELSE excluded.deleted END, \
+               keywords_json = CASE WHEN {held} THEN messages.keywords_json \
+                 ELSE excluded.keywords_json END, \
+               rules_done = CASE WHEN messages.unreadable = 1 THEN 0 ELSE messages.rules_done END, \
                has_attachments = CASE WHEN messages.body_state = 'fetched' \
                  OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id) \
                  THEN messages.has_attachments ELSE excluded.has_attachments END, \
                snippet = CASE WHEN messages.body_state = 'fetched' OR excluded.snippet = '' \
                  THEN messages.snippet ELSE excluded.snippet END, \
                unreadable = 0 \
-             RETURNING id, body_state = 'none'",
+             RETURNING id, body_state = 'none'"),
             params![
                 m.folder_id.0,
                 m.uid,

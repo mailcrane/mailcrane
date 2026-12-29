@@ -23,7 +23,7 @@ fn setup() -> Result<(Store, FolderId), StoreError> {
         remote_name: "INBOX".into(),
         display_name: "INBOX".into(),
         delimiter: Some("/".into()),
-        role: None,
+        role: Some(FolderRole::Inbox),
         uidvalidity: Some(1),
         uidnext: Some(2),
         highestmodseq: None,
@@ -294,5 +294,68 @@ fn a_database_without_placeholders_marks_the_revision_done() -> R {
     // Made under this revision: already read by its parser.
     assert_eq!(s.reowe_placeholders_once(1, 0)?, 0);
     assert!(owed(&s, f)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_placeholder_read_at_last_meets_the_rules_and_keeps_a_queued_flag() -> R {
+    // #3222 review: a placeholder's empty sender met the rules already, and
+    // the user may have changed its flags while it was one.
+    let (s, f) = setup()?;
+    let acc = s.list_accounts()?[0].id;
+    s.owe_headers(f, &[3, 5], false, 0)?;
+    s.store_unreadable_placeholders(f, &[3, 5], 5_000)?;
+    for (m, _) in s.take_rules_pending(acc)? {
+        s.mark_rules_done(acc, m.id, None)?;
+    }
+    assert!(s.take_rules_pending(acc)?.is_empty());
+    let id3 = row(&s, f, 3)?.ok_or(StoreError::Invalid { field: "row" })?.id;
+    s.queue_op(
+        acc,
+        OpKind::MarkUnread,
+        f,
+        None,
+        &[OpMessage {
+            message_id: id3,
+            uid: 3,
+        }],
+        1,
+    )?;
+
+    let read = |uid| NewMessageHeader {
+        flags: Flags {
+            seen: true,
+            ..Flags::default()
+        },
+        ..header(f, uid, 100 * i64::from(uid))
+    };
+    s.store_header_batch(f, &[read(3), read(5)], &[], &[])?;
+    let seen = |uid| -> Result<bool, StoreError> {
+        Ok(row(&s, f, uid)?
+            .ok_or(StoreError::Invalid { field: "row" })?
+            .details
+            .flags
+            .seen)
+    };
+    // The queued change stands until it is replayed; the other takes the
+    // server's flags.
+    assert!(!seen(3)?);
+    assert!(seen(5)?);
+    // The rules look at both again, by their real sender.
+    let pending: Vec<(u32, Option<String>)> = s
+        .take_rules_pending(acc)?
+        .into_iter()
+        .map(|(m, _)| (m.details.uid, m.details.from_addr))
+        .collect();
+    let bob = Some("bob@example.org".to_owned());
+    assert_eq!(pending, [(3, bob.clone()), (5, bob)]);
+
+    // A real row read again keeps its rules mark and takes the server's flags.
+    for (m, _) in s.take_rules_pending(acc)? {
+        s.mark_rules_done(acc, m.id, None)?;
+    }
+    s.store_header_batch(f, &[header(f, 5, 500)], &[], &[])?;
+    assert!(s.take_rules_pending(acc)?.is_empty());
+    assert!(!seen(5)?);
     Ok(())
 }
