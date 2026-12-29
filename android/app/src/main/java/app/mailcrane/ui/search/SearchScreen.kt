@@ -254,11 +254,16 @@ internal fun appendPage(
     return local + page.filter { seen.add(it.id) }
 }
 
-/** This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. */
+/**
+ * This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. [cut]
+ * when another query was typed meanwhile and the read stopped short (#3228 review): never set, even if that query is
+ * typed back, as the list could shrink under the user; the search the typing starts reads its own.
+ */
 private class LocalRows(
     val rows: List<MessageSummary>,
     val read: Int,
     val more: Boolean,
+    val cut: Boolean = false,
 )
 
 /**
@@ -491,8 +496,9 @@ class SearchViewModel
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
-            // Nor with the last one's scroll position: a refresh reads everything until the list reports (#2176).
-            shownUpTo = Int.MAX_VALUE
+            // Nor with the last one's scroll position: a refresh reads everything until the list reports (#2176). A
+            // space typed is the same query, and its list stays where it is (#3228 self-review).
+            if (query.trim() != _state.value.query.trim()) shownUpTo = Int.MAX_VALUE
             // A new query starts without the last one's failure (#808 review).
             _state.update { it.withQuery(query).copy(filters = core.searchFilters(query), failed = false) }
             typing?.cancel()
@@ -582,7 +588,8 @@ class SearchViewModel
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
                     val startedAt = readFor(query)
-                    val localFound = findLocal(query) { pagesFor(query) }
+                    // A read cut short by typing is as one that failed: the rows shown stay (#3228 review).
+                    val localFound = findLocal(query) { pagesFor(query) }?.takeUnless { it.cut }
                     val local = localFound?.rows
                     val ids = found.matches.map { it.id }
                     val before = _state.value
@@ -881,6 +888,8 @@ class SearchViewModel
                 failedFor(query)
                 return
             }
+            // Cut short by typing (#3228 review): the search the typing started lists its own rows.
+            if (read.cut) return
             val found = read.rows
             // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves,
             // and one its filters no longer keep is hidden but kept, to show again when they do (#1339 review).
@@ -993,7 +1002,8 @@ class SearchViewModel
         /**
          * This device's results for [query], at least [upTo] rows of them where there are as many (#2135), or null
          * when they couldn't be read. [upTo] is asked after each page, so a list scrolled on meanwhile is read as far
-         * (#3166).
+         * (#3166). Another query typed meanwhile ends the read after its page, [LocalRows.cut]: the bound, reset for
+         * the new query, would read every page paged in (#3228 review).
          */
         private suspend fun findLocal(
             query: String,
@@ -1007,6 +1017,7 @@ class SearchViewModel
                 read += page.size
                 page.filterTo(rows) { seen.add(it.id) }
                 val more = page.size == LIMIT
+                if (more && _state.value.query.trim() != query.trim()) return LocalRows(rows, read, more, cut = true)
                 if (!more || read >= upTo()) return LocalRows(rows, read, more)
             }
         }

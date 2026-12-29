@@ -2251,6 +2251,65 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun aQueryTypedDuringARefreshEndsItsReadAfterThePage() {
+        // #3228 review: typing reset the bound to all that was paged in, so the refresh read every page, then its
+        // rows were dropped for the new query.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val gate = CompletableDeferred<Unit>()
+        core.pageGate = gate
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        vm.onQueryChange("lunch")
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+    }
+
+    @Test
+    fun aLetterTypedAndDeletedDuringARefreshKeepsTheRowsPagedIn() {
+        // #3228 self-review: the read cut short by the letter was set once the query was the same again.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val gate = CompletableDeferred<Unit>()
+        core.pageGate = gate
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        vm.onQueryChange("lunc")
+        vm.onQueryChange("lun")
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        assertEquals(2_000, vm.state.value.localRead)
+        assertEquals(2_000, vm.shownIds()?.size)
+    }
+
+    @Test
+    fun aSpaceTypedDuringARefreshKeepsItsBound() {
+        // #3228 self-review: a space reset the bound to all that was paged in, as the query stayed the same.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val gate = CompletableDeferred<Unit>()
+        core.pageGate = gate
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        vm.onQueryChange("lun ")
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+    }
+
+    @Test
     fun aServerAnswerTheListScrolledPastWhileItReadKeepsTheRowsOnScreen() {
         // #3166: the same during the local read that follows the server's answer.
         val all = matches(2_500)
