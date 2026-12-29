@@ -152,7 +152,7 @@ class CopyToDocumentTest {
                 opened++
                 out
             }
-            val file = kotlin.io.path.createTempFile("copy").toFile()
+            val file = java.io.File.createTempFile("copy", null)
             try {
                 file.writeText("part")
                 assertTrue(copyToDocument(context, file, uri))
