@@ -5143,6 +5143,235 @@ async fn at_most_four_emails_per_batch_are_downloaded_for_their_text() {
     }
 }
 
+/// Six emails over the call cap at both value sizes, and a syncer that has
+/// run one text batch over them (#3173): four are indexed by download, and
+/// the two past the slots, returned with the store, were left for later.
+async fn six_over_the_cap_after_one_batch(
+    s: &Setup,
+    inbox: FolderId,
+) -> (
+    JmapSyncer<'_>,
+    Vec<mailcrane_core::sync::prefetch::Candidate>,
+) {
+    use mailcrane_core::sync::text_index::candidates;
+    use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+    for i in 0..6 {
+        s.server
+            .pad_email(&format!("o{i}"), MAX_CALL_RESPONSE_BYTES + 1);
+    }
+    let mut j = syncer(s).await;
+    let todo = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    assert_eq!(todo.len(), 6);
+    let outcome = j.text_batch(&todo).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+    assert_eq!(downloads(s).await, 4);
+    let skip: std::collections::HashSet<_> = outcome.tried.into_iter().collect();
+    let left = candidates(&s.store, inbox, 20, &skip).expect("todo");
+    assert_eq!(left.len(), 2);
+    (j, left)
+}
+
+const SIX_WORDS: [&str; 6] = ["alpaca", "bison", "civet", "dugong", "eland", "ferret"];
+
+/// Six emails with a word of their own each, long enough to be cut at the
+/// smaller value size.
+async fn six_long_emails() -> (Setup, FolderId) {
+    let emails = SIX_WORDS
+        .iter()
+        .enumerate()
+        .map(|(i, w)| long_text_email(&format!("o{i}"), w, "unused"))
+        .collect();
+    text_setup(emails).await
+}
+
+/// #3173: an email left past the download slots is downloaded by the next
+/// batch of the same syncer with no text `Email/get` for it; the first
+/// batch's asks are as before.
+#[tokio::test]
+async fn an_email_deferred_past_the_download_slots_is_downloaded_without_asking_again() {
+    let (s, inbox) = six_long_emails().await;
+    let (mut j, left) = six_over_the_cap_after_one_batch(&s, inbox).await;
+    let asks = text_value_asks(&s);
+    assert!(!asks.is_empty());
+    let outcome = j.text_batch(&left).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert_eq!(text_value_asks(&s), asks, "no text call for them");
+    assert_eq!(downloads(&s).await, 6);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+    for w in SIX_WORDS {
+        assert_eq!(text_found(&s.store, inbox, w).len(), 1, "{w}");
+    }
+}
+
+/// #3173: a new syncer, a new run, asks for them again from scratch: the
+/// emails known to need the download are not stored.
+#[tokio::test]
+async fn a_new_syncer_asks_again_for_emails_deferred_past_the_download_slots() {
+    let (s, inbox) = six_long_emails().await;
+    let (j, left) = six_over_the_cap_after_one_batch(&s, inbox).await;
+    drop(j);
+    let asks = text_value_asks(&s).len();
+    let mut j = syncer(&s).await;
+    let outcome = j.text_batch(&left).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert!(text_value_asks(&s).len() > asks, "asked again");
+    assert_eq!(downloads(&s).await, 6);
+}
+
+/// #3173: a batch holding a known email and a fresh one asks the text call
+/// for the fresh one only.
+#[tokio::test]
+async fn a_fresh_email_beside_a_known_one_is_still_asked_for() {
+    use mailcrane_core::sync::text_index::candidates;
+    use mailcrane_jmap::TEXT_VALUE_MAX_BYTES;
+    let mut emails: Vec<FakeEmail> = SIX_WORDS
+        .iter()
+        .enumerate()
+        .map(|(i, w)| long_text_email(&format!("o{i}"), w, "unused"))
+        .collect();
+    emails.push(email_raw(
+        "f1",
+        "From: ana@example.org\r\nSubject: Short\r\n\r\nmeerkat\r\n",
+    ));
+    let (s, inbox) = text_setup(emails).await;
+    let all = candidates(&s.store, inbox, 20, &std::collections::HashSet::new()).expect("todo");
+    let fresh: Vec<_> = all
+        .iter()
+        .filter(|c| {
+            s.store
+                .jmap_row(c.id)
+                .expect("row")
+                .is_some_and(|r| r.email_id == "f1")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(fresh.len(), 1);
+    let fresh_id = fresh[0].id;
+    // The first batch leaves the fresh one out: the six only.
+    let (mut j, left) = {
+        use mailcrane_jmap::MAX_CALL_RESPONSE_BYTES;
+        for i in 0..6 {
+            s.server
+                .pad_email(&format!("o{i}"), MAX_CALL_RESPONSE_BYTES + 1);
+        }
+        let mut j = syncer(&s).await;
+        let six: Vec<_> = all.iter().filter(|c| c.id != fresh_id).cloned().collect();
+        let outcome = j.text_batch(&six).await.expect("text batch");
+        assert_eq!((outcome.saved, outcome.tried.len()), (4, 4));
+        let left: Vec<_> = six
+            .into_iter()
+            .filter(|c| !outcome.tried.contains(&c.id))
+            .collect();
+        (j, left)
+    };
+    assert_eq!(left.len(), 2);
+    let asks = text_value_asks(&s);
+    let mut todo = left;
+    todo.extend(fresh);
+    let outcome = j.text_batch(&todo).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (3, 3));
+    let new_asks = text_value_asks(&s);
+    assert_eq!(
+        new_asks.get(asks.len()..).expect("more asks"),
+        [TEXT_VALUE_MAX_BYTES as u64],
+        "one text call, for the fresh email"
+    );
+    assert_eq!(downloads(&s).await, 6);
+    assert_eq!(text_found(&s.store, inbox, "meerkat").len(), 1);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
+/// #3173: a known email deleted from the server before the next batch has
+/// no text, isn't asked for again, and is forgotten.
+#[tokio::test]
+async fn a_known_email_deleted_before_the_next_batch_has_no_text() {
+    let (s, inbox) = six_long_emails().await;
+    let (mut j, left) = six_over_the_cap_after_one_batch(&s, inbox).await;
+    for c in &left {
+        let row = s.store.jmap_row(c.id).expect("row").expect("a row");
+        s.server.forget_email(&row.email_id);
+    }
+    let asks = text_value_asks(&s);
+    let outcome = j.text_batch(&left).await.expect("text batch");
+    assert_eq!(outcome.tried.len(), 2);
+    assert_eq!(text_value_asks(&s), asks);
+    assert_eq!(downloads(&s).await, 6);
+    // Both have a state: the job has nothing left to ask for.
+    assert_eq!(unsearched(&s.store, inbox), 0, "no text, not asked again");
+    let found = SIX_WORDS
+        .iter()
+        .filter(|w| !text_found(&s.store, inbox, w).is_empty())
+        .count();
+    assert_eq!(found, 4, "the two deleted have no text");
+}
+
+/// #3173: a known email whose download fails for now is skipped for the
+/// run as before, and forgotten: asked for again, it starts from scratch.
+/// The failure ends the batch's downloads, so the other known email is left
+/// for later and stays known.
+#[tokio::test]
+async fn a_known_email_whose_download_fails_for_now_is_forgotten() {
+    let (s, inbox) = six_long_emails().await;
+    let (mut j, left) = six_over_the_cap_after_one_batch(&s, inbox).await;
+    let failing = s.store.jmap_row(left[0].id).expect("row").expect("a row");
+    s.server.fail_download(&failing.blob_id, 503);
+    let asks = text_value_asks(&s).len();
+    let outcome = j.text_batch(&left).await.expect("text batch");
+    assert_eq!(outcome.saved, 0);
+    assert_eq!(outcome.tried, [left[0].id], "skipped for the run");
+    assert_eq!(text_value_asks(&s).len(), asks);
+    assert_eq!(unsearched(&s.store, inbox), 2);
+    s.server.heal_download(&failing.blob_id);
+    let outcome = j.text_batch(&left).await.expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    // The failed one is asked for from scratch, the full ask and the
+    // smaller one; the other is still known and only downloaded.
+    assert_eq!(text_value_asks(&s).len(), asks + 2, "asked from scratch");
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
+/// #3173: the hook ending a batch before the first download leaves the
+/// known emails unasked and remembered: a later batch downloads them with
+/// no text call.
+#[tokio::test]
+async fn known_emails_stay_known_when_the_hook_ends_the_batch() {
+    use mailcrane_core::sync::TEXT_DOWNLOAD_MAX_BYTES;
+    let (s, inbox) = six_long_emails().await;
+    let (mut j, left) = six_over_the_cap_after_one_batch(&s, inbox).await;
+    let asks = text_value_asks(&s);
+    let outcome = j
+        .text_batch_between(&left, TEXT_DOWNLOAD_MAX_BYTES, &mut async || false)
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (0, 0));
+    assert_eq!(downloads(&s).await, 4);
+    let outcome = j
+        .text_batch_between(&left, TEXT_DOWNLOAD_MAX_BYTES, &mut async || true)
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert_eq!(text_value_asks(&s), asks);
+    assert_eq!(downloads(&s).await, 6);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
+/// #3173: a known email over the job's size limit has no text, is never
+/// downloaded, and is forgotten.
+#[tokio::test]
+async fn a_known_email_over_the_size_limit_is_not_downloaded() {
+    let (s, inbox) = six_long_emails().await;
+    let (mut j, left) = six_over_the_cap_after_one_batch(&s, inbox).await;
+    let asks = text_value_asks(&s);
+    let outcome = j
+        .text_batch_between(&left, 1024, &mut async || true)
+        .await
+        .expect("text batch");
+    assert_eq!((outcome.saved, outcome.tried.len()), (2, 2));
+    assert_eq!(text_value_asks(&s), asks);
+    assert_eq!(downloads(&s).await, 4);
+    assert_eq!(unsearched(&s.store, inbox), 0);
+}
+
 /// #2454 self-review: an email over the background download's size limit
 /// is never downloaded for its text, whatever the call cap: it has no
 /// text, as before #2454, and isn't asked for again.

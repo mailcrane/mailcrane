@@ -76,8 +76,16 @@ const TEXT_ONE_BY_ONE: usize = 4;
 /// How many emails whose text answer is over the call cap even at
 /// [`mailcrane_jmap::TEXT_VALUE_RETRY_BYTES`] are downloaded whole to index
 /// their text, per [`JmapSyncer::text_batch`] (#2454). The others keep no
-/// state and a later batch asks for them again.
+/// state in the store; the syncer remembers them, and a later batch of its
+/// run downloads them with no text call (#3173).
 const TEXT_BLOB_FALLBACKS: usize = 4;
+
+/// The most emails a syncer remembers as needing the download for their
+/// text ([`JmapSyncer::needs_text_download`], #3173). Its entries come only
+/// from the candidates the job passes, so a hostile server marking every
+/// email over the cap costs at most this many ids; past it, an email is
+/// asked for again as before #3173.
+const NEEDS_TEXT_DOWNLOAD_MAX: usize = 4096;
 
 /// The largest email the background job downloads to read its text when
 /// its text answer is over the call cap even at
@@ -210,6 +218,32 @@ pub struct JmapSyncer<'a> {
     /// The identities were refreshed in this syncer's job: one
     /// `Identity/changes` per sync, not one per step (#1661).
     identities_refreshed: bool,
+    /// Emails, with the email id each row held, whose text answer was over
+    /// the call cap even at [`mailcrane_jmap::TEXT_VALUE_RETRY_BYTES`] and
+    /// that a text batch left for a later one past its download slots
+    /// ([`TEXT_BLOB_FALLBACKS`]): a later batch of this syncer's run sends
+    /// them straight to the download, with no text `Email/get` (#3173). Not
+    /// stored: a new syncer asks again from scratch.
+    needs_text_download: HashMap<MessageId, String>,
+}
+
+/// How one email's text went through the download path of a text batch
+/// (#2454, #3173).
+enum TextDownload {
+    /// Indexed with this text, snippet and state.
+    Read(String, String, TextState),
+    /// Left for a later batch: no slot was free, or the hook ended the batch.
+    Deferred,
+    /// Refused, or failed for now: no state, and only this run skips it.
+    Skipped,
+}
+
+/// The download slots of one text batch: downloads done to read an email's
+/// text, and whether the hook ended the batch while they ran.
+#[derive(Default)]
+struct DownloadSlots {
+    used: usize,
+    hook_stopped: bool,
 }
 
 impl<'a> JmapSyncer<'a> {
@@ -244,6 +278,7 @@ impl<'a> JmapSyncer<'a> {
             config,
             sync,
             identities_refreshed: false,
+            needs_text_download: HashMap::new(),
         })
     }
 
@@ -548,6 +583,8 @@ impl<'a> JmapSyncer<'a> {
     /// whatever it answers, so the rows are written under it. An email over
     /// `max_size` bytes ([`TEXT_DOWNLOAD_MAX_BYTES`] for the background job)
     /// is never downloaded for its text: it has no text, as before #2454.
+    /// An email an earlier batch of this syncer left past its download slots
+    /// goes straight to the download, ahead of the text calls (#3173).
     pub async fn text_batch_between(
         &mut self,
         batch: &[super::prefetch::Candidate],
@@ -560,9 +597,25 @@ impl<'a> JmapSyncer<'a> {
             tried: batch.iter().map(|c| c.id).collect(),
         };
         let mut rows: Vec<(MessageId, String)> = Vec::new();
+        // Emails an earlier batch of this run found need the download for
+        // their text (#3173): they go straight to it, with no text call.
+        let mut known: Vec<(MessageId, String)> = Vec::new();
         for candidate in batch {
-            if let Some(row) = self.store.jmap_row(candidate.id)? {
-                rows.push((candidate.id, row.email_id));
+            let Some(row) = self.store.jmap_row(candidate.id)? else {
+                // The row is gone: nothing to remember it by.
+                self.needs_text_download.remove(&candidate.id);
+                continue;
+            };
+            match self.needs_text_download.get(&candidate.id) {
+                Some(email_id) if *email_id == row.email_id => {
+                    known.push((candidate.id, row.email_id));
+                }
+                // Row ids are reused (#517): another email now holds it.
+                Some(_) => {
+                    self.needs_text_download.remove(&candidate.id);
+                    rows.push((candidate.id, row.email_id));
+                }
+                None => rows.push((candidate.id, row.email_id)),
             }
         }
         let mut unasked: HashSet<MessageId> = HashSet::new();
@@ -573,12 +626,30 @@ impl<'a> JmapSyncer<'a> {
         let mut in_a_row: Vec<(MessageId, String)> = Vec::new();
         let mut fault: Option<JmapError> = None;
         let size = self.text_get_batch().max(1);
-        // Downloads done to read an email's text, and whether the hook ended
-        // the batch while they ran.
-        let mut downloads = 0usize;
-        let mut hook_stopped = false;
+        let mut slots = DownloadSlots::default();
+        for (message, email_id) in &known {
+            match self
+                .text_by_download(*message, email_id, max_size, &mut slots, &mut *between)
+                .await?
+            {
+                TextDownload::Read(text, snippet, state) => {
+                    if self.index_text_of(*message, email_id, &text, &snippet, state)? {
+                        outcome.saved = outcome.saved.saturating_add(1);
+                    }
+                }
+                TextDownload::Deferred => {
+                    unasked.insert(*message);
+                }
+                TextDownload::Skipped => {}
+            }
+        }
+        if slots.hook_stopped {
+            // Ended by the hook: no text call is made after it.
+            unasked.extend(rows.iter().map(|(m, _)| *m));
+            rows.clear();
+        }
         for (n, chunk) in rows.chunks(size).enumerate() {
-            if n > 0 && !between().await {
+            if (n > 0 || !known.is_empty()) && !between().await {
                 // Ended by the hook: the rest of the batch isn't asked for.
                 unasked.extend(rows.iter().skip(n.saturating_mul(size)).map(|(m, _)| *m));
                 break;
@@ -618,39 +689,17 @@ impl<'a> JmapSyncer<'a> {
                 }
                 let (text, snippet, state) = if reply.needs_download.contains(email_id) {
                     // Over the call cap whatever the size asked for (#2454):
-                    // read it from the message, for a few per batch. One
-                    // over `max_size` isn't downloaded and has no text, as
-                    // before #2454.
-                    let over_size = self
-                        .store
-                        .get_message_header(*message)?
-                        .is_some_and(|h| h.details.size > i64::from(max_size));
-                    if over_size {
-                        (String::new(), String::new(), TextState::NoText)
-                    } else {
-                        if hook_stopped || downloads >= TEXT_BLOB_FALLBACKS {
+                    // read it from the message, for a few per batch.
+                    match self
+                        .text_by_download(*message, email_id, max_size, &mut slots, &mut *between)
+                        .await?
+                    {
+                        TextDownload::Read(text, snippet, state) => (text, snippet, state),
+                        TextDownload::Deferred => {
                             unasked.insert(*message);
                             continue;
                         }
-                        if !between().await {
-                            hook_stopped = true;
-                            unasked.insert(*message);
-                            continue;
-                        }
-                        match self.text_from_download(*message, max_size).await? {
-                            Some(read) => {
-                                downloads = downloads.saturating_add(1);
-                                read
-                            }
-                            // Refused, or failed for now, for this email: no
-                            // state, and only this run skips it. It doesn't
-                            // use a slot, but ends the downloads of the batch
-                            // (#2454 review).
-                            None => {
-                                downloads = TEXT_BLOB_FALLBACKS;
-                                continue;
-                            }
-                        }
+                        TextDownload::Skipped => continue,
                     }
                 } else {
                     reply
@@ -660,14 +709,7 @@ impl<'a> JmapSyncer<'a> {
                         .map(super::text_index::jmap_text)
                         .unwrap_or((String::new(), String::new(), TextState::NoText))
                 };
-                let identity = mailcrane_store::RowIdentity::Jmap {
-                    account: self.account,
-                    email_id,
-                };
-                if self
-                    .store
-                    .index_text_part_for(*message, identity, &text, &snippet, state)?
-                {
+                if self.index_text_of(*message, email_id, &text, &snippet, state)? {
                     outcome.saved = outcome.saved.saturating_add(1);
                 }
             }
@@ -678,7 +720,7 @@ impl<'a> JmapSyncer<'a> {
             if let Some(e) = reply.stopped {
                 return Err(e.into());
             }
-            if hook_stopped {
+            if slots.hook_stopped {
                 unasked.extend(
                     rows.iter()
                         .skip(n.saturating_add(1).saturating_mul(size))
@@ -707,6 +749,83 @@ impl<'a> JmapSyncer<'a> {
         // against its cap (#2139 follow-up). Each batch asks for at least one.
         outcome.tried.retain(|id| !unasked.contains(id));
         Ok(outcome)
+    }
+
+    /// Writes the text of `message` while its row still holds `email_id`
+    /// (#503): whether it was written.
+    fn index_text_of(
+        &self,
+        message: MessageId,
+        email_id: &str,
+        text: &str,
+        snippet: &str,
+        state: TextState,
+    ) -> Result<bool, SyncError> {
+        let identity = mailcrane_store::RowIdentity::Jmap {
+            account: self.account,
+            email_id,
+        };
+        Ok(self
+            .store
+            .index_text_part_for(message, identity, text, snippet, state)?)
+    }
+
+    /// The download path of a text batch for `message`, whose text answer is
+    /// over the call cap whatever the size asked for (#2454). One over
+    /// `max_size` isn't downloaded and has no text, as before #2454. At most
+    /// [`TEXT_BLOB_FALLBACKS`] are downloaded per batch, each after the hook;
+    /// one left for a later batch is remembered in
+    /// [`Self::needs_text_download`], so that batch sends it straight here
+    /// (#3173). One read, or skipped for the run, is forgotten.
+    async fn text_by_download(
+        &mut self,
+        message: MessageId,
+        email_id: &str,
+        max_size: u32,
+        slots: &mut DownloadSlots,
+        between: &mut impl AsyncFnMut() -> bool,
+    ) -> Result<TextDownload, SyncError> {
+        let over_size = self
+            .store
+            .get_message_header(message)?
+            .is_some_and(|h| h.details.size > i64::from(max_size));
+        if over_size {
+            self.needs_text_download.remove(&message);
+            return Ok(TextDownload::Read(
+                String::new(),
+                String::new(),
+                TextState::NoText,
+            ));
+        }
+        if !slots.hook_stopped && slots.used < TEXT_BLOB_FALLBACKS && !between().await {
+            slots.hook_stopped = true;
+        }
+        if slots.hook_stopped || slots.used >= TEXT_BLOB_FALLBACKS {
+            if self.needs_text_download.len() < NEEDS_TEXT_DOWNLOAD_MAX
+                || self.needs_text_download.contains_key(&message)
+            {
+                self.needs_text_download
+                    .insert(message, email_id.to_owned());
+            }
+            return Ok(TextDownload::Deferred);
+        }
+        let read = self.text_from_download(message, max_size).await;
+        // Read, skipped for the run or an error for the batch: in each case
+        // the next ask for it starts from scratch, as before #3173.
+        self.needs_text_download.remove(&message);
+        match read? {
+            Some(read) => {
+                slots.used = slots.used.saturating_add(1);
+                Ok(TextDownload::Read(read.0, read.1, read.2))
+            }
+            // Refused, or failed for now, for this email: no state, and only
+            // this run skips it. It doesn't use a slot, but ends the
+            // downloads of the batch (#2454 review).
+            None => {
+                slots.used = TEXT_BLOB_FALLBACKS;
+                Ok(TextDownload::Skipped)
+            }
+        }
     }
 
     /// The text, snippet and state of `message`, read from its downloaded
