@@ -254,11 +254,16 @@ internal fun appendPage(
     return local + page.filter { seen.add(it.id) }
 }
 
-/** This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. */
+/**
+ * This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. [cut]
+ * when another query was typed meanwhile, even one typed back since, and the read stopped short (#3228 review): never
+ * set, as the list could shrink under the user; the search the typing starts reads its own.
+ */
 private class LocalRows(
     val rows: List<MessageSummary>,
     val read: Int,
     val more: Boolean,
+    val cut: Boolean = false,
 )
 
 /**
@@ -390,6 +395,9 @@ class SearchViewModel
          */
         private var shownUpTo = Int.MAX_VALUE
 
+        /** How many times another query was typed (#3228 review): a read begun before is cut short, even if typed back. */
+        private var typings = 0
+
         init {
             checkServer()
             // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
@@ -491,8 +499,12 @@ class SearchViewModel
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
-            // Nor with the last one's scroll position: a refresh reads everything until the list reports (#2176).
-            shownUpTo = Int.MAX_VALUE
+            // Nor with the last one's scroll position: a refresh reads everything until the list reports (#2176). A
+            // space typed is the same query, and its list stays where it is (#3228 self-review).
+            if (query.trim() != _state.value.query.trim()) {
+                shownUpTo = Int.MAX_VALUE
+                typings++
+            }
             // A new query starts without the last one's failure (#808 review).
             _state.update { it.withQuery(query).copy(filters = core.searchFilters(query), failed = false) }
             typing?.cancel()
@@ -582,7 +594,8 @@ class SearchViewModel
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
                     val startedAt = readFor(query)
-                    val localFound = findLocal(query, pagesFor(query))
+                    // A read cut short by typing is as one that failed: the rows shown stay (#3228 review).
+                    val localFound = findLocal(query) { pagesFor(query) }?.takeUnless { it.cut }
                     val local = localFound?.rows
                     val ids = found.matches.map { it.id }
                     val before = _state.value
@@ -595,8 +608,10 @@ class SearchViewModel
                     // The headers just stored have no text yet: they count as unsearched too.
                     val (unsearched, dropped, indexing) = unsearchedHint(query)
                     var shorter = false
+                    var outgrown = false
                     _state.update {
                         shorter = false
+                        outgrown = false
                         // The rows listed now with these matches, the last answer's left out: a page added while
                         // this was merged stays (#2135 self-review).
                         val listed = it.results.orEmpty().filter { r -> r.id !in it.serverIds }
@@ -610,8 +625,13 @@ class SearchViewModel
                             // A page was added while this read the local results (#2135): its rows stay, with these
                             // matches, and the local search reads them all again, so a failed read still lists the
                             // matches (#2135 self-review).
-                            localFound != null && it.resultsQuery == query && it.localRead > startedAt -> {
+                            // So was the list scrolled past what this read (#3166): it stays, and is read again
+                            // as far as it now shows.
+                            localFound != null &&
+                                it.resultsQuery == query &&
+                                (it.localRead > startedAt || it.outgrew(query, localFound)) -> {
                                 shorter = true
+                                outgrown = it.localRead <= startedAt
                                 it.copy(
                                     searchingServer = false,
                                     serverSearched = found.asked,
@@ -645,7 +665,7 @@ class SearchViewModel
                             }
                         }
                     }
-                    if (shorter) searchLocal(query)
+                    if (shorter) searchLocal(query, outgrown)
                 }
         }
 
@@ -855,17 +875,27 @@ class SearchViewModel
             viewModelScope.launch { searchLocal(query) }
         }
 
-        private suspend fun searchLocal(query: String) {
+        /**
+         * Reads this device's results for [query] and lists them. [outgrown]: this is already the read again of one
+         * the list scrolled past (#3166 self-review); if the list outgrows it too, it is set, and paging reads on,
+         * so scrolling on during a refresh can't keep it reading from the first page.
+         */
+        private suspend fun searchLocal(
+            query: String,
+            outgrown: Boolean = false,
+        ) {
             if (query.isBlank()) {
                 _state.update { it.copy(results = null, drafts = emptyList(), failed = false, moreResults = false) }
                 return
             }
             val startedAt = readFor(query.trim())
-            val read = findLocal(query, pagesFor(query.trim()))
+            val read = findLocal(query) { pagesFor(query.trim()) }
             if (read == null) {
                 failedFor(query)
                 return
             }
+            // Cut short by typing (#3228 review): the search the typing started lists its own rows.
+            if (read.cut) return
             val found = read.rows
             // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves,
             // and one its filters no longer keep is hidden but kept, to show again when they do (#1339 review).
@@ -881,15 +911,20 @@ class SearchViewModel
             val (unsearched, dropped, indexing) = unsearchedHint(query.trim())
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
             var shorter = false
+            var again = outgrown
             _state.update {
                 shorter = false
+                again = outgrown
                 when {
                     it.query.trim() != query.trim() -> it
                     // A fresh list per answer, so identity tells a newer one even with the same ids.
                     it.serverIds !== asked && (asked.isNotEmpty() || it.serverIds.isNotEmpty()) -> it
-                    // A page was added while this read (#2135): its rows stay, and the search reads as many again.
-                    it.resultsQuery == query.trim() && it.localRead > startedAt -> {
+                    // A page was added while this read (#2135), or the list was scrolled past what it read (#3166):
+                    // its rows stay, and the search reads as far as the list now reaches.
+                    it.resultsQuery == query.trim() &&
+                        (it.localRead > startedAt || (!outgrown && it.outgrew(query.trim(), read))) -> {
                         shorter = true
+                        again = outgrown || it.localRead <= startedAt
                         it
                     }
                     else ->
@@ -905,7 +940,7 @@ class SearchViewModel
                             ).readLocal(read)
                 }
             }
-            if (shorter) searchLocal(query)
+            if (shorter) searchLocal(query, again)
         }
 
         /**
@@ -972,21 +1007,25 @@ class SearchViewModel
 
         /**
          * This device's results for [query], at least [upTo] rows of them where there are as many (#2135), or null
-         * when they couldn't be read.
+         * when they couldn't be read. [upTo] is asked after each page, so a list scrolled on meanwhile is read as far
+         * (#3166). Another query typed meanwhile ends the read after its page, [LocalRows.cut]: the bound, reset for
+         * the new query, would read every page paged in (#3228 review).
          */
         private suspend fun findLocal(
             query: String,
-            upTo: Int,
+            upTo: () -> Int,
         ): LocalRows? {
             val rows = mutableListOf<MessageSummary>()
             val seen = HashSet<Long>()
             var read = 0
+            val typed = typings
             while (true) {
                 val page = pageOf(query, read) ?: return null
                 read += page.size
                 page.filterTo(rows) { seen.add(it.id) }
                 val more = page.size == LIMIT
-                if (!more || read >= upTo) return LocalRows(rows, read, more)
+                if (more && typings != typed) return LocalRows(rows, read, more, cut = true)
+                if (!more || read >= upTo()) return LocalRows(rows, read, more)
             }
         }
 
@@ -1011,12 +1050,24 @@ class SearchViewModel
          * on screen, [onShown]; unreported, all that was read); one page for another query. The rest is read again as
          * the list nears its end.
          */
-        private fun pagesFor(query: String): Int {
-            val now = _state.value
+        private fun pagesFor(
+            query: String,
+            now: SearchState = _state.value,
+        ): Int {
             if (now.resultsQuery != query) return LIMIT
             val wanted = (shownUpTo.toLong() + 1 + 2L * LIMIT - 1) / LIMIT * LIMIT
             return maxOf(minOf(now.localRead.toLong(), wanted).toInt(), LIMIT)
         }
+
+        /**
+         * Whether [read], begun before the list scrolled on, stops short of what a read now would reach while more
+         * rows exist (#3166): set as it is, the list would shrink under the user, back to where they were when it
+         * began.
+         */
+        private fun SearchState.outgrew(
+            query: String,
+            read: LocalRows,
+        ): Boolean = read.more && read.read < pagesFor(query, this)
 
         /** How many rows of [query]'s results are read now: what a search again compares to see a page added (#2135). */
         private fun readFor(query: String): Int {
