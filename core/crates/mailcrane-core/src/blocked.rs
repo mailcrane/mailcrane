@@ -17,7 +17,7 @@
 
 use crate::actions::{
     apply_undoable_action, apply_undoable_bulk_action, undo_bulk, Action, ActionError, Applied,
-    BulkUndo, MAX_BULK,
+    MAX_BULK,
 };
 use crate::events::EventListener;
 use mailcrane_store::TrustKind;
@@ -339,7 +339,8 @@ pub struct BlockChoice {
     pub messages: Vec<MessageId>,
 }
 
-/// What [`block_many`] did, and what [`undo_block`] takes back.
+/// What [`block_many`] did. Its Undo is [`undo_bulk`] of `messages`, then
+/// [`unblock`] of each entry in `added`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockedMany {
     /// The entries that are new: one blocked before isn't in it, so Undo
@@ -442,45 +443,16 @@ fn take_back(
     store: &Store,
     done: &BlockedMany,
     listener: &dyn EventListener,
-) -> Result<BulkUndo, BlockError> {
+) -> Result<(), BlockError> {
+    // Each is tried even when another fails: as little as possible stays.
+    let mut result = undo_bulk(store, &done.messages, listener)
+        .map(|_| ())
+        .map_err(BlockError::from);
     for e in &done.added {
-        store.unblock_sender(e.account, e.kind, &e.value)?;
+        let removed = store.unblock_sender(e.account, e.kind, &e.value);
+        result = result.and(removed.map(|_| ()).map_err(BlockError::from));
     }
-    Ok(undo_bulk(store, &done.messages, listener)?)
-}
-
-/// Undo of [`block_many`]: unblocks what it added and takes back the moves
-/// that haven't been sent to the server yet. The senders are unblocked even
-/// when it is too late for the moves.
-pub fn undo_block(
-    store: &Store,
-    done: &BlockedMany,
-    listener: &dyn EventListener,
-) -> Result<BulkUndo, BlockError> {
-    let undone = take_back(store, done, listener)?;
-    let mut checked: Vec<AccountId> = Vec::new();
-    for e in &done.added {
-        if !checked.contains(&e.account) {
-            checked.push(e.account);
-            server_check_soon(store, e.account);
-        }
-    }
-    Ok(undone)
-}
-
-/// Undo of [`unblock`]: puts the entry back as it was, with the time it was
-/// first made (`created_at`), so it keeps its place in the list.
-pub fn restore(store: &Store, entry: &BlockEntry, created_at: i64) -> Result<(), BlockError> {
-    let value = normalize(entry.kind, &entry.value).ok_or(BlockError::Invalid)?;
-    if let Some(e) = refusal(store, entry.kind, &value)? {
-        return Err(e);
-    }
-    match store.block_sender(entry.account, entry.kind, &value, created_at)? {
-        BlockInsert::Added => server_check_soon(store, entry.account),
-        BlockInsert::AlreadyThere => {}
-        BlockInsert::Full => return Err(BlockError::TooMany),
-    }
-    Ok(())
+    result
 }
 
 /// An entry as the user reads it: the domain in Unicode, but only when that

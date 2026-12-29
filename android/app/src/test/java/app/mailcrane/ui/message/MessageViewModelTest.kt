@@ -7,6 +7,12 @@ import app.mailcrane.core.AttachmentFailure
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
+import app.mailcrane.core.BlockApplied
+import app.mailcrane.core.BlockCandidate
+import app.mailcrane.core.BlockChoice
+import app.mailcrane.core.BlockFailure
+import app.mailcrane.core.BlockedEntry
+import app.mailcrane.core.BlockedSenderKind
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
@@ -49,6 +55,7 @@ import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.first
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.messagelist.BlockedUndo
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
@@ -171,12 +178,41 @@ private val LABELS = PrintLabels("Subject", "From", "To", "Cc", "Date", "2 Mar 2
 
 private val HTML_LINKS = listOf(LinkText("https://example.net/login", "https://example.com/login"))
 
+/** #3025: the open message's sender, as the core offers to block them. */
+private val SENDER = BlockCandidate(9, "ana@example.org", "ana@example.org", "example.org", "example.org", listOf(ID))
+private val BLOCK_SENDER = BlockChoice(9, BlockedSenderKind.ADDRESS, "ana@example.org", listOf(ID))
+
+private fun blockApplied(waking: UInt = 0u) =
+    BlockApplied(
+        listOf(9),
+        listOf(ID),
+        listOf(BlockedEntry(9, BlockedSenderKind.ADDRESS, "ana@example.org")),
+        waking,
+    )
+
 private class FakeMessageCore(
     var downloaded: Boolean = true,
     var seen: Boolean = false,
     var remoteBlocked: UInt = 2u,
     var plain: Boolean = false,
 ) : MessageCore {
+    /** #3025: "Block sender" for the open message. */
+    var blockFailure: BlockFailure? = null
+    var blockWaking = 0u
+    val blockCalls = mutableListOf<List<BlockChoice>>()
+    val candidateReads = mutableListOf<BulkSelection>()
+
+    override suspend fun blockCandidates(selection: BulkSelection): List<BlockCandidate> {
+        candidateReads += selection
+        return listOf(SENDER)
+    }
+
+    override suspend fun blockSenders(choices: List<BlockChoice>): BlockApplied {
+        blockCalls += choices
+        blockFailure?.let { throw it }
+        return blockApplied(blockWaking)
+    }
+
     // Runs while a save is under way, before the file is written (#526).
     var duringSave: () -> Unit = {}
 
@@ -3132,6 +3168,42 @@ class MessageViewModelTest {
             assertTrue("not the held path", core.swiped.isEmpty())
             assertNull(handOff.pending.value)
             assertNull("the question is gone", vm.confirmForGood.value)
+        }
+
+    @Test
+    fun blockingTheSenderLeavesAndHandsOneUndoToTheList() =
+        runTest {
+            val core = FakeMessageCore()
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            vm.readBlockCandidates(detail(MessageBody.NotDownloaded))
+            assertEquals(listOf(SENDER), vm.blockCandidates.value)
+            assertEquals(listOf(ID), core.candidateReads.single().messageIds)
+            vm.block(listOf(BLOCK_SENDER))
+            // A second tap while leaving does nothing.
+            vm.block(listOf(BLOCK_SENDER))
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(listOf(listOf(BLOCK_SENDER)), core.blockCalls)
+            val blocked = BlockedUndo(blockApplied(), 1, BlockedSenderKind.ADDRESS, "ana@example.org")
+            // As the sender's account, whichever list it goes back to.
+            assertEquals(
+                HandedUndo(UndoOffer(ID, SwipeAction.DELETE, 1_000L, blocked), 9L),
+                handOff.pending.value,
+            )
+        }
+
+    @Test
+    fun aRefusedBlockSaysWhyAndStays() =
+        runTest {
+            val core = FakeMessageCore().apply { blockFailure = BlockFailure.NoTrash() }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, handOff = handOff)
+            vm.block(listOf(BLOCK_SENDER))
+            assertEquals(MessageEffect.BlockRefused(R.string.block_sender_no_trash), vm.effects.first())
+            assertNull(handOff.pending.value)
+            // Not stuck: it can be tried again.
+            vm.block(listOf(BLOCK_SENDER))
+            assertEquals(2, core.blockCalls.size)
         }
 
     @Test

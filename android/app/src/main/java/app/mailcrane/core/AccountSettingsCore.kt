@@ -87,6 +87,16 @@ interface AccountSettingsCore {
         value: String,
     ): Unit = throw TrustedImagesFailure.Storage()
 
+    /** The senders account [accountId] blocks (#3025), oldest first. @throws BlockFailure */
+    suspend fun listBlockedSenders(accountId: Long): List<BlockedSenderInfo> = emptyList()
+
+    /** Stops blocking [value] for account [accountId] (#3025); one already gone is no failure. @throws BlockFailure */
+    suspend fun unblockSender(
+        accountId: Long,
+        kind: BlockedSenderKind,
+        value: String,
+    ): Unit = throw BlockFailure.Storage()
+
     /** The outside-recipient note and Reply all settings (#3020). A fake without them fails, so their row is left out. */
     suspend fun getRecipientChecks(accountId: Long): RecipientCheckSettings = throw SettingsFailure.Storage()
 
@@ -184,6 +194,17 @@ class UniffiAccountSettingsCore(
         kind: TrustKind,
         value: String,
     ) = withContext(io) { trustImageSender(dbPath, accountId, kind, value) }
+
+    override suspend fun listBlockedSenders(accountId: Long): List<BlockedSenderInfo> =
+        withContext(io) { listBlockedSenders(dbPath, accountId) }
+
+    override suspend fun unblockSender(
+        accountId: Long,
+        kind: BlockedSenderKind,
+        value: String,
+    ) {
+        withContext(io) { unblockSender(dbPath, accountId, kind, value) }
+    }
 
     override suspend fun getRecipientChecks(accountId: Long): RecipientCheckSettings =
         withContext(io) { getRecipientChecks(dbPath, accountId) }

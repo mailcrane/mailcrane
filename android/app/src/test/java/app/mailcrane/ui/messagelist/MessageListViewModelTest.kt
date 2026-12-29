@@ -4,6 +4,12 @@ import app.mailcrane.R
 import app.mailcrane.core.AccountSyncFailure
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.ActionKind
+import app.mailcrane.core.BlockApplied
+import app.mailcrane.core.BlockCandidate
+import app.mailcrane.core.BlockChoice
+import app.mailcrane.core.BlockFailure
+import app.mailcrane.core.BlockedEntry
+import app.mailcrane.core.BlockedSenderKind
 import app.mailcrane.core.BulkApplied
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.BulkUndo
@@ -35,6 +41,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -76,6 +84,21 @@ private fun summary(id: Long) =
         isFlagged = false,
         hasAttachments = false,
     )
+
+private fun applied(
+    choices: List<BlockChoice>,
+    waking: UInt = 0u,
+) = BlockApplied(
+    accountIds = choices.map { it.accountId }.distinct(),
+    messageIds = choices.flatMap { it.messageIds },
+    added = choices.map { BlockedEntry(it.accountId, it.kind, it.value) },
+    skippedWaking = waking,
+)
+
+private val ANN = BlockCandidate(1, "ann@example.org", "ann@example.org", "example.org", "example.org", listOf(3L, 2L))
+private val BOB = BlockCandidate(1, "bob@example.com", "bob@example.com", "example.com", "example.com", listOf(1L))
+private val BLOCK_ANN = BlockChoice(1, BlockedSenderKind.ADDRESS, "ann@example.org", listOf(3L, 2L))
+private val BLOCK_BOBS = BlockChoice(1, BlockedSenderKind.DOMAIN, "example.com", listOf(1L))
 
 /** A folder of [stored] messages (newest = highest id) and [onServer] more that `loadOlder` can fetch. */
 private class FakeMailbox(
@@ -250,6 +273,35 @@ private class FakeMailbox(
             deletedForGood,
             skippedWaking,
         )
+    }
+
+    /** #3025: what "Block sender" offers and answers. */
+    var candidates: List<BlockCandidate> = emptyList()
+    val candidateReads = mutableListOf<BulkSelection>()
+    val blockCalls = mutableListOf<List<BlockChoice>>()
+    var blockFailure: BlockFailure? = null
+    var blockGate: CompletableDeferred<Unit>? = null
+    var blockWaking = 0u
+    val undoBlockCalls = mutableListOf<BlockApplied>()
+    var undoBlockResult = BulkUndo(1u, 0u)
+    var undoBlockFailure: BlockFailure? = null
+
+    override suspend fun blockCandidates(selection: BulkSelection): List<BlockCandidate> {
+        candidateReads += selection
+        return candidates
+    }
+
+    override suspend fun blockSenders(choices: List<BlockChoice>): BlockApplied {
+        blockCalls += choices
+        blockGate?.await()
+        blockFailure?.let { throw it }
+        return applied(choices, blockWaking)
+    }
+
+    override suspend fun undoBlock(applied: BlockApplied): BulkUndo {
+        undoBlockCalls += applied
+        undoBlockFailure?.let { throw it }
+        return undoBlockResult
     }
 
     val undoBulkCalls = mutableListOf<List<Long>>()
@@ -1878,4 +1930,131 @@ class MessageListViewModelTest {
             vm.undo(2)
             assertEquals(listOf(2L), core.undoAsked)
         }
+
+    // #3025: Block sender from the selection.
+
+    private fun TestScope.blockingList(core: FakeMailbox): MessageListViewModel {
+        core.candidates = listOf(ANN)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.followBlockCandidates() }
+        vm.toggleMessage(3)
+        vm.toggleMessage(2)
+        return vm
+    }
+
+    @Test
+    fun blockCandidatesFollowTheSelection() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = blockingList(core)
+            assertEquals(listOf(ANN), vm.blockCandidates.value)
+            assertEquals(
+                setOf(3L, 2L),
+                core.candidateReads
+                    .last()
+                    .messageIds
+                    .toSet(),
+            )
+            val reads = core.candidateReads.size
+            vm.clearSelection()
+            assertTrue("nobody to block", vm.blockCandidates.value.isEmpty())
+            assertEquals("nothing read without a selection", reads, core.candidateReads.size)
+        }
+
+    @Test
+    fun blockingASenderTrashesTheirMessagesAndOneUndoTakesBothBack() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = blockingList(core)
+            vm.block(listOf(BLOCK_ANN))
+            assertEquals(listOf(listOf(BLOCK_ANN)), core.blockCalls)
+            assertFalse("selection ends", vm.state.value.selecting)
+            val offer = vm.bulkOffer()
+            assertEquals(listOf(3L, 2L), offer.messageIds)
+            assertEquals(
+                BlockedUndo(applied(listOf(BLOCK_ANN)), 1, BlockedSenderKind.ADDRESS, "ann@example.org"),
+                offer.blocked,
+            )
+            vm.undoOnce(offer)
+            vm.undoOnce(offer)
+            assertEquals("once", listOf(applied(listOf(BLOCK_ANN))), core.undoBlockCalls)
+            assertTrue("not the plain undo, which would leave them blocked", core.undoBulkCalls.isEmpty())
+            assertNull(vm.undoOffer.value)
+        }
+
+    @Test
+    fun aRefusedBlockSaysWhyAndChangesNothing() =
+        runTest {
+            val texts =
+                mapOf(
+                    BlockFailure.NoTrash() to R.string.block_sender_no_trash,
+                    BlockFailure.OwnAddress() to R.string.block_sender_own_address,
+                    BlockFailure.SharedDomain() to R.string.block_sender_shared_domain,
+                    BlockFailure.TooMany() to R.string.block_sender_too_many,
+                    BlockFailure.Invalid() to R.string.block_sender_invalid,
+                    BlockFailure.Messages() to R.string.block_sender_messages_gone,
+                    BlockFailure.Storage() to R.string.block_sender_failed,
+                )
+            for ((failure, text) in texts) {
+                val core = FakeMailbox(stored = 3).apply { blockFailure = failure }
+                val vm = blockingList(core)
+                vm.block(listOf(BLOCK_ANN))
+                assertEquals("$failure", text, vm.notices.first())
+                assertNull("no Undo", vm.undoOffer.value)
+                assertTrue("still selected", vm.state.value.selecting)
+                // It can be tried again.
+                vm.block(listOf(BLOCK_ANN))
+                assertEquals(2, core.blockCalls.size)
+            }
+        }
+
+    @Test
+    fun aSecondBlockWhileTheFirstRunsIsIgnored() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { blockGate = CompletableDeferred() }
+            val vm = blockingList(core)
+            vm.block(listOf(BLOCK_ANN))
+            vm.block(listOf(BLOCK_ANN))
+            core.blockGate?.complete(Unit)
+            assertEquals(1, core.blockCalls.size)
+        }
+
+    @Test
+    fun messagesThatAreWakingStayAndItSaysSo() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { blockWaking = 1u }
+            val vm = blockingList(core)
+            vm.block(listOf(BLOCK_ANN))
+            assertEquals(R.string.bulk_skipped_waking, vm.notices.first())
+        }
+
+    @Test
+    fun anUndoOfABlockSaysWhatItCouldNotDo() =
+        runTest {
+            val cases =
+                listOf(
+                    BulkUndo(0u, 2u) to R.string.block_sender_undo_too_late,
+                    BulkUndo(1u, 1u) to R.string.bulk_undo_partly_late,
+                    null to R.string.block_sender_undo_failed,
+                )
+            for ((result, text) in cases) {
+                val core = FakeMailbox(stored = 3)
+                if (result == null) core.undoBlockFailure = BlockFailure.Storage() else core.undoBlockResult = result
+                val vm = blockingList(core)
+                vm.block(listOf(BLOCK_ANN))
+                vm.undoOnce(vm.bulkOffer())
+                assertEquals("$result", text, vm.notices.first())
+            }
+        }
+
+    @Test
+    fun theSnackbarNamesOneSenderOrDomainAndCountsSeveral() {
+        val idn = BlockCandidate(1, "a@xn--bcher-kva.example", "a@bücher.example", null, null, listOf(1L))
+        val blockIdn = BlockChoice(1, BlockedSenderKind.ADDRESS, idn.address, idn.messageIds)
+        assertEquals("a@bücher.example", blockedUndo(applied(listOf(blockIdn)), listOf(blockIdn), listOf(idn)).display)
+        val domain = blockedUndo(applied(listOf(BLOCK_BOBS)), listOf(BLOCK_BOBS), listOf(ANN, BOB))
+        assertEquals("example.com", domain.display)
+        assertEquals(BlockedSenderKind.DOMAIN, domain.kind)
+        assertEquals(2, blockedUndo(applied(emptyList()), listOf(BLOCK_ANN, BLOCK_BOBS), listOf(ANN, BOB)).count)
+    }
 }

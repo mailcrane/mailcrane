@@ -122,6 +122,7 @@ import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.accountLabels
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.takesHandedFor
+import app.mailcrane.ui.messagelist.undoBlocked
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrDirection
 import dagger.assisted.Assisted
@@ -378,7 +379,15 @@ class SearchViewModel
         val notices = PendingEvents<Int>()
 
         // The reader opened from a result hands its Undo here, as it does to the list (#1369).
-        private val offers = HandedUndoOffers(handOff, clock) { if (it is UndoOffer) undo(it.messageId) }
+        private val offers =
+            HandedUndoOffers(handOff, clock) {
+                val blocked = it.blocked
+                if (blocked != null) {
+                    undoBlocked(core, blocked, notices)
+                } else if (it is UndoOffer) {
+                    undo(it.messageId)
+                }
+            }
 
         /** The Undo on offer for a result archived or deleted in the reader, shown for its time left. */
         val undoOffer: StateFlow<ListUndoOffer?> = offers.offer

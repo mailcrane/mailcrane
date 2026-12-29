@@ -156,6 +156,7 @@ import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.swipeA11yLabel
 import app.mailcrane.ui.messagelist.swipeActions
 import app.mailcrane.ui.messagelist.swipeCoreAction
+import app.mailcrane.ui.messagelist.undoBlocked
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -531,7 +532,13 @@ class ConversationViewModel
         fun undoOnce(offer: UndoOffer) {
             if (!undone.add(offer)) return
             offerDone(offer)
-            undo(offer.messageId)
+            val blocked = offer.blocked
+            if (blocked == null) {
+                undo(offer.messageId)
+            } else {
+                // The message is back, as in [undo]: its card must not wait out the hold's timer.
+                undoBlocked(core, blocked, notices) { if (offer.messageId !in acting) release(offer.messageId) }
+            }
         }
 
         /**
@@ -1928,10 +1935,10 @@ internal suspend fun cardEffect(
         is MessageEffect.AttachmentNotSaved,
         -> notify(resources.getString(attachmentNoticeText(effect)))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
-        // actions are the full reader's: nothing here sends them.
+        // actions, Block sender (#3025) among them, are the full reader's: nothing here sends them.
         MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
         is MessageEffect.OpenUnsubscribePage, is MessageEffect.Share, is MessageEffect.Print,
-        MessageEffect.TrustFailed,
+        MessageEffect.TrustFailed, is MessageEffect.BlockRefused,
         -> {}
     }
 }

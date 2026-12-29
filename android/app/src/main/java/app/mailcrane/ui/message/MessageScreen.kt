@@ -149,6 +149,8 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.parseMailto
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.messagelist.BlockSenderSheet
+import app.mailcrane.ui.messagelist.accountLabels
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.messagelist.shownSubject
 import app.mailcrane.ui.text.StripBidiOnCopy
@@ -335,6 +337,7 @@ fun MessageScreen(
             is MessageEffect.Left -> left(effect.messageId)
             is MessageEffect.ActionRefused ->
                 snackbar.showSnackbar(resources.getString(actionRefusalText(effect.reason)))
+            is MessageEffect.BlockRefused -> snackbar.showSnackbar(resources.getString(effect.text))
             // The prefill carries the message's own account (#1785), set when the effect was made.
             is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
             is MessageEffect.OpenAttachment ->
@@ -416,6 +419,22 @@ fun MessageScreen(
             on = ready.message.colourFlags.toSet(),
             onToggle = viewModel::setColourFlag,
             onDismiss = { colouring = false },
+        )
+    }
+    // "Block sender" (#3025), from the menu or the sender's details; gone with the message, as the colours above.
+    val blockCandidates by viewModel.blockCandidates.collectAsStateWithLifecycle()
+    var blocking by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(viewModel, ready?.message?.id) { ready?.message?.let { viewModel.readBlockCandidates(it) } }
+    LaunchedEffect(ready == null) { if (ready == null) blocking = false }
+    if (blocking && ready != null && blockCandidates.isNotEmpty()) {
+        BlockSenderSheet(
+            candidates = blockCandidates,
+            accountNames = remember(accounts) { accountLabels(accounts) },
+            onBlock = {
+                blocking = false
+                viewModel.block(it)
+            },
+            onDismiss = { blocking = false },
         )
     }
     val askNotifications = rememberNotificationPermissionRequest()
@@ -500,6 +519,7 @@ fun MessageScreen(
                 onMove = viewModel::moveTo,
                 onSnooze = { snoozing = true },
                 onColourFlags = { colouring = true },
+                onBlockSender = { blocking = true }.takeIf { blockCandidates.isNotEmpty() },
                 // Share and Print need the body (#1407): hidden until it's downloaded.
                 onShare = viewModel::share.takeIf { downloaded },
                 onPrint =
@@ -689,6 +709,8 @@ fun MessageContent(
                         plainShown = shownPlain,
                         onShowMorePlain = showMorePlain,
                         onUnlockBody = onUnlockBody,
+                        // Moves the message to Trash: not while a wake locks this copy, as in the menu.
+                        onBlockSender = actions.onBlockSender.takeUnless { state.snooze?.copyLocked == true },
                     )
             }
         }
@@ -719,6 +741,7 @@ private fun Message(
     onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
     /** The crypto banner's Unlock (#2764): null offers none. */
     onUnlockBody: (() -> Unit)? = null,
+    onBlockSender: (() -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -743,6 +766,7 @@ private fun Message(
             plainShown = plainShown,
             onShowMorePlain = onShowMorePlain,
             onUnlockBody = onUnlockBody,
+            onBlockSender = onBlockSender,
         )
     }
 }
@@ -796,9 +820,11 @@ internal fun MessageBodyContent(
     onShowMorePlain: (Long, Boolean) -> Unit = { _, _ -> },
     /** The crypto banner's Unlock (#2764): null offers none. */
     onUnlockBody: (() -> Unit)? = null,
+    /** "Block sender" in the sender's details (#3025); null, as in a conversation's card, shows none. */
+    onBlockSender: (() -> Unit)? = null,
 ) {
     val message = state.message
-    Headers(message, headerExpanded) { onToggleHeader(message.id) }
+    Headers(message, headerExpanded, onBlockSender) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
     // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
     if (CryptoUi.enabled) CryptoBanner(cryptoBannerFor(message), onUnlockBody)
@@ -903,6 +929,8 @@ internal fun MessageBodyContent(
 internal fun Headers(
     message: MessageDetail,
     expanded: Boolean,
+    /** Offered under the sender when expanded (#3025); null hides it. */
+    onBlockSender: (() -> Unit)? = null,
     onToggle: () -> Unit,
 ) {
     val locale = LocalConfiguration.current.locales[0]
@@ -933,6 +961,11 @@ internal fun Headers(
             )
         }
         SenderRow(message, expanded, onToggle)
+        if (expanded && onBlockSender != null) {
+            TextButton(onClick = onBlockSender, modifier = Modifier.testTag(HEADER_BLOCK_SENDER)) {
+                Text(stringResource(R.string.block_sender_action))
+            }
+        }
         if (message.to.isNotEmpty()) {
             HeaderLine(
                 stringResource(R.string.message_header_to),
@@ -2069,6 +2102,9 @@ internal const val MESSAGE_HEADER = "message-header"
 internal const val MESSAGE_PRIORITY = "message-priority"
 internal const val SENDER_ADDRESS = "sender-address"
 internal const val HEADER_TOGGLE = "header-toggle"
+
+/** "Block sender" in the header's details (#3025). */
+internal const val HEADER_BLOCK_SENDER = "header-block-sender"
 
 /** The open message's scrolling column: the header, the banners, the body and the attachments (#1361). */
 internal const val MESSAGE_SCROLL = "message-scroll"

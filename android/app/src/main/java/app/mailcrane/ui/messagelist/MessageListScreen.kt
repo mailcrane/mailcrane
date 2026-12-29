@@ -283,6 +283,22 @@ fun MessageListScreen(
             onDismiss = { colouring = false },
         )
     }
+    // "Block sender" for the selection (#3025): the sheet goes with the selection, and with its last sender.
+    val blockCandidates by viewModel.blockCandidates.collectAsStateWithLifecycle()
+    LaunchedEffect(viewModel) { viewModel.followBlockCandidates() }
+    var blocking by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.selecting) { if (!state.selecting) blocking = false }
+    if (blocking && state.selecting && blockCandidates.isNotEmpty()) {
+        BlockSenderSheet(
+            candidates = blockCandidates,
+            accountNames = accountLabels,
+            onBlock = {
+                blocking = false
+                viewModel.block(it)
+            },
+            onDismiss = { blocking = false },
+        )
+    }
     val selection =
         SelectionHandlers(
             onToggleMessage = viewModel::toggleMessage,
@@ -291,6 +307,7 @@ fun MessageListScreen(
             onAction = viewModel::bulk,
             onMove = { viewModel.startMove(folders) },
             onColourFlags = { colouring = true },
+            onBlockSender = { blocking = true }.takeIf { blockCandidates.isNotEmpty() },
             onDragStart = viewModel::startDragSelect,
             onDragTo = viewModel::dragSelectTo,
             onDragEnd = viewModel::endDragSelect,
@@ -880,7 +897,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
     }
 
 /**
- * Shows [offer]: "Archived · Undo", "Deleted · Undo" or "3 archived · Undo" for [timeLeftMs] at most; true
+ * Shows [offer]: "Archived · Undo", "Deleted · Undo", "Blocked ann@example.org · Undo" or "3 archived · Undo" for [timeLeftMs] at most; true
  * if Undo was tapped.
  */
 internal suspend fun showListUndo(
@@ -889,13 +906,16 @@ internal suspend fun showListUndo(
     offer: ListUndoOffer,
     timeLeftMs: Long,
 ): Boolean {
+    val blocked = offer.blocked
     val text =
-        when (offer) {
-            is UndoOffer ->
+        when {
+            blocked != null -> blockedText(resources, blocked)
+            offer is UndoOffer ->
                 resources.getString(
                     if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived,
                 )
-            is BulkUndoOffer -> {
+            else -> {
+                offer as BulkUndoOffer
                 val count = offer.messageIds.size
                 resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
             }

@@ -584,7 +584,11 @@ fn block_many_moves_from_every_folder_and_undo_takes_all_back() {
     assert!(f.visible(f.inbox).is_empty());
     assert!(f.visible(sub).is_empty());
 
-    let undone = undo_block(&f.store, &done, &NoListener).expect("undo");
+    // Undo, as the app makes it from the two calls.
+    let undone = undo_bulk(&f.store, &done.messages, &NoListener).expect("undo");
+    for e in &done.added {
+        unblock(&f.store, e.account, e.kind, &e.value).expect("unblock");
+    }
     assert_eq!((undone.undone, undone.too_late), (3, 0));
     assert_eq!(f.visible(f.inbox), [1, 3]);
     assert_eq!(f.visible(sub), [2]);
@@ -631,6 +635,38 @@ fn block_many_is_all_or_nothing() {
     assert_eq!(f.store.count_pending_ops(f.account).expect("ops"), 0);
 }
 
+/// The second account's move fails after the first account's messages have
+/// moved: they come back, and nobody stays blocked.
+#[test]
+fn block_many_failing_part_way_puts_the_moved_messages_back() {
+    let f = fixture(true);
+    let other = account(&f.store, "alice@example.net");
+    let other_inbox = folder(&f.store, other, "INBOX", Some(FolderRole::Inbox));
+    folder(&f.store, other, "Trash", Some(FolderRole::Trash));
+    let a = f.add(1, Some("ann@example.org"));
+    let b = f.add_in(other_inbox, 2, Some("bea@example.org"));
+    let too_many = BlockChoice {
+        entry: BlockEntry {
+            account: other,
+            kind: BlockKind::Address,
+            value: "bea@example.org".into(),
+        },
+        messages: vec![b; MAX_BULK + 1],
+    };
+    let ann = choice(&f, BlockKind::Address, "ann@example.org", &[a]);
+    let e = many(&f, &[ann, too_many]);
+    assert!(
+        matches!(e, Err(BlockError::Action(ActionError::TooMany))),
+        "{e:?}"
+    );
+    assert_eq!(f.visible(f.inbox), [1]);
+    assert_eq!(f.visible(other_inbox), [2]);
+    for account in [f.account, other] {
+        assert!(list(&f.store, account).expect("list").is_empty());
+        assert_eq!(f.store.count_pending_ops(account).expect("ops"), 0);
+    }
+}
+
 #[test]
 fn block_many_without_a_trash_changes_nothing() {
     let f = fixture(false);
@@ -658,21 +694,6 @@ fn a_message_already_in_the_trash_stays_and_its_sender_is_blocked() {
     assert!(done.messages.is_empty());
     assert_eq!(f.visible(bin), [1]);
     assert_eq!(f.entries(), ["ann@example.org"]);
-}
-
-#[test]
-fn restore_keeps_the_entrys_place() {
-    let f = fixture(true);
-    for (value, at) in [("a@example.org", 10), ("b@example.org", 20)] {
-        f.store
-            .block_sender(f.account, BlockKind::Address, value, at)
-            .expect("insert");
-    }
-    unblock(&f.store, f.account, BlockKind::Address, "a@example.org").expect("unblock");
-    let entry = choice(&f, BlockKind::Address, "a@example.org", &[]).entry;
-    restore(&f.store, &entry, 10).expect("restored");
-    restore(&f.store, &entry, 10).expect("again: a no-op");
-    assert_eq!(f.entries(), ["a@example.org", "b@example.org"]);
 }
 
 #[test]

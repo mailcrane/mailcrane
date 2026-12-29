@@ -74,4 +74,46 @@
     <string name="reply_all_confirm_all">Reply all</string>
     <!-- #3020: the button in reply_all_confirm_title's dialog that replies to the sender only instead. -->
     <string name="reply_all_confirm_sender">Reply to sender only</string>
+    <!-- #3025: the action in a message's and a selection's More menu and in the sender's details; also the title of the sheet it opens for one sender. -->
+    <string name="block_sender_action">Block sender</string>
+    <!-- #3025: the sheet's title when the selected messages are from several senders. -->
+    <string name="block_senders_title">Block senders</string>
+    <!-- #3025: in the sheet, what blocking does. -->
+    <string name="block_sender_explain">Their mail goes to the Trash without a notification. You can unblock them in Settings, under Privacy &amp; security.</string>
+    <!-- #3025: %1$s is an email address, such as ann@example.org. A tap blocks it at once. -->
+    <string name="block_sender_address">Block %1$s</string>
+    <!-- #3025: %1$s is a domain, such as example.org. A tap blocks every address there at once. -->
+    <string name="block_sender_domain">Block everyone at %1$s</string>
+    <!-- #3025: a checkbox under one of several senders. %1$s is the domain of its address. -->
+    <string name="block_sender_everyone_at">Everyone at %1$s</string>
+    <!-- #3025: which account's list the sender goes on, when there are several accounts. %1$s is the account's address. -->
+    <string name="block_sender_account">Account: %1$s</string>
+    <!-- #3025: read by TalkBack for an address or domain with international letters. %1$s is it as shown, %2$s as mail carries it, in ASCII letters. -->
+    <string name="block_sender_with_ascii">%1$s, written %2$s</string>
+    <!-- #3025: the sheet's button for several senders. %d is how many. -->
+    <plurals name="block_senders_button">
+        <item quantity="one">Block %d sender</item>
+        <item quantity="other">Block %d senders</item>
+    </plurals>
+    <!-- #3025: the snackbar after blocking, beside Undo. %1$s is an email address. -->
+    <string name="block_sender_done">Blocked %1$s</string>
+    <!-- #3025: as block_sender_done, for a whole domain. %1$s is the domain. -->
+    <string name="block_sender_done_domain">Blocked everyone at %1$s</string>
+    <!-- #3025: as block_sender_done, for several senders. %d is how many. -->
+    <plurals name="block_sender_done_many">
+        <item quantity="one">Blocked %d sender</item>
+        <item quantity="other">Blocked %d senders</item>
+    </plurals>
+    <!-- #3025: why nothing was blocked, one each. -->
+    <string name="block_sender_no_trash">Not blocked: this account has no Trash folder for their mail.</string>
+    <string name="block_sender_own_address">Not blocked: that’s one of your own addresses.</string>
+    <string name="block_sender_shared_domain">Not blocked: many people share this domain. Block the address instead.</string>
+    <string name="block_sender_too_many">Not blocked: this account’s list of blocked senders is full. Unblock some first.</string>
+    <string name="block_sender_invalid">Not blocked: the sender’s address isn’t valid.</string>
+    <string name="block_sender_messages_gone">Not blocked: a message has changed or is gone. Try again.</string>
+    <string name="block_sender_failed">Couldn’t block the sender. Nothing was changed.</string>
+    <!-- #3025: the Undo after blocking failed. -->
+    <string name="block_sender_undo_failed">Couldn’t undo. The sender is still blocked.</string>
+    <!-- #3025: the Undo unblocked the sender, but the messages had already moved on the server. -->
+    <string name="block_sender_undo_too_late">Unblocked, but it was too late to move the mail back from the Trash.</string>
 </resources>

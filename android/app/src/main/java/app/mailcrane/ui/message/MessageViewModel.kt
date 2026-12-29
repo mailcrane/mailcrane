@@ -3,8 +3,12 @@ package app.mailcrane.ui.message
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AttachmentInfo
+import app.mailcrane.core.BlockCandidate
+import app.mailcrane.core.BlockChoice
+import app.mailcrane.core.BlockFailure
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
@@ -40,6 +44,8 @@ import app.mailcrane.ui.components.undoTimeLeft
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.blockRefusalText
+import app.mailcrane.ui.messagelist.blockedUndo
 import app.mailcrane.work.FolderRefresher
 import app.mailcrane.work.SnoozeWakeSchedule
 import dagger.assisted.Assisted
@@ -90,7 +96,8 @@ sealed interface MessageEffect {
                 this !is AttachmentKeysUnavailable &&
                 this !is UnlockBusy &&
                 this !is AttachmentSaved &&
-                this !is AttachmentNotSaved
+                this !is AttachmentNotSaved &&
+                this !is BlockRefused
 
     /** The message was marked unread or snoozed: close it. */
     data object Close : MessageEffect
@@ -107,6 +114,11 @@ sealed interface MessageEffect {
     /** The action couldn't be applied; nothing changed. */
     data class ActionRefused(
         val reason: ActionRefusal,
+    ) : MessageEffect
+
+    /** The sender couldn't be blocked (#3025): [text] says why, a string resource; nothing changed. */
+    data class BlockRefused(
+        val text: Int,
     ) : MessageEffect
 
     /** Open compose with an unsubscribe email for the user to send. */
@@ -836,6 +848,11 @@ class MessageViewModel
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
 
+        private val _blockCandidates = MutableStateFlow<List<BlockCandidate>>(emptyList())
+
+        /** Whom "Block sender" offers for the message shown (#3025); empty hides it. */
+        val blockCandidates: StateFlow<List<BlockCandidate>> = _blockCandidates.asStateFlow()
+
         // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
         // ticks run on IO threads and could otherwise reach the core in either order.
         private val colourOrder = Mutex()
@@ -1399,6 +1416,48 @@ class MessageViewModel
                 } catch (e: ActionFailure) {
                     leaving = false
                     refused(e)
+                }
+            }
+        }
+
+        /**
+         * Reads [blockCandidates] for [message] (#3025). The full reader's screen asks: a conversation's card offers
+         * no block, so it doesn't read them.
+         */
+        suspend fun readBlockCandidates(message: MessageDetail) {
+            _blockCandidates.value = emptyList()
+            _blockCandidates.value =
+                try {
+                    core.blockCandidates(oneMessage(message.id, message.folderId))
+                } catch (_: BlockFailure) {
+                    emptyList()
+                }
+        }
+
+        /**
+         * Blocks [choices] and moves the message to Trash, then hands one Undo for both to the list and leaves, as
+         * [actWithUndo] does (#3025). A refusal is said and nothing changed.
+         */
+        fun block(choices: List<BlockChoice>) {
+            if (leaving || choices.isEmpty()) return
+            leaving = true
+            val id = messageId
+            val account = choices.first().accountId
+            val candidates = _blockCandidates.value
+            viewModelScope.launch {
+                try {
+                    val offeredAt = clock.now()
+                    val applied = core.blockSenders(choices)
+                    val offer =
+                        UndoOffer(id, SwipeAction.DELETE, offeredAt, blockedUndo(applied, choices, candidates))
+                    if (undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS) > 0) handOff.handToList(offer, account)
+                    if (applied.skippedWaking > 0u) {
+                        handOff.notice(R.string.bulk_skipped_waking, account, clock.now())
+                    }
+                    effects.post(MessageEffect.Left(id))
+                } catch (e: BlockFailure) {
+                    leaving = false
+                    effects.post(MessageEffect.BlockRefused(blockRefusalText(e)))
                 }
             }
         }

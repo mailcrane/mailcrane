@@ -10,10 +10,16 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.BlockApplied
+import app.mailcrane.core.BlockedEntry
+import app.mailcrane.core.BlockedSenderKind
+import app.mailcrane.core.BulkUndo
 import app.mailcrane.core.CoreEvent
+import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.messagelist.BlockedUndo
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
@@ -102,6 +108,47 @@ class ConversationUndoHandOffTest {
         compose.onNodeWithText(app.getString(R.string.undo_send_undo)).performClick()
         compose.waitForIdle()
         assertEquals(listOf(42L), core.undoAsked)
+    }
+
+    /** #3025: a sender blocked in the reader: Undo here unblocks too, instead of only moving the message back. */
+    @Test
+    fun theReadersBlockIsUndoneWhole() {
+        val undone = mutableListOf<BlockApplied>()
+        val fake = FakeThreadCore().apply { thread = listOf(threadMessage(1), threadMessage(42)) }
+        val core =
+            object : MailboxCore by fake {
+                override suspend fun undoBlock(applied: BlockApplied): BulkUndo {
+                    undone += applied
+                    return BulkUndo(1u, 0u)
+                }
+            }
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), handOff)
+        compose.setContent {
+            MailcraneTheme {
+                ConversationScreen(
+                    threadId = THREAD,
+                    title = "Lunch",
+                    onBack = {},
+                    onOpenMessage = {},
+                    viewModel = vm,
+                    expandedBody = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        val kind = BlockedSenderKind.ADDRESS
+        val applied =
+            BlockApplied(listOf(ACCOUNT), listOf(42), listOf(BlockedEntry(ACCOUNT, kind, "ann@example.org")), 0u)
+        val blocked = BlockedUndo(applied, 1, kind, "ann@example.org")
+        compose.runOnIdle { handOff.handToList(UndoOffer(42, SwipeAction.DELETE, 0, blocked), ACCOUNT) }
+        compose.waitForIdle()
+        val app = RuntimeEnvironment.getApplication()
+        compose.onNodeWithText("Blocked", substring = true).assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.undo_send_undo)).performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(applied), undone)
+        assertTrue("not the plain undo", fake.undoAsked.isEmpty())
     }
 
     /**

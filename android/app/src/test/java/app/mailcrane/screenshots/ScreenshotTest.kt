@@ -15,6 +15,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
+import app.mailcrane.core.BlockCandidate
+import app.mailcrane.core.BlockedSenderInfo
+import app.mailcrane.core.BlockedSenderKind
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoveredJmapSettings
 import app.mailcrane.core.DiscoveredSettings
@@ -39,6 +42,10 @@ import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.AccountColorContent
 import app.mailcrane.settings.AccountColorState
 import app.mailcrane.settings.AccountsSection
+import app.mailcrane.settings.BlockedSendersAccount
+import app.mailcrane.settings.BlockedSendersContent
+import app.mailcrane.settings.BlockedSendersSection
+import app.mailcrane.settings.BlockedSendersState
 import app.mailcrane.settings.DisplayNameRowContent
 import app.mailcrane.settings.LocalSwipePreviewNow
 import app.mailcrane.settings.ReadReceiptsContent
@@ -67,6 +74,7 @@ import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.ReadReceiptBanner
 import app.mailcrane.ui.message.ReceiptAnswering
+import app.mailcrane.ui.messagelist.BlockSenderSheetContent
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -274,6 +282,61 @@ class ScreenshotTest {
                 ManualSetupActions(),
             )
         }
+
+    /** #3025: Block sender for one message, with two accounts. */
+    @Test
+    fun blockSender() = capture("block_sender") { BlockSenderSheetContent(blockCandidates.take(1), blockAccounts) {} }
+
+    /** #3025: Block sender for a selection from several senders. */
+    @Test
+    fun blockSenders() = capture("block_senders") { BlockSenderSheetContent(blockCandidates, blockAccounts) {} }
+
+    /** #3025: the Blocked senders page with two accounts. */
+    @Test
+    fun blockedSenders() =
+        capture("blocked_senders") {
+            val address = BlockedSenderKind.ADDRESS
+            val work = "newsletter-and-offers@departments.example.net"
+            BlockedSendersContent(
+                BlockedSendersState(
+                    loaded = true,
+                    sections =
+                        listOf(
+                            BlockedSendersSection(
+                                BlockedSendersAccount(1, "ann@example.org", 1),
+                                listOf(
+                                    BlockedSenderInfo(BlockedSenderKind.DOMAIN, "shop.example", "shop.example", 2),
+                                    BlockedSenderInfo(address, "bob@example.com", "bob@example.com", 1),
+                                ),
+                            ),
+                            BlockedSendersSection(
+                                BlockedSendersAccount(2, "ann@example.net", 3),
+                                listOf(BlockedSenderInfo(address, work, work, 1)),
+                            ),
+                        ),
+                ),
+                onBack = {},
+                onUnblock = { _, _ -> },
+                onUndo = {},
+                onUndoOver = {},
+            )
+        }
+
+    private val blockAccounts = mapOf(1L to "ann@example.org", 2L to "ann@example.net")
+
+    private val blockCandidates =
+        listOf(
+            BlockCandidate(1, "bob@shop.example", "bob@shop.example", "shop.example", "shop.example", listOf(1L)),
+            BlockCandidate(1, "eve@example.com", "eve@example.com", null, null, listOf(2L)),
+            BlockCandidate(
+                2,
+                "offers@xn--bcher-kva.example",
+                "offers@bücher.example",
+                "xn--bcher-kva.example",
+                "bücher.example",
+                listOf(3L),
+            ),
+        )
 
     @Test
     fun settingsAppearance() =

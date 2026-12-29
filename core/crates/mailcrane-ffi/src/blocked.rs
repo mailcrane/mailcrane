@@ -2,7 +2,7 @@
 //! mail from the address or domain, on every account type. The core holds
 //! the rules (`mailcrane_core::blocked`); the app passes what the user chose.
 
-use crate::actions::{expand, ActionFailure, BulkSelection, BulkUndo};
+use crate::actions::{expand, ActionFailure, BulkSelection};
 use crate::sync::{ListenerAdapter, SyncEngine};
 use mailcrane_core::actions;
 use mailcrane_core::blocked::{self, BlockError};
@@ -120,8 +120,9 @@ pub struct BlockedEntry {
     pub value: String,
 }
 
-/// What [`SyncEngine::block_senders`] did; [`SyncEngine::undo_block`] takes
-/// it back.
+/// What [`SyncEngine::block_senders`] did. Undo it with
+/// [`SyncEngine::undo_bulk_action`] of `message_ids`, then [`unblock_sender`]
+/// for each entry in `added`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BlockApplied {
     /// Accounts whose queue to replay after the Undo window.
@@ -163,23 +164,6 @@ pub fn block_candidates(
             message_ids: c.messages.into_iter().map(|m| m.0).collect(),
         })
         .collect())
-}
-
-/// Undo of [`unblock_sender`]: blocks the entry again with the time it was
-/// first made, so it keeps its place in the list.
-#[uniffi::export]
-pub fn restore_blocked_sender(
-    db_path: String,
-    account_id: i64,
-    entry: BlockedSenderInfo,
-) -> Result<(), BlockFailure> {
-    let store = open(&db_path)?;
-    let row = blocked::BlockEntry {
-        account: AccountId(account_id),
-        kind: entry.kind.into(),
-        value: entry.value,
-    };
-    Ok(blocked::restore(&store, &row, entry.created_at)?)
 }
 
 fn open(db_path: &str) -> Result<Store, BlockFailure> {
@@ -254,30 +238,6 @@ impl SyncEngine {
                 })
                 .collect(),
             skipped_waking: u32::try_from(done.skipped_waking.len()).unwrap_or(u32::MAX),
-        })
-    }
-
-    /// The Undo of [`SyncEngine::block_senders`]: unblocks what it added and
-    /// puts back the messages whose move the server hasn't been told of yet.
-    pub fn undo_block(&self, applied: BlockApplied) -> Result<BulkUndo, BlockFailure> {
-        let store = self.open_store().map_err(|_| BlockFailure::Storage)?;
-        let done = blocked::BlockedMany {
-            added: applied
-                .added
-                .into_iter()
-                .map(|e| blocked::BlockEntry {
-                    account: AccountId(e.account_id),
-                    kind: e.kind.into(),
-                    value: e.value,
-                })
-                .collect(),
-            messages: applied.message_ids.into_iter().map(MessageId).collect(),
-            ..Default::default()
-        };
-        let undo = blocked::undo_block(&store, &done, &ListenerAdapter(self.listener.clone()))?;
-        Ok(BulkUndo {
-            undone: undo.undone,
-            too_late: undo.too_late,
         })
     }
 }
@@ -575,13 +535,17 @@ mod tests {
             .expect("blocked");
         assert_eq!((applied.account_ids.len(), applied.added.len()), (1, 1));
         assert_eq!(applied.message_ids, [mail]);
-        assert_eq!(
-            engine.undo_block(applied),
-            Ok(BulkUndo {
-                undone: 1,
-                too_late: 0
-            })
-        );
+        // Its Undo, from the calls there already are.
+        let undone = engine
+            .undo_bulk_action(applied.message_ids)
+            .expect("undone");
+        assert_eq!((undone.undone, undone.too_late), (1, 0));
+        for e in applied.added {
+            assert_eq!(
+                unblock_sender(path.clone(), e.account_id, e.kind, e.value),
+                Ok(true)
+            );
+        }
         let left = list_blocked_senders(path.clone(), a).expect("list");
         let idn = left
             .iter()
@@ -590,8 +554,14 @@ mod tests {
         assert_eq!(idn.display, "b\u{fc}cher.example");
         assert_eq!(left.len(), 2, "the undone one is gone");
         unblock_sender(path.clone(), a, idn.kind, idn.value.clone()).expect("unblock");
-        restore_blocked_sender(path.clone(), a, idn.clone()).expect("restore");
-        assert_eq!(list_blocked_senders(path.clone(), a), Ok(left.clone()));
+        // Undo of an unblock: blocked again with no message to move.
+        assert_eq!(
+            engine.block_sender(a, idn.kind, idn.value.clone(), vec![]),
+            Ok(None)
+        );
+        let again = list_blocked_senders(path.clone(), a).expect("list");
+        assert_eq!(again.last().map(|b| &b.value), Some(&idn.value));
+        assert_eq!(again.len(), 2);
         assert_eq!(is_blocked(path, a, "ann@example.org".into()), Ok(false));
     }
 }
