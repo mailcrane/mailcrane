@@ -140,6 +140,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
              DROP TABLE headers_owed;
+             DROP TRIGGER correspondents_received_placeholder;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
@@ -187,7 +188,7 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
          PRAGMA user_version = 58;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 91);
+    assert_eq!(store.schema_version()?, 92);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
     assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
@@ -225,6 +226,7 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
              DROP TABLE headers_owed;
+             DROP TRIGGER correspondents_received_placeholder;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
@@ -461,6 +463,7 @@ fn an_upgrade_starts_a_held_accounts_day_at_its_last_hold() -> R {
          DROP TRIGGER copy_claims_release;
          DROP TABLE copy_claims;
          DROP TABLE headers_owed;
+         DROP TRIGGER correspondents_received_placeholder;
          ALTER TABLE messages DROP COLUMN unreadable;
          DROP TABLE meta;
          DROP TABLE blocked_senders;
