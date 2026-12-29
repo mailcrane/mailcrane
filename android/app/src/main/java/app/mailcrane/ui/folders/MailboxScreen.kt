@@ -603,6 +603,7 @@ fun MailboxScreen(
                 }
                 if (messageId != null) {
                     BackHandler { openMessage = null }
+                    openThread?.let { CoveredConversation(it.first, it.third) }
                     Box(Modifier.mailShortcuts(onCompose, { openMessageAt(1) }, { openMessageAt(-1) })) { detail() }
                     return
                 }

@@ -7,12 +7,14 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -154,8 +156,17 @@ internal fun FollowOpenRow(
     var followed by rememberSaveable {
         mutableStateOf(if (followAtStart) LongArray(0) else openMessageIds.toLongArray())
     }
+    val width = LocalConfiguration.current.screenWidthDp
+    var followedWidth by rememberSaveable { mutableIntStateOf(width) }
     // A new open message restarts this, cancelling a scroll still running: holding J, the latest one wins.
-    LaunchedEffect(openMessageIds, found) {
+    LaunchedEffect(openMessageIds, found, width) {
+        // A conversation in a new width (a rotation, #3234 self-review) keeps its place, as it opens at its own start:
+        // a message opened in one pane since the last follow in two isn't a step of J or K.
+        if (!followAtStart && followedWidth != width) {
+            followedWidth = width
+            followed = openMessageIds.toLongArray()
+            return@LaunchedEffect
+        }
         // A conversation composed before the reader had a message open (#2324 self-review): the first one it shows
         // is where it started, not a step, so it isn't followed either.
         if (!followAtStart && followed.isEmpty() && openMessageIds.isNotEmpty()) {

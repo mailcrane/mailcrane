@@ -1,17 +1,20 @@
 package app.mailcrane.ui.folders
 
 import android.app.Application
+import android.content.res.Configuration
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasScrollToIndexAction
@@ -73,6 +76,9 @@ class OnePlaceTest {
     /** A message open over the conversation in one pane, beside it otherwise. */
     private var messageOpen by mutableStateOf(false)
 
+    /** The message the conversation marks as open beside it; none in one pane. */
+    private var marked by mutableStateOf<Long?>(null)
+
     private val core = FakeThreadCore().apply { thread = (1..MESSAGES).map { threadMessage(it) } }
     private val models =
         listOf(THREAD, OTHER_THREAD).associateWith {
@@ -89,6 +95,7 @@ class OnePlaceTest {
         }
         if (layout == MailLayout.ONE_PANE) {
             if (messageOpen) {
+                openThread?.let { CoveredConversation(it, null, models.getValue(it)) }
                 Text("message")
                 return
             }
@@ -115,7 +122,18 @@ class OnePlaceTest {
     }
 
     private fun setContent() {
-        compose.activityRule.scenario.onActivity { it.setContent { MailcraneTheme { Mailbox(screen) } } }
+        compose.activityRule.scenario.onActivity { activity ->
+            activity.setContent {
+                // Each layout has its own width, as on a phone that rotates.
+                val turned =
+                    Configuration(LocalConfiguration.current).apply {
+                        screenWidthDp = if (layout == MailLayout.ONE_PANE) 400 else 900
+                    }
+                CompositionLocalProvider(LocalConfiguration provides turned) {
+                    MailcraneTheme { Mailbox(screen) }
+                }
+            }
+        }
         compose.waitForIdle()
     }
 
@@ -135,6 +153,7 @@ class OnePlaceTest {
             onOpenMessage = {},
             viewModel = models.getValue(id),
             closing = { openThread != id },
+            openMessageIds = markedMessages(layout, marked, marked),
             expandedBody = {},
         )
     }
@@ -204,6 +223,41 @@ class OnePlaceTest {
         messageOpen = false
         compose.waitForIdle()
         assertEquals("back from the message", scrolled, position())
+    }
+
+    /** A message opened in one pane is no step of J or K in two: the list doesn't leave its place for it. */
+    @Test
+    fun aMessageOpenedInOnePaneIsntFollowedAfterTheRotation() {
+        layout = MailLayout.TWO_PANES
+        marked = 1L
+        messageOpen = true
+        showConversation()
+        // A step in two panes, so the list has followed a message.
+        marked = 2L
+        compose.waitForIdle()
+        messageOpen = false
+        rotate(MailLayout.ONE_PANE)
+        scrollTo(7)
+        val scrolled = position()
+        marked = 3L
+        messageOpen = true
+        compose.waitForIdle()
+        rotate(MailLayout.TWO_PANES)
+        assertEquals(scrolled, position())
+    }
+
+    /** #1869: a card a message covers after the rotation is off the screen, so it reads again on Back. */
+    @Test
+    fun aCardCoveredByTheRotationReadsAgainOnBack() {
+        layout = MailLayout.TWO_PANES
+        messageOpen = true
+        showConversation()
+        val model = models.getValue(THREAD)
+        // The test's cards have no body of their own, so the card is put on by hand.
+        compose.runOnIdle { assertTrue(model.cardOn(1L)) }
+        rotate(MailLayout.ONE_PANE)
+        compose.onNodeWithTag("conversation").assertDoesNotExist()
+        compose.runOnIdle { assertTrue("covered: back later", model.cardOn(1L)) }
     }
 
     @Test
