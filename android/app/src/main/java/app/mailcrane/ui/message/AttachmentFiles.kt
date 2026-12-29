@@ -187,8 +187,8 @@ class DocumentTarget internal constructor(
 }
 
 /**
- * Copies [file] to a document the user picked. [began] is called before the first bytes are written into it (#2969),
- * so a copy that fails after it is known to have left a part-written document.
+ * Copies [file] to a document the user picked. [began] is called once bytes were written into it (#2969), so a copy
+ * that fails after it is known to have left a part-written document.
  */
 suspend fun copyToDocument(
     context: Context,
@@ -207,14 +207,19 @@ suspend fun copyToDocument(
         }
     }
 
-/** Passes writes on to [out], calling [began] before each one that writes any bytes (#2969). */
+/**
+ * Passes writes on to [out], calling [began] after each one that wrote bytes (#2969). Not before: the stream is opened
+ * in "w" mode, which some providers don't truncate, so until a write went through a file the user chose to replace
+ * may still be whole (#2969 review). A first write that fails part-way is missed, and then only the empty-file rule
+ * applies.
+ */
 internal class WriteWatch(
     out: OutputStream,
     private val began: () -> Unit,
 ) : FilterOutputStream(out) {
     override fun write(b: Int) {
-        began()
         out.write(b)
+        began()
     }
 
     override fun write(
@@ -222,7 +227,7 @@ internal class WriteWatch(
         off: Int,
         len: Int,
     ) {
-        if (len > 0) began()
         out.write(b, off, len)
+        if (len > 0) began()
     }
 }

@@ -94,6 +94,7 @@ class ContentPgpKeyFiles
             withContext(io) {
                 try {
                     // "wt": a document picked again is replaced, not written over its start.
+                    // Once it's open the old contents are gone ("wt"), so a failure from here on began the write.
                     context.contentResolver.openOutputStream(uri, "wt")?.use {
                         began()
                         it.write(bytes)

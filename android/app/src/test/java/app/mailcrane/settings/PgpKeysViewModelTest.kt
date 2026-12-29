@@ -483,10 +483,12 @@ class PgpKeysViewModelTest {
 
     @Test
     fun aSaveReturningToANewViewModelSaysTheKeyWasntSaved() {
-        // The app was closed while the "save as" was open: the export it held is gone, and the file is left alone.
+        // The app was closed while the "save as" was open: the export it held is gone. The document is discarded
+        // with nothing written to it (#2969), so only an empty one goes and a file the user chose to replace stays.
         val vm = viewModel()
         vm.saveTo(saveUri)
         assertTrue(files.written.isEmpty())
+        assertEquals(listOf(saveUri to false), files.discarded)
         assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost), vm.state.value.error)
         vm.errorShown()
         vm.saveTo(null)

@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import android.app.Application
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -62,6 +63,23 @@ class AttachmentFilesTest {
         watch.write(3)
         assertEquals(2, began)
         assertEquals(listOf<Byte>(1, 2, 3), out.toByteArray().toList())
+        // #2969 review: a write that failed (a full disk) hasn't begun it, so an untouched replaced file stays.
+        var failed = 0
+        val full =
+            WriteWatch(
+                object : java.io.OutputStream() {
+                    override fun write(b: Int): Unit = throw java.io.IOException("no space")
+
+                    override fun write(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ): Unit = throw java.io.IOException("no space")
+                },
+            ) { failed++ }
+        assertThrows(java.io.IOException::class.java) { full.write(byteArrayOf(1), 0, 1) }
+        assertThrows(java.io.IOException::class.java) { full.write(1) }
+        assertEquals(0, failed)
     }
 
     @Test

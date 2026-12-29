@@ -18,11 +18,13 @@ import app.mailcrane.core.PgpSecretState
 import app.mailcrane.security.AppLock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import kotlin.random.Random
 
@@ -532,7 +534,8 @@ class PgpKeysViewModel
                 // Nothing to write: the app was closed while the "save as" was open, and the key went with it. The
                 // screen says the key wasn't saved.
                 if (uri != null) {
-                    // The document is left as it is: it may be one the user chose to replace, not a new empty one.
+                    // Only an empty document goes (#2969): it may be one the user chose to replace, which stays.
+                    viewModelScope.launch { discard(uri, began = false) }
                     mutableState.update {
                         it.copy(save = null, error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost))
                     }
@@ -572,17 +575,20 @@ class PgpKeysViewModel
             }
         }
 
-        /** [PgpKeyFiles.discard], whose failure changes nothing the user sees: the error says the file wasn't saved. */
+        /**
+         * [PgpKeyFiles.discard], to its end even when the screen is left meanwhile (#2969 review). Its failure changes
+         * nothing the user sees: the error says the file wasn't saved.
+         */
         private suspend fun discard(
             uri: Uri,
             began: Boolean,
         ) {
-            try {
-                files.discard(uri, began)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Left as it is.
+            withContext(NonCancellable) {
+                try {
+                    files.discard(uri, began)
+                } catch (_: Exception) {
+                    // Left as it is.
+                }
             }
         }
 
