@@ -18,12 +18,12 @@
 //! `wide`, `uuid` and `jumb` boxes, which the image doesn't need but which
 //! can hold old details, are dropped. Anything else this can't follow (a box
 //! or an item type it doesn't know, a `mime` item that isn't XMP, a `uri `
-//! item, an item `iloc` places but `iinf` doesn't list, a timed metadata track, a `udes` description, bytes in
-//! `mdat` or `idat` that no item or track chunk claims, an item whose bytes
-//! are in another file or built by `iloc` construction method 2, a reference
-//! into the removed bytes, a size past its container) makes it `None`, and
-//! the file is sent as it is with the note that its details couldn't be
-//! checked.
+//! item, an item `iloc` places but `iinf` doesn't list, a timed metadata
+//! track, a `udes` description, bytes in `mdat` or `idat` that no item or
+//! track chunk claims, an item whose bytes are in another file or built by
+//! `iloc` construction method 2, a reference into the removed bytes, a size
+//! past its container) makes it `None`, and the file is sent as it is with
+//! the note that its details couldn't be checked.
 
 use std::collections::BTreeSet;
 
@@ -53,7 +53,9 @@ const KNOWN_META: [&[u8; 4]; 9] = [
 ///
 /// `jpeg` and `j2k1` items are left out on purpose: each is a whole JPEG or
 /// JPEG 2000 codestream, which can hold an Exif segment or a comment of its
-/// own that this doesn't look for.
+/// own that this doesn't look for. The listed coded types are copied without
+/// a look inside either: user data written into the coded picture itself (an
+/// HEVC SEI message, an AV1 metadata OBU) isn't found.
 const KNOWN_ITEMS: [&[u8; 4]; 15] = [
     // Coded images: HEVC (whole, tile and layered), AVC, VVC, EVC and masks
     // (ISO/IEC 23008-12), AV1 (AVIF) and uncompressed (ISO/IEC 23001-17).
