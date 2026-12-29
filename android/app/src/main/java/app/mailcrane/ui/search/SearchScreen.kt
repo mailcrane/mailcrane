@@ -899,7 +899,9 @@ class SearchViewModel
                 // Cut short by typing (#3228 review): the search the typing started lists its own rows.
                 if (read.cut) return
                 if (!listLocal(query, outgrown, startedAt, read)) return
-                // The list outgrew the read again too (#3231): the pages after it, then listed again.
+                // The list outgrew the read again too (#3231): the pages after it, then listed again. By offset, as
+                // paging reads ([nextPage]): a sync that moves rows meanwhile starts a refresh of its own, from the
+                // first page. A page that can't be read fails like the first read: the rows shown stay.
                 read = findLocal(query, typed, from = read) { pagesFor(query.trim()) }
             }
         }
