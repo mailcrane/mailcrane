@@ -713,6 +713,78 @@ fn image_meta_bmff_matches_xmp_by_its_media_type() {
     assert!(!items(&out).values().any(|(kind, _)| is_metadata(kind)));
 }
 
+/// `original` with the first `from` in it replaced by `to`, of equal length.
+fn patched(original: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = original.to_vec();
+    let start = at(&bytes, from);
+    bytes[start..start + to.len()].copy_from_slice(to);
+    bytes
+}
+
+#[test]
+fn image_meta_bmff_items_of_an_unknown_type_are_unreadable() {
+    // A picture item beside the Exif and XMP, its type changed. Types are
+    // case-sensitive, and a jpeg or j2k1 item can hold details of its own.
+    let original = fixture("gps-xmp.heic");
+    for kind in [
+        b"uri ", b"zzzz", b"exif", b"HVC1", b"jpeg", b"j2k1", b"it35",
+    ] {
+        unreadable(&patched(&original, b"hvc1", kind), &show(*kind));
+    }
+    // 32-bit item IDs (infe version 3), and an item in idat.
+    let avif = fixture("gps-xmp.avif");
+    unreadable(
+        &patched(&avif, b"av01\0", b"uri \0"),
+        "a uri item, version 3",
+    );
+    let grid = fixture("exif-in-idat.heic");
+    unreadable(&patched(&grid, b"grid", b"uri "), "a uri item in idat");
+}
+
+#[test]
+fn image_meta_bmff_mime_items_other_than_xmp_are_unreadable() {
+    let original = fixture("gps-xmp.heic");
+    for content_type in [
+        b"application/rdf+xmx",
+        b"application/json; v",
+        b"Text/Plain;charset=",
+        b"image/jpeg         ",
+        b"\0pplication/rdf+xml",
+    ] {
+        unreadable(
+            &patched(&original, b"application/rdf+xml", content_type),
+            &String::from_utf8_lossy(content_type),
+        );
+    }
+}
+
+#[test]
+fn image_meta_bmff_an_item_with_a_place_but_no_entry_is_unreadable() {
+    // The image's location names item 9, which iinf doesn't list.
+    let mut bytes = fixture("gps-xmp.heic");
+    let id = iloc_entry(&bytes, 1);
+    assert_eq!(&bytes[id..id + 2], &[0, 1]);
+    bytes[id + 1] = 9;
+    unreadable(&bytes, "an item with no type");
+}
+
+#[test]
+fn image_meta_bmff_keeps_every_picture_type() {
+    // The grid item in turn as each type: the same file as the grid's comes
+    // out, but for the type.
+    let original = fixture("exif-in-idat.heic");
+    let stripped = removed(&original);
+    for kind in [
+        b"hvc1", b"hvt1", b"lhv1", b"avc1", b"vvc1", b"evc1", b"mski", b"av01", b"unci", b"grid",
+        b"iovl", b"iden", b"tmap", b"cfen", b"sato",
+    ] {
+        let out = removed(&patched(&original, b"grid", kind));
+        assert_no_details(&out);
+        assert!(out == patched(&stripped, b"grid", kind), "{}", show(*kind));
+    }
+}
+
 #[test]
 fn image_meta_bmff_bytes_no_item_claims_are_unreadable() {
     // The Exif's location ends early: its last bytes (the GPS) would be

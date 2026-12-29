@@ -17,7 +17,8 @@
 //! location is kept, and the dates in its headers. Top-level `free`, `skip`,
 //! `wide`, `uuid` and `jumb` boxes, which the image doesn't need but which
 //! can hold old details, are dropped. Anything else this can't follow (a box
-//! it doesn't know, a timed metadata track, a `udes` description, bytes in
+//! or an item type it doesn't know, a `mime` item that isn't XMP, a `uri `
+//! item, an item `iloc` places but `iinf` doesn't list, a timed metadata track, a `udes` description, bytes in
 //! `mdat` or `idat` that no item or track chunk claims, an item whose bytes
 //! are in another file or built by `iloc` construction method 2, a reference
 //! into the removed bytes, a size past its container) makes it `None`, and
@@ -44,6 +45,22 @@ const DROPPED_META: [&[u8; 4]; 7] = [
 /// unreadable, since it could hold details.
 const KNOWN_META: [&[u8; 4]; 9] = [
     b"hdlr", b"pitm", b"iloc", b"iinf", b"iref", b"iprp", b"idat", b"dinf", b"grpl",
+];
+
+/// The item types that are pictures, which this copies; any other but `Exif`
+/// and XMP makes the file unreadable, since its bytes could be details (a
+/// `uri ` item, ISO/IEC 14496-12 §8.11.6, holds whatever its URI says).
+///
+/// `jpeg` and `j2k1` items are left out on purpose: each is a whole JPEG or
+/// JPEG 2000 codestream, which can hold an Exif segment or a comment of its
+/// own that this doesn't look for.
+const KNOWN_ITEMS: [&[u8; 4]; 15] = [
+    // Coded images: HEVC (whole, tile and layered), AVC, VVC, EVC and masks
+    // (ISO/IEC 23008-12), AV1 (AVIF) and uncompressed (ISO/IEC 23001-17).
+    b"hvc1", b"hvt1", b"lhv1", b"avc1", b"vvc1", b"evc1", b"mski", b"av01", b"unci",
+    // Derived images: grid, overlay, identity, tone map (a gain map) and
+    // colour format enhancement (ISO/IEC 23008-12), sample transform (AVIF).
+    b"grid", b"iovl", b"iden", b"tmap", b"cfen", b"sato",
 ];
 
 /// The boxes in a movie (`moov`) this drops: user data, metadata, padding
@@ -536,8 +553,9 @@ impl Meta {
         }
         let children = boxes(bytes, at.payload.checked_add(4)?, at.end)?;
         let mut seen = BTreeSet::new();
+        let mut listed = BTreeSet::new();
         let mut removed = BTreeSet::new();
-        let mut iloc = None;
+        let mut iloc: Option<Iloc> = None;
         let mut idat = None;
         let mut primary = None;
         let mut groups = Vec::new();
@@ -551,7 +569,7 @@ impl Meta {
             }
             let payload = child.payload(bytes)?;
             match &child.kind {
-                b"iinf" => removed = metadata_items(bytes, *child)?,
+                b"iinf" => (listed, removed) = item_ids(bytes, *child)?,
                 b"iloc" => iloc = Some(Iloc::read(payload)?),
                 b"idat" => idat = Some(*child),
                 b"pitm" => {
@@ -566,6 +584,15 @@ impl Meta {
                 // Protected items (`ipro`) and anything else can't be read.
                 _ => return None,
             }
+        }
+        // An item with a place but no entry has no type: its bytes could be
+        // anything.
+        if iloc
+            .iter()
+            .flat_map(|iloc| &iloc.entries)
+            .any(|loc| !listed.contains(&loc.id))
+        {
+            return None;
         }
         // The image itself, or an item a group names, can't go.
         if primary.is_some_and(|id| removed.contains(&id))
@@ -708,8 +735,9 @@ impl Meta {
     }
 }
 
-/// Whether an `infe` payload is an Exif or XMP item, and its ID. Only
-/// versions 2 and 3, which HEIF uses, are read.
+/// An `infe` payload's item ID, and whether the item is Exif or XMP (it
+/// goes) or a picture (it stays). `None` for any other type, whose bytes
+/// could be details. Only versions 2 and 3, which HEIF uses, are read.
 fn item_entry(payload: &[u8]) -> Option<(u32, bool)> {
     let mut r = Reader::new(payload);
     let version = *r.take(4)?.first()?;
@@ -722,8 +750,9 @@ fn item_entry(payload: &[u8]) -> Option<(u32, bool)> {
     r.string()?; // name
     let metadata = match kind {
         b"Exif" => true,
-        b"mime" => is_xmp(r.string()?),
-        _ => false,
+        b"mime" if is_xmp(r.string()?) => true,
+        kind if KNOWN_ITEMS.iter().any(|known| kind == *known) => false,
+        _ => return None,
     };
     Some((id, metadata))
 }
@@ -740,8 +769,9 @@ fn is_xmp(content_type: &[u8]) -> bool {
         .eq_ignore_ascii_case(b"application/rdf+xml")
 }
 
-/// The IDs of the Exif and XMP items an `iinf` box lists.
-fn metadata_items(bytes: &[u8], at: BoxAt) -> Option<BTreeSet<u32>> {
+/// The IDs of all the items an `iinf` box lists, and of the Exif and XMP
+/// ones among them.
+fn item_ids(bytes: &[u8], at: BoxAt) -> Option<(BTreeSet<u32>, BTreeSet<u32>)> {
     let entries = item_entries(bytes, at)?;
     let mut ids = BTreeSet::new();
     let mut removed = BTreeSet::new();
@@ -753,7 +783,7 @@ fn metadata_items(bytes: &[u8], at: BoxAt) -> Option<BTreeSet<u32>> {
             removed.insert(id);
         }
     }
-    Some(removed)
+    Some((ids, removed))
 }
 
 /// An `iinf` box's entries: ID, whether it's Exif or XMP, and its box. The
