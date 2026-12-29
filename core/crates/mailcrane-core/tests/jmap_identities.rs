@@ -374,6 +374,7 @@ async fn identities_stored_before_the_cleaning_are_read_again() {
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
              DROP TABLE headers_owed;
+             DROP TRIGGER correspondents_received_placeholder;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;

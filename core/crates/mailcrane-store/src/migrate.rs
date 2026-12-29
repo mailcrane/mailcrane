@@ -97,6 +97,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0089_copied_uid.sql"),
     include_str!("../migrations/0090_headers_owed.sql"),
     include_str!("../migrations/0091_copy_claims.sql"),
+    include_str!("../migrations/0092_placeholder_correspondents.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference

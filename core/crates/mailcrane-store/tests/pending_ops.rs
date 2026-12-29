@@ -1832,6 +1832,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
              DROP TABLE headers_owed;
+             DROP TRIGGER correspondents_received_placeholder;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;

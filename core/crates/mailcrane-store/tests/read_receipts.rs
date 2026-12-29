@@ -183,6 +183,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
              DROP TABLE headers_owed;
+             DROP TRIGGER correspondents_received_placeholder;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              DROP TABLE blocked_senders;
@@ -228,7 +229,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          PRAGMA user_version = 59;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 91);
+    assert_eq!(store.schema_version()?, 92);
     assert_eq!(store.read_receipt_policy(a)?, Some(ReadReceiptPolicy::Ask));
     let fields = store.get_draft(draft)?.ok_or("draft")?.fields;
     assert!(!fields.request_read_receipt);

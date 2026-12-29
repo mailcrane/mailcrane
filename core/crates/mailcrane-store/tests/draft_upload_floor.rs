@@ -382,6 +382,7 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
              DROP TRIGGER copy_claims_release;
              DROP TABLE copy_claims;
              DROP TABLE headers_owed;
+             DROP TRIGGER correspondents_received_placeholder;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
              PRAGMA user_version = 77;",
@@ -394,7 +395,7 @@ fn migration_0078_gives_old_leftovers_empty_field_hashes_and_new_ones_the_digest
         )?;
     }
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 91);
+    assert_eq!(store.schema_version()?, 92);
     let left = store.draft_upload_leftovers(account)?;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].message_id_header, "old@example.org");
