@@ -8,6 +8,7 @@ import app.mailcrane.core.BlockApplied
 import app.mailcrane.core.BlockCandidate
 import app.mailcrane.core.BlockChoice
 import app.mailcrane.core.BlockFailure
+import app.mailcrane.core.BlockUndone
 import app.mailcrane.core.BlockedEntry
 import app.mailcrane.core.BlockedSenderKind
 import app.mailcrane.core.BulkApplied
@@ -283,7 +284,7 @@ private class FakeMailbox(
     var blockGate: CompletableDeferred<Unit>? = null
     var blockWaking = 0u
     val undoBlockCalls = mutableListOf<BlockApplied>()
-    var undoBlockResult = BulkUndo(1u, 0u)
+    var undoBlockResult = BlockUndone(BulkUndo(1u, 0u))
     var undoBlockFailure: BlockFailure? = null
 
     override suspend fun blockCandidates(selection: BulkSelection): List<BlockCandidate> {
@@ -298,7 +299,7 @@ private class FakeMailbox(
         return applied(choices, blockWaking)
     }
 
-    override suspend fun undoBlock(applied: BlockApplied): BulkUndo {
+    override suspend fun undoBlock(applied: BlockApplied): BlockUndone {
         undoBlockCalls += applied
         undoBlockFailure?.let { throw it }
         return undoBlockResult
@@ -1961,6 +1962,22 @@ class MessageListViewModelTest {
             assertEquals("nothing read without a selection", reads, core.candidateReads.size)
         }
 
+    /** A sync can add or remove messages of a selected conversation: "Try again" must not send the old ones. */
+    @Test
+    fun blockCandidatesAreReadAgainAfterAChangeAndARefusal() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = blockingList(core)
+            val fewer = ANN.copy(messageIds = listOf(3L))
+            core.candidates = listOf(fewer)
+            core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+            assertEquals("after a change", listOf(fewer), vm.blockCandidates.value)
+            core.candidates = listOf(ANN)
+            core.blockFailure = BlockFailure.Messages()
+            vm.block(listOf(BLOCK_ANN))
+            assertEquals("after a refusal", listOf(ANN), vm.blockCandidates.value)
+        }
+
     @Test
     fun blockingASenderTrashesTheirMessagesAndOneUndoTakesBothBack() =
         runTest {
@@ -2033,8 +2050,9 @@ class MessageListViewModelTest {
         runTest {
             val cases =
                 listOf(
-                    BulkUndo(0u, 2u) to R.string.block_sender_undo_too_late,
-                    BulkUndo(1u, 1u) to R.string.bulk_undo_partly_late,
+                    BlockUndone(BulkUndo(0u, 2u)) to R.string.block_sender_undo_too_late,
+                    BlockUndone(BulkUndo(1u, 1u)) to R.string.bulk_undo_partly_late,
+                    BlockUndone(BulkUndo(2u, 0u), stillBlocked = true) to R.string.block_sender_undo_still_blocked,
                     null to R.string.block_sender_undo_failed,
                 )
             for ((result, text) in cases) {

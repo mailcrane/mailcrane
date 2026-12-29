@@ -259,7 +259,8 @@ pub struct BlockCandidate {
     pub account: AccountId,
     /// The From address, normalised; never the display name.
     pub address: String,
-    /// Its domain, unless many people share it ([`BlockError::SharedDomain`]).
+    /// Its domain, unless blocking that would be refused: many people share
+    /// it, or it holds an own address.
     pub domain: Option<String>,
     /// The chosen messages from it.
     pub messages: Vec<MessageId>,
@@ -269,7 +270,8 @@ pub struct BlockCandidate {
 /// appear. A message that is gone, or whose From isn't an address that can be
 /// blocked, is left out. Empty when there are more than
 /// [`MAX_BLOCK_CANDIDATES`] senders or [`MAX_BULK`] messages: then nothing is
-/// offered. An own address is listed: choosing it says why it is refused.
+/// offered. An own address is listed only on its own, where choosing it says
+/// why it is refused: among others it would refuse them too.
 pub fn candidates(
     store: &Store,
     messages: &[MessageId],
@@ -312,13 +314,27 @@ pub fn candidates(
         if out.len() >= MAX_BLOCK_CANDIDATES {
             return Ok(Vec::new());
         }
-        let domain = address_domain(&address).filter(|d| !is_shared_domain(d));
+        let domain = match address_domain(&address) {
+            Some(d) if refusal(store, BlockKind::Domain, &d)?.is_none() => Some(d),
+            _ => None,
+        };
         out.push(BlockCandidate {
             account,
             address,
             domain,
             messages: vec![*id],
         });
+    }
+    if out.len() > 1 {
+        let mut others = Vec::with_capacity(out.len());
+        for c in &out {
+            if refusal(store, BlockKind::Address, &c.address)?.is_none() {
+                others.push(c.clone());
+            }
+        }
+        if !others.is_empty() {
+            return Ok(others);
+        }
     }
     Ok(out)
 }

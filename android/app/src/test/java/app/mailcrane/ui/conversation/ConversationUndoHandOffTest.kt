@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performClick
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.BlockApplied
+import app.mailcrane.core.BlockUndone
 import app.mailcrane.core.BlockedEntry
 import app.mailcrane.core.BlockedSenderKind
 import app.mailcrane.core.BulkUndo
@@ -117,9 +118,9 @@ class ConversationUndoHandOffTest {
         val fake = FakeThreadCore().apply { thread = listOf(threadMessage(1), threadMessage(42)) }
         val core =
             object : MailboxCore by fake {
-                override suspend fun undoBlock(applied: BlockApplied): BulkUndo {
+                override suspend fun undoBlock(applied: BlockApplied): BlockUndone {
                     undone += applied
-                    return BulkUndo(1u, 0u)
+                    return BlockUndone(BulkUndo(1u, 0u))
                 }
             }
         val handOff = UndoHandOff()

@@ -99,7 +99,7 @@ internal fun blockRefusalText(failure: BlockFailure): Int =
 
 /**
  * The Undo of a block, the same from the list, a conversation and search (#3025): unblocks and moves the messages
- * back, and says so in [notices] when it couldn't do all of it. [onDone] runs once the senders are unblocked.
+ * back, and says so in [notices] when it couldn't do all of it. [onDone] runs once the messages are back.
  */
 internal fun ViewModel.undoBlocked(
     core: BlockCore,
@@ -116,11 +116,13 @@ internal fun ViewModel.undoBlocked(
                 return@launch
             }
         onDone()
+        val moves = result.moves
         when {
+            result.stillBlocked -> notices.post(R.string.block_sender_undo_still_blocked)
             // Nothing had moved (already in Trash): unblocking was all there was to undo.
             blocked.applied.messageIds.isEmpty() -> Unit
-            result.undone == 0u -> notices.post(R.string.block_sender_undo_too_late)
-            result.tooLate > 0u -> notices.post(R.string.bulk_undo_partly_late)
+            moves.undone == 0u -> notices.post(R.string.block_sender_undo_too_late)
+            moves.tooLate > 0u -> notices.post(R.string.bulk_undo_partly_late)
         }
     }
 

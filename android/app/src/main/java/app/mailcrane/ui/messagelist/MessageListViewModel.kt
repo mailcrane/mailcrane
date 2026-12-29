@@ -253,6 +253,9 @@ class MessageListViewModel
         /** Whom "Block sender" offers for the selection (#3025); empty hides it. */
         val blockCandidates: StateFlow<List<BlockCandidate>> = _blockCandidates.asStateFlow()
 
+        /** Counts up when the selection's messages may have changed, so [blockCandidates] are read again. */
+        private val blockStale = MutableStateFlow(0)
+
         /** A block is on its way to the core: a second tap does nothing. */
         private var blocking = false
 
@@ -719,10 +722,12 @@ class MessageListViewModel
 
         /**
          * Keeps [blockCandidates] at the selection's senders while the list is on screen (#3025). One read at a time,
-         * and only the newest selection waits, so dragging over many rows doesn't queue a read for each.
+         * and only the newest selection waits, so dragging over many rows doesn't queue a read for each. Read again
+         * when the folder changes and after a refusal: a selected conversation may have other messages by then.
          */
         suspend fun followBlockCandidates() {
-            _state.map { currentSelection() }.distinctUntilChanged().conflate().collect { selection ->
+            val selections = _state.map { currentSelection() }.distinctUntilChanged()
+            combine(selections, blockStale) { selection, _ -> selection }.conflate().collect { selection ->
                 _blockCandidates.value =
                     try {
                         selection?.let { core.blockCandidates(it) }.orEmpty()
@@ -751,6 +756,7 @@ class MessageListViewModel
                     if (applied.skippedWaking > 0u) notices.post(R.string.bulk_skipped_waking)
                 } catch (e: BlockFailure) {
                     notices.post(blockRefusalText(e))
+                    blockStale.update { it + 1 }
                 } finally {
                     blocking = false
                 }
@@ -873,7 +879,10 @@ class MessageListViewModel
             viewModelScope.launch {
                 core.events
                     .filter { it.isAbout(folderId) }
-                    .collect { reload() }
+                    .collect {
+                        blockStale.update { n -> n + 1 }
+                        reload()
+                    }
             }
             viewModelScope.launch {
                 core.events

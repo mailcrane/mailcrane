@@ -548,6 +548,31 @@ fn candidates_name_each_sender_once_by_address() {
     assert!(candidates(&f.store, &[none]).expect("none").is_empty());
 }
 
+/// Own mail among others is left out, as it would refuse them all; a domain
+/// holding an own address is never offered.
+#[test]
+fn candidates_leave_out_what_would_be_refused() {
+    let f = fixture(true);
+    let me = f.add(1, Some(ME));
+    let ann = f.add(2, Some("ann@example.org"));
+    let colleague = f.add(3, Some("bob@example.com"));
+    let of = |ids: &[MessageId]| -> Vec<(String, Option<String>)> {
+        candidates(&f.store, ids)
+            .expect("candidates")
+            .into_iter()
+            .map(|c| (c.address, c.domain))
+            .collect()
+    };
+    assert_eq!(
+        of(&[me, ann, colleague]),
+        [
+            ("ann@example.org".into(), Some("example.org".into())),
+            ("bob@example.com".into(), None),
+        ]
+    );
+    assert_eq!(of(&[me]), [(ME.into(), None)], "alone, it says why not");
+}
+
 #[test]
 fn over_twenty_senders_offer_nothing() {
     let f = fixture(true);

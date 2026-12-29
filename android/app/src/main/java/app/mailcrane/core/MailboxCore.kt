@@ -626,17 +626,9 @@ class UniffiMailboxCore(
         return applied
     }
 
-    // The moves first, as the hold is running out; when they fail, nothing was undone.
-    override suspend fun undoBlock(applied: BlockApplied): BulkUndo =
+    override suspend fun undoBlock(applied: BlockApplied): BlockUndone =
         withContext(io) {
-            val undone =
-                try {
-                    engine.undoBulkAction(applied.messageIds)
-                } catch (_: ActionFailure) {
-                    throw BlockFailure.Storage()
-                }
-            applied.added.forEach { unblockSender(dbPath, it.accountId, it.kind, it.value) }
-            undone
+            undoBlockSteps(applied, engine::undoBulkAction) { unblockSender(dbPath, it.accountId, it.kind, it.value) }
         }
 
     override suspend fun blockAgain(
