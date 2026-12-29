@@ -4183,6 +4183,77 @@ async fn a_message_unreadable_three_times_gets_a_placeholder_row() {
 }
 
 #[tokio::test]
+async fn a_placeholder_from_an_older_parser_is_read_again_after_an_update() {
+    // #3222: placeholders for UIDs 3 and 5, made under revision 1.
+    let imap = fake(6, None, &[]).await;
+    imap.mailbox().corrupt_envelope(INBOX, 3).await;
+    imap.mailbox().corrupt_envelope(INBOX, 5).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let old = SyncConfig {
+        header_parser_revision: 1,
+        ..no_gap()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, old)
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    for _ in 0..2 {
+        FolderSyncer::new(&store, &mut session, &events, account, old)
+            .sync_changes(folder)
+            .await
+            .expect("syncs changes");
+    }
+    let placeholder = |uid| row_of(&store, folder, uid).is_some_and(|m| m.unreadable);
+    assert!(placeholder(3) && placeholder(5));
+    assert!(owed(&store, folder).is_empty());
+
+    // The update reads UID 3's answer now; UID 5's still fails.
+    imap.mailbox().repair_envelope(INBOX, 3).await;
+    let updated = SyncConfig {
+        header_parser_revision: 2,
+        ..no_gap()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, updated)
+        .sync_changes(folder)
+        .await
+        .expect("first sync after the update");
+    let row = row_of(&store, folder, 3).expect("row 3");
+    assert!(!row.unreadable);
+    assert_eq!(row.details.subject, "Message 3");
+    assert!(placeholder(5));
+    let attempts = |store: &Store| -> Vec<(u32, u32)> {
+        store
+            .headers_owed(folder, usize::MAX)
+            .expect("owed")
+            .iter()
+            .map(|o| (o.uid, o.attempts))
+            .collect()
+    };
+    assert_eq!(attempts(&store), [(5, 1)]);
+
+    // UID 5 gets the usual attempts, no more, and keeps its placeholder.
+    FolderSyncer::new(&store, &mut session, &events, account, updated)
+        .sync_changes(folder)
+        .await
+        .expect("second sync after the update");
+    assert_eq!(attempts(&store), [(5, 2)]);
+    FolderSyncer::new(&store, &mut session, &events, account, updated)
+        .sync_changes(folder)
+        .await
+        .expect("third sync after the update");
+    assert!(attempts(&store).is_empty());
+    FolderSyncer::new(&store, &mut session, &events, account, updated)
+        .sync_changes(folder)
+        .await
+        .expect("a later sync");
+    assert!(attempts(&store).is_empty());
+    assert!(placeholder(5));
+    assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 3, 4, 5, 6]);
+}
+
+#[tokio::test]
 async fn an_owed_message_older_than_the_newest_window_is_still_read() {
     // Newest 3 only: once 5 more arrive, UID 2 is far below the window the
     // first sync fills, and only the owed re-read can reach it.

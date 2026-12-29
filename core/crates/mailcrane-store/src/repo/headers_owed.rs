@@ -9,6 +9,10 @@ use super::narrow;
 use crate::{FolderId, Store, StoreError};
 use rusqlite::params;
 
+/// The one-time step that re-owes every placeholder, followed by the header
+/// parser's revision (#3222).
+const REREAD_PLACEHOLDERS: &str = "reread_placeholders_r";
+
 /// A UID owed a header read (#3214).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwedHeader {
@@ -55,6 +59,49 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Every placeholder row, in every folder, is owed a read again at `now`
+    /// (unix seconds) with no attempt counted, once for each header parser
+    /// `revision` (#3222): a parser fix may read what an older one couldn't.
+    /// A placeholder that still can't be read keeps its row after the usual
+    /// attempts. A search row's placeholder is owed as one. Returns how many
+    /// were owed; zero once this revision has run, after a read that costs
+    /// no write lock.
+    pub fn reowe_placeholders_once(&self, revision: u32, now: i64) -> Result<usize, StoreError> {
+        let name = format!("{REREAD_PLACEHOLDERS}{revision}");
+        if self.fixup_done(&name)? {
+            return Ok(0);
+        }
+        let tx = self.write_tx()?;
+        // Another store may have done it since the read above.
+        let marked = tx.execute(
+            "INSERT OR IGNORE INTO one_time_fixups (name) VALUES (?1)",
+            [&name],
+        )?;
+        if marked == 0 {
+            return Ok(0);
+        }
+        let owed = tx.execute(
+            "INSERT INTO headers_owed (folder_id, uid, attempts, by_search, next_attempt_at) \
+             SELECT m.folder_id, m.uid, 0, \
+               EXISTS (SELECT 1 FROM imap_search_rows s WHERE s.message_id = m.id), ?1 \
+             FROM messages m WHERE m.unreadable = 1 \
+             ON CONFLICT (folder_id, uid) DO UPDATE SET \
+               attempts = 0, next_attempt_at = excluded.next_attempt_at",
+            [now],
+        )?;
+        tx.commit()?;
+        Ok(owed)
+    }
+
+    /// Whether the one-time step `name` has run on this database.
+    fn fixup_done(&self, name: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM one_time_fixups WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )?)
     }
 
     /// Up to `limit` of `folder`'s owed UIDs, newest first, due or not.
