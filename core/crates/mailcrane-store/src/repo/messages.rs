@@ -272,6 +272,16 @@ impl Store {
         // was a placeholder stays until it is replayed, as the flag sync
         // holds one back (#632).
         let held = format!("messages.unreadable = 1 AND {HAS_QUEUED_OP}");
+        // The server's flags held back are owed a read again once nothing is
+        // queued on the row, as the flag sync owes them (#971, #3227 review):
+        // an Undo would otherwise leave flags the server no longer has.
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO flags_owed (message_id) SELECT messages.id FROM messages \
+                 WHERE messages.folder_id = ?1 AND messages.uid = ?2 AND {held}"
+            ),
+            params![m.folder_id.0, m.uid],
+        )?;
         let (id, no_body): (i64, bool) = conn.query_row(
             &format!("INSERT INTO messages (folder_id, uid, message_id_header, in_reply_to, \
              references_json, thread_id, subject, from_name, from_addr, to_json, cc_json, date, \

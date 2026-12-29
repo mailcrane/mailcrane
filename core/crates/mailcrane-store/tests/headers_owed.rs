@@ -339,10 +339,15 @@ fn a_placeholder_read_at_last_meets_the_rules_and_keeps_a_queued_flag() -> R {
             .flags
             .seen)
     };
-    // The queued change stands until it is replayed; the other takes the
-    // server's flags.
+    // The queued change stands until it is replayed, and the server's flags
+    // are owed a read again (#3227 review); the other takes them now.
     assert!(!seen(3)?);
     assert!(seen(5)?);
+    assert!(s.owes_flags(id3)?);
+    let id5 = row(&s, f, 5)?
+        .ok_or(StoreError::Invalid { field: "row" })?
+        .id;
+    assert!(!s.owes_flags(id5)?);
     // The rules look at both again, by their real sender.
     let pending: Vec<(u32, Option<String>)> = s
         .take_rules_pending(acc)?
