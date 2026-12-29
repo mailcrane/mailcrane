@@ -10,9 +10,9 @@
 use std::fmt;
 
 mod fetch;
-pub(crate) use fetch::valid_modseq;
 #[cfg(test)]
 pub(crate) use fetch::MAX_FLAGS;
+pub(crate) use fetch::{parse_uid_ranges, valid_modseq};
 pub use fetch::{
     Envelope, EnvelopeAddress, FetchData, RawAttachmentName, TextLocation, TextPart,
     MAX_ATTACHMENT_KEY_BYTES, MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,

@@ -28,6 +28,8 @@ fn every_table_and_index_exists() -> R {
             "autocrypt_peers",
             // Blocked senders (#3017).
             "blocked_senders",
+            // Destination copies a queued move made or found (#3167).
+            "copy_claims",
             "correspondents",
             // A draft's attachments (#975).
             "draft_attachments",
@@ -170,7 +172,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 90);
+    assert_eq!(store.schema_version()?, 91);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -181,7 +183,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 90);
+    assert_eq!(store.schema_version()?, 91);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

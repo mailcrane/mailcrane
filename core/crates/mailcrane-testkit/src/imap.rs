@@ -1261,6 +1261,7 @@ async fn handle_imap_command(
                 .map(|p| p.trim_matches(|c| c == '(' || c == ')').to_string())
                 .filter(|p| !p.is_empty())
                 .collect();
+            let folder_uidvalidity = mailbox.folder_uidvalidity(&folder).await;
             match (state.literal.take(), internal_date) {
                 (None, _) => format!("{tag} BAD APPEND needs a message\r\n"),
                 (Some(_), Some(None)) => format!("{tag} BAD invalid date-time\r\n"),
@@ -1282,8 +1283,7 @@ async fn handle_imap_command(
                 {
                     None => format!("{tag} NO [TRYCREATE] no such folder\r\n"),
                     Some(uid) if !quirks.contains(&Quirk::NoUidplus) => format!(
-                        "{tag} OK [APPENDUID {} {uid}] APPEND completed\r\n",
-                        mailbox.uidvalidity()
+                        "{tag} OK [APPENDUID {folder_uidvalidity} {uid}] APPEND completed\r\n",
                     ),
                     Some(_) => format!("{tag} OK APPEND completed\r\n"),
                 },
@@ -1672,7 +1672,7 @@ async fn select_response(
     command: &str,
 ) -> String {
     let count = mailbox.exists(folder).await;
-    let uidvalidity = mailbox.uidvalidity();
+    let uidvalidity = mailbox.folder_uidvalidity(folder).await;
     let mut out = format!(
         "* {count} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}]\r\n* OK [UIDNEXT {}]\r\n",
         mailbox.selected_uidnext(folder).await
@@ -2785,6 +2785,7 @@ async fn handle_uid_text(
                 .filter(|uid| pick(*uid))
                 .collect();
             let first = mailbox.uidnext(to).await;
+            let to_uidvalidity = mailbox.folder_uidvalidity(to).await;
             let copyuid = (!quirks.contains(&Quirk::NoUidplus) && !picked.is_empty()).then(|| {
                 let last = first
                     .saturating_add(u32::try_from(picked.len()).unwrap_or(1))
@@ -2799,7 +2800,7 @@ async fn handle_uid_text(
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                format!("[COPYUID {} {sources} {targets}] ", mailbox.uidvalidity())
+                format!("[COPYUID {to_uidvalidity} {sources} {targets}] ")
             });
             if subcommand == "MOVE" {
                 mailbox.move_messages(folder, pick, to).await;

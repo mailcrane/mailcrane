@@ -2298,6 +2298,187 @@ async fn a_twin_finished_first_in_the_pass_keeps_its_copy_from_the_other() {
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
+/// The server renumbers INBOX alone (#3167): its own new UIDVALIDITY, its
+/// messages `order` numbered from 1 again. Archive keeps its UIDVALIDITY
+/// and UIDs, and the ops their floors there.
+async fn renumber_inbox_only(imap: &FakeImap, order: &[usize]) {
+    let new = imap
+        .mailbox()
+        .folder_uidvalidity("INBOX")
+        .await
+        .wrapping_add(1);
+    imap.mailbox().set_folder_uidvalidity("INBOX", new).await;
+    imap.mailbox()
+        .replace_folder("INBOX", order.iter().map(|n| with_id(*n)).collect())
+        .await;
+}
+
+/// The steps of the queued ops, oldest first.
+fn steps(s: &Setup) -> Vec<u8> {
+    s.store
+        .pending_ops(s.account)
+        .expect("ops")
+        .iter()
+        .map(|op| op.step)
+        .collect()
+}
+
+/// #3167 (gap 1): as in
+/// [`a_twin_finished_first_in_the_pass_keeps_its_copy_from_the_other`], but
+/// the second twin's search of Archive is dropped in the pass that finishes
+/// the first, so the second looks again in a later pass, once the first and
+/// its rows are gone. The first's copy, made with a `COPYUID`, is still not
+/// the second's: the second's original stays, never flagged, and is
+/// reported. Before the fix it was flagged and expunged, one copy left for
+/// the two.
+#[tokio::test]
+async fn a_twin_finished_in_an_earlier_pass_keeps_its_copy_from_the_other() {
+    let (imap, s, events) =
+        twins_in_inbox(&[Fault::DropAfterCommandOnce("UID EXPUNGE".into())]).await;
+    let second_id = s.message(2);
+    act(&s, 1, Action::Archive, &events);
+    act(&s, 2, Action::Archive, &events);
+    record_archive_floor_on_all(&imap, &s).await;
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 2);
+    assert_eq!(steps(&s), [2, 0], "the first flagged, the second untouched");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    renumber_inbox_only(&imap, &[1, 1, 3]).await;
+    imap.mailbox().add_flag("INBOX", 1, "\\Deleted").await;
+
+    // The first finishes; the second's search of Archive is dropped.
+    replay_at_with(
+        &imap,
+        &s,
+        &events,
+        Fault::DropAfterCommandOnce("UNDELETED".into()),
+        NOW + 10_000,
+    )
+    .await;
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("count"),
+        1,
+        "the second left for the next pass"
+    );
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 1);
+
+    replay_now(&imap, &s, &events, NOW + 20_000).await;
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "the first's copy");
+    assert_eq!(
+        copies_of(&imap, "INBOX", 1).await,
+        1,
+        "the second's original kept"
+    );
+    assert!(!flagged_deleted(&imap, "INBOX", 1).await);
+    assert_eq!(
+        reported(&events),
+        [(SyncErrorKind::FolderReset, vec![second_id])]
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// #3167 (gap 2b): the first of two moves of twins copies with an OK and a
+/// `COPYUID`, then loses the OK of its `\Deleted` STORE. The next pass
+/// finishes it, then the second, never copied, finds that copy above its
+/// floor: it is the first's, so the second makes its own. Each message
+/// ends with a copy in Archive. Before the fix the second took the first's
+/// copy and its original was expunged with one copy left for the two.
+#[tokio::test]
+async fn a_copy_made_with_copyuid_in_an_earlier_pass_is_not_counted_for_a_twin() {
+    let (imap, s, events) = twins_in_inbox(&[Fault::DropAfterCommandOnce("+FLAGS".into())]).await;
+    act(&s, 1, Action::Archive, &events);
+    act(&s, 2, Action::Archive, &events);
+    record_archive_floor_on_all(&imap, &s).await;
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 2);
+    assert_eq!(steps(&s), [1, 0], "the first copied, the second untouched");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+
+    let second = replay_now(&imap, &s, &events, NOW + 10_000).await;
+    assert_eq!((second.done, second.failed, second.remaining), (2, 0, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 2, "one copy each");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
+    assert!(reported(&events).is_empty());
+}
+
+/// #3167 (gap 2a): as above, but the twin is moved from another folder,
+/// Work, into the same Archive. The copy the first move made is still not
+/// the Work message's: it is copied, and both messages end in Archive.
+#[tokio::test]
+async fn a_copy_made_for_a_twin_from_another_folder_is_not_counted_for_it() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("+FLAGS".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    imap.mailbox()
+        .replace_folder("Work", vec![with_id(1)])
+        .await;
+    let work = s.folder("Work");
+    let mut session = connect(&imap).await;
+    FolderSyncer::new(
+        &s.store,
+        &mut session,
+        &events,
+        s.account,
+        SyncConfig::default(),
+    )
+    .sync_folder(work)
+    .await
+    .expect("sync");
+    session.logout().await;
+    let in_work = s
+        .store
+        .list_messages(work, 10, 0)
+        .expect("list")
+        .first()
+        .map(|m| m.id)
+        .expect("synced");
+    act(&s, 1, Action::Archive, &events);
+    apply_action(&s.store, &[in_work], Action::Archive, NOW, &events)
+        .expect("applies")
+        .expect("queued");
+    record_archive_floor_on_all(&imap, &s).await;
+    replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(steps(&s), [1, 0], "the first copied, the second untouched");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+
+    let second = replay_now(&imap, &s, &events, NOW + 10_000).await;
+    assert_eq!((second.done, second.failed, second.remaining), (2, 0, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 2, "one copy each");
+    assert_eq!(copies_of(&imap, "INBOX", 1).await, 0);
+    assert_eq!(copies_of(&imap, "Work", 1).await, 0);
+    assert!(reported(&events).is_empty());
+}
+
+/// #3167: without UIDPLUS there is no `COPYUID`, so a copy made with an OK
+/// is found again by its search in the next pass, as before: one copy in
+/// Archive, the original flagged `\Deleted` (no UID EXPUNGE without
+/// UIDPLUS).
+#[tokio::test]
+async fn a_copy_without_copyuid_is_found_again_as_before() {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove, Quirk::NoUidplus],
+        &[Fault::DropAfterCommandOnce("+FLAGS".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    record_archive_floor(&imap, &s).await;
+    replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(op_step(&s), 1, "copied");
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+
+    let second = replay_now(&imap, &s, &events, NOW + 10_000).await;
+    assert_eq!((second.done, second.failed, second.remaining), (1, 0, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "not copied again");
+    assert!(flagged_deleted(&imap, "INBOX", 1).await);
+    assert!(reported(&events).is_empty());
+}
+
 /// #2995 review: as above, but the first twin's copy is recorded (as a
 /// retry's search records it). That twin finishes first in the pass and its
 /// record goes with its row; the second, never copied, still doesn't take

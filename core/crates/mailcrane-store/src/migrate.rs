@@ -96,6 +96,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0088_database_id.sql"),
     include_str!("../migrations/0089_copied_uid.sql"),
     include_str!("../migrations/0090_headers_owed.sql"),
+    include_str!("../migrations/0091_copy_claims.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -1712,6 +1713,54 @@ mod tests {
                 r.get(0)
             })?;
         assert_eq!(copied, Some(41));
+        Ok(())
+    }
+
+    /// The rows of `copy_claims`, sorted.
+    fn copy_claims(conn: &Connection) -> Result<Vec<(i64, i64, i64)>, rusqlite::Error> {
+        conn.prepare(
+            "SELECT dest_folder_id, uidvalidity, uid FROM copy_claims \
+             ORDER BY dest_folder_id, uidvalidity, uid",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
+    }
+
+    #[test]
+    fn copies_recorded_before_v91_are_claimed_and_released_with_the_last_move() -> R {
+        // #3167: a copy recorded on a queued move's message before v91 is
+        // claimed for its destination at the move's UIDVALIDITY; one without
+        // a recorded destination is not. The claims of a folder go once no
+        // queued move into it is left, and not before.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Schema v91")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name) \
+             VALUES (1, 1, 'INBOX', 'Inbox'), (2, 1, 'Archive', 'Archive'), \
+             (3, 1, 'Work', 'Work'); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size) \
+             VALUES (10, 1, 7, 's', 1, 1, 1), (11, 1, 8, 's', 1, 1, 1), \
+             (12, 1, 9, 's', 1, 1, 1); \
+             INSERT INTO pending_ops (id, account_id, kind, folder_id, dest_folder_id, \
+             next_attempt_at, created_at, target_uidvalidity, target_uidnext) \
+             VALUES (5, 1, 'move', 1, 2, 0, 0, 3, 40), (6, 1, 'move', 1, 2, 0, 0, 3, 40), \
+             (7, 1, 'move', 1, 3, 0, 0, NULL, NULL); \
+             INSERT INTO pending_op_messages (op_id, message_id, uid, copied_uid) \
+             VALUES (5, 10, 7, 41), (6, 11, 8, NULL), (7, 12, 9, 50);",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        assert_eq!(copy_claims(&conn)?, [(2, 3, 41)]);
+        conn.execute("DELETE FROM pending_ops WHERE id = 5", [])?;
+        assert_eq!(copy_claims(&conn)?, [(2, 3, 41)], "a move into it is left");
+        conn.execute("DELETE FROM pending_ops WHERE id = 7", [])?;
+        assert_eq!(copy_claims(&conn)?, [(2, 3, 41)], "another folder's move");
+        conn.execute("DELETE FROM pending_ops WHERE id = 6", [])?;
+        assert!(copy_claims(&conn)?.is_empty());
         Ok(())
     }
 

@@ -269,6 +269,8 @@ fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
          ALTER TABLE accounts DROP COLUMN outside_note_enabled;
          ALTER TABLE accounts DROP COLUMN reply_all_threshold;
          ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+         DROP TRIGGER copy_claims_release;
+         DROP TABLE copy_claims;
          DROP TABLE headers_owed;
          ALTER TABLE messages DROP COLUMN unreadable;
          DROP TABLE meta;
@@ -277,7 +279,7 @@ fn an_old_database_migrates_then_rewrites_its_freed_pages_once() -> R {
     assert!(holds_needle(&path)?, "the setup left no password to find");
 
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 90);
+    assert_eq!(store.schema_version()?, 91);
     drop(store);
 
     assert!(!holds_needle(&path)?);

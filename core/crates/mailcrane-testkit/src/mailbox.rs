@@ -137,6 +137,9 @@ struct MailboxInner {
     logged_out: Vec<u64>,
     /// Connections dropped without `LOGOUT` whose session the server still holds.
     half_open: Vec<u64>,
+    /// Folders renumbered on their own ([`Mailbox::set_folder_uidvalidity`]):
+    /// their `UIDVALIDITY` in place of the mailbox-wide one.
+    folder_uidvalidity: HashMap<String, u32>,
 }
 
 impl Mailbox {
@@ -158,6 +161,7 @@ impl Mailbox {
                 half_open_on_drop: false,
                 logged_out: Vec::new(),
                 half_open: Vec::new(),
+                folder_uidvalidity: HashMap::new(),
             })),
             uidvalidity: Arc::new(AtomicU32::new(1)),
             notify: Arc::new(Notify::new()),
@@ -195,6 +199,29 @@ impl Mailbox {
     /// Changes `UIDVALIDITY`, as a server does when it renumbers UIDs.
     pub fn set_uidvalidity(&self, value: u32) {
         self.uidvalidity.store(value, Ordering::SeqCst);
+    }
+
+    /// `folder`'s `UIDVALIDITY`: its own if [`Self::set_folder_uidvalidity`]
+    /// set one, or else the mailbox-wide [`Self::uidvalidity`].
+    pub async fn folder_uidvalidity(&self, folder: &str) -> u32 {
+        let own = self
+            .inner
+            .lock()
+            .await
+            .folder_uidvalidity
+            .get(folder)
+            .copied();
+        own.unwrap_or_else(|| self.uidvalidity())
+    }
+
+    /// Changes `folder`'s `UIDVALIDITY` alone, as a server does when it
+    /// renumbers one folder's UIDs (#3167). The other folders keep theirs.
+    pub async fn set_folder_uidvalidity(&self, folder: &str, value: u32) {
+        self.inner
+            .lock()
+            .await
+            .folder_uidvalidity
+            .insert(folder.to_string(), value);
     }
 
     /// The UID the next delivered message gets, or 1 for an unknown folder.

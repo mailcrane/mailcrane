@@ -669,8 +669,8 @@ fn a_move_not_yet_copied_is_listed_only_with_its_destination_recorded() -> R {
 fn a_copy_found_for_a_message_is_kept_until_its_action_ends_or_the_folder_renumbers() -> R {
     // #2995: the destination UID found for a message is read back with the
     // half-done action, counts as taken for every move into that folder at
-    // that UIDVALIDITY, follows a split, and goes with the action or a new
-    // UIDVALIDITY.
+    // that UIDVALIDITY, follows a split, and goes with a new UIDVALIDITY;
+    // since #3167 it outlives its action.
     let f = fixture(Store::open_in_memory()?)?;
     let (a, b, c) = (f.messages[0], f.messages[1], f.messages[2]);
     let target = mailcrane_store::OpTarget {
@@ -725,13 +725,15 @@ fn a_copy_found_for_a_message_is_kept_until_its_action_ends_or_the_folder_renumb
     assert_eq!(copied(first)?, [None]);
     assert_eq!(f.store.claimed_copies(f.archive, 7)?, [41, 44]);
 
-    // Gone with the message dropped from its action, and with the action.
+    // #3167: still claimed once its message is finished and taken out of
+    // the action, and once the action itself is done, while a move into
+    // the folder is queued.
     f.store.drop_op_messages(split, &[a.message_id])?;
-    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [44]);
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [41, 44]);
     f.store
         .record_copied_uids(&[(first, b.message_id, Some(42))])?;
     f.store.complete_op(first, false)?;
-    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [44]);
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [41, 42, 44]);
 
     // Cleared by a new UIDVALIDITY.
     f.store.set_op_target(
@@ -744,6 +746,131 @@ fn a_copy_found_for_a_message_is_kept_until_its_action_ends_or_the_folder_renumb
     assert!(f.store.claimed_copies(f.archive, 7)?.is_empty());
     assert!(f.store.claimed_copies(f.archive, 8)?.is_empty());
     assert_eq!(copied(second)?, [None]);
+    Ok(())
+}
+
+#[test]
+fn a_claimed_copy_outlives_its_move_until_renumbered_or_no_move_is_left() -> R {
+    // #3167: a copy made (COPYUID) or found for a move stays claimed for
+    // its destination after the move ends, done or refused, while a move
+    // into that folder is queued; a new UIDVALIDITY and the last move into
+    // the folder ending give the claims up.
+    let f = fixture(Store::open_in_memory()?)?;
+    let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
+    let (a, b, c) = (f.messages[0], f.messages[1], f.messages[2]);
+    let target = mailcrane_store::OpTarget {
+        uidvalidity: 7,
+        uidnext: 40,
+    };
+    let queue = |m: OpMessage, dest: FolderId| -> Result<OpId, Box<dyn std::error::Error>> {
+        let op = f
+            .store
+            .queue_op(f.account, OpKind::Move, f.inbox, Some(dest), &[m], 100)?
+            .ok_or("queued")?;
+        f.store.set_op_target(op, target)?;
+        Ok(op)
+    };
+    let (first, second, third) = (queue(a, f.archive)?, queue(b, f.archive)?, queue(c, work)?);
+
+    // A COPYUID under another numbering than the recorded one is not kept.
+    f.store
+        .record_copies_made(first, 8, &[(a.message_id, 40)])?;
+    assert!(f.store.claimed_copies(f.archive, 7)?.is_empty());
+    assert!(f.store.claimed_copies(f.archive, 8)?.is_empty());
+    f.store
+        .record_copies_made(first, 7, &[(a.message_id, 40)])?;
+    f.store
+        .record_copies_made(third, 7, &[(c.message_id, 40)])?;
+    // Twins to two destinations don't share claims.
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40]);
+    assert_eq!(f.store.claimed_copies(work, 7)?, [40]);
+
+    // Done: still claimed, as the second move into Archive is queued.
+    f.store.complete_op(first, false)?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40]);
+    let read = f.store.op_message_ids(second, f.inbox, &[b])?;
+    assert_eq!(read[0].copied_uid, None, "not the second's own copy");
+
+    // A record cleared (its copy gone) gives its claim up.
+    f.store
+        .record_copied_uids(&[(second, b.message_id, Some(41))])?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40, 41]);
+    f.store
+        .record_copied_uids(&[(second, b.message_id, None)])?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40]);
+
+    // Refused and reported: its copy is still in Archive, so it stays
+    // claimed.
+    f.store
+        .record_copied_uids(&[(second, b.message_id, Some(41))])?;
+    let d = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.inbox, 4))?,
+        uid: 4,
+    };
+    let fourth = queue(d, f.archive)?;
+    f.store.fail_op(second)?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40, 41]);
+
+    // A new UIDVALIDITY of the destination releases the old numbering.
+    f.store.set_op_target(
+        fourth,
+        mailcrane_store::OpTarget {
+            uidvalidity: 9,
+            uidnext: 1,
+        },
+    )?;
+    assert!(f.store.claimed_copies(f.archive, 7)?.is_empty());
+    assert_eq!(f.store.claimed_copies(work, 7)?, [40], "another folder's");
+
+    // The last move into a folder ending releases the rest.
+    f.store.complete_op(third, false)?;
+    assert!(f.store.claimed_copies(work, 7)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_folder_reset_leaves_no_claim_once_no_move_into_the_folder_is_left() -> R {
+    // #3167: moves dropped and reported with a reset of their folder keep
+    // their claims, as their copies stay in the destination, while a move
+    // into that folder is queued; after many moves, the reset and the last
+    // move none is left (bounded).
+    let f = fixture(Store::open_in_memory()?)?;
+    let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
+    let target = mailcrane_store::OpTarget {
+        uidvalidity: 7,
+        uidnext: 40,
+    };
+    let queue = |m: OpMessage, from: FolderId| -> Result<OpId, Box<dyn std::error::Error>> {
+        let op = f
+            .store
+            .queue_op(f.account, OpKind::Move, from, Some(f.archive), &[m], 100)?
+            .ok_or("queued")?;
+        f.store.set_op_target(op, target)?;
+        Ok(op)
+    };
+    let mut ops = Vec::new();
+    for (m, uid) in f.messages.iter().zip(40..) {
+        let op = queue(*m, f.inbox)?;
+        f.store.record_copies_made(op, 7, &[(m.message_id, uid)])?;
+        ops.push(op);
+    }
+    let elsewhere = OpMessage {
+        message_id: f.store.upsert_message_header(&header(work, 1))?,
+        uid: 1,
+    };
+    let from_work = queue(elsewhere, work)?;
+    f.store.complete_op(ops[0], false)?;
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40, 41, 42]);
+
+    let dropped = f
+        .store
+        .reset_folder_reporting(f.inbox, 2, 10)?
+        .ok_or("reset")?;
+    assert_eq!(dropped.len(), 2);
+    assert_eq!(f.store.claimed_copies(f.archive, 7)?, [40, 41, 42]);
+    f.store.complete_op(from_work, false)?;
+    assert!(f.store.claimed_copies(f.archive, 7)?.is_empty());
+    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
     Ok(())
 }
 
@@ -1702,6 +1829,8 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+             DROP TRIGGER copy_claims_release;
+             DROP TABLE copy_claims;
              DROP TABLE headers_owed;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;

@@ -66,7 +66,7 @@ pub use session::{
     ImapFolder, ImapSecurity, SavedFolders, SearchAnswer, Session, MAX_COMMAND_ITEMS,
     MAX_COMMAND_RESPONSES, SERVER_AUTOLOGOUT,
 };
-pub use store_cmds::{ChangeError, SystemFlag};
+pub use store_cmds::{ChangeError, CopyUids, SystemFlag};
 
 use std::fmt;
 

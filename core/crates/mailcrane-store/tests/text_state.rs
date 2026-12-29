@@ -301,6 +301,8 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
              ALTER TABLE accounts DROP COLUMN outside_note_enabled;
              ALTER TABLE accounts DROP COLUMN reply_all_threshold;
              ALTER TABLE pending_op_messages DROP COLUMN copied_uid;
+             DROP TRIGGER copy_claims_release;
+             DROP TABLE copy_claims;
              DROP TABLE headers_owed;
              ALTER TABLE messages DROP COLUMN unreadable;
              DROP TABLE meta;
@@ -341,7 +343,7 @@ fn text_state_upgrade_from_0060_backfills_downloaded_bodies() -> R {
          PRAGMA user_version = 60;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 90);
+    assert_eq!(store.schema_version()?, 91);
     let conn = Connection::open(&path)?;
     let state = |id: MessageId| -> Result<i64, rusqlite::Error> {
         conn.query_row(
