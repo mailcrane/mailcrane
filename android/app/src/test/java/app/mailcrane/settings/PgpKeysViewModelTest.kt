@@ -344,18 +344,19 @@ class PgpKeysViewModelTest {
     }
 
     @Test
-    fun aFailedWriteDiscardsThePickedDocument() {
-        // #2969: the picker made the document before the write, so a failed write discards it, saying whether the
-        // write began (then it goes whatever it held); one that threw does the same.
-        for ((begins, throws) in listOf(false to false, true to false, false to true, true to true)) {
+    fun aFailedWriteDiscardsOnlyADocumentThatWasEmpty() {
+        // #2969: the picker made the document before the write, so a write that failed or threw discards it, part-written
+        // or not. A file the user chose to replace (not empty before the write) stays: its provider may still have it
+        // whole (#2969 review).
+        for ((empty, throws) in listOf(true to false, true to true, false to false, false to true)) {
             files.writeOk = false
-            files.writeBegins = begins
+            files.empty = empty
             files.writeThrows = if (throws) java.io.IOException("disk full") else null
             files.discarded.clear()
             val vm = viewModel()
             vm.savePublic(pgpKey())
             vm.saveTo(saveUri)
-            assertEquals("begins $begins, throws $throws", listOf(saveUri to begins), files.discarded)
+            assertEquals("empty $empty, throws $throws", if (empty) listOf(saveUri) else emptyList(), files.discarded)
             assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
         }
     }
@@ -367,13 +368,12 @@ class PgpKeysViewModelTest {
         val vm = viewModel()
         vm.savePublic(pgpKey())
         vm.saveTo(saveUri)
-        assertEquals(listOf(saveUri to false), files.discarded)
+        assertEquals(listOf(saveUri), files.discarded)
         assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
     }
 
     @Test
     fun aGoodWriteOrACancelledPickerDiscardsNothing() {
-        files.writeBegins = true
         val vm = viewModel()
         vm.savePublic(pgpKey())
         vm.saveTo(saveUri)
@@ -486,9 +486,13 @@ class PgpKeysViewModelTest {
         // The app was closed while the "save as" was open: the export it held is gone. The document is discarded
         // with nothing written to it (#2969), so only an empty one goes and a file the user chose to replace stays.
         val vm = viewModel()
+        files.empty = false
+        vm.saveTo(saveUri)
+        assertTrue(files.discarded.isEmpty())
+        files.empty = true
         vm.saveTo(saveUri)
         assertTrue(files.written.isEmpty())
-        assertEquals(listOf(saveUri to false), files.discarded)
+        assertEquals(listOf(saveUri), files.discarded)
         assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost), vm.state.value.error)
         vm.errorShown()
         vm.saveTo(null)

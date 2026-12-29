@@ -535,7 +535,7 @@ class PgpKeysViewModel
                 // screen says the key wasn't saved.
                 if (uri != null) {
                     // Only an empty document goes (#2969): it may be one the user chose to replace, which stays.
-                    viewModelScope.launch { discard(uri, began = false) }
+                    viewModelScope.launch { discardIf(uri) { files.isEmpty(uri) } }
                     mutableState.update {
                         it.copy(save = null, error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost))
                     }
@@ -551,10 +551,12 @@ class PgpKeysViewModel
                 return
             }
             viewModelScope.launch {
-                var began = false
+                // Asked before the write (#2969 review): only the picker's new, empty document may go after a failure.
+                var wasEmpty = false
                 val ok =
                     try {
-                        files.write(uri, bytes) { began = true }
+                        wasEmpty = files.isEmpty(uri)
+                        files.write(uri, bytes)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -562,9 +564,9 @@ class PgpKeysViewModel
                     } finally {
                         bytes.fill(0)
                     }
-                // A failed write leaves no empty or part-written file behind (#2969). A cancelled one (the screen left
-                // for good) leaves it as it is.
-                if (!ok) discard(uri, began)
+                // A failed write leaves no empty or part-written new file behind (#2969); a file the user chose to
+                // replace stays. A cancelled one (the screen left for good) leaves it as it is.
+                if (!ok) discardIf(uri) { wasEmpty }
                 mutableState.update {
                     if (ok) {
                         it.copy(notice = notice(PgpNotice.Kind.Saved))
@@ -576,16 +578,16 @@ class PgpKeysViewModel
         }
 
         /**
-         * [PgpKeyFiles.discard], to its end even when the screen is left meanwhile (#2969 review). Its failure changes
-         * nothing the user sees: the error says the file wasn't saved.
+         * [PgpKeyFiles.discard] when [empty], to its end even when the screen is left meanwhile (#2969 review). Its
+         * failure changes nothing the user sees: the error says the file wasn't saved.
          */
-        private suspend fun discard(
+        private suspend fun discardIf(
             uri: Uri,
-            began: Boolean,
+            empty: suspend () -> Boolean,
         ) {
             withContext(NonCancellable) {
                 try {
-                    files.discard(uri, began)
+                    if (empty()) files.discard(uri)
                 } catch (_: Exception) {
                     // Left as it is.
                 }

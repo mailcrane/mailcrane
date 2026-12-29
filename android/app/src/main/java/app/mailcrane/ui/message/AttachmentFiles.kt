@@ -7,10 +7,9 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FilterOutputStream
-import java.io.OutputStream
 
 /**
  * Where opened attachments are written; cleared of files older than a day at start-up (M2-04). A decrypted
@@ -115,9 +114,9 @@ fun openAttachment(
 
 /**
  * Deletes the document [target] Save as's picker made, off the main thread (#2764): nothing, or only part of the file
- * (#2969), was written to it, so it mustn't sit there looking like the attachment. Best effort: a provider that can't delete it leaves it. The caller
- * checks first ([discardable]): a file the user chose to replace that nothing was written to isn't the picker's to
- * delete.
+ * (#2969), was written to it, so it mustn't sit there looking like the attachment. Best effort: a provider that can't
+ * delete it leaves it. The caller checks first that it was empty before anything was written ([documentIsEmpty]): a
+ * file the user chose to replace isn't the picker's to delete.
  */
 suspend fun removeDocument(
     context: Context,
@@ -149,85 +148,62 @@ suspend fun documentSize(
     }
 
 /**
- * Whether a picked document goes after a save that didn't finish (#2969). It goes once the write began: writing over
- * it already lost what it held, and a part-written file mustn't sit there looking like the whole attachment. Before
- * that, only an empty one goes, the picker's new document (#2777 review): the picker also hands back an existing file
- * the user chose to replace, and a save that wrote nothing leaves that file as it was, as it does one whose size its
- * provider doesn't say.
+ * Whether the document [target] is empty, as the picker's new one is; false when its provider doesn't say. Asked before
+ * a write, since only a document that was empty then may be deleted when the write fails (#2969 review): the picker also
+ * hands back an existing file the user chose to replace, and a provider may still hold that whole after a failed write.
  */
-internal suspend fun discardable(
-    began: Boolean,
-    size: suspend () -> Long?,
-): Boolean = began || size() == 0L
+suspend fun documentIsEmpty(
+    context: Context,
+    target: Uri,
+): Boolean = documentSize(context, target) == 0L
 
 /**
- * Save as's picked document (#2764). [remove] deletes it while it's empty, or once a copy into it began and failed
- * ([discardable]).
+ * Save as's picked document (#2764). [remove] deletes it only if it was empty before the first copy into it, part-written
+ * since or not (#2969): that's the picker's new document. A file the user chose to replace stays.
  */
 class DocumentTarget internal constructor(
-    private val copier: suspend (file: File, began: () -> Unit) -> Boolean,
-    private val size: suspend () -> Long?,
+    private val copier: suspend (file: File) -> Boolean,
+    private val isEmpty: suspend () -> Boolean,
     private val delete: suspend () -> Unit,
 ) : SaveTarget {
-    /** Set once a copy wrote into the document; read by [remove], maybe on another thread. */
-    @Volatile private var began = false
+    /** Whether it was empty before the first copy, or null before one; read by [remove], maybe on another thread. */
+    @Volatile private var wasEmpty: Boolean? = null
 
     /** The document [uri], reached through the app's [context]. */
     constructor(context: Context, uri: Uri) : this(
-        { file, began -> copyToDocument(context, file, uri, began) },
-        { documentSize(context, uri) },
+        { file -> copyToDocument(context, file, uri) },
+        { documentIsEmpty(context, uri) },
         { removeDocument(context, uri) },
     )
 
-    override suspend fun copy(file: File): Boolean = copier(file) { began = true }
+    /**
+     * Not cancellable (#2969 review): the blocking copy ends anyway when the screen is left, and its caller must hear
+     * that it worked, or it would remove the finished file.
+     */
+    override suspend fun copy(file: File): Boolean =
+        withContext(NonCancellable) {
+            if (wasEmpty == null) wasEmpty = isEmpty()
+            copier(file)
+        }
 
     override suspend fun remove() {
-        if (discardable(began, size)) delete()
+        if (wasEmpty ?: isEmpty()) delete()
     }
 }
 
-/**
- * Copies [file] to a document the user picked. [began] is called once bytes were written into it (#2969), so a copy
- * that fails after it is known to have left a part-written document.
- */
+/** Copies [file] to a document the user picked; false if it couldn't be, which may leave it part-written. */
 suspend fun copyToDocument(
     context: Context,
     file: File,
     target: Uri,
-    began: () -> Unit = {},
 ): Boolean =
     withContext(Dispatchers.IO) {
         try {
             context.contentResolver.openOutputStream(target)?.use { out ->
-                file.inputStream().use { it.copyTo(WriteWatch(out, began)) }
+                file.inputStream().use { it.copyTo(out) }
             } !=
                 null
         } catch (_: Exception) {
             false
         }
     }
-
-/**
- * Passes writes on to [out], calling [began] after each one that wrote bytes (#2969). Not before: the stream is opened
- * in "w" mode, which some providers don't truncate, so until a write went through a file the user chose to replace
- * may still be whole (#2969 review). A first write that fails part-way is missed, and then only the empty-file rule
- * applies.
- */
-internal class WriteWatch(
-    out: OutputStream,
-    private val began: () -> Unit,
-) : FilterOutputStream(out) {
-    override fun write(b: Int) {
-        out.write(b)
-        began()
-    }
-
-    override fun write(
-        b: ByteArray,
-        off: Int,
-        len: Int,
-    ) {
-        out.write(b, off, len)
-        if (len > 0) began()
-    }
-}

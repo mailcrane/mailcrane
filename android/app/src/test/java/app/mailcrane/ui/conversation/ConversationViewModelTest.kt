@@ -1,5 +1,6 @@
 package app.mailcrane.ui.conversation
 
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.ArrivalKey
@@ -25,8 +26,10 @@ import app.mailcrane.ui.components.first
 import app.mailcrane.ui.message.removeDocument
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoOffer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -1524,6 +1527,25 @@ class ConversationViewModelTest {
             vm.saveAttachment(4, attachment("2"), tempDir(), target)
             assertTrue(target.removed)
             assertEquals(R.string.attachment_cant_save, vm.notices.first())
+        }
+
+    /** #2969 review: a copy that works after the conversation is gone keeps its file. */
+    @Test
+    fun aCopyThatFinishesAfterTheConversationIsGoneKeepsItsFile() =
+        runTest {
+            val ended = CompletableDeferred<Boolean>()
+            var deleted = false
+            val target =
+                app.mailcrane.ui.message.DocumentTarget(
+                    copier = { ended.await() },
+                    isEmpty = { true },
+                    delete = { deleted = true },
+                )
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.saveAttachment(4, attachment("2"), tempDir(), target)
+            vm.viewModelScope.cancel()
+            ended.complete(true)
+            assertFalse(deleted)
         }
 
     /** #1871 review: a decrypted part waits for its card, and goes to it once the card is composed again. */

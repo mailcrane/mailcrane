@@ -255,18 +255,19 @@ internal class FakePgpCore : PgpKeysCore {
 }
 
 /**
- * Picked and saved files, in memory: what was written is kept, as a copy. A write fails with [writeOk] false, after it
- * began writing when [writeBegins], or throws [writeThrows]; [discarded] records each discard (#2969).
+ * Picked and saved files, in memory: what was written is kept, as a copy. A write fails with [writeOk] false or throws
+ * [writeThrows], and leaves the document non-empty either way; [empty] is what it was before, and [discarded] records
+ * each discard (#2969).
  */
 internal class FakePgpFiles(
     var read: SmimeFileRead = SmimeFileRead.Bytes("-----BEGIN PGP PUBLIC KEY BLOCK-----".encodeToByteArray()),
     var writeOk: Boolean = true,
 ) : PgpKeyFiles {
     val written = mutableListOf<Pair<Uri, ByteArray>>()
-    var writeBegins = false
+    var empty = true
     var writeThrows: Exception? = null
     var discardThrows: Exception? = null
-    val discarded = mutableListOf<Pair<Uri, Boolean>>()
+    val discarded = mutableListOf<Uri>()
 
     override suspend fun read(uri: Uri): SmimeFileRead =
         when (val r = read) {
@@ -277,19 +278,17 @@ internal class FakePgpFiles(
     override suspend fun write(
         uri: Uri,
         bytes: ByteArray,
-        began: () -> Unit,
     ): Boolean {
         written += uri to bytes.copyOf()
-        if (writeBegins) began()
+        empty = false
         writeThrows?.let { throw it }
         return writeOk
     }
 
-    override suspend fun discard(
-        uri: Uri,
-        began: Boolean,
-    ) {
-        discarded += uri to began
+    override suspend fun isEmpty(uri: Uri): Boolean = empty
+
+    override suspend fun discard(uri: Uri) {
+        discarded += uri
         discardThrows?.let { throw it }
     }
 }
