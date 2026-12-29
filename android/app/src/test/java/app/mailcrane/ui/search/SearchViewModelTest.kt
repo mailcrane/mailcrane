@@ -304,6 +304,9 @@ private class FakeSearch : MailboxCore {
     /** The account and shown ids each draft search was asked with. */
     val draftsAsked = mutableListOf<Pair<Long?, List<Long>>>()
 
+    /** Each draft search waits for the next of these, while any are left: after this device's read (#3166). */
+    val draftsGates = ArrayDeque<CompletableDeferred<Unit>>()
+
     override suspend fun searchDrafts(
         accountId: Long?,
         query: String,
@@ -311,6 +314,7 @@ private class FakeSearch : MailboxCore {
         limit: Int,
     ): List<DraftSearchResult> {
         draftsAsked += accountId to shownIds
+        draftsGates.removeFirstOrNull()?.await()
         draftFailure?.let { throw SyncFailure.Failed(it) }
         return drafts[query].orEmpty()
     }
@@ -2170,6 +2174,107 @@ class SearchViewModelTest {
         assertFalse(7L in vm.shownIds().orEmpty())
         // The events came faster than the half second: one refresh read two pages.
         assertEquals(listOf(0, 200), core.pagesRead)
+    }
+
+    @Test
+    fun aRefreshReadsAsFarAsTheListIsScrolledWhileItReads() {
+        // #3166: the bound was taken before the read; a fling to row 1,500 during it set 400 rows under the user.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val gate = CompletableDeferred<Unit>()
+        core.pageGate = gate
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        vm.onShown(1_500)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        // The read goes on to the row on screen and a page past it.
+        assertEquals((0..1_600 step 200).toList(), core.pagesRead)
+        assertEquals(all.take(1_800).map { it.id }, vm.shownIds())
+        assertEquals(1_800, vm.state.value.localRead)
+        assertTrue(vm.state.value.moreResults)
+    }
+
+    @Test
+    fun aRefreshTheListScrolledPastAfterItReadIsReadAgainAsFarAsItNowShows() {
+        // #3166: the fling lands after the last page, while the drafts are read.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val gate = CompletableDeferred<Unit>()
+        core.draftsGates += gate
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        vm.onShown(1_500)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        // The 400 rows aren't set under the user; they are read again as far as the list now shows.
+        assertEquals(listOf(0, 200) + (0..1_600 step 200).toList(), core.pagesRead)
+        assertEquals(all.take(1_800).map { it.id }, vm.shownIds())
+        assertEquals(1_800, vm.state.value.localRead)
+    }
+
+    @Test
+    fun aRefreshIsReadAgainOnceHoweverFarTheListScrolls() {
+        // #3166 self-review: scrolling on during each read again would read from the first page every time.
+        val all = matches(2_500)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        core.draftsGates += first
+        core.draftsGates += second
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        vm.onShown(1_500)
+        first.complete(Unit)
+        scheduler.runCurrent()
+        vm.onShown(1_950)
+        second.complete(Unit)
+        scheduler.runCurrent()
+        // The read again is set; paging reads on from it.
+        assertEquals(listOf(0, 200) + (0..1_600 step 200).toList(), core.pagesRead)
+        assertEquals(1_800, vm.state.value.localRead)
+        assertTrue(vm.state.value.moreResults)
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(2_000, vm.state.value.localRead)
+    }
+
+    @Test
+    fun aServerAnswerTheListScrolledPastWhileItReadKeepsTheRowsOnScreen() {
+        // #3166: the same during the local read that follows the server's answer.
+        val all = matches(2_500)
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lun" to all)
+                server = mapOf("lun" to listOf(summary(9_000L, date = 2_000_000L)))
+            }
+        val vm = deepPaged(core, pages = 10, onScreen = 50)
+        val gate = CompletableDeferred<Unit>()
+        core.pageGate = gate
+        core.pagesRead.clear()
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        vm.onShown(1_500)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals((0..1_600 step 200).toList(), core.pagesRead)
+        val shown = vm.shownIds().orEmpty()
+        assertEquals(9_000L, shown.first())
+        assertEquals(all.take(1_800).map { it.id }, shown.drop(1))
+        assertEquals(1_800, vm.state.value.localRead)
+        assertEquals(listOf(9_000L), vm.state.value.serverIds)
     }
 
     @Test
