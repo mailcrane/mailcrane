@@ -2282,11 +2282,10 @@ class SearchViewModelTest {
         assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
         scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
         scheduler.runCurrent()
-        // The letter is on screen when the page comes in, and deleted before the search it started.
+        // Typed and deleted before the page comes in (#3228 review): the read is cut short all the same.
         vm.onQueryChange("lunc")
-        gate.complete(Unit)
-        scheduler.runCurrent()
         vm.onQueryChange("lun")
+        gate.complete(Unit)
         scheduler.runCurrent()
         assertEquals(listOf(0, 200), core.pagesRead)
         assertEquals(2_000, vm.state.value.localRead)

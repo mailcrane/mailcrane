@@ -256,8 +256,8 @@ internal fun appendPage(
 
 /**
  * This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full. [cut]
- * when another query was typed meanwhile and the read stopped short (#3228 review): never set, even if that query is
- * typed back, as the list could shrink under the user; the search the typing starts reads its own.
+ * when another query was typed meanwhile, even one typed back since, and the read stopped short (#3228 review): never
+ * set, as the list could shrink under the user; the search the typing starts reads its own.
  */
 private class LocalRows(
     val rows: List<MessageSummary>,
@@ -395,6 +395,9 @@ class SearchViewModel
          */
         private var shownUpTo = Int.MAX_VALUE
 
+        /** How many times another query was typed (#3228 review): a read begun before is cut short, even if typed back. */
+        private var typings = 0
+
         init {
             checkServer()
             // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
@@ -498,7 +501,10 @@ class SearchViewModel
         fun onQueryChange(query: String) {
             // Nor with the last one's scroll position: a refresh reads everything until the list reports (#2176). A
             // space typed is the same query, and its list stays where it is (#3228 self-review).
-            if (query.trim() != _state.value.query.trim()) shownUpTo = Int.MAX_VALUE
+            if (query.trim() != _state.value.query.trim()) {
+                shownUpTo = Int.MAX_VALUE
+                typings++
+            }
             // A new query starts without the last one's failure (#808 review).
             _state.update { it.withQuery(query).copy(filters = core.searchFilters(query), failed = false) }
             typing?.cancel()
@@ -1012,12 +1018,13 @@ class SearchViewModel
             val rows = mutableListOf<MessageSummary>()
             val seen = HashSet<Long>()
             var read = 0
+            val typed = typings
             while (true) {
                 val page = pageOf(query, read) ?: return null
                 read += page.size
                 page.filterTo(rows) { seen.add(it.id) }
                 val more = page.size == LIMIT
-                if (more && _state.value.query.trim() != query.trim()) return LocalRows(rows, read, more, cut = true)
+                if (more && typings != typed) return LocalRows(rows, read, more, cut = true)
                 if (!more || read >= upTo()) return LocalRows(rows, read, more)
             }
         }
