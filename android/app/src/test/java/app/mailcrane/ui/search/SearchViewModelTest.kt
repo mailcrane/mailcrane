@@ -2259,12 +2259,15 @@ class SearchViewModelTest {
                 local = mapOf("lun" to all)
                 server = mapOf("lun" to listOf(summary(9_000L, date = 2_000_000L)))
             }
-        val vm = deepPaged(core, pages = 10, onScreen = 50)
-        // The local search first, then the server's answer held until it is done.
+        val vm = deepPaged(core, pages = 10, onScreen = 1_500)
+        // The local search first, as deep as the list shows, then the server's answer held until it is done. The
+        // list is scrolled back up meanwhile, so the read after the answer begins short, and down again as it reads.
         val answer = CompletableDeferred<Unit>()
         core.serverGate = answer
         vm.searchServer()
         scheduler.runCurrent()
+        assertEquals(1_800, vm.state.value.localRead)
+        vm.onShown(50)
         val gate = CompletableDeferred<Unit>()
         core.pageGate = gate
         core.pagesRead.clear()
