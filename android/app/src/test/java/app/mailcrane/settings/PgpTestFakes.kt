@@ -254,12 +254,19 @@ internal class FakePgpCore : PgpKeysCore {
     }
 }
 
-/** Picked and saved files, in memory: what was written is kept, as a copy. */
+/**
+ * Picked and saved files, in memory: what was written is kept, as a copy. A write fails with [writeOk] false, after it
+ * began writing when [writeBegins], or throws [writeThrows]; [discarded] records each discard (#2969).
+ */
 internal class FakePgpFiles(
     var read: SmimeFileRead = SmimeFileRead.Bytes("-----BEGIN PGP PUBLIC KEY BLOCK-----".encodeToByteArray()),
     var writeOk: Boolean = true,
 ) : PgpKeyFiles {
     val written = mutableListOf<Pair<Uri, ByteArray>>()
+    var writeBegins = false
+    var writeThrows: Exception? = null
+    var discardThrows: Exception? = null
+    val discarded = mutableListOf<Pair<Uri, Boolean>>()
 
     override suspend fun read(uri: Uri): SmimeFileRead =
         when (val r = read) {
@@ -270,8 +277,19 @@ internal class FakePgpFiles(
     override suspend fun write(
         uri: Uri,
         bytes: ByteArray,
+        began: () -> Unit,
     ): Boolean {
         written += uri to bytes.copyOf()
+        if (writeBegins) began()
+        writeThrows?.let { throw it }
         return writeOk
+    }
+
+    override suspend fun discard(
+        uri: Uri,
+        began: Boolean,
+    ) {
+        discarded += uri to began
+        discardThrows?.let { throw it }
     }
 }

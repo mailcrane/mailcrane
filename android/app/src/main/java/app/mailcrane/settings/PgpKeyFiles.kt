@@ -2,6 +2,9 @@ package app.mailcrane.settings
 
 import android.content.Context
 import android.net.Uri
+import app.mailcrane.ui.message.discardable
+import app.mailcrane.ui.message.documentSize
+import app.mailcrane.ui.message.removeDocument
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -38,11 +41,24 @@ interface PgpKeyFiles {
     /** The file's bytes, at most [PGP_FILE_CAP]: the caller zeroes them once it is done. */
     suspend fun read(uri: Uri): SmimeFileRead
 
-    /** Writes [bytes] over the document at [uri]; false if it couldn't be. */
+    /**
+     * Writes [bytes] over the document at [uri]; false if it couldn't be. [began] is called just before the bytes are
+     * written (#2969), so a failure after it is known to have left the document emptied or part-written.
+     */
     suspend fun write(
         uri: Uri,
         bytes: ByteArray,
+        began: () -> Unit = {},
     ): Boolean
+
+    /**
+     * Deletes the document at [uri] a failed [write] left (#2969), best effort: once the write [began], or while it's
+     * empty (the picker's new document). A file the user chose to replace that nothing was written to stays.
+     */
+    suspend fun discard(
+        uri: Uri,
+        began: Boolean,
+    )
 }
 
 /** Through the content resolver, which needs no storage permission for a picked or created document. */
@@ -73,11 +89,15 @@ class ContentPgpKeyFiles
         override suspend fun write(
             uri: Uri,
             bytes: ByteArray,
+            began: () -> Unit,
         ): Boolean =
             withContext(io) {
                 try {
                     // "wt": a document picked again is replaced, not written over its start.
-                    context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } != null
+                    context.contentResolver.openOutputStream(uri, "wt")?.use {
+                        began()
+                        it.write(bytes)
+                    } != null
                 } catch (_: IOException) {
                     false
                 } catch (_: SecurityException) {
@@ -88,6 +108,14 @@ class ContentPgpKeyFiles
                     false
                 }
             }
+
+        override suspend fun discard(
+            uri: Uri,
+            began: Boolean,
+        ) {
+            // Each step is best effort and never throws: an unknown size keeps the file, a refused delete leaves it.
+            if (discardable(began) { documentSize(context, uri) }) removeDocument(context, uri)
+        }
     }
 
 @Module

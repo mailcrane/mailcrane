@@ -9,6 +9,8 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FilterOutputStream
+import java.io.OutputStream
 
 /**
  * Where opened attachments are written; cleared of files older than a day at start-up (M2-04). A decrypted
@@ -112,9 +114,10 @@ fun openAttachment(
 }
 
 /**
- * Deletes the document [target] Save as's picker made, off the main thread (#2764): nothing was written to it, so it
- * mustn't sit there looking like the attachment. Best effort: a provider that can't delete it leaves it. The caller
- * checks it's empty first ([DocumentTarget]): a file the user chose to replace isn't the picker's to delete.
+ * Deletes the document [target] Save as's picker made, off the main thread (#2764): nothing, or only part of the file
+ * (#2969), was written to it, so it mustn't sit there looking like the attachment. Best effort: a provider that can't delete it leaves it. The caller
+ * checks first ([discardable]): a file the user chose to replace that nothing was written to isn't the picker's to
+ * delete.
  */
 suspend fun removeDocument(
     context: Context,
@@ -146,41 +149,80 @@ suspend fun documentSize(
     }
 
 /**
- * Save as's picked document (#2764). [remove] deletes it only while it's empty (#2777 review): the picker hands back
- * an existing file the user chose to replace, and a save that wrote nothing must leave that file as it was.
+ * Whether a picked document goes after a save that didn't finish (#2969). It goes once the write began: writing over
+ * it already lost what it held, and a part-written file mustn't sit there looking like the whole attachment. Before
+ * that, only an empty one goes, the picker's new document (#2777 review): the picker also hands back an existing file
+ * the user chose to replace, and a save that wrote nothing leaves that file as it was, as it does one whose size its
+ * provider doesn't say.
+ */
+internal suspend fun discardable(
+    began: Boolean,
+    size: suspend () -> Long?,
+): Boolean = began || size() == 0L
+
+/**
+ * Save as's picked document (#2764). [remove] deletes it while it's empty, or once a copy into it began and failed
+ * ([discardable]).
  */
 class DocumentTarget internal constructor(
-    private val copier: suspend (File) -> Boolean,
+    private val copier: suspend (file: File, began: () -> Unit) -> Boolean,
     private val size: suspend () -> Long?,
     private val delete: suspend () -> Unit,
 ) : SaveTarget {
+    /** Set once a copy wrote into the document; read by [remove], maybe on another thread. */
+    @Volatile private var began = false
+
     /** The document [uri], reached through the app's [context]. */
     constructor(context: Context, uri: Uri) : this(
-        { copyToDocument(context, it, uri) },
+        { file, began -> copyToDocument(context, file, uri, began) },
         { documentSize(context, uri) },
         { removeDocument(context, uri) },
     )
 
-    override suspend fun copy(file: File): Boolean = copier(file)
+    override suspend fun copy(file: File): Boolean = copier(file) { began = true }
 
     override suspend fun remove() {
-        if (size() == 0L) delete()
+        if (discardable(began, size)) delete()
     }
 }
 
-/** Copies [file] to a document the user picked. */
+/**
+ * Copies [file] to a document the user picked. [began] is called before the first bytes are written into it (#2969),
+ * so a copy that fails after it is known to have left a part-written document.
+ */
 suspend fun copyToDocument(
     context: Context,
     file: File,
     target: Uri,
+    began: () -> Unit = {},
 ): Boolean =
     withContext(Dispatchers.IO) {
         try {
             context.contentResolver.openOutputStream(target)?.use { out ->
-                file.inputStream().use { it.copyTo(out) }
+                file.inputStream().use { it.copyTo(WriteWatch(out, began)) }
             } !=
                 null
         } catch (_: Exception) {
             false
         }
     }
+
+/** Passes writes on to [out], calling [began] before each one that writes any bytes (#2969). */
+internal class WriteWatch(
+    out: OutputStream,
+    private val began: () -> Unit,
+) : FilterOutputStream(out) {
+    override fun write(b: Int) {
+        began()
+        out.write(b)
+    }
+
+    override fun write(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ) {
+        if (len > 0) began()
+        out.write(b, off, len)
+    }
+}

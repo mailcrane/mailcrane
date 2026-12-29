@@ -344,6 +344,46 @@ class PgpKeysViewModelTest {
     }
 
     @Test
+    fun aFailedWriteDiscardsThePickedDocument() {
+        // #2969: the picker made the document before the write, so a failed write discards it, saying whether the
+        // write began (then it goes whatever it held); one that threw does the same.
+        for ((begins, throws) in listOf(false to false, true to false, false to true, true to true)) {
+            files.writeOk = false
+            files.writeBegins = begins
+            files.writeThrows = if (throws) java.io.IOException("disk full") else null
+            files.discarded.clear()
+            val vm = viewModel()
+            vm.savePublic(pgpKey())
+            vm.saveTo(saveUri)
+            assertEquals("begins $begins, throws $throws", listOf(saveUri to begins), files.discarded)
+            assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
+        }
+    }
+
+    @Test
+    fun aDiscardThatFailsChangesNothingElse() {
+        files.writeOk = false
+        files.discardThrows = SecurityException("refused")
+        val vm = viewModel()
+        vm.savePublic(pgpKey())
+        vm.saveTo(saveUri)
+        assertEquals(listOf(saveUri to false), files.discarded)
+        assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
+    }
+
+    @Test
+    fun aGoodWriteOrACancelledPickerDiscardsNothing() {
+        files.writeBegins = true
+        val vm = viewModel()
+        vm.savePublic(pgpKey())
+        vm.saveTo(saveUri)
+        vm.savePublic(pgpKey())
+        vm.saveTo(null)
+        assertEquals(1, files.written.size)
+        assertTrue(files.discarded.isEmpty())
+    }
+
+    @Test
     fun aKeyBehindTheScreenLockAsksForTheUnlockThenRetries() {
         core.authFirst += "export"
         val key = pgpKey()

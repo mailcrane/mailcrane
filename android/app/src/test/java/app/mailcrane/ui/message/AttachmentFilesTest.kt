@@ -19,10 +19,50 @@ class AttachmentFilesTest {
             // nothing leaves it. Only an empty document (the picker's new one) goes, and one of unknown size stays.
             for ((size, removed) in listOf(0L to true, 12L to false, null to false)) {
                 var deleted = false
-                DocumentTarget(copier = { true }, size = { size }, delete = { deleted = true }).remove()
+                DocumentTarget(copier = { _, _ -> true }, size = { size }, delete = { deleted = true }).remove()
                 assertEquals("size $size", removed, deleted)
             }
         }
+
+    @Test
+    fun saveAsRemovesADocumentACopyBeganWritingThenFailed() =
+        kotlinx.coroutines.runBlocking {
+            // #2969: a copy that failed after it began writing (a full disk) leaves a part-written file, whatever its
+            // size; it goes, as an empty one does. One that failed before writing keeps the #2777 rule.
+            for ((size, removed) in listOf(12L to true, null to true, 0L to true)) {
+                var deleted = false
+                val target =
+                    DocumentTarget(
+                        copier = { _, began ->
+                            began()
+                            false
+                        },
+                        size = { size },
+                        delete = { deleted = true },
+                    )
+                assertFalse(target.copy(java.io.File("a.pdf")))
+                target.remove()
+                assertEquals("size $size", removed, deleted)
+            }
+            var deleted = false
+            val untouched = DocumentTarget(copier = { _, _ -> false }, size = { 12L }, delete = { deleted = true })
+            untouched.copy(java.io.File("a.pdf"))
+            untouched.remove()
+            assertFalse("nothing was written over the file it replaces", deleted)
+        }
+
+    @Test
+    fun copyToDocumentSaysItBeganOnlyOnceBytesGoOut() {
+        var began = 0
+        val out = java.io.ByteArrayOutputStream()
+        val watch = WriteWatch(out) { began++ }
+        watch.write(ByteArray(4), 0, 0)
+        assertEquals(0, began)
+        watch.write(byteArrayOf(1, 2), 0, 2)
+        watch.write(3)
+        assertEquals(2, began)
+        assertEquals(listOf<Byte>(1, 2, 3), out.toByteArray().toList())
+    }
 
     @Test
     fun onlyDecryptedPartsAreProtected() {

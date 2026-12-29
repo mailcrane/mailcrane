@@ -548,9 +548,10 @@ class PgpKeysViewModel
                 return
             }
             viewModelScope.launch {
+                var began = false
                 val ok =
                     try {
-                        files.write(uri, bytes)
+                        files.write(uri, bytes) { began = true }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -558,6 +559,9 @@ class PgpKeysViewModel
                     } finally {
                         bytes.fill(0)
                     }
+                // A failed write leaves no empty or part-written file behind (#2969). A cancelled one (the screen left
+                // for good) leaves it as it is.
+                if (!ok) discard(uri, began)
                 mutableState.update {
                     if (ok) {
                         it.copy(notice = notice(PgpNotice.Kind.Saved))
@@ -565,6 +569,20 @@ class PgpKeysViewModel
                         it.copy(error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed))
                     }
                 }
+            }
+        }
+
+        /** [PgpKeyFiles.discard], whose failure changes nothing the user sees: the error says the file wasn't saved. */
+        private suspend fun discard(
+            uri: Uri,
+            began: Boolean,
+        ) {
+            try {
+                files.discard(uri, began)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Left as it is.
             }
         }
 
