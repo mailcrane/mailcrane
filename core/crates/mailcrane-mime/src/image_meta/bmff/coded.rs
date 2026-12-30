@@ -6,13 +6,14 @@
 //! taken out, since that would change the coded picture: the file is only
 //! marked as not checked in full.
 //!
-//! What counts is user data registered under ITU-T T.35 (payload type 4) and
-//! unregistered (5), and AV1's T.35, private and reserved metadata types,
-//! apart from two kinds that hold no details: HDR10+ tone mapping and
-//! the settings x265 writes into every file it makes. Messages of a defined
-//! type (mastering display, content light level, a picture hash) are
-//! numbers, and are left alone. So are padding and the picture data itself,
-//! which this doesn't read.
+//! Only what is known to hold no details passes: the picture data and its
+//! parameter sets, which this doesn't read, padding that is only filler, and
+//! messages of a few defined types that are numbers (mastering display,
+//! content light level, a picture hash). User data registered under ITU-T
+//! T.35 (payload type 4) or unregistered (5) doesn't, apart from two kinds:
+//! HDR10+ tone mapping and the settings x265 writes into every file it makes.
+//! Nor do a message with text or a clock time in it, and the types left to
+//! applications or reserved, which can hold anything.
 
 use super::Reader;
 
@@ -181,20 +182,69 @@ fn nals_are_clean(codec: Codec, width: usize, data: &[u8]) -> bool {
 }
 
 fn nal_is_clean(codec: Codec, nal: &[u8]) -> bool {
-    // The header's length and whether the unit is an SEI: H.265 §7.3.1.2 and
-    // Table 7-1, H.264 §7.3.1 and Table 7-1, H.266 §7.3.1.2 and Table 5.
-    let (header, sei) = match (codec, nal) {
-        (Codec::Hevc, [a, _, ..]) => (2, matches!(a.wrapping_shr(1) & 0x3F, 39 | 40)),
-        (Codec::Avc, [a, ..]) => (1, a & 0x1F == 6),
-        (Codec::Vvc, [_, b, ..]) => (2, matches!(b.wrapping_shr(3), 23 | 24)),
+    // H.265 §7.3.1.2 and Table 7-1, H.264 §7.3.1 and Table 7-1, H.266
+    // §7.3.1.2 and Table 5.
+    let (unit, payload) = match (codec, nal) {
+        (Codec::Hevc, [a, _, payload @ ..]) => {
+            let unit = match a.wrapping_shr(1) & 0x3F {
+                0..=9 | 16..=21 | 32..=34 => Unit::Picture,
+                35..=37 => Unit::Delimiter,
+                38 => Unit::Filler,
+                39 | 40 => Unit::Sei,
+                _ => Unit::Other,
+            };
+            (unit, payload)
+        }
+        (Codec::Avc, [a, payload @ ..]) => {
+            let unit = match a & 0x1F {
+                1..=5 | 7 | 8 | 13..=15 | 19..=21 => Unit::Picture,
+                9..=11 => Unit::Delimiter,
+                12 => Unit::Filler,
+                6 => Unit::Sei,
+                _ => Unit::Other,
+            };
+            (unit, payload)
+        }
+        (Codec::Vvc, [_, b, payload @ ..]) => {
+            let unit = match b.wrapping_shr(3) {
+                0..=3 | 7..=10 | 12..=19 => Unit::Picture,
+                20..=22 => Unit::Delimiter,
+                25 => Unit::Filler,
+                23 | 24 => Unit::Sei,
+                _ => Unit::Other,
+            };
+            (unit, payload)
+        }
         _ => return false,
     };
-    !sei || nal.get(header..).and_then(sei_is_clean).unwrap_or(false)
+    match unit {
+        Unit::Picture => true,
+        // An access unit delimiter has a few bits, the ends of a sequence and
+        // of the bitstream none.
+        Unit::Delimiter => payload.len() <= 1,
+        // H.265 §7.3.2.8: 0xFF bytes and the stop bit.
+        Unit::Filler => {
+            matches!(payload, [fill @ .., 0x80] if fill.iter().all(|&b| b == 0xFF))
+        }
+        Unit::Sei => sei_is_clean(codec, payload).unwrap_or(false),
+        Unit::Other => false,
+    }
 }
 
-/// Whether none of an SEI unit's messages (H.265 §7.3.2.4 and §7.3.5; the same
-/// in H.264 and H.266) is user data, or `None` when they can't be read.
-fn sei_is_clean(escaped: &[u8]) -> Option<bool> {
+/// What a NAL unit is, by its type.
+enum Unit {
+    /// Slices and parameter sets.
+    Picture,
+    Delimiter,
+    Filler,
+    Sei,
+    /// Reserved, or left to applications: it can hold anything.
+    Other,
+}
+
+/// Whether an SEI unit's messages (H.265 §7.3.2.4 and §7.3.5; the same in
+/// H.264 and H.266) all hold no details, or `None` when they can't be read.
+fn sei_is_clean(codec: Codec, escaped: &[u8]) -> Option<bool> {
     let rbsp = unescape(escaped);
     // It ends in a stop bit, here always a whole byte, and maybe zeros.
     let end = rbsp.iter().rposition(|&b| b != 0)?;
@@ -209,10 +259,17 @@ fn sei_is_clean(escaped: &[u8]) -> Option<bool> {
         let clean = match kind {
             4 => payload.starts_with(&HDR10_PLUS),
             5 => payload.starts_with(&X265_INFO),
-            // Nesting messages (H.264's 30 and 37, 133 in the others) hold
-            // more messages, which this doesn't read.
-            30 | 37 | 133 => false,
-            _ => true,
+            // Buffering period, recovery point, film grain, tone mapping,
+            // frame packing, display orientation, mastering display, content
+            // light level, transfer characteristics, ambient viewing
+            // environment and content colour volume.
+            0 | 6 | 19 | 23 | 45 | 47 | 137 | 144 | 147 | 148 | 149 => true,
+            // Picture timing (in H.264 it can hold a clock time), parameter
+            // sets, decoding unit, picture hash and alpha channel.
+            1 | 129 | 130 | 132 | 165 => codec != Codec::Avc,
+            // Among the rest are a time code (136), labels (202) and nested
+            // messages (30, 37 and 133), which this doesn't read.
+            _ => false,
         };
         if !clean {
             return Some(false);
@@ -248,7 +305,7 @@ fn unescape(escaped: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether no OBU in `data` (AV1 specification §5.3) is user data. One with
+/// Whether no OBU in `data` (AV1 specification §5.3) can hold details. One with
 /// no size of its own runs to the end.
 fn obus_are_clean(data: &[u8]) -> bool {
     let mut r = Reader::new(data);
@@ -274,15 +331,26 @@ fn obu_is_clean(r: &mut Reader) -> Option<bool> {
         r.bytes.len().checked_sub(r.pos)?
     };
     let payload = r.take(len)?;
-    if header.wrapping_shr(3) & 0x0F != 5 {
-        return Some(true);
+    // The types of §6.2.2.
+    match header.wrapping_shr(3) & 0x0F {
+        // Sequence header, frame headers, tiles and frames.
+        1 | 3 | 4 | 6..=8 => return Some(true),
+        // A temporal delimiter is empty.
+        2 => return Some(payload.is_empty()),
+        5 => {}
+        // Padding may be any bytes: only zeros and the stop bit pass.
+        15 => {
+            let fill = payload.strip_suffix(&[0x80]).unwrap_or(payload);
+            return Some(fill.iter().all(|&b| b == 0));
+        }
+        _ => return Some(false),
     }
     let mut metadata = Reader::new(payload);
     Some(match leb128(&mut metadata)? {
-        // Light level, mastering display, scalability and time code (§6.7.1).
-        1 | 2 | 3 | 5 => true,
+        // Light level, mastering display and scalability (§6.7.1).
+        1..=3 => true,
         4 => payload.get(metadata.pos..)?.starts_with(&HDR10_PLUS),
-        // 6 to 31 are private, and 0 and the rest reserved.
+        // 5 is a time code, 6 to 31 are private, and 0 and the rest reserved.
         _ => false,
     })
 }

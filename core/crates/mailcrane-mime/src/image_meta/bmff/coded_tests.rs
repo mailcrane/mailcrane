@@ -93,12 +93,12 @@ fn image_meta_coded_leaves_hdr_and_encoder_settings_alone() {
     for codec in NAL_CODECS {
         let check = |messages: &[Vec<u8>]| is_clean(codec, 4, &sized(4, &[sei(codec, messages)]));
         // Mastering display (137), content light level (144), ambient viewing
-        // environment (148) and a picture hash (132).
+        // environment (148) and content colour volume (149).
         let hdr = [
             message(137, &[0; 24]),
             message(144, &[3, 232, 1, 144]),
             message(148, &[0; 8]),
-            message(132, &[0; 17]),
+            message(149, &[0; 17]),
         ];
         assert!(check(&hdr), "{codec:?}");
         let hdr10_plus = [&HDR10_PLUS[..], &[1, 0, 0, 0, 0]].concat();
@@ -128,8 +128,17 @@ fn image_meta_coded_leaves_hdr_and_encoder_settings_alone() {
         for nesting in [30, 37, 133] {
             assert!(!check(&[message(nesting, &unregistered())]), "{nesting}");
         }
-        // A type of more than one byte: 255 + 5 isn't 5, and is no user data.
-        assert!(check(&[message(260, b"0123")]), "{codec:?} type 260");
+        // A type of more than one byte: 255 + 5 isn't 5.
+        assert!(!check(&[message(260, &x265)]), "{codec:?} type 260");
+        // A picture hash is only H.265's and H.266's; H.264's picture timing
+        // can hold a clock time.
+        for kind in [1, 132] {
+            assert_eq!(check(&[message(kind, &[0; 17])]), codec != Codec::Avc);
+        }
+        // Filler, a time code, labels and a type no one has defined.
+        for kind in [3, 136, 202, 254] {
+            assert!(!check(&[message(kind, b"Ann Example")]), "{codec:?} {kind}");
+        }
     }
 }
 
@@ -199,14 +208,14 @@ fn image_meta_coded_finds_user_data_in_av1_metadata() {
     for sized in [true, false] {
         for layered in [true, false] {
             let last = |payload: &[u8]| clean(&[frame.clone(), obu(5, payload, sized, layered)]);
-            // Light level, mastering display, scalability, time code, HDR10+.
-            for kind in [1, 2, 3, 5] {
+            // Light level, mastering display, scalability, HDR10+.
+            for kind in [1, 2, 3] {
                 assert!(last(&[kind, 0, 0, 0, 0, 0x80]), "{kind}");
             }
             assert!(last(&[&[4], &HDR10_PLUS[..], &[1, 0x80]].concat()));
-            // Another T.35 kind, reserved, private and unregistered types.
+            // Another T.35 kind, a time code, reserved and private types.
             assert!(!last(b"\x04\xB5\x00\x3BAnn Example\x80"));
-            for kind in [0, 6, 7, 31, 32, 127] {
+            for kind in [0, 5, 6, 7, 31, 32, 127] {
                 let payload = [&[kind], &b"Ann Example\x80"[..]].concat();
                 assert!(!last(&payload), "{kind}");
             }
@@ -219,6 +228,55 @@ fn image_meta_coded_finds_user_data_in_av1_metadata() {
     // A sized one before the frame is read past.
     assert!(!clean(&[obu(5, b"\x06Ann", true, false), frame.clone()]));
     assert!(clean(&[obu(5, b"\x01\0\0\0\0\x80", true, true), frame]));
+}
+
+#[test]
+fn image_meta_coded_only_known_nal_types_are_clean() {
+    // The slices and parameter sets; delimiters, filler and SEI are below.
+    let picture = |codec, kind: u8| match codec {
+        Codec::Hevc => matches!(kind, 0..=9 | 16..=21 | 32..=34),
+        Codec::Avc => matches!(kind, 1..=5 | 7 | 8 | 13..=15 | 19..=21),
+        _ => matches!(kind, 0..=3 | 7..=10 | 12..=19),
+    };
+    for (codec, kinds, delimiters, filler) in [
+        (Codec::Hevc, 64u8, 35..=37, 38),
+        (Codec::Avc, 32, 9..=11, 12),
+        (Codec::Vvc, 32, 20..=22, 25),
+    ] {
+        let check = |kind: u8, payload: &[u8]| {
+            let header = match codec {
+                Codec::Hevc => vec![kind << 1, 1],
+                Codec::Avc => vec![kind],
+                _ => vec![0, kind << 3 | 1],
+            };
+            is_clean(codec, 4, &sized(4, &[[&header[..], payload].concat()]))
+        };
+        for kind in 0..kinds {
+            let text = check(kind, b"Ann Example, Lisbon");
+            assert_eq!(text, picture(codec, kind), "{codec:?} {kind}");
+        }
+        for kind in delimiters {
+            assert!(check(kind, &[]) && check(kind, &[0x50]), "{codec:?} {kind}");
+            assert!(!check(kind, b"An"), "{codec:?} {kind}");
+        }
+        assert!(check(filler, &[0x80]) && check(filler, &[0xFF, 0xFF, 0x80]));
+        for bad in [&[][..], &[0xFF], &[0xFF, b'A', 0x80], &[0xFF, 0x80, b'A']] {
+            assert!(!check(filler, bad), "{codec:?} filler {bad:x?}");
+        }
+    }
+}
+
+#[test]
+fn image_meta_coded_only_known_obu_types_are_clean() {
+    let check = |kind, payload: &[u8]| is_clean(Codec::Av1, 0, &obu(kind, payload, true, false));
+    for kind in 0..16 {
+        let known = matches!(kind, 1 | 3 | 4 | 6..=8);
+        assert_eq!(check(kind, b"\x06Ann Example"), known, "{kind}");
+    }
+    // An empty temporal delimiter, and padding of zeros.
+    assert!(check(2, &[]) && check(15, &[]));
+    assert!(check(15, &[0, 0, 0x80]) && check(15, &[0, 0]));
+    assert!(!check(15, &[0, 1, 0x80]) && !check(15, &[0x80, 0]));
 }
 
 #[test]

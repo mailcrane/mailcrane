@@ -18,7 +18,8 @@
 //! track) loses its user data (`udta`) and metadata (`meta`) boxes, where a
 //! location is kept, and the dates in its headers. Top-level `free`, `skip`,
 //! `wide`, `uuid` and `jumb` boxes, which the image doesn't need but which
-//! can hold old details, are dropped.
+//! can hold old details, are dropped. The movie's frames themselves are
+//! copied without looking into their bitstream, unlike the items.
 //!
 //! An item whose bytes could be details, but which this can't tell (of a type
 //! it doesn't know, a `mime` item that isn't XMP, a `uri ` item, a `jpeg` item
@@ -45,6 +46,10 @@ use coded::Codec;
 /// The most items, extents, references and boxes in one container this
 /// reads: a phone's photo has a few dozen at most (a grid of tiles).
 const MAX_ITEMS: usize = 4096;
+
+/// How many times the file's length `coded_are_clean` reads at most, all
+/// items together: a tile or a layer can be part of another item's bytes.
+const CODED_READS: usize = 4;
 
 /// The top-level boxes this drops: nothing in them is part of the image.
 const DROPPED_TOP: [&[u8; 4]; 5] = [b"free", b"skip", b"wide", b"uuid", b"jumb"];
@@ -660,13 +665,13 @@ impl Meta {
             idat_removed: Vec::new(),
         };
         meta.plan(mdats)?;
-        // Together the items are read up to the file's own length, so extents
-        // that name the same bytes over and over can't make this copy more
-        // than that.
+        // Together the JPEG items are read up to the file's own length, and
+        // the coded ones up to a few times that, so extents that name the same
+        // bytes over and over can't make this copy more.
         let mut left = bytes.len();
         meta.checked = meta.checked
             && meta.jpegs_are_clean(bytes, &jpegs, &mut left)
-            && meta.coded_are_clean(bytes, &coded, &properties, &mut left);
+            && meta.coded_are_clean(bytes, &coded, &properties);
         Some(meta)
     }
 
@@ -688,8 +693,8 @@ impl Meta {
         bytes: &[u8],
         coded: &[(u32, Codec)],
         properties: &Properties,
-        left: &mut usize,
     ) -> bool {
+        let mut left = bytes.len().saturating_mul(CODED_READS);
         let places: BTreeMap<u32, (u16, Vec<(u64, u64)>)> = self
             .iloc
             .iter()
@@ -709,10 +714,16 @@ impl Meta {
             let Some(width) = properties.length_size(id, codec) else {
                 return false;
             };
-            !read.insert((place, codec, width))
-                || self
-                    .item_bytes(bytes, id, left)
-                    .is_some_and(|data| coded::is_clean(codec, width, &data))
+            if !read.insert((place, codec, width)) {
+                return true;
+            }
+            // One item is never longer than the file.
+            let mut one = left.min(bytes.len());
+            let Some(data) = self.item_bytes(bytes, id, &mut one) else {
+                return false;
+            };
+            left = left.saturating_sub(data.len());
+            coded::is_clean(codec, width, &data)
         })
     }
 

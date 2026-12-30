@@ -1122,11 +1122,47 @@ fn image_meta_bmff_coded_items_in_one_place_are_read_once() {
     let user = patched(&shared, short, b"\x4E\x01\x05\x070123456\x80");
     unreadable(&user, "user data in a shared place");
 
-    // In places that overlap but differ, each is read: up to the file's
-    // length, as for JPEG items.
+    // Places that overlap but differ are each read, as a tile that is part
+    // of another item's picture.
     let whole = u32::from_be_bytes(shared[iloc + 32..iloc + 36].try_into().unwrap());
     shared[iloc + 32..iloc + 36].copy_from_slice(&(whole - 16).to_be_bytes());
-    unreadable(&shared, "most of the same picture twice");
+    assert_eq!(strip_photo_details(&shared), Stripped::Clean);
+}
+
+#[test]
+fn image_meta_bmff_overlapping_coded_items_are_read_a_few_times_at_most() {
+    // Item n is the first n units of one picture, so all together they are
+    // (count + 1) / 2 times as long as it.
+    let photo = |count: u8| {
+        let unit = [&b"\x26\x01"[..], &[b's'; 1000]].concat();
+        let units = vec![&unit[..]; usize::from(count)];
+        let data = sized(&units);
+        let mut items = vec![(b"hvc1", &data[..])];
+        items.resize(units.len(), (b"hvc1", b"x"));
+        let mut ipma = vec![0, 0, 0, count];
+        for id in 1..=count {
+            ipma.extend_from_slice(&[0, id, 1, 1]);
+        }
+        let inner = [bx(b"ipco", &hvcc(4, &[])), full(b"ipma", 0, &ipma)].concat();
+        let mut photo = photo_with(&items, None, &bx(b"iprp", &inner));
+
+        // Each item starts where the first does; the others' bytes go.
+        let iloc = one(&meta_children(&photo), b"iloc").payload;
+        let len = data.len() / units.len();
+        for n in 0..units.len() {
+            let place = iloc + 14 + 14 * n;
+            photo.copy_within(iloc + 14..iloc + 18, place);
+            let size = (len * if n == 0 { units.len() } else { n }) as u32;
+            photo[place + 4..place + 8].copy_from_slice(&size.to_be_bytes());
+        }
+        let mdat = one(&top(&photo), b"mdat");
+        photo.truncate(photo.len() - (units.len() - 1));
+        let size = (photo.len() - mdat.start) as u32;
+        photo[mdat.start..mdat.start + 4].copy_from_slice(&size.to_be_bytes());
+        photo
+    };
+    assert_eq!(strip_photo_details(&photo(6)), Stripped::Clean);
+    unreadable(&photo(12), "six times the file's length");
 }
 
 /// An `infe` box: version 2 with a 16-bit ID or 3 with a 32-bit one, its
