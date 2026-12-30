@@ -310,19 +310,42 @@ function Get-AppPid {
     if ($r.Code -eq 1 -and -not $r.Out) { return '' }
     return $null
 }
+# Device text for a message (#3175): one line, no control characters, no adb client notes ("* daemon started"), 200 characters.
+function Format-DeviceText([string] $Text) {
+    $t = (@($Text -split "`n" | Where-Object { $_ -notmatch '^\* ' }) -join ' ') -replace '[\p{Cc}\p{Cf}]+', ' '
+    $t = $t.Trim()
+    if ($t.Length -gt 200) { $t = $t.Substring(0, 200) + '...' }
+    return $t
+}
+# The pids of $Old that are still in $Now ('' when none is): a restarted process has a new pid, and one of several old processes
+# still running is not "gone" (#3175).
+function Get-SurvivingPids([string] $Old, [string] $Now) {
+    $was = @($Old -split '\s+')
+    return (@($Now -split '\s+' | Where-Object { $_ -and $was -contains $_ }) -join ' ')
+}
 # am kill spares a process with a foreground service (the sync service). The debug package is debuggable, so run-as runs
 # `kill -9` as the app's own uid: a real process death the system restores from saved state, not a force-stop. Prints which way
-# it went; returns a failure note ('' when the signal was sent) for the step's error message.
+# it went; returns what happened to each pid, for the step's error message. run-as and kill report on stderr, so it is kept, and
+# an error text counts as a refusal even with exit 0 (#3175).
 function Send-RunAsKill([string] $Pids) {
-    $sent = 0; $denied = ''
+    $sent = @(); $refused = 0; $notes = @()
     foreach ($p in ($Pids -split '\s+')) {
         if ($p -notmatch '^\d+$') { continue }
-        $k = Invoke-Adb $Serial @('shell', 'run-as', $debugPackage, 'kill', '-9', $p)
-        if ($k.Code -eq 0) { $sent++ } else { $denied = "$($k.Out)".Trim() }
+        $k = Invoke-Adb $Serial @('shell', 'run-as', $debugPackage, 'kill', '-9', $p) -KeepErr
+        $text = Format-DeviceText $k.Out
+        $said = if ($text) { "exit $($k.Code): $text" } else { "exit $($k.Code), no output" }
+        if ($k.Code -eq 0 -and $text -notmatch 'run-as:|kill:|not permitted|denied|not debuggable|unknown package') {
+            $sent += $p
+            $notes += "run-as kill -9 was sent to pid $p ($said)"
+        }
+        else {
+            $refused++
+            $hint = if ($text -match 'debuggable|package|not found|unknown') { ': is this the debug build?' } else { '' }
+            $notes += "run-as kill failed for pid $p ($said)$hint"
+        }
     }
-    if ($sent -gt 0) { Write-Host "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as."; return '' }
-    $hint = if ($denied -match 'debuggable|package|not found|unknown') { ': is this the debug build?' } else { '' }
-    return "; run-as kill failed ($denied)$hint"
+    if ($sent.Count -gt 0 -and $refused -eq 0) { Write-Host "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as." }
+    return ($notes -join '; ')
 }
 function Stop-AppProcess {
     Invoke-Step @('shell', 'input', 'keyevent', 'KEYCODE_HOME')
@@ -341,24 +364,28 @@ function Stop-AppProcess {
     $forceAt = [DateTime]::UtcNow.AddSeconds($killSeconds / 2.0)
     $unknown = 0
     $lastAlive = ''
+    $lastRead = 'none'
+    $amKills = 1
     $readAfterForce = $true
-    $forceNote = ''
+    $forceNote = 'run-as kill was not tried'
     do {
         $now = Get-AppPid
         if (-not $readAfterForce) { $readAfterForce = $true }
-        if ($null -eq $now) { $unknown++ }
-        # Gone, or only a new process (the system restarted it): the one that was running is dead. An unknown reading is neither.
-        elseif ($now -eq '' -or $now -ne $oldPid) { return }
+        if ($null -eq $now) { $unknown++; $lastRead = 'failed' }
+        # Gone, or only new processes (the system restarted it): the ones that were running are dead. An unknown reading is neither.
+        elseif (-not ($alive = Get-SurvivingPids $oldPid $now)) { return }
         else {
-            $lastAlive = $now
+            $lastRead = $now
+            $lastAlive = $alive
             if (-not $retried) {
                 # am kill only kills a background process: sent right after HOME it can land before the activity has stopped, so it is sent once more.
                 $retried = $true
+                $amKills++
                 Invoke-Step @('shell', 'am', 'kill', $debugPackage)
             }
             elseif (-not $forced -and [DateTime]::UtcNow -ge $forceAt) {
                 $forced = $true; $readAfterForce = $false
-                $forceNote = Send-RunAsKill $now
+                $forceNote = Send-RunAsKill $alive
             }
         }
         Start-Sleep -Milliseconds $pollMs
@@ -370,11 +397,14 @@ function Stop-AppProcess {
     if ($forced -and -not $readAfterForce) {
         Start-Sleep -Milliseconds $pollMs
         $now = Get-AppPid
-        if ($null -eq $now) { $unknown++ }
-        elseif ($now -eq '' -or $now -ne $oldPid) { return }
+        if ($null -eq $now) { $unknown++; $lastRead = 'failed' }
+        elseif (-not (Get-SurvivingPids $oldPid $now)) { return }
+        else { $lastRead = $now }
     }
-    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone$forceNote" }
-    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage after am kill and run-as kill -9$forceNote"
+    # Names each part, so the one that didn't take is in the message (#3175).
+    $did = "am kill ran $amKills time(s) on pid $oldPid$(if ($lastAlive) { ' and left it running' }); $forceNote; last pidof: $lastRead"
+    if ($unknown -gt 0) { throw "timeout after $killSeconds s: pidof failed $unknown time(s) (adb error), so $debugPackage could not be confirmed gone. $did" }
+    throw "timeout after $killSeconds s: pidof still finds the process of $debugPackage. $did"
 }
 function Start-AppAgain {
     Invoke-Step @('shell', 'monkey', '-p', $debugPackage, '-c', 'android.intent.category.LAUNCHER', '1')
