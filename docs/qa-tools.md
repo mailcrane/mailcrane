@@ -49,5 +49,5 @@ One flow file, one call (#2016). Each step is for:
 - `qa-batch.ps1`: tests every PR waiting on QA in one emulator session (#1082).
 - `qa-pass.ps1`: the only way QA records a pass on a PR head (#762).
 - `qa-shots.ps1`: puts QA's screenshots inline on a PR or issue (#915).
-- `wake-gate.ps1`: a seat's first step on a wake-up: `NO CHANGE` or `CHANGED: <what>` (#2014).
+- `wake-gate.ps1`: a seat's first step on a wake-up: `NO CHANGE` or `CHANGED: <what>` (#2014), then a `NEXT:` line. A `LATE:` line first is a hint that the last wake-up scheduled no next one (#3257).
 - `record-goldens.ps1`: dispatches record-goldens.yml for a branch and prints the run id (#2090).
