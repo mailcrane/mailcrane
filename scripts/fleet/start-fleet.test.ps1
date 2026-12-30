@@ -2740,7 +2740,7 @@ Test-RtRefused 'a renamed seat-permissions.json'
 Move-Item -LiteralPath (Join-Path $rtSeed 'scripts\fleet\other.json') -Destination $rtPerm
 $null = Push-RtSeed 'put seat-permissions back again'
 # The guards run from the copy at every call, so a guard-only change is refreshed, and each changed guard is named.
-foreach ($names in @(, @('heavy-guard.ps1')) + @(, @('close-guard.ps1')) + @(, @('close-guard.ps1', 'heavy-guard.ps1'))) {
+foreach ($names in @(, @('heavy-guard.ps1')) + @(, @('close-guard.ps1')) + @(, @('heavy-guard.ps1', 'close-guard.ps1'))) {
     foreach ($n in $names) { [IO.File]::WriteAllText((Join-Path $rtSeed "scripts\fleet\$n"), "# $n for $($names.Count) $($names[0])`n", $utf8) }
     $want = Push-RtSeed "change $names"
     $r = Invoke-Refresh
@@ -2756,27 +2756,42 @@ $old = (Get-Content -Raw -LiteralPath $rtMarker).Trim()
 Test-RtRefused 'a guard and seat-permissions.json changed together'
 # From here main holds a changed permission list, so each case below would be refused if the copy's commit were compared.
 foreach ($case in @(
-        @('no .trusted-copy', $null, $false),
-        @('a .trusted-copy that holds no hash', '--output=x', $false),
-        @('an old commit git does not know', ('0123456789' * 4), $true))) {
+        @('no .trusted-copy', $null),
+        @('a .trusted-copy that holds no hash', '--output=x'),
+        @('an old commit git does not know', ('0123456789' * 4)))) {
+    # The copy's own list is an older one, as when main changed it since.
+    $rtCopyPerm = Join-Path $rtDest 'scripts\fleet\seat-permissions.json'
+    Set-ItemProperty -LiteralPath $rtCopyPerm -Name IsReadOnly -Value $false
+    [IO.File]::WriteAllText($rtCopyPerm, "# old list`n", $utf8)
     Set-ItemProperty -LiteralPath $rtMarker -Name IsReadOnly -Value $false   # the copy's files are read-only
     if ($null -eq $case[1]) { Remove-Item -LiteralPath $rtMarker } else { [IO.File]::WriteAllText($rtMarker, "$($case[1])`n", $utf8) }
     $r = Invoke-Refresh
     Check ($r.Code -eq 0 -and (Get-Content -Raw -LiteralPath $rtMarker).Trim() -ceq $want) "$($case[0]): refreshed (got $($r.Code): $($r.Out))"
-    Check (($r.Out -match "git can't compare the trusted copy's commit") -eq $case[2]) "$($case[0]): the note about the unknown commit is $(if ($case[2]) { 'printed' } else { 'not printed' })"
+    Check ($r.Out -match "whether seat-permissions.json changed isn't known") "$($case[0]): the run says it can't tell"
+    Check ($r.Out -match 'seat-permissions.json in the trusted copy differed from origin/main''s and was replaced' -and [IO.File]::ReadAllText($rtCopyPerm).Trim() -ceq '# seat-permissions.json v2') "$($case[0]): the replaced list is reported (got $($r.Out))"
 }
-# A start and -Restart refresh through Update-TrustedFleet, which refuses nothing. A restart asks for the changes first.
+# The copy's commit is main's, but its list was edited: put back, and reported.
+Set-ItemProperty -LiteralPath $rtCopyPerm -Name IsReadOnly -Value $false
+[IO.File]::WriteAllText($rtCopyPerm, "# edited`n", $utf8)
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -match 'seat-permissions.json in the trusted copy differed' -and [IO.File]::ReadAllText($rtCopyPerm).Trim() -ceq '# seat-permissions.json v2') "an edited list in the copy: replaced and reported (got $($r.Code): $($r.Out))"
+$r = Invoke-Refresh
+Check ($r.Code -eq 0 -and $r.Out -notmatch 'differed|guard changed|isn''t known') "nothing changed: no line about it (got $($r.Out))"
+# A start and -Restart refresh through Update-TrustedFleet, which refuses nothing, and compare the files around it.
 $null = Update-TrustedFleet $rtClone $rtDest $old 6>$null
-Check (((Get-CopyChanges $rtClone $rtDest $want | Sort-Object) -join ' ') -ceq 'heavy-guard.ps1 seat-permissions.json') 'the changes since the copy''s commit, as a restart reads them'
+$rtBefore = Get-CopyHashes $rtDest
 $got = Update-TrustedFleet $rtClone $rtDest $want 6>$null
 Check ("$got" -ceq $want -and (Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\heavy-guard.ps1')).Trim() -eq '# heavy-guard.ps1 v2') 'the refresh of a start or a restart takes a changed guard'
+Check ((@(Get-CopyReplaced $rtBefore $rtDest) -join ' ') -ceq 'seat-permissions.json heavy-guard.ps1') "the files a start or a restart replaced (got $(@(Get-CopyReplaced $rtBefore $rtDest) -join ' '))"
+Check (@(Get-CopyReplaced @{} $rtDest).Count -eq 0) 'the first copy ever made replaces nothing'
 $srcSf3258 = (Get-Content -Raw -LiteralPath $rtScript) -replace "`r`n", "`n"
-Check ($srcSf3258 -match '(?s)\n\$copyChanges = if \(\$Restart\) \{ @\(Get-CopyChanges \$root \$trustedRoot \$mainSha\) \} else \{ @\(\) \}[^\n]*\ntry \{\n    \$trustedSha = Update-TrustedFleet .{0,500}if \(\$copyChanges -contains \$permissionFile\) \{\n        \$othersLine = Get-OthersNeedRestartLine \$Restart') 'a restart reads the changes before the refresh and prints the line right after it'
-# The line names the other running seats only.
+Check ($srcSf3258 -match '(?s)\n\$copyBefore = Get-CopyHashes \$trustedRoot\ntry \{\n    \$trustedSha = Update-TrustedFleet .{0,500}if \(@\(Get-CopyReplaced \$copyBefore \$trustedRoot\) -contains \$permissionFile\) \{\n        \$oldLines = Get-OldPermissionsLine \$Seats ') 'every start and restart compares the files around the refresh and prints the line right after it'
+# The line names every running seat, and says which one is being restarted.
 $fxProcs = @('dev1', 'review', 'qa', 'lead' | ForEach-Object { [pscustomobject]@{ ProcessId = 1; ParentProcessId = 1; WorkingSetSize = 1; CommandLine = "claude.exe --agent x -n mailbot.$_ --model y" } })
-Check ((Get-OthersNeedRestartLine 'dev1' $fxProcs) -match 'until its own restart\. Running now: mailbot\.lead, mailbot\.qa, mailbot\.review\.$') "the line names the other running seats, not the restarted one (got $(Get-OthersNeedRestartLine 'dev1' $fxProcs))"
-Check ($null -eq (Get-OthersNeedRestartLine 'dev1' @($fxProcs[0])) -and $null -eq (Get-OthersNeedRestartLine 'dev1' @())) 'no other seat running: no line'
-Check ((Get-OthersNeedRestartLine 'dev1' $null) -match 'Running now: any other running seat\.$') 'a process list that can''t be read: the line still prints, without names'
+Check ((Get-OldPermissionsLine @('dev1') $fxProcs) -match 'until its own restart\. Running now: mailbot\.dev1 \(being restarted\), mailbot\.lead, mailbot\.qa, mailbot\.review\.$') "a restart: the line names the running seats (got $(Get-OldPermissionsLine @('dev1') $fxProcs))"
+Check ((Get-OldPermissionsLine @('spec', 'docs') $fxProcs) -match 'Running now: mailbot\.dev1, mailbot\.lead, mailbot\.qa, mailbot\.review\.$') 'a start of other seats: the line names the running ones only'
+Check ($null -eq (Get-OldPermissionsLine @('dev1') @())) 'no seat running: no line'
+Check ((Get-OldPermissionsLine @('dev1') $null) -match "Running now: not known, the process list can't be read\.$") 'a process list that can''t be read: the line still prints, without names'
 # The unattended restart's last line: the literal text of the issue.
 Check ((Get-NoLiveChannelLine 'dev1') -ceq "mailbot.dev1 has no live channel: dev_wake and pause/resume won't reach it; restart with -Confirm when the maintainer is back.") 'the no-live-channel line is the issue''s text with the seat''s name'
 Check (([regex]::Matches($srcSf3258, '\(Get-NoLiveChannelLine ')).Count -eq 1 -and $srcSf3258.TrimEnd().EndsWith("if (`$isUnattended) { Write-Host (Get-NoLiveChannelLine `$Restart) -ForegroundColor Yellow }`nif (`$bad -gt 0) { exit 3 }")) 'the line is printed once, only unattended, last, and before the exit of a bad result'
