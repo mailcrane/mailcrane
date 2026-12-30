@@ -40,7 +40,8 @@ pub enum Stripped {
     /// The image without its details: send these bytes.
     Removed(Vec<u8>),
     /// The image without the details this knows, but with data left in it
-    /// that could be details too (a HEIF item of an unknown type, #3237):
+    /// that could be details too (a HEIF item or property of an unknown type,
+    /// #3237, or user data inside the coded picture, #3241):
     /// send these bytes, but don't say the photo is clean.
     Partly(Vec<u8>),
     /// Nothing to remove: send the file as it is.

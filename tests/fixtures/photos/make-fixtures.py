@@ -17,7 +17,8 @@ WebP container (RFC 9649 §2, §5). HEIC, HEIF and AVIF (#3024): ISO base media 
 14496-12 §4.2, `iloc` §8.11.3, `stco` and `co64` §8.7.5) and HEIF items and properties
 (ISO/IEC 23008-12), with Exif items starting with their TIFF header offset. The image, tile,
 thumbnail and sample bytes are made-up constants, not decodable pictures: the tests compare them
-byte for byte.
+byte for byte. The items' are in real NAL units (HEVC, ITU-T H.265 §7.3.1) or OBUs (AV1 §5.3),
+which the code under test looks through for user data (#3241).
 """
 
 import os
@@ -301,7 +302,22 @@ def infe(version, id_, kind, name=b"", content_type=None):
 
 HDLR = full(b"hdlr", 0, 0, b"\0\0\0\0pict" + b"\0" * 12 + b"\0")
 EXIF_ITEM = struct.pack(">I", 6) + b"Exif\0\0" + tiff(entries0=camera_entries())
-HVCC = bx(b"hvcC", b"\x01HVCC-example-config")
+
+
+def nal(type_, body):
+    """An HEVC NAL unit (H.265 7.3.1) after its 4-byte length, as items hold them."""
+    unit = bytes([type_ << 1, 1]) + body
+    return struct.pack(">I", len(unit)) + unit
+
+
+def config_nal(type_, body):
+    """An array of one NAL unit in hvcC, whose lengths are 2 bytes."""
+    return bytes([0x80 | type_]) + struct.pack(">H", 1) + nal(type_, body)[2:]
+
+
+# hvcC (ISO/IEC 14496-15 8.3.2.1): 4-byte lengths, then a VPS, an SPS and a PPS.
+HVCC = bx(b"hvcC", b"\x01HVCC-example-configs"[:21] + b"\x0f\x03" + config_nal(32, b"VPS-example")
+          + config_nal(33, b"SPS-example") + config_nal(34, b"PPS-example"))
 AV1C = bx(b"av1C", b"\x81\x00\x0c\x00")
 ISPE = full(b"ispe", 0, 0, struct.pack(">II", 64, 48))
 IROT = bx(b"irot", b"\x01")  # 90 degrees anticlockwise
@@ -403,8 +419,10 @@ def heif(brands, items, props, assoc, refs=(), *, infe_version=2, iinf_version=0
 
 
 RDF = b"application/rdf+xml"
-IMAGE = b"HEVC-IMAGE-example-" * 4
-THUMB = b"HEVC-THUMB-example-" * 2
+IMAGE = nal(19, b"HEVC-IMAGE-example-" * 4)  # IDR slices
+THUMB = nal(19, b"HEVC-THUMB-example-" * 2)
+# A frame OBU with a size (AV1 5.3), its 72 bytes in one leb128 byte.
+AV1_IMAGE = b"\x32\x48" + b"AV1-IMAGE-example-" * 4
 
 
 def heifs():
@@ -422,7 +440,7 @@ def heifs():
     # property indices, a mirror, and the image naming its Exif and XMP (cdsc from the image).
     yield "gps-xmp.avif", heif(
         [b"avif", b"mif1", b"avif", b"miaf"],
-        [Item(1, b"av01", b"AV1-IMAGE-example-" * 4), Item(2, b"Exif", EXIF_ITEM), Item(3, b"mime", XMP, RDF)],
+        [Item(1, b"av01", AV1_IMAGE), Item(2, b"Exif", EXIF_ITEM), Item(3, b"mime", XMP, RDF)],
         [AV1C, ISPE, IMIR],
         [(1, [1, 2, 3])],
         [(b"cdsc", 1, [2, 3])],
@@ -455,8 +473,8 @@ def heifs():
     yield "exif-in-idat.heic", heif(
         [b"heic", b"mif1", b"heic"],
         [Item(4, b"Exif", EXIF_ITEM, idat=True), Item(1, b"grid", grid, idat=True),
-         Item(2, b"hvc1", b"HEVC-TILE-1-example-"), Item(5, b"mime", XMP, RDF),
-         Item(3, b"hvc1", b"HEVC-TILE-2-example-")],
+         Item(2, b"hvc1", nal(19, b"HEVC-TILE-1-example-")), Item(5, b"mime", XMP, RDF),
+         Item(3, b"hvc1", nal(19, b"HEVC-TILE-2-example-"))],
         [HVCC, ISPE, IROT],
         [(1, [3]), (2, [1, 2]), (3, [1, 2])],
         [(b"dimg", 1, [2, 3]), (b"cdsc", 4, [1]), (b"cdsc", 5, [1])],

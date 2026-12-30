@@ -10,33 +10,47 @@
 //! four, its bytes out of `mdat` or `idat`, and every `iloc` offset and
 //! `stco` or `co64` chunk offset that moves is written again. Rotation and
 //! mirroring are the `irot` and `imir` properties in `ipco`, copied as they
-//! are, so the photo shows the same way up without any Exif.
+//! are, so the photo shows the same way up without any Exif. The items that
+//! stay lose their names, which are free text, and any bytes after them
+//! (#3239).
 //!
 //! An image sequence's movie (`moov`: a burst, or a photo with a video
 //! track) loses its user data (`udta`) and metadata (`meta`) boxes, where a
 //! location is kept, and the dates in its headers. Top-level `free`, `skip`,
 //! `wide`, `uuid` and `jumb` boxes, which the image doesn't need but which
-//! can hold old details, are dropped.
+//! can hold old details, are dropped. The movie's frames themselves are
+//! copied without looking into their bitstream, unlike the items.
 //!
 //! An item whose bytes could be details, but which this can't tell (of a type
 //! it doesn't know, a `mime` item that isn't XMP, a `uri ` item, a `jpeg` item
 //! with details of its own, one `iloc` places but `iinf` doesn't list), is
 //! kept, since the picture may need it, and the copy is marked as not checked
-//! in full (#3237). The Exif and XMP items still go.
+//! in full (#3237). So are a property it doesn't know, such as a `udes`
+//! description (#3240), and a coded picture with user data in its bitstream
+//! (`coded`, #3241), and a grid or an identity image with bytes past its own
+//! fields. The Exif and XMP items still go.
 //!
 //! Anything else this can't follow (a box it doesn't know, a timed metadata
-//! track, a `udes` description, bytes in `mdat` or `idat` that no item or
-//! track chunk claims, an item whose bytes are in another file or built by
-//! `iloc` construction method 2, a reference into the removed bytes, a size
-//! past its container) makes it `None`: no copy can be written safely.
+//! track, bytes in `mdat` or `idat` that no item or track chunk claims, an
+//! item whose bytes are in another file or built by `iloc` construction
+//! method 2, a reference into the removed bytes, a size past its container)
+//! makes it `None`: no copy can be written safely.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{jpeg, u32_at, HEIF_BRANDS};
+
+mod coded;
+
+use coded::Codec;
 
 /// The most items, extents, references and boxes in one container this
 /// reads: a phone's photo has a few dozen at most (a grid of tiles).
 const MAX_ITEMS: usize = 4096;
+
+/// How many times the file's length `coded_are_clean` reads at most, all
+/// items together: a tile or a layer can be part of another item's bytes.
+const CODED_READS: usize = 4;
 
 /// The top-level boxes this drops: nothing in them is part of the image.
 const DROPPED_TOP: [&[u8; 4]; 5] = [b"free", b"skip", b"wide", b"uuid", b"jumb"];
@@ -58,17 +72,45 @@ const KNOWN_META: [&[u8; 4]; 9] = [
 ///
 /// A `jpeg` item is a whole JPEG, which can hold an Exif segment or a comment
 /// of its own: it's a picture only when it holds none (`Item::Jpeg`). `j2k1`
-/// (JPEG 2000) is left out on purpose, since it can hold a comment that this
-/// doesn't look for. The listed coded types are copied without a look inside:
-/// user data written into the coded picture itself (an HEVC SEI message, an
-/// AV1 metadata OBU) isn't found (#3241).
-const KNOWN_ITEMS: [&[u8; 4]; 15] = [
-    // Coded images: HEVC (whole, tile and layered), AVC, VVC, EVC and masks
+/// (JPEG 2000) and `evc1` (EVC) are left out on purpose, since their coded
+/// bytes can hold a comment or user data that this doesn't look for. HEVC,
+/// AVC, VVC and AV1 pictures are looked into (`coded`), and a grid or an
+/// identity image may hold only its own fields (`derived_are_clean`). The bytes
+/// of the other types aren't looked at (#3251).
+const KNOWN_ITEMS: [&[u8; 4]; 14] = [
+    // Coded images: HEVC (whole, tile and layered), AVC, VVC and masks
     // (ISO/IEC 23008-12), AV1 (AVIF) and uncompressed (ISO/IEC 23001-17).
-    b"hvc1", b"hvt1", b"lhv1", b"avc1", b"vvc1", b"evc1", b"mski", b"av01", b"unci",
+    b"hvc1", b"hvt1", b"lhv1", b"avc1", b"vvc1", b"mski", b"av01", b"unci",
     // Derived images: grid, overlay, identity, tone map (a gain map) and
     // colour format enhancement (ISO/IEC 23008-12), sample transform (AVIF).
     b"grid", b"iovl", b"iden", b"tmap", b"cfen", b"sato",
+];
+
+/// The item properties (`ipco`'s boxes) that describe a picture. Any other
+/// can hold details, so the photo isn't checked in full: a `udes` user
+/// description or an `altt` text (written text), an `itai` or `taic` clock
+/// time, a `crtt` or `mdft` date, a `uuid` box (anything), and a `jpgC` or
+/// `j2kH` header (a JPEG's or JPEG 2000's own segments). Padding is left out
+/// too, unless it's all zeros (`is_padding`).
+const KNOWN_PROPERTIES: [&[u8; 4]; 34] = [
+    // How the items are coded: HEVC and its layers, AVC, VVC and AV1, whose
+    // NAL units or OBUs are read as well (`coded::config`), and masks.
+    b"hvcC", b"lhvC", b"avcC", b"vvcC", b"av1C", b"mskC",
+    // How uncompressed items are laid out (ISO/IEC 23001-17): components,
+    // pixels and compression.
+    b"cmpd", b"uncC", b"cmpC", b"icef",
+    // Size, bits per channel, crop, rotation, mirror, pixel shape, place in
+    // another image, and a camera's matrices (ISO/IEC 23008-12 §6.5).
+    b"ispe", b"pixi", b"clap", b"irot", b"imir", b"pasp", b"rloc", b"cmin", b"cmex",
+    // Colour and light: profile, content light level, mastering display,
+    // content colour volume and ambient light.
+    b"colr", b"clli", b"mdcv", b"cclv", b"amve",
+    // What an auxiliary image is for: a URN such as alpha's or depth's.
+    b"auxC", // Layers and operating points: AV1's, then HEVC's.
+    b"a1op", b"a1lx", b"lsel", b"tols", b"oinf",
+    // The kinds of reference a reader has to follow.
+    b"rref", // Scaling, a transition's wipe, and how bright white is meant to be.
+    b"iscl", b"wipe", b"ndwt",
 ];
 
 /// The boxes in a movie (`moov`) this drops: user data, metadata, padding
@@ -543,7 +585,7 @@ struct Meta {
     head: [u8; 4],
     children: Vec<BoxAt>,
     removed: BTreeSet<u32>,
-    /// Whether every item kept is known to be a picture.
+    /// Whether everything kept is known to be a picture or to describe one.
     checked: bool,
     iloc: Option<Iloc>,
     idat: Option<BoxAt>,
@@ -569,6 +611,7 @@ impl Meta {
         let mut idat = None;
         let mut primary = None;
         let mut groups = Vec::new();
+        let mut properties = Properties::default();
         for child in &children {
             if matches!(
                 &child.kind,
@@ -587,6 +630,7 @@ impl Meta {
                     let wide = r.take(4)?.first() != Some(&0);
                     primary = Some(r.id(wide)?);
                 }
+                b"iprp" => properties = Properties::read(bytes, *child)?,
                 b"grpl" => groups.extend(group_entities(bytes, *child)?),
                 // A data reference to another file names it (a path).
                 b"dinf" => in_this_file(bytes, *child)?,
@@ -599,6 +643,9 @@ impl Meta {
             listed,
             removed,
             jpegs,
+            coded,
+            grids,
+            identities,
             unknown,
         } = items;
         // An item with a place but no entry has no type: its bytes could be
@@ -617,25 +664,98 @@ impl Meta {
             head,
             children,
             removed,
-            checked: !unknown && !untyped,
+            checked: !unknown && !untyped && !properties.unknown,
             iloc,
             idat,
             idat_removed: Vec::new(),
         };
         meta.plan(mdats)?;
-        meta.checked = meta.checked && meta.jpegs_are_clean(bytes, &jpegs);
+        // Together the JPEG items are read up to the file's own length, and
+        // the coded ones up to a few times that, so extents that name the same
+        // bytes over and over can't make this copy more.
+        let mut left = bytes.len();
+        meta.checked = meta.checked
+            && meta.derived_are_clean(bytes, &grids, &identities)
+            && meta.jpegs_are_clean(bytes, &jpegs, &mut left)
+            && meta.coded_are_clean(bytes, &coded, &properties);
         Some(meta)
     }
 
+    /// Whether each of the `grids` items holds a grid's fields and nothing
+    /// else, and none of the `identities` items holds any bytes (ISO/IEC
+    /// 23008-12 §6.6.2). One with no place has no bytes to look at.
+    fn derived_are_clean(
+        &self,
+        bytes: &[u8],
+        grids: &BTreeSet<u32>,
+        identities: &BTreeSet<u32>,
+    ) -> bool {
+        let mut entries = self.iloc.iter().flat_map(|iloc| &iloc.entries);
+        entries.all(|loc| {
+            if loc.extents.is_empty() {
+                return true;
+            }
+            // `plan` refuses an extent of no length, so these have bytes.
+            if identities.contains(&loc.id) {
+                return false;
+            }
+            let mut left = GRID_WIDE;
+            !grids.contains(&loc.id)
+                || self
+                    .item_bytes(bytes, loc.id, &mut left)
+                    .is_some_and(|data| is_grid(&data))
+        })
+    }
+
     /// Whether each of the `jpegs` items is a JPEG with no details of its own:
-    /// one its stripper gives back unchanged. Together they are read up to
-    /// the file's own length, so extents that name the same bytes over and
-    /// over can't make this copy more than that.
-    fn jpegs_are_clean(&self, bytes: &[u8], jpegs: &BTreeSet<u32>) -> bool {
-        let mut left = bytes.len();
+    /// one its stripper gives back unchanged.
+    fn jpegs_are_clean(&self, bytes: &[u8], jpegs: &BTreeSet<u32>, left: &mut usize) -> bool {
         jpegs.iter().all(|&id| {
-            self.item_bytes(bytes, id, &mut left)
+            self.item_bytes(bytes, id, left)
                 .is_some_and(|data| jpeg(&data).is_some_and(|out| out == data))
+        })
+    }
+
+    /// Whether each of the `coded` items is a picture with no user data in
+    /// its bitstream. One with no place has no bytes to look at. Items in the
+    /// same place are read once: the layers of an AV1 picture and the equal
+    /// tiles of a grid name the same bytes.
+    fn coded_are_clean(
+        &self,
+        bytes: &[u8],
+        coded: &[(u32, Codec)],
+        properties: &Properties,
+    ) -> bool {
+        let mut left = bytes.len().saturating_mul(CODED_READS);
+        let places: BTreeMap<u32, (u16, Vec<(u64, u64)>)> = self
+            .iloc
+            .iter()
+            .flat_map(|iloc| &iloc.entries)
+            .filter(|loc| !loc.extents.is_empty())
+            .map(|loc| {
+                let extents = loc.extents.iter();
+                let at = extents.map(|e| (loc.base.saturating_add(e.offset), e.length));
+                (loc.id, (loc.method, at.collect()))
+            })
+            .collect();
+        let mut read = BTreeSet::new();
+        coded.iter().all(|&(id, codec)| {
+            let Some(place) = places.get(&id) else {
+                return true;
+            };
+            let Some(width) = properties.length_size(id, codec) else {
+                return false;
+            };
+            if !read.insert((place, codec, width)) {
+                return true;
+            }
+            // One item is never longer than the file.
+            let mut one = left.min(bytes.len());
+            let Some(data) = self.item_bytes(bytes, id, &mut one) else {
+                return false;
+            };
+            left = left.saturating_sub(data.len());
+            coded::is_clean(codec, width, &data)
         })
     }
 
@@ -740,7 +860,7 @@ impl Meta {
     }
 
     /// The `meta` box written again: the removed items gone from `iinf`,
-    /// `iloc`, `iref`, `ipma` and `idat`, `xml `, `bxml`, `free` and `skip`
+    /// `iloc`, `iref`, `ipma` and `idat`, the others' names gone, `xml `, `bxml`, `free` and `skip`
     /// dropped, and `iloc`'s offsets moved with `map` (absolute ones) or with
     /// `idat`'s removed ranges.
     fn write(&self, bytes: &[u8], map: &dyn Fn(usize) -> Option<usize>) -> Option<Vec<u8>> {
@@ -790,6 +910,12 @@ enum Item {
     Details,
     /// One of [`KNOWN_ITEMS`].
     Picture,
+    /// One of [`KNOWN_ITEMS`] whose bitstream can hold user data.
+    Coded(Codec),
+    /// A grid of tiles: a picture when it holds only its own fields.
+    Grid,
+    /// An identity image: a picture when it holds no bytes.
+    Identity,
     /// A whole JPEG: a picture when it has no details of its own.
     Jpeg,
     /// Any other type: kept, but its bytes could be details.
@@ -812,10 +938,36 @@ fn item_entry(payload: &[u8]) -> Option<(u32, Item)> {
         b"Exif" => Item::Details,
         b"mime" if is_xmp(r.string()?) => Item::Details,
         b"jpeg" => Item::Jpeg,
-        kind if KNOWN_ITEMS.iter().any(|known| kind == *known) => Item::Picture,
+        b"grid" => Item::Grid,
+        b"iden" => Item::Identity,
+        kind if KNOWN_ITEMS.iter().any(|known| kind == *known) => {
+            Codec::of_item(kind).map_or(Item::Picture, Item::Coded)
+        }
         _ => Item::Unknown,
     };
     Some((id, item))
+}
+
+/// An `infe` payload without the item's name, which is free text a person or
+/// an editor wrote, and without anything after it (#3239). A `mime` or `uri `
+/// item keeps what follows the name, which says what the item is: its content
+/// type and encoding, or its URI. The photo isn't checked in full with one.
+fn nameless_entry(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let version = *r.take(4)?.first()?;
+    r.id(version == 3)?;
+    r.take(2)?; // protection index
+    let kind = r.take(4)?;
+    let mut out = payload.get(..r.pos)?.to_vec();
+    // An entry that ends at its type has no room for even an empty name.
+    if !r.done() {
+        r.string()?;
+        out.push(0);
+        if matches!(kind, b"mime" | b"uri ") {
+            out.extend_from_slice(payload.get(r.pos..)?);
+        }
+    }
+    Some(out)
 }
 
 /// Whether an item's content type is XMP's: compared without regard to
@@ -837,6 +989,9 @@ struct Items {
     /// The Exif and XMP ones.
     removed: BTreeSet<u32>,
     jpegs: BTreeSet<u32>,
+    coded: Vec<(u32, Codec)>,
+    grids: BTreeSet<u32>,
+    identities: BTreeSet<u32>,
     /// Whether any is of a type this doesn't know.
     unknown: bool,
 }
@@ -854,6 +1009,13 @@ impl Items {
                 }
                 Item::Jpeg => {
                     items.jpegs.insert(id);
+                }
+                Item::Coded(codec) => items.coded.push((id, codec)),
+                Item::Grid => {
+                    items.grids.insert(id);
+                }
+                Item::Identity => {
+                    items.identities.insert(id);
                 }
                 Item::Unknown => items.unknown = true,
                 Item::Picture => {}
@@ -888,7 +1050,7 @@ fn item_entries(bytes: &[u8], at: BoxAt) -> Option<Vec<(u32, Item, BoxAt)>> {
         .collect()
 }
 
-/// `iinf`'s payload without the removed items' entries.
+/// `iinf`'s payload without the removed items' entries and the others' names.
 fn iinf(bytes: &[u8], at: BoxAt, removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
     let head = at.payload(bytes)?.get(..4)?;
     let wide = head.first() != Some(&0);
@@ -903,7 +1065,7 @@ fn iinf(bytes: &[u8], at: BoxAt, removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
         if wide { 4 } else { 2 },
     )?;
     for (_, _, b) in kept {
-        put_box(&mut out, b.kind, b.payload(bytes)?)?;
+        put_box(&mut out, b.kind, &nameless_entry(b.payload(bytes)?)?)?;
     }
     Some(out)
 }
@@ -943,6 +1105,108 @@ fn iref(bytes: &[u8], at: BoxAt, removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What `iprp` says about the items: their properties, and which has which.
+#[derive(Default)]
+struct Properties {
+    /// Whether anything in it isn't known to describe a picture.
+    unknown: bool,
+    /// For each property, in order: the codec it configures and how wide the
+    /// lengths in that bitstream are.
+    configs: Vec<Option<(Codec, usize)>>,
+    /// Each item's properties, as places in `configs`.
+    of_item: BTreeMap<u32, Vec<usize>>,
+}
+
+impl Properties {
+    /// ISO/IEC 23008-12 §9.3: one `ipco`, which holds the properties, and an
+    /// `ipma` or more. A property no item has is looked at as well, since it
+    /// is sent all the same.
+    fn read(bytes: &[u8], at: BoxAt) -> Option<Self> {
+        let mut out = Self::default();
+        let mut containers = 0usize;
+        let mut associated = 0usize;
+        for b in boxes(bytes, at.payload, at.end)? {
+            match &b.kind {
+                b"ipco" => {
+                    containers = containers.saturating_add(1);
+                    let properties = boxes(bytes, b.payload, b.end)?;
+                    // With two, a property's number could mean either's: only
+                    // the first is kept, so many can't fill the memory.
+                    if containers > 1 {
+                        out.unknown = true;
+                        continue;
+                    }
+                    for p in properties {
+                        let data = p.payload(bytes)?;
+                        let config = match Codec::of_config(&p.kind) {
+                            Some(codec) => {
+                                let width = coded::config(&p.kind, data);
+                                out.unknown |= width.is_none();
+                                width.map(|width| (codec, width))
+                            }
+                            None => {
+                                out.unknown |= !KNOWN_PROPERTIES.contains(&&p.kind)
+                                    && !is_padding(&p.kind, data);
+                                None
+                            }
+                        };
+                        out.configs.push(config);
+                    }
+                }
+                b"ipma" => {
+                    let entries = associations(b.payload(bytes)?)?.1;
+                    // An item has one entry over all the boxes, so they are
+                    // counted together: each box can hold `MAX_ITEMS`.
+                    associated = associated.saturating_add(entries.len());
+                    if associated > MAX_ITEMS {
+                        return None;
+                    }
+                    for a in entries {
+                        out.of_item.entry(a.id).or_default().extend(a.properties);
+                    }
+                }
+                _ => out.unknown = true,
+            }
+        }
+        Some(out)
+    }
+
+    /// How wide the lengths in an item's bitstream are, by its configuration
+    /// for `codec`, or `None` when it has none or two that differ. AV1 needs
+    /// no configuration to be read.
+    fn length_size(&self, id: u32, codec: Codec) -> Option<usize> {
+        if codec == Codec::Av1 {
+            return Some(0);
+        }
+        let mut widths = self
+            .of_item
+            .get(&id)?
+            .iter()
+            .filter_map(|&at| *self.configs.get(at)?)
+            .filter(|(of, _)| *of == codec)
+            .map(|(_, width)| width);
+        let first = widths.next()?;
+        widths.all(|width| width == first).then_some(first)
+    }
+}
+
+/// The length of a grid with 32-bit sizes, the longest there is.
+const GRID_WIDE: usize = 12;
+
+/// Whether an item's bytes are a grid's fields and no more (ISO/IEC 23008-12
+/// §6.6.2.3): version, flags, rows, columns, and a width and height of 16 bits
+/// each, or 32 with the lowest flag set.
+fn is_grid(data: &[u8]) -> bool {
+    data.get(1)
+        .is_some_and(|flags| data.len() == if flags & 1 == 1 { GRID_WIDE } else { 8 })
+}
+
+/// Whether a property is a `free` or `skip` box with nothing left in it: some
+/// phones put one between the others.
+fn is_padding(kind: &[u8], data: &[u8]) -> bool {
+    matches!(kind, b"free" | b"skip") && data.iter().all(|&b| b == 0)
+}
+
 /// `iprp`'s payload with each `ipma` written again without the removed
 /// items; `ipco`, the properties themselves, is copied as it is.
 fn iprp(bytes: &[u8], at: BoxAt, removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
@@ -952,23 +1216,23 @@ fn iprp(bytes: &[u8], at: BoxAt, removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
         if &b.kind == b"ipma" {
             put_box(&mut out, b.kind, &ipma(data, removed)?)?;
         } else {
-            // A user description (`udes`, ISO/IEC 23008-12 §6.5.20) is
-            // written text: a name, a description and tags.
-            if &b.kind == b"ipco"
-                && boxes(bytes, b.payload, b.end)?
-                    .iter()
-                    .any(|p| &p.kind == b"udes")
-            {
-                return None;
-            }
             put_box(&mut out, b.kind, data)?;
         }
     }
     Some(out)
 }
 
-/// `ipma`'s payload without the removed items' associations.
-fn ipma(payload: &[u8], removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
+/// One item's entry in an `ipma` box.
+struct Association<'a> {
+    id: u32,
+    /// The entry as it is in the box.
+    entry: &'a [u8],
+    /// The item's properties: places in `ipco`, from 0.
+    properties: Vec<usize>,
+}
+
+/// An `ipma` payload's version and flags, and its entries.
+fn associations(payload: &[u8]) -> Option<(&[u8], Vec<Association<'_>>)> {
     let mut r = Reader::new(payload);
     let head = r.take(4)?;
     let wide = head.first() != Some(&0);
@@ -977,23 +1241,38 @@ fn ipma(payload: &[u8], removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
     if count > MAX_ITEMS {
         return None;
     }
-    let mut kept = Vec::new();
+    let mut entries = Vec::new();
     for _ in 0..count {
         let start = r.pos;
         let id = r.id(wide)?;
-        let associations = usize::from(*r.take(1)?.first()?);
-        r.take(associations.checked_mul(if wide_index { 2 } else { 1 })?)?;
-        if !removed.contains(&id) {
-            kept.push(payload.get(start..r.pos)?);
+        let mut properties = Vec::new();
+        for _ in 0..*r.take(1)?.first()? {
+            // The top bit says whether a reader must know the property, and
+            // the number after it counts from 1: 0 is no property.
+            let index = if wide_index {
+                r.u16()? & 0x7FFF
+            } else {
+                u16::from(*r.take(1)?.first()? & 0x7F)
+            };
+            properties.extend(usize::from(index).checked_sub(1));
         }
+        entries.push(Association {
+            id,
+            entry: payload.get(start..r.pos)?,
+            properties,
+        });
     }
-    if !r.done() {
-        return None;
-    }
+    r.done().then_some((head, entries))
+}
+
+/// `ipma`'s payload without the removed items' associations.
+fn ipma(payload: &[u8], removed: &BTreeSet<u32>) -> Option<Vec<u8>> {
+    let (head, mut entries) = associations(payload)?;
+    entries.retain(|a| !removed.contains(&a.id));
     let mut out = head.to_vec();
-    put_uint(&mut out, u64::try_from(kept.len()).ok()?, 4)?;
-    for entry in kept {
-        out.extend_from_slice(entry);
+    put_uint(&mut out, u64::try_from(entries.len()).ok()?, 4)?;
+    for a in entries {
+        out.extend_from_slice(a.entry);
     }
     Some(out)
 }
