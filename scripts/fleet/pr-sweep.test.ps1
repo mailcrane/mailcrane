@@ -224,6 +224,7 @@ Check (-not ($pagedGaps | Where-Object { $_.Issue -eq 926 })) "an issue on the b
 $stopData = @{ data = @{ organization = @{ projectV2 = @{ items = @{ pageInfo = @{ hasNextPage = $true; endCursor = 'x' }; nodes = @((Board-Item 1 '' '')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
 Merge-BoardPages $stopData { param($After) $null }
 Check (@($stopData.data.organization.projectV2.items.nodes).Count -eq 1) 'a page that can''t be read stops the paging, keeping what was read'
+Check ($stopData.boardPartial -and -not $pagedData.boardPartial) 'and marks the board as read in part; a full read has no mark (#3257)'
 
 # #968: the CI column uses the newest ci-ok run, not whichever the API lists last.
 $ciRunsData = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
@@ -438,6 +439,9 @@ Check ((@($twoBoards.data.organization.projectV2.items.nodes) | ForEach-Object {
 Check (($fleetAsked -join ',') -eq '7/,7/f1') "the fleet board is found by title and paged by cursor (got '$($fleetAsked -join ',')')"
 $oneBoard = @{ data = @{ organization = @{ fleetBoards = @{ nodes = @(@{ number = 1; title = 'Mailcrane'; closed = $false }) }
             projectV2 = @{ items = @{ nodes = @((Board-Item 100 'dev1' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+Check (-not $twoBoards.boardPartial) 'a full read of the fleet board has no mark'
+Add-FleetBoardItems $twoBoards { param($Number, $After) $null }
+Check ($twoBoards.boardPartial) 'a fleet board that can''t be read marks the board as read in part (#3257)'
 Add-FleetBoardItems $oneBoard { param($Number, $After) throw 'not called' }
 Check (@($oneBoard.data.organization.projectV2.items.nodes).Count -eq 1) 'no fleet board: nothing added'
 
@@ -2683,6 +2687,18 @@ try {
 
     # The whole sweep: the row prints, counts and fails it; without MAILCRANE_WAKE_DIR a -Json sweep reads no state.
     Set-Wake 'qa' '{"board":"x","nextWakeDue":"2026-12-30T11:00:00.0000000Z"}'
+    # A board read in part doesn't judge dev1, whose In progress item may be on the missing page; a full one does.
+    Set-Wake 'dev1' '{"board":"x","nextWakeDue":"2026-12-30T09:00:00.0000000Z"}'
+    $owPart = Join-Path $owDir 'partial.json'
+    $owSaved.Out = @(foreach ($part in $true, $false) {
+            $d = New-WakeBoard 'dev1' 'In review'; $d | Add-Member -NotePropertyName boardPartial -NotePropertyValue $part
+            Set-Content -LiteralPath $owPart -Encoding utf8 -Value ($d | ConvertTo-Json -Depth 12)
+            $env:DEV_SYNC_SEAT = 'lead'; $env:MAILCRANE_WAKE_DIR = $owDir
+            (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $owPart -NoBus -NoHeavy -NoMemory -Now '2026-12-30T12:00:00Z' 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        })
+    Check ($owSaved.Out[0] -match 'OVERDUE-WAKE\s+mailbot\.qa' -and $owSaved.Out[0] -notmatch 'OVERDUE-WAKE\s+mailbot\.dev1') "OVERDUE-WAKE: a board read in part doesn't judge dev1: $($owSaved.Out[0])"
+    Check ($owSaved.Out[1] -match 'OVERDUE-WAKE\s+mailbot\.dev1') "OVERDUE-WAKE: a full board does: $($owSaved.Out[1])"
+    Remove-Item -LiteralPath (Join-Path $owDir 'wake-gate-dev1.json')
     $owFix = Join-Path $owDir 'fixture.json'
     Set-Content -LiteralPath $owFix -Encoding utf8 -Value '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'
     $env:DEV_SYNC_SEAT = 'lead'; $env:MAILCRANE_WAKE_DIR = $owDir

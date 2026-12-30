@@ -69,7 +69,7 @@ or whose PR merged).
 OVERDUE-WAKE (#3257), in the issue table with Issue 0: an always-on seat (lead, dev1, review, qa; not the one running the
 sweep, by DEV_SYNC_SEAT, nor one left out of -ExpectedSeats) whose `nextWakeDue` in its wake-gate state has passed: its
 last wake-up may have ended without ScheduleWakeup. dev1 has no row while the board shows a dev1 item In progress (it
-skips the gate then), nor within 65 min of the last Status change of a dev1 item, nor when the board isn't read (-NoBoard).
+skips the gate then), nor within 65 min of the last Status change of a dev1 item, nor when the board isn't read in full (-NoBoard, a failed page).
 Read on a live table sweep on this machine, or wherever MAILCRANE_WAKE_DIR names the folder.
 
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
@@ -417,6 +417,9 @@ $numberedBoardQuery = "query(`$o: String!, `$pn: Int!, `$after: String) {`n  org
 # One further page of the board, after a cursor.
 $boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
 
+# Marks a board read that stopped early, so dev1 isn't called overdue for an item that wasn't read (#3257).
+function Set-BoardPartial($Data) { $Data | Add-Member -NotePropertyName boardPartial -NotePropertyValue $true -Force }
+
 # The fleet board's items, every page (#1015): pipeline work moved off project 1, and the seat and
 # board-gap signals read both boards. $FetchPage takes the board's number and a cursor ('' for the first
 # page) and returns that page's `items` (pageInfo and nodes), or $null. Its items join $Data's project
@@ -430,7 +433,7 @@ function Add-FleetBoardItems($Data, [scriptblock] $FetchPage, [int] $MaxPages = 
     $cursor = ''
     for ($i = 0; $i -lt $MaxPages; $i++) {
         $page = & $FetchPage ([int]$fleet.number) $cursor
-        if (-not $page) { break }
+        if (-not $page) { Set-BoardPartial $Data; break }
         $all += @($page.nodes)
         if (-not $page.pageInfo -or -not $page.pageInfo.hasNextPage -or -not $page.pageInfo.endCursor) { break }
         $cursor = "$($page.pageInfo.endCursor)"
@@ -448,7 +451,7 @@ function Merge-BoardPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 19)
     $page = $items.pageInfo
     for ($i = 0; $i -lt $MaxPages -and $page -and $page.hasNextPage -and $page.endCursor; $i++) {
         $next = & $FetchPage "$($page.endCursor)"
-        if (-not $next) { break }
+        if (-not $next) { Set-BoardPartial $Data; break }
         $all += @($next.nodes)
         $page = $next.pageInfo
     }
@@ -1541,7 +1544,7 @@ $issueRows = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
 $lifecycleRows = Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin
 # A test (-Json, PR_SWEEP_GH) reads only the folder it names, never this machine's own state.
 $overdueRows = @(if ($env:MAILCRANE_WAKE_DIR -or (-not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
-        Get-OverdueWakeRows (Get-WakeDir) $Now.ToUniversalTime() "$env:DEV_SYNC_SEAT" $data ([bool](-not $NoBoard -and $data.data.organization.projectV2)) $ExpectedSeats
+        Get-OverdueWakeRows (Get-WakeDir) $Now.ToUniversalTime() "$env:DEV_SYNC_SEAT" $data ([bool](-not $NoBoard -and $data.data.organization.projectV2 -and -not $data.boardPartial)) $ExpectedSeats
     })
 $issues = @(@($issueRows) + @($lifecycleRows) + $overdueRows | Where-Object { $_ })
 # Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
