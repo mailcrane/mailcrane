@@ -82,14 +82,14 @@ function Invoke-Label([string] $Comments, [int] $GhExit = 0, [string] $Extra = '
 }
 $spec = "**mailbot.spec:**`n<!-- mailcrane:spec -->`n`n## Goal`nx`n## Files`nx`n## Acceptance criteria`nx`n## Tricky inputs`nx`n" +
     "## Who can forge or replay this input, and what does the user see?`nx`n## Test oracle`nx`n## Test steps`nx`n## Emulator`nno"
-$decision = '**mailbot.lead:** Decision: not planned as specced.'
+$decline = "**mailbot.lead:** Decision: not planned as specced.`n<!-- mailcrane:declined -->"
 $t0 = '2026-12-01T10:00:00Z'; $t1 = '2026-12-02T11:30:00Z'; $t2 = '2026-12-03T12:00:00Z'
 try {
     $none = Comments-File 'none' @()
     $specced = Comments-File 'specced' @((Comment $t0 $spec))
     foreach ($file in $none, $specced) {
         $r = Invoke-Label $file
-        Check ($r.Code -eq 0 -and $r.Labelled -and $r.Out -match 'label-ready: #1289 is agent-ready') "no decision: exit 0, labelled, and the message (got $($r.Code)):`n$($r.Out)$($r.Err)"
+        Check ($r.Code -eq 0 -and $r.Labelled -and $r.Out -match 'label-ready: #1289 is agent-ready') "no decline: exit 0, labelled, and the message (got $($r.Code)):`n$($r.Out)$($r.Err)"
     }
 
     $r = Invoke-Label $specced -GhExit 4
@@ -100,24 +100,34 @@ try {
     Check ($r.Code -eq 3) "rate-limited: exit 3 (got $($r.Code))"
 
     # Declined (#3256): refused, and gh issue edit never runs.
-    $declined = Comments-File 'declined' @((Comment $t0 $spec), (Comment $t1 $decision))
+    $declined = Comments-File 'declined' @((Comment $t0 $spec), (Comment $t1 $decline))
     $r = Invoke-Label $declined
     Check ($r.Code -eq 4 -and $r.Calls -notmatch 'issue edit') "declined: exit 4 and no edit (got $($r.Code)): $($r.Calls)"
     Check ($r.Calls -match 'issue view 1289 .*--json comments') "declined: the issue's own comments are read ($($r.Calls))"
-    Check ($r.Err -match "#1289 not labelled: the lead's decision of 2026-12-02 11:30 UTC" -and $r.Err -match '-Force') "declined: stderr names the decision's date and -Force (got '$($r.Err)')"
+    Check ($r.Err -match "#1289 not labelled: the lead declined it on 2026-12-02 11:30 UTC" -and $r.Err -match '-Force') "declined: stderr names the decline's date and -Force (got '$($r.Err)')"
     $r = Invoke-Label $declined -Extra '-Force'
     Check ($r.Code -eq 0 -and $r.Labelled -and $r.Out -match 'is agent-ready') "declined with -Force: labelled, exit 0 (got $($r.Code)):`n$($r.Err)"
-    $r = Invoke-Label (Join-Path $PSScriptRoot 'fixtures\label-ready\issue-2937.json')
-    Check ($r.Code -eq 4 -and $r.Calls -notmatch 'issue edit' -and $r.Err -match '2026-12-25 02:02 UTC') "#2937's real comments: exit 4, naming the 25 December decision (got $($r.Code): $($r.Err))"
-    $r = Invoke-Label (Comments-File 'drift' @((Comment $t0 $spec), (Comment $t1 $decision), (Comment $t2 "**mailbot.spec:** drift: #12 merged.`n<!-- mailcrane:spec -->")))
-    Check ($r.Code -eq 4 -and -not $r.Labelled) "a drift note after the decision doesn't undo it (got $($r.Code))"
+    # #2937's real comments: its declines came before the marker, so they hold nothing; the same with the marker does.
+    $real = Join-Path $PSScriptRoot 'fixtures\label-ready\issue-2937.json'
+    $r = Invoke-Label $real
+    Check ($r.Code -eq 0 -and $r.Labelled) "#2937's real comments, none with the marker: labelled (got $($r.Code): $($r.Err))"
+    $marked = [IO.File]::ReadAllText($real).Replace('Decision: not planned as specced.', 'Decision: not planned as specced.\n<!-- mailcrane:declined -->\n')
+    $markedFile = Join-Path $dir 'marked.json'
+    [IO.File]::WriteAllText($markedFile, $marked, (New-Object Text.UTF8Encoding($false)))
+    $r = Invoke-Label $markedFile
+    Check ($r.Code -eq 4 -and $r.Calls -notmatch 'issue edit' -and $r.Err -match '2026-12-25 02:02 UTC') "#2937's comments with the marker: exit 4, naming 25 December (got $($r.Code): $($r.Err))"
+    $r = Invoke-Label (Comments-File 'drift' @((Comment $t0 $spec), (Comment $t1 $decline), (Comment $t2 "**mailbot.spec:** drift: #12 merged.`n<!-- mailcrane:spec -->")))
+    Check ($r.Code -eq 4 -and -not $r.Labelled) "a drift note after the decline doesn't undo it (got $($r.Code))"
 
     # Not declined.
     $cases = @{
-        'a new full spec undoes the decision' = @((Comment $t0 $spec), (Comment $t1 $decision), (Comment $t2 $spec))
-        'a decision as old as the spec' = @((Comment $t1 $spec), (Comment $t1 $decision))
-        'a decision by someone outside the fleet' = @((Comment $t0 $spec), (Comment $t1 $decision 'someone'))
-        'a quoted decision' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** I wrote:`n> $decision"))
+        'a new full spec undoes the decline' = @((Comment $t0 $spec), (Comment $t1 $decline), (Comment $t2 $spec))
+        'a decline as old as the spec' = @((Comment $t1 $spec), (Comment $t1 $decline))
+        'a decline by someone outside the fleet' = @((Comment $t0 $spec), (Comment $t1 $decline 'someone'))
+        'a decision without the marker' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** Decision: go with the spec's default as written."))
+        'a quoted marker' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** I wrote:`n> <!-- mailcrane:declined -->"))
+        'the marker inside a sentence' = @((Comment $t0 $spec), (Comment $t1 '**mailbot.lead:** the line <!-- mailcrane:declined --> declines a spec.'))
+        'the marker in another seat''s comment' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.spec:** noted.`n<!-- mailcrane:declined -->"))
     }
     foreach ($what in $cases.Keys) {
         $r = Invoke-Label (Comments-File 'case' $cases[$what])

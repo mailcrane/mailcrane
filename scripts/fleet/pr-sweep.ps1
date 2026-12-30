@@ -1122,15 +1122,15 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
 
 # The marker spec puts in a finished spec comment (#1076); the older form, a comment opening with
 # "**mailbot.spec: spec", counts too.
-. (Join-Path $PSScriptRoot 'spec-text.ps1')   # $SpecMarker, Test-SpecText and Get-HoldingDecision
+. (Join-Path $PSScriptRoot 'spec-text.ps1')   # $SpecMarker, Test-SpecText and Get-HoldingDecline
 
 # Rows for issues and board tasks the lifecycle has dropped (#1076). Rule 96: only data that needs write
 # access counts, so a spec comment counts only from $Fleet (the fleet's account) and a PR names an issue only
 # if $Fleet opened it; with $Fleet unknown (a fixture without it), nothing from text counts.
 # - SPECCED-UNLABELLED: an open issue with a spec comment over 2 hours old and no agent-ready label, nor a
-#   label that holds it on purpose ($NotNow, wontfix, duplicate), so no seat can take it. A lead "Decision:"
-#   comment newer than the last full spec holds it too (#3256; a drift note doesn't undo one). Only the last 20
-#   comments are read, so a decision with 20 newer ones is missed and the row returns; label-ready.ps1 reads all;
+#   label that holds it on purpose ($NotNow, wontfix, duplicate), so no seat can take it. A lead comment
+#   with the declined marker, newer than the last full spec, holds it too (#3256; a drift note doesn't undo one). Only
+#   the last 20 comments are read, so a decline with 20 newer ones is missed and the row returns; label-ready.ps1 reads all;
 # - READY-UNDISPATCHED: agent-ready for over 6 hours (by the label's own event; the issue's age when that
 #   isn't known), not held, not claimed (a claim assigns it), with no open fleet PR naming it (Closes, Fixes,
 #   Resolves or Part of, lists included) and no board item In progress or In review; sev 1-3 only, sev
@@ -1154,7 +1154,7 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
                 $Fleet -and "$($_.author.login)" -eq $Fleet -and (Test-SpecText $body)
             } | Sort-Object { [datetime]$_.createdAt } | Select-Object -Last 1)
         if ($spec.Count -eq 0) { continue }
-        if (Get-HoldingDecision $issue.comments.nodes $Fleet) { continue }
+        if (Get-HoldingDecline $issue.comments.nodes $Fleet) { continue }
         $hours = ($At - ([datetime]$spec[0].createdAt).ToUniversalTime()).TotalHours
         if ($hours -le 2) { continue }
         $rows += [pscustomobject]@{ Issue = [int]$issue.number; Flag = 'SPECCED-UNLABELLED'

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-The one rule for what counts as a spec comment, and for a lead decision that holds an issue back, shared by
+The one rule for what counts as a spec comment, and for a lead decline that holds an issue back, shared by
 spec-lint.ps1, pr-sweep.ps1 and label-ready.ps1 (#732, #1076, #3256).
 
 .DESCRIPTION
@@ -12,12 +12,14 @@ seat opens its comments with its own name (the identity rule), so the opening `*
 who wrote a comment, never that it is a spec: the spec seat's drift notes and the lead's specs both carry the
 marker instead. The callers check that the author is the fleet account.
 
-A body is a lead decision (Test-DecisionText) when it opens with `**mailbot.lead:** Decision:`, after white space and
-a BOM. Get-HoldingDecision says whether one holds an issue back: the newest decision, unless a full spec (a spec
-comment with every heading of $SpecHeadings) is as new or newer. A drift note can carry the marker, but without the
-headings it doesn't undo a decision (#3256).
+A body is a decline (Test-DeclineText) when it opens with `**mailbot.lead:**`, after white space and a BOM, and has a line
+that is exactly `<!-- mailcrane:declined -->`. The marker decides, never the words: a lead comment opening "Decision:"
+may as well accept the spec. Get-HoldingDecline says whether one holds an issue back: the newest decline, unless a full
+spec (a spec comment with every heading of $SpecHeadings) is as new or newer. A drift note can carry the spec marker, but
+without the headings it doesn't undo a decline (#3256).
 #>
 $SpecMarker = '<!-- mailcrane:spec -->'
+$DeclineMarker = '<!-- mailcrane:declined -->'
 function Test-SpecText([string] $Text) {
     if ([string]::IsNullOrEmpty($Text)) { return $false }
     if ($Text.TrimStart().StartsWith('**mailbot.spec: spec')) { return $true }
@@ -47,22 +49,24 @@ function Get-MissingSpecHeadings([string] $Text, [string[]] $Required = $SpecHea
         })
 }
 
-function Test-DecisionText([string] $Text) {
-    return $Text -cmatch '^[\s\uFEFF]*\*\*mailbot\.lead:\*\* Decision:'
+function Test-DeclineText([string] $Text) {
+    if ($Text -cnotmatch '^[\s\uFEFF]*\*\*mailbot\.lead:\*\*') { return $false }
+    foreach ($line in ($Text -split "`r?`n")) { if ($line.Trim() -ceq $DeclineMarker) { return $true } }
+    return $false
 }
 
-# The lead decision that holds an issue back, or $null. $Comments: gh's or GraphQL's comment nodes (createdAt, body,
+# The lead's decline that holds an issue back, or $null. $Comments: gh's or GraphQL's comment nodes (createdAt, body,
 # author.login); only those by $Fleet count (rule 96), and with $Fleet empty none do.
-function Get-HoldingDecision($Comments, [string] $Fleet) {
+function Get-HoldingDecline($Comments, [string] $Fleet) {
     if (-not $Fleet) { return $null }
     $byFleet = @($Comments | Where-Object { $_ -and "$($_.author.login)" -eq $Fleet })
-    $decision = @($byFleet | Where-Object { Test-DecisionText "$($_.body)" } |
+    $decline = @($byFleet | Where-Object { Test-DeclineText "$($_.body)" } |
         Sort-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Select-Object -Last 1)
-    if ($decision.Count -eq 0) { return $null }
-    $at = ([datetime]$decision[0].createdAt).ToUniversalTime()
+    if ($decline.Count -eq 0) { return $null }
+    $at = ([datetime]$decline[0].createdAt).ToUniversalTime()
     foreach ($c in $byFleet) {
         if (([datetime]$c.createdAt).ToUniversalTime() -ge $at -and (Test-SpecText "$($c.body)") -and
             @(Get-MissingSpecHeadings "$($c.body)").Count -eq 0) { return $null }
     }
-    return $decision[0]
+    return $decline[0]
 }

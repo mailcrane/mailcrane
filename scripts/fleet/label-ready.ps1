@@ -8,10 +8,9 @@ the label. pr-sweep's SPECCED-UNLABELLED row names this command for an issue who
 with `**mailbot.spec: spec`, or holding the marker `<!-- mailcrane:spec -->`) is over 2 hours old without
 the label.
 
-It refuses an issue the lead declined (#3256): one with a fleet comment opening `**mailbot.lead:** Decision:` that is
-newer than its last full spec (spec-text.ps1's Get-HoldingDecision, the rule pr-sweep's row uses). A new full spec
-undoes the decision; a drift note doesn't. The rule can't tell a decision that accepts the spec from one that declines
-it, so for an accepted one read it and pass -Force.
+It refuses an issue the lead declined (#3256): one with a fleet comment that opens with `**mailbot.lead:**`, holds the
+line `<!-- mailcrane:declined -->` and is newer than the last full spec (spec-text.ps1's Get-HoldingDecline, the rule
+pr-sweep's row uses). A new full spec undoes the decline; a drift note doesn't.
 
 .PARAMETER Issue
 The issue number.
@@ -20,11 +19,11 @@ The issue number.
 owner/name. Default: mailcrane/mailcrane.
 
 .PARAMETER Force
-Label it whatever the lead decided, without reading the comments.
+Label it even when the lead declined it, without reading the comments.
 
 .NOTES
 Exit codes: 0 labelled; 1 gh failed (a failed read of the comments never labels); 3 GitHub rate-limited the call
-(Invoke-GhCall stops the script, rule 128); 4 declined by a lead decision newer than its spec (-Force overrides).
+(Invoke-GhCall stops the script, rule 128); 4 declined by the lead after its last full spec (-Force overrides).
 
 .EXAMPLE
 scripts/fleet/label-ready.ps1 1076
@@ -40,19 +39,19 @@ $ErrorActionPreference = 'Stop'
 $gh = if ($env:LABEL_READY_GH) { $env:LABEL_READY_GH } else { 'gh' }
 if (-not $Force) {
     . (Join-Path $PSScriptRoot 'spec-text.ps1')
-    # Only the fleet account's comments count (rule 96): anyone can write a "Decision:" on a public issue.
+    # Only the fleet account's comments count (rule 96): anyone can write the marker on a public issue.
     $fleet = "$(Invoke-GhCall $gh @('api', 'user', '--jq', '.login'))".Trim()
     $raw = if ($fleet) { Invoke-GhCall $gh @('issue', 'view', "$Issue", '--repo', $Repo, '--json', 'comments') }
     $data = $null
     try { if ($raw) { $data = $raw | ConvertFrom-Json } } catch { $data = $null }
     if ($null -eq $data -or $null -eq $data.comments) {
-        [Console]::Error.WriteLine("label-ready: couldn't add agent-ready to #${Issue}: its comments can't be read, so a lead decision could be missed")
+        [Console]::Error.WriteLine("label-ready: couldn't add agent-ready to #${Issue}: its comments can't be read, so a decline could be missed")
         exit 1
     }
-    $decision = Get-HoldingDecision $data.comments $fleet
-    if ($decision) {
-        $on = ([datetime]$decision.createdAt).ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
-        [Console]::Error.WriteLine("label-ready: #$Issue not labelled: the lead's decision of $on UTC is newer than its last full spec. Read it: a new spec, or -Force if the decision accepts the spec, lets the label on")
+    $decline = Get-HoldingDecline $data.comments $fleet
+    if ($decline) {
+        $on = ([datetime]$decline.createdAt).ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+        [Console]::Error.WriteLine("label-ready: #$Issue not labelled: the lead declined it on $on UTC, after its last full spec. A new full spec lets the label on, or -Force")
         exit 4
     }
 }
