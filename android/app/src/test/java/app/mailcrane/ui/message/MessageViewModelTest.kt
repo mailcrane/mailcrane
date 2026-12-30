@@ -1,6 +1,7 @@
 package app.mailcrane.ui.message
 
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AttachmentFailure
@@ -67,6 +68,7 @@ import app.mailcrane.work.SnoozeWaker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
@@ -4277,6 +4279,25 @@ class MessageViewModelTest {
             removed = true
         }
     }
+
+    @Test
+    fun aSaveAsThatFinishesAfterTheScreenIsGoneKeepsItsFile() =
+        withCache { cache ->
+            // #2969 review: the view model is cleared while the copy runs. A copy that then works keeps its file; one
+            // that then fails removes the picker's new document.
+            for (works in listOf(true, false)) {
+                val ended = CompletableDeferred<Boolean>()
+                var deleted = false
+                val target =
+                    DocumentTarget(copier = { ended.await() }, isEmpty = { true }, delete = { deleted = true })
+                val vm = messageViewModel(core = FakeMessageCore())
+                vm.saveAttachment(attachment(name = "plain.txt", partId = "2"), cache, target)
+                vm.viewModelScope.cancel()
+                assertFalse("still copying", deleted)
+                ended.complete(works)
+                assertEquals("works $works", !works, deleted)
+            }
+        }
 
     @Test
     fun saveAsNeedingTheScreenLockAsksThenCopiesIt() =

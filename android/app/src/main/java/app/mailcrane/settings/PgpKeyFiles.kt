@@ -2,6 +2,8 @@ package app.mailcrane.settings
 
 import android.content.Context
 import android.net.Uri
+import app.mailcrane.ui.message.documentIsEmpty
+import app.mailcrane.ui.message.removeDocument
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -43,6 +45,15 @@ interface PgpKeyFiles {
         uri: Uri,
         bytes: ByteArray,
     ): Boolean
+
+    /** Whether the document at [uri] is empty, as the picker's new one is; false when its provider doesn't say. */
+    suspend fun isEmpty(uri: Uri): Boolean
+
+    /**
+     * Deletes the document at [uri] a failed [write] left (#2969), best effort. Only for one that [isEmpty] before the
+     * write: a file the user chose to replace stays.
+     */
+    suspend fun discard(uri: Uri)
 }
 
 /** Through the content resolver, which needs no storage permission for a picked or created document. */
@@ -88,6 +99,10 @@ class ContentPgpKeyFiles
                     false
                 }
             }
+
+        override suspend fun isEmpty(uri: Uri): Boolean = documentIsEmpty(context, uri)
+
+        override suspend fun discard(uri: Uri) = removeDocument(context, uri)
     }
 
 @Module

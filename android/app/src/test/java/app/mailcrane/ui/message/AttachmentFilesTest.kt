@@ -1,26 +1,43 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import android.net.Uri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 // Whether an attachment asks before opening is the core's decision now (#1264), tested in Rust
 // (`mailcrane_core::attachments`).
 class AttachmentFilesTest {
     @Test
-    fun saveAsRemovesOnlyAnEmptyDocument() =
+    fun saveAsRemovesOnlyADocumentThatWasEmptyBeforeTheCopy() =
         kotlinx.coroutines.runBlocking {
-            // #2777 review: the picker hands back an existing file the user chose to replace; a save that wrote
-            // nothing leaves it. Only an empty document (the picker's new one) goes, and one of unknown size stays.
-            for ((size, removed) in listOf(0L to true, 12L to false, null to false)) {
-                var deleted = false
-                DocumentTarget(copier = { true }, size = { size }, delete = { deleted = true }).remove()
-                assertEquals("size $size", removed, deleted)
+            // #2777 review: the picker hands back an existing file the user chose to replace. #2969: a copy that failed
+            // part-way leaves a file that isn't empty any more, so what counts is what it was before the first copy: the
+            // picker's new document goes, and a file being replaced stays, as its provider may still have it whole.
+            for (copies in 0..2) {
+                for (empty in listOf(true, false)) {
+                    var emptyNow = empty
+                    var deleted = false
+                    val target =
+                        DocumentTarget(
+                            copier = {
+                                emptyNow = false
+                                false
+                            },
+                            isEmpty = { emptyNow },
+                            delete = { deleted = true },
+                        )
+                    repeat(copies) { assertFalse(target.copy(java.io.File("a.pdf"))) }
+                    target.remove()
+                    assertEquals("$copies copies, empty $empty", empty, deleted)
+                }
             }
         }
 
@@ -117,4 +134,34 @@ class IntentMimeTypeTest {
             assertEquals(half, "application/octet-stream", intentMimeType(half))
         }
     }
+}
+
+/** [copyToDocument] through Robolectric's content resolver. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class CopyToDocumentTest {
+    @Test
+    fun aMissingFileNeverOpensTheDocument() =
+        kotlinx.coroutines.runBlocking {
+            // #2969 review: opening the document may empty a file the user chose to replace.
+            val context = RuntimeEnvironment.getApplication()
+            val uri = Uri.parse("content://test/report.pdf")
+            val out = java.io.ByteArrayOutputStream()
+            var opened = 0
+            shadowOf(context.contentResolver).registerOutputStreamSupplier(uri) {
+                opened++
+                out
+            }
+            val file = java.io.File.createTempFile("copy", null)
+            try {
+                file.writeText("part")
+                assertTrue(copyToDocument(context, file, uri))
+                assertEquals("part", out.toString())
+                assertEquals(1, opened)
+            } finally {
+                file.delete()
+            }
+            assertFalse(copyToDocument(context, file, uri))
+            assertEquals("not opened again", 1, opened)
+        }
 }
