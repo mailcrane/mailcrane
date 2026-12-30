@@ -25,85 +25,87 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 # FAKE_DF: the shape of df's answer. FAKE_DF_BREAK_AFTER=n: df fails from its call n+1 on. FAKE_RM_FAIL=1: rm does nothing.
 # FAKE_GROW=n: n KB get used by others during the write. FAKE_PARTIAL=1: fallocate leaves 5 MB and fails.
 # FAKE_STAT_FAIL=1: stat gives no usable answer. FAKE_LEAK=n: n KB get used by others while the filler is removed.
-Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
-$all = $args -join ' '
-Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
-if ($args[0] -ne '-s') { [Console]::Error.WriteLine('no -s'); exit 1 }
-$rest = @($args | Select-Object -Skip 2)
-$j = $rest -join ' '
-$total = 1024000L
-$disk = $env:FAKE_DISK
-$usedFile = Join-Path $disk 'used'
-function Get-Local([string] $Remote) { Join-Path $disk ('f' + $Remote.Replace('/', '!')) }
-function Get-Free {
-    $u = [long](Get-Content -LiteralPath $usedFile)
-    foreach ($f in Get-ChildItem -LiteralPath $disk -Filter 'f!*') { $u += [long](Get-Content -LiteralPath $f.FullName) }
-    return $total - $u
-}
-function Write-Fake([string] $Remote, [long] $Kb) {
-    if ($env:FAKE_SHORT) { $Kb -= [long]$env:FAKE_SHORT }
-    Set-Content -LiteralPath (Get-Local $Remote) -Value $Kb
-}
-if ($rest[0] -eq 'get-state') { if ($env:FAKE_OFFLINE) { 'offline' } else { 'device' } }
-elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
-elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
-elseif ($j -eq 'shell df -k /data') {
-    $calls = @(Get-Content -LiteralPath $env:FAKE_LOG | Where-Object { $_ -match ' df -k ' }).Count
-    if ($env:FAKE_DF_BREAK_AFTER -and $calls -gt [int]$env:FAKE_DF_BREAK_AFTER) { 'df: broken'; exit 1 }
-    $free = Get-Free
-    $used = $total - $free
-    $h = 'Filesystem     1K-blocks    Used Available Use% Mounted on'
-    switch ("$env:FAKE_DF") {
-        'garbage' { 'nothing to read here' }
-        'nounit' { $h -replace '1K-blocks', 'Size'; "/dev/block/dm-5 $total $used $free 60% /data" }
-        'human' { $h; "/dev/block/dm-5 1.0G 600M 400M 60% /data" }
-        'nocolumn' { $h -replace 'Available', 'Whatever'; "/dev/block/dm-5 $total $used $free 60% /data" }
-        'root' { $h; "/dev/root $total $used $free 60% /" }
-        'twice' { $h; "/dev/block/dm-5 $total $used $free 60% /data"; "/dev/fuse $total $used 7 60% /data/media" }
-        'bind' { $h; "/dev/block/dm-5 $total $used $free 60% /data/user/0" }
-        'wrapped' { $h; '/dev/block/mapper/a-very-long-device-name'; "               $total $used $free 60% /data" }
-        '1M' { $h -replace '1K-blocks', '1M-blocks'; "/dev/block/dm-5 1000 $([math]::Ceiling($used / 1024)) $([math]::Floor($free / 1024)) 60% /data" }
-        default { $h; "/dev/block/dm-5 $total $used $free 60% /data" }
+# An exe, not a script: a run makes about ten adb calls, and a PowerShell for each took the test over its time limit.
+$env:QA_ADB = Join-Path $dir 'adb.exe'
+Add-Type -OutputAssembly $env:QA_ADB -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+using System.Linq;
+public static class FakeAdb {
+    const long Total = 1024000;
+    static string E(string n) { return Environment.GetEnvironmentVariable(n) ?? ""; }
+    static bool On(string n) { return E(n) != ""; }
+    static string Disk { get { return E("FAKE_DISK"); } }
+    static string UsedFile { get { return Path.Combine(Disk, "used"); } }
+    static string Local(string remote) { return Path.Combine(Disk, "f" + remote.Replace('/', '!')); }
+    static long Read(string f) { return long.Parse(File.ReadAllText(f).Trim()); }
+    static void Use(string n) { if (On(n)) File.WriteAllText(UsedFile, (Read(UsedFile) + long.Parse(E(n))).ToString()); }
+    static void Write(string remote, long kb) { File.WriteAllText(Local(remote), (kb - (On("FAKE_SHORT") ? long.Parse(E("FAKE_SHORT")) : 0)).ToString()); }
+    static int Err(string text, int code) { Console.Error.WriteLine(text); return code; }
+    static string Val(string[] r, string key, string none) { string a = r.FirstOrDefault(x => x.StartsWith(key)); return a == null ? none : a.Substring(key.Length); }
+    static int Df() {
+        int calls = File.ReadAllLines(E("FAKE_LOG")).Count(l => l.Contains(" df -k "));
+        if (On("FAKE_DF_BREAK_AFTER") && calls > int.Parse(E("FAKE_DF_BREAK_AFTER"))) { Console.WriteLine("df: broken"); return 1; }
+        long used = Read(UsedFile) + Directory.GetFiles(Disk, "f!*").Sum(f => Read(f));
+        long free = Total - used;
+        string h = "Filesystem     1K-blocks    Used Available Use% Mounted on";
+        string nums = " " + Total + " " + used + " " + free + " 60% ";
+        string row = "/dev/block/dm-5" + nums + "/data";
+        switch (E("FAKE_DF")) {
+            case "garbage": Console.WriteLine("nothing to read here"); break;
+            case "nounit": Console.WriteLine(h.Replace("1K-blocks", "Size") + "\n" + row); break;
+            case "human": Console.WriteLine(h + "\n/dev/block/dm-5 1.0G 600M 400M 60% /data"); break;
+            case "nocolumn": Console.WriteLine(h.Replace("Available", "Whatever") + "\n" + row); break;
+            case "root": Console.WriteLine(h + "\n/dev/root" + nums + "/"); break;
+            case "twice": Console.WriteLine(h + "\n" + row + "\n/dev/fuse " + Total + " " + used + " 7 60% /data/media"); break;
+            case "bind": Console.WriteLine(h + "\n" + row + "/user/0"); break;
+            case "wrapped": Console.WriteLine(h + "\n/dev/block/mapper/a-very-long-device-name\n              " + nums + "/data"); break;
+            case "1M": Console.WriteLine(h.Replace("1K-blocks", "1M-blocks") + "\n/dev/block/dm-5 1000 " + (used + 1023) / 1024 + " " + free / 1024 + " 60% /data"); break;
+            default: Console.WriteLine(h + "\n" + row); break;
+        }
+        return 0;
+    }
+    public static int Main(string[] a) {
+        File.AppendAllText(E("FAKE_LOG"), "adb " + string.Join(" ", a) + "\r\n");
+        if (a.Length < 3 || a[0] != "-s") return Err("no -s", 1);
+        string[] r = a.Skip(2).ToArray();
+        string j = string.Join(" ", r);
+        if (j == "get-state") { Console.WriteLine(On("FAKE_OFFLINE") ? "offline" : "device"); return 0; }
+        if (j == "shell getprop ro.kernel.qemu") { Console.WriteLine(On("FAKE_PHONE") ? "" : "1"); return 0; }
+        if (j == "shell getprop ro.boot.qemu") { Console.WriteLine(""); return 0; }
+        if (j == "shell df -k /data") return Df();
+        string tool = r.Length > 1 ? r[1] : "";
+        if (tool == "fallocate" && r[2] == "-l") {
+            Use("FAKE_GROW");
+            if (On("FAKE_PARTIAL")) { Write(r[4], 5120); return Err("fallocate: Operation not supported", 1); }
+            if (On("FAKE_NO_FALLOCATE")) return Err("/system/bin/sh: fallocate: inaccessible or not found", 127);
+            Write(r[4], long.Parse(r[3]) / 1024);
+            return 0;
+        }
+        if (tool == "timeout" && r[3] == "dd") {
+            string of = Val(r, "of=", "");
+            long count = long.Parse(Val(r, "count=", "")), seek = long.Parse(Val(r, "seek=", "0"));
+            // A piece must go on from the end of the file, and the first one must start it afresh.
+            long have = r.Contains("conv=notrunc") && File.Exists(Local(of)) ? Read(Local(of)) : 0;
+            if (!On("FAKE_SHORT") && have != seek * 1024) return Err("dd: gap at " + seek, 1);
+            Write(of, (seek + count) * 1024);
+            return On("FAKE_DD_FULL") && count < 256 ? Err("dd: " + of + ": No space left on device", 1) : 0;
+        }
+        if (tool == "stat") {
+            if (On("FAKE_STAT_FAIL")) return Err("error: closed", 1);
+            if (!File.Exists(Local(r[4]))) return Err("stat: '" + r[4] + "': No such file or directory", 1);
+            Console.WriteLine(Read(Local(r[4])) * 1024);
+            return 0;
+        }
+        if (tool == "rm") {
+            if (!On("FAKE_RM_FAIL")) File.Delete(Local(r[3]));
+            Use("FAKE_LEAK");
+            return 0;
+        }
+        return Err("unexpected: " + j, 1);
     }
 }
-elseif ($rest[1] -eq 'fallocate' -and $rest[2] -eq '-l') {
-    if ($env:FAKE_GROW) { Set-Content -LiteralPath $usedFile -Value ([long](Get-Content -LiteralPath $usedFile) + [long]$env:FAKE_GROW) }
-    if ($env:FAKE_PARTIAL) { Write-Fake $rest[4] 5120; [Console]::Error.WriteLine('fallocate: Operation not supported'); exit 1 }
-    if ($env:FAKE_NO_FALLOCATE) { [Console]::Error.WriteLine('/system/bin/sh: fallocate: inaccessible or not found'); exit 127 }
-    Write-Fake $rest[4] ([long]$rest[3] / 1024)
-}
-elseif ($rest[1] -eq 'timeout' -and $rest[3] -eq 'dd') {
-    $of = ($rest | Where-Object { $_ -like 'of=*' }).Substring(3)
-    $count = [long](($rest | Where-Object { $_ -like 'count=*' }).Substring(6))
-    $seek = 0L
-    $at = @($rest | Where-Object { $_ -like 'seek=*' })
-    if ($at.Count) { $seek = [long]$at[0].Substring(5) }
-    $keep = $rest -contains 'conv=notrunc'
-    # A piece must go on from the end of the file, and the first one must start it afresh.
-    $have = if ($keep -and (Test-Path -LiteralPath (Get-Local $of))) { [long](Get-Content -LiteralPath (Get-Local $of)) } else { 0L }
-    if (-not $env:FAKE_SHORT -and $have -ne $seek * 1024) { [Console]::Error.WriteLine("dd: gap at $seek"); exit 1 }
-    Write-Fake $of (($seek + $count) * 1024)
-    if ($env:FAKE_DD_FULL -and $count -lt 256) { [Console]::Error.WriteLine("dd: ${of}: No space left on device"); exit 1 }
-}
-elseif ($rest[1] -eq 'stat') {
-    if ($env:FAKE_STAT_FAIL) { [Console]::Error.WriteLine('error: closed'); exit 1 }
-    $f = Get-Local $rest[4]
-    if (-not (Test-Path -LiteralPath $f)) { [Console]::Error.WriteLine("stat: '$($rest[4])': No such file or directory"); exit 1 }
-    [long](Get-Content -LiteralPath $f) * 1024
-}
-elseif ($rest[1] -eq 'rm') {
-    if (-not $env:FAKE_RM_FAIL) { Remove-Item -LiteralPath (Get-Local $rest[3]) -ErrorAction SilentlyContinue }
-    if ($env:FAKE_LEAK) { Set-Content -LiteralPath $usedFile -Value ([long](Get-Content -LiteralPath $usedFile) + [long]$env:FAKE_LEAK) }
-}
-else { [Console]::Error.WriteLine("unexpected: $j"); exit 1 }
-exit 0
 '@
-Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @"
-@echo off
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0adb.ps1" %*
-exit /b %ERRORLEVEL%
-"@
-$env:QA_ADB = Join-Path $dir 'adb.cmd'
 
 $S = '127.0.0.1:5557'
 $Path = '/data/local/tmp/qa-fill-storage.bin'
