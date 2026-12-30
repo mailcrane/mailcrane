@@ -17,6 +17,8 @@ import app.mailcrane.ui.conversation.ConversationViewModel
 internal fun CoveredConversation(
     threadId: Long,
     originFolderId: Long?,
+    /** The message that covers it. */
+    openMessageId: Long,
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
             // The key of ConversationScreen's own, so it's the same view model.
@@ -24,5 +26,5 @@ internal fun CoveredConversation(
             creationCallback = { factory -> factory.create(threadId, originFolderId) },
         ),
 ) {
-    LaunchedEffect(viewModel) { viewModel.rotationSettled() }
+    LaunchedEffect(viewModel) { viewModel.rotationSettled(open = setOf(openMessageId)) }
 }

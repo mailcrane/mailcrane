@@ -74,6 +74,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.concurrent.ConcurrentLinkedQueue
 
 private const val THREAD = 5L
 private const val OTHER_THREAD = 6L
@@ -116,7 +117,7 @@ class OnePlaceTest {
         }
         if (layout == MailLayout.ONE_PANE) {
             if (messageOpen) {
-                openThread?.let { CoveredConversation(it, null, models.getValue(it)) }
+                openThread?.let { CoveredConversation(it, null, marked ?: MESSAGES + 1, models.getValue(it)) }
                 Text("message")
                 return
             }
@@ -413,6 +414,8 @@ class OnePlaceTest {
     /** The view model of the one expanded card, each time it's composed: the same object if its store lived on. */
     private val cardModels = mutableListOf<MessageViewModel>()
 
+    private val cardCore = UnreadableMessages()
+
     /** Shows the conversation with cards that come on and leave as the app's do, in a store like the app's. */
     private fun showCards() =
         show { id ->
@@ -440,7 +443,7 @@ class OnePlaceTest {
     private fun cardModel(id: Long): MessageViewModel {
         val settings = FakeAppSettings()
         return MessageViewModel(
-            UnreadableMessages,
+            cardCore,
             settings,
             { it },
             // Every web link stops at the preview.
@@ -488,6 +491,26 @@ class OnePlaceTest {
             assertEquals(emptyList<Any>(), card.effects.items.value)
             assertNull(card.linkPreview.value)
         }
+    }
+
+    /** #1514: the reader over the conversation reads on from the core's copy, so its own card doesn't close that. */
+    @Test
+    fun aCoveredCardClosesItsMessageUnlessTheReaderShowsIt() {
+        layout = MailLayout.TWO_PANES
+        messageOpen = true
+        marked = MESSAGES
+        showCards()
+        val card = compose.runOnIdle { cardModels.single() }
+        leaveWaiting(card)
+        rotate(MailLayout.ONE_PANE)
+        compose.runOnIdle { assertNull("it left for good all the same", card.linkPreview.value) }
+        rotate(MailLayout.TWO_PANES)
+        marked = 1L
+        compose.waitForIdle()
+        assertEquals("open in the reader", emptyList<Long>(), cardCore.closed.toList())
+        rotate(MailLayout.ONE_PANE)
+        // Dropped on a thread of its own.
+        compose.waitUntil(5_000) { cardCore.closed.toList() == listOf(MESSAGES) }
     }
 
     /** A card the rotation puts up again keeps what waits, as before. */
@@ -550,7 +573,14 @@ class OnePlaceTest {
 }
 
 /** A core none of whose messages can be read: the cards' tests are about what waits, not about the message. */
-private object UnreadableMessages : MessageCore {
+private class UnreadableMessages : MessageCore {
+    /** The messages whose decrypted copy was dropped, from any thread. */
+    val closed = ConcurrentLinkedQueue<Long>()
+
+    override fun closeMessage(messageId: Long) {
+        closed += messageId
+    }
+
     override suspend fun getMessage(
         messageId: Long,
         allowRemote: Boolean,

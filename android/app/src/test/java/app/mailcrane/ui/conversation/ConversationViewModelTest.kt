@@ -1368,18 +1368,18 @@ class ConversationViewModelTest {
     fun onlyACardNotPutUpAgainLeavesForGood() =
         runTest {
             val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
-            val left = mutableListOf<Long>()
+            val left = mutableListOf<Pair<Long, Set<Long>>>()
             for (id in 1L..3L) {
                 vm.cardOn(id)
-                vm.cardKept(id) { left += id }
+                vm.cardKept(id) { open -> left += id to open }
             }
             vm.cardsRotated()
             vm.cardOn(1)
             vm.cardOff(2)
-            assertEquals("not before the first frame", emptyList<Long>(), left)
+            assertEquals("not before the first frame", emptyList<Pair<Long, Set<Long>>>(), left)
+            vm.rotationSettled(open = setOf(9L))
             vm.rotationSettled()
-            vm.rotationSettled()
-            assertEquals("once, and only the card neither put up again nor already gone", listOf(3L), left)
+            assertEquals("once, and only the card neither put up again nor already gone", listOf(3L to setOf(9L)), left)
         }
 
     /** #1869: a close empties the bookkeeping, as on any close. */

@@ -443,7 +443,7 @@ class ConversationViewModel
         private val keptOver = HashSet<Long>()
 
         // Main thread only: how each card torn down for a rotation leaves for good, run if it isn't put up again.
-        private val leaveForGood = HashMap<Long, () -> Unit>()
+        private val leaveForGood = HashMap<Long, (open: Set<Long>) -> Unit>()
 
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
@@ -612,24 +612,25 @@ class ConversationViewModel
         /**
          * [id]'s card was torn down for a rotation, so its view model keeps what waits (a file or link to open, a
          * dialog). [leave] drops that, run by [rotationSettled] unless the card is put up again first (#3234 review).
-         * It outlives the activity, so it must not hold it.
+         * It gets the ids of the message the reader shows, and outlives the activity, so it must not hold it.
          */
         fun cardKept(
             id: Long,
-            leave: () -> Unit,
+            leave: (open: Set<Long>) -> Unit,
         ) {
             leaveForGood[id] = leave
         }
 
         /**
          * The new composition's first frame is done, or a message covers the conversation: the cards not composed are
-         * off for good (#1869), so nothing they had waiting opens by itself when they come back (#3234 review).
+         * off for good (#1869), so nothing they had waiting opens by itself when they come back (#3234 review). [open]
+         * is the message the reader shows, over the conversation or beside it.
          */
-        fun rotationSettled() {
+        fun rotationSettled(open: Set<Long> = emptySet()) {
             keptOver.clear()
             val left = leaveForGood.values.toList()
             leaveForGood.clear()
-            left.forEach { it() }
+            left.forEach { it(open) }
         }
 
         /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
@@ -1160,7 +1161,7 @@ fun ConversationScreen(
         if (list != null) {
             withFrameNanos { }
             withFrameNanos { }
-            viewModel.rotationSettled()
+            viewModel.rotationSettled(open = openMessageIds)
         }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
@@ -2043,9 +2044,15 @@ internal fun CardOnAndOff(
                 cardOff = { conversation.cardOff(id) },
             )
             if (!leaving) {
-                conversation.cardKept(id) {
+                conversation.cardKept(id) { open ->
                     viewModel.onHidden(leftForGood = true)
-                    viewModel.closeDecryptedAttachments()
+                    // The core's decrypted copy is one per message: the reader that shows this one still reads from it,
+                    // maybe after the key's unlock window, and closes it itself (#1514).
+                    if (id in open || viewModel.shownId.value in open) {
+                        viewModel.closeDecryptedAttachments(release = {})
+                    } else {
+                        viewModel.closeDecryptedAttachments()
+                    }
                     viewModel.dismissLinkPreview()
                 }
             }
