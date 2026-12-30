@@ -10,6 +10,7 @@ import app.mailcrane.R
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.message.MessageEffect
 import app.mailcrane.ui.message.OneClickOutcome
+import app.mailcrane.ui.message.SaveRefusal
 import app.mailcrane.ui.message.followLink
 import app.mailcrane.ui.message.unsubscribeNoticeText
 import kotlinx.coroutines.launch
@@ -46,7 +47,11 @@ class ConversationMailLinkTest {
         effect: MessageEffect,
         accountId: Long? = 7,
         context: Context = app,
-    ): Outcome = act { composeTo, notify -> cardEffect(effect, accountId, context, app.resources, notify, composeTo) }
+        notifyAttachment: (Int) -> Unit = { error("no attachment notice expected") },
+    ): Outcome =
+        act { composeTo, notify ->
+            cardEffect(effect, accountId, context, app.resources, notify, notifyAttachment, composeTo)
+        }
 
     private fun TestScope.readerDoes(
         url: String,
@@ -94,6 +99,17 @@ class ConversationMailLinkTest {
             val link = MessageEffect.OpenLink("mailto:someone@example.com")
             assertEquals(3L, cardDoes(link, accountId = 3).composed.single().accountId)
             assertEquals(9L, cardDoes(link, accountId = 9).composed.single().accountId)
+        }
+
+    /** #2958 review: a save's result goes to the conversation, which shows it though the card scrolls away. */
+    @Test
+    fun aSavesResultIsTheConversationsToShow() =
+        runTest {
+            val posted = mutableListOf<Int>()
+            val saved = cardDoes(MessageEffect.AttachmentSaved) { posted += it }
+            val failed = cardDoes(MessageEffect.AttachmentNotSaved(SaveRefusal.FAILED)) { posted += it }
+            assertEquals(listOf(R.string.attachment_saved, R.string.attachment_cant_save), posted)
+            assertNull("not the card's snackbar", saved.snackbar ?: failed.snackbar)
         }
 
     // A loaded message whose folder is gone has account 0: the card's own account stands in (#2370 review).

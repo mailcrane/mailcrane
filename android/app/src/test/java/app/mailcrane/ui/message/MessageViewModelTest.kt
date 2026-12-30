@@ -4278,6 +4278,12 @@ class MessageViewModelTest {
         override suspend fun remove() {
             removed = true
         }
+
+        var promptsClosed = 0
+
+        override fun promptClosed() {
+            promptsClosed++
+        }
     }
 
     @Test
@@ -4415,6 +4421,7 @@ class MessageViewModelTest {
             vm.saveAttachment(attachment(partId = "pgp/2"), cache, late)
             val seq = requireNotNull(vm.unlock.value).seq
             vm.unlockClosed(seq)
+            assertEquals("the conversation stops waiting for it (#2958)", 1, late.promptsClosed)
             assertFalse(late.removed)
             vm.unlockDone(seq, ok = true)
             assertEquals(2, saves.get())

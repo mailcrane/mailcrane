@@ -166,6 +166,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -175,10 +176,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -313,12 +318,32 @@ class ConversationViewModel
                 },
             )
 
+        private val _cardToShow = MutableStateFlow<Long?>(null)
+
+        /** The message whose card a save-as result waits for (#2958), to scroll to if it's off screen; else null. */
+        val cardToShow: StateFlow<Long?> = _cardToShow.asStateFlow()
+
+        // Held while a card is brought back for a save-as result (#2958).
+        private val bringingBack = Mutex()
+
+        // Whether [bringingBack]'s holder scrolls to its card now, and how often one did: any other card may then be on
+        // its way off screen.
+        private var bringing = false
+        private var brought = 0
+
+        // The save-as results waiting for a card (#2958), which end with the visit.
+        private val cardWaits = mutableSetOf<Job>()
+        private val cardSaves = CardSaves()
+
         /**
          * The conversation's save-as result (#1871 review): [attachment] of [messageId] goes into the picked
          * document [target]. Its card's view model saves it when the card is composed, asking for the screen lock
-         * there if the key needs it (#2764). With no card, the core writes a plain part from the message and part
-         * alone; a decrypted part needs its card's keys and prompt, so it waits [waitMs] for the card to be composed
-         * again, or says it can't save. Whenever nothing is copied here, [target] is removed, as the card does.
+         * there if the key needs it (#2764). With no card, or while another is brought back, which could scroll this one
+         * off and drop its save, the core writes a plain part from the message and part alone; a decrypted part needs its
+         * card's keys and prompt, so its card is expanded and brought on screen ([cardBack], #2958), or it says it can't
+         * save. Whenever nothing is copied here, [target] is removed, as the card does.
+         *
+         * A save names the copy its card showed (#2959). One moved again before the result is gone, and can't be saved.
          */
         fun saveAttachment(
             messageId: Long,
@@ -329,18 +354,26 @@ class ConversationViewModel
         ) {
             // The copy its card followed the message to while the picker was open, if any (#748): the original is gone.
             val id = follows[messageId]?.first ?: messageId
+            // Before any wait: a save queued when the conversation closes is no later visit's.
+            val visit = closes
             viewModelScope.launch {
                 // The document is the card's once handed to it, or kept once copied into.
                 var kept = false
                 try {
                     val protected = isProtectedPart(attachment.partId)
-                    val card = cardSavers.now(id) ?: if (protected) cardSavers.await(id, waitMs) else null
+                    val card = cardSavers.now(id)
                     when {
-                        card != null -> {
-                            card(attachment, target)
+                        card != null && !bringing -> {
+                            cardSaves.hand(card, attachment, target)
                             kept = true
                         }
-                        protected -> notices.post(R.string.attachment_cant_save)
+                        protected -> {
+                            onceCardReturns(id, visit, waitMs) { back ->
+                                cardSaves.hand(back, attachment, target)
+                                kept = true
+                            }
+                            if (!kept) cardNeverCame(id, visit)
+                        }
                         else -> {
                             kept = plainFile(id, attachment.partId, dir)?.let { target.copy(it) } == true
                             notices.post(if (kept) R.string.attachment_saved else R.string.attachment_cant_save)
@@ -350,6 +383,109 @@ class ConversationViewModel
                     if (!kept) withContext(NonCancellable) { target.remove() }
                 }
             }
+        }
+
+        /**
+         * A save's card didn't come: said here, or on the list once [visit], the [closes] the save came in, is over
+         * (#2958), as for a refused swipe (#815). Kept for a later visit it would seem to be about that one.
+         */
+        private fun cardNeverCame(
+            id: Long,
+            visit: Int,
+        ) {
+            val list = _messages.value.orEmpty()
+            val account = list.firstOrNull { it.id == rowOf(id, list) }?.accountId
+            if (visit != closes && account != null) {
+                handOff.notice(R.string.attachment_cant_save, account, clock.now())
+            } else {
+                notices.post(R.string.attachment_cant_save)
+            }
+        }
+
+        /**
+         * Calls [hand] once with the Save as of message [id]'s card. A card that composes by itself, as after a
+         * rotation, gets it at once, even while another card saves. Otherwise its card is brought back ([cardBack]): one
+         * at a time, once no card is saving, as bringing it on screen could scroll that one off, which drops its save.
+         * Returns without calling [hand] if no card comes, if another is still saving after [CARD_SAVE_WAIT_MS], or once
+         * the conversation closes.
+         */
+        private suspend fun onceCardReturns(
+            id: Long,
+            visit: Int,
+            waitMs: Long,
+            hand: (CardSave) -> Unit,
+        ) = coroutineScope {
+            val turn =
+                launch {
+                    bringingBack.withLock {
+                        if (!cardSaves.awaitNone(CARD_SAVE_WAIT_MS)) return@withLock
+                        brought++
+                        bringing = true
+                        try {
+                            cardBack(id, visit, waitMs)?.let(hand)
+                        } finally {
+                            bringing = false
+                        }
+                    }
+                }
+            cardWaits += turn
+            // Only until any card is brought back: from then on this one may be on its way off screen, so it waits for
+            // its turn.
+            val at = brought.takeUnless { bringing }
+            val byItself =
+                launch {
+                    cardSavers.first(id) { card -> (brought == at).also { if (it) hand(card) } }
+                    turn.cancel()
+                }
+            try {
+                turn.join()
+            } finally {
+                cardWaits -= turn
+            }
+            byItself.cancel()
+        }
+
+        /**
+         * The Save as of message [id]'s card, brought back within [waitMs] (#2958): after a process death only the
+         * newest and unread messages come back expanded, and a card off screen isn't composed. Its message is expanded
+         * once it's listed, and [cardToShow] has the screen scroll to it. Null if the card doesn't come: the message is
+         * then collapsed again if this expanded it. Nothing is opened or scrolled once [visit], the [closes] the save
+         * came in, is over. A card that comes stays expanded, as it was at the tap.
+         */
+        private suspend fun cardBack(
+            id: Long,
+            visit: Int,
+            waitMs: Long,
+        ): CardSave? =
+            coroutineScope {
+                var expandedHere: Long? = null
+                val showing =
+                    launch {
+                        val row = _messages.mapNotNull { list -> list?.let { rowOf(id, it) } }.first()
+                        // Closed since the save came: a later visit opens at its own place.
+                        if (visit != closes) return@launch
+                        if (row !in _expanded.value) {
+                            expandedHere = row
+                            _expanded.update { it + row }
+                        }
+                        _cardToShow.value = row
+                    }
+                val card = cardSavers.await(id, waitMs)
+                showing.cancel()
+                _cardToShow.value = null
+                // Not in a later visit, which set its own expanded messages.
+                if (card == null && visit == closes) expandedHere?.let { row -> _expanded.update { it - row } }
+                card
+            }
+
+        /** The row of [messages] whose card shows [id]: its own, or the original its card followed to [id] (#748). */
+        private fun rowOf(
+            id: Long,
+            messages: List<MessageSummary>,
+        ): Long? {
+            val listed = messages.mapTo(HashSet()) { it.id }
+            return id.takeIf { it in listed }
+                ?: follows.entries.firstOrNull { (row, copy) -> copy.first == id && row in listed }?.key
         }
 
         /** A plain (not decrypted) part written into [dir] by the core, with no card; null if it couldn't be. */
@@ -492,6 +628,10 @@ class ConversationViewModel
         fun close() {
             closed = true
             closes++
+            // A later visit opens at its own place (#2958).
+            _cardToShow.value = null
+            // A save still waiting for its card says it can't, rather than ask for the screen lock in a later visit.
+            cardWaits.toList().forEach { it.cancel() }
             paging?.cancel()
             _older.update { it.copy(loading = false) }
             cardsOn.clear()
@@ -1186,6 +1326,7 @@ fun ConversationScreen(
     val revealedFolds by viewModel.revealedFolds.collectAsStateWithLifecycle()
     val held by viewModel.held.collectAsStateWithLifecycle()
     val older by viewModel.older.collectAsStateWithLifecycle()
+    val cardToShow by viewModel.cardToShow.collectAsStateWithLifecycle()
     // The cards' view models live as long as this opening of the conversation, not the Activity (#1383 review):
     // cleared when it leaves (closed, or covered by a message in one pane), kept across a rotation. Keyed by the
     // conversation, so another one never shares them. Tests have no store and put their own body in.
@@ -1235,6 +1376,7 @@ fun ConversationScreen(
         openMessageIds = openMessageIds,
         older = older,
         onShowOlder = viewModel::loadOlder,
+        cardToShow = cardToShow,
     )
 }
 
@@ -1273,6 +1415,8 @@ fun ConversationContent(
     older: OlderMessages = OlderMessages(),
     /** "Show older messages" tapped (#2931). */
     onShowOlder: () -> Unit = {},
+    /** The message whose card a save-as result waits for, brought on screen (#2958); else null. */
+    cardToShow: Long? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -1415,6 +1559,30 @@ fun ConversationContent(
                 info.visibleItemsInfo
                     .filter { partlyOnScreen(it.offset, it.size, info.viewportStartOffset, info.viewportEndOffset) }
                     .mapTo(HashSet()) { it.key }
+            }
+        }
+        // A save-as result waits for this message's card (#2958): scrolled to if it's off screen, where it isn't composed.
+        // One on screen stays where it is, as after a rotation, whose first frame has no card yet, unless a card above it
+        // still loads: that one could grow and push it off, which drops its save.
+        LaunchedEffect(listState, cardToShow) {
+            val key: Any = cardToShow ?: return@LaunchedEffect
+            snapshotFlow { key in currentKeys && listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
+            withFrameNanos {}
+            while (
+                key !in partlyVisible ||
+                loadingAbove(key, listState.layoutInfo.visibleItemsInfo.map { it.key }, laidOut)
+            ) {
+                // The user's own scroll goes first.
+                snapshotFlow { listState.isScrollInProgress }.first { !it }
+                val index = currentKeys.indexOf(key)
+                if (index < 0) break
+                try {
+                    listState.scrollToItem(index)
+                    break
+                } catch (e: CancellationException) {
+                    // The user's scroll took the list over: tried again once it ends, unless the effect is over.
+                    currentCoroutineContext().ensureActive()
+                }
             }
         }
         // J and K in two panes step through the conversation: its list follows the open message (#2324), to the
@@ -1830,6 +1998,8 @@ private fun LoadedMessageBody(
             context = context,
             resources = resources,
             notify = { snackbar.showSnackbar(it) },
+            // Not cut short when the card scrolls away, as the next save's card may make it (#2958 review).
+            notifyAttachment = conversation.notices::post,
             composeTo = composeTo,
         )
     }
@@ -1839,14 +2009,8 @@ private fun LoadedMessageBody(
             val app = context.applicationContext
             { a, target -> viewModel.saveAttachment(a, attachmentCacheDir(app), target) }
         }
-    // Under its row's id and, once it followed a move, the copy's (#748, #2959): a save names the copy then.
-    DisposableEffect(conversation, message.id, readyId, cardSave) {
-        val ids = setOfNotNull(message.id, readyId)
-        ids.forEach { conversation.cardSavers.register(it, cardSave) }
-        onDispose { ids.forEach { conversation.cardSavers.unregister(it, cardSave) } }
-    }
-    val attachments =
-        rememberAttachmentHandlers(viewModel, save = { a -> saveAs(PendingSave(readyId ?: message.id, a)) })
+    val saveId = registerCardSave(conversation.cardSavers, message.id, readyId, cardSave)
+    val attachments = rememberAttachmentHandlers(viewModel, save = { a -> saveAs(PendingSave(saveId, a)) })
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     val copyFailedScope = rememberCoroutineScope()
     linkPreview?.let { preview ->
@@ -1896,6 +2060,26 @@ private fun LoadedMessageBody(
 }
 
 /**
+ * Registers [save], the Save as of row [id]'s card, in [savers] while it is composed, and returns the message a save
+ * started there names (#2959): [shownId], the copy once the card followed a move (#748), else [id]. Registered under
+ * both, so the name always finds its card.
+ */
+@Composable
+internal fun registerCardSave(
+    savers: CardSavers,
+    id: Long,
+    shownId: Long?,
+    save: CardSave,
+): Long {
+    DisposableEffect(savers, id, shownId, save) {
+        val ids = setOfNotNull(id, shownId)
+        ids.forEach { savers.register(it, save) }
+        onDispose { ids.forEach { savers.unregister(it, save) } }
+    }
+    return shownId ?: id
+}
+
+/**
  * The account a card's effects act for: the loaded message's own [detail] account, or the card's [summary] account while
  * it isn't loaded or when the detail has none (0: its folder is gone, #2370).
  */
@@ -1908,6 +2092,7 @@ internal fun cardAccount(
  * What a conversation card does with its message's [effect] (#1383): what the full reader does, for each effect a card
  * can send. A mail link opens Compose from [accountId], the card's message's account (#2359). [notify] shows a
  * notice, the card's snackbar: a plain callback, so the tests write no Compose state outside a composition (#2370).
+ * [notifyAttachment] posts an attachment's or the screen lock's notice, a string resource, to the conversation.
  */
 internal suspend fun cardEffect(
     effect: MessageEffect,
@@ -1915,6 +2100,7 @@ internal suspend fun cardEffect(
     context: Context,
     resources: Resources,
     notify: suspend (String) -> Unit,
+    notifyAttachment: (Int) -> Unit,
     composeTo: (ComposePrefill) -> Unit,
 ) {
     when (effect) {
@@ -1942,7 +2128,7 @@ internal suspend fun cardEffect(
         MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
         MessageEffect.AttachmentKeysUnavailable, MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved,
         is MessageEffect.AttachmentNotSaved,
-        -> notify(resources.getString(attachmentNoticeText(effect)))
+        -> notifyAttachment(attachmentNoticeText(effect))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
         // actions, Block sender (#3025) among them, are the full reader's: nothing here sends them.
         MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
@@ -2097,6 +2283,13 @@ internal fun shownEnough(
     val visible = minOf(viewportEnd, offset + size) - maxOf(viewportStart, offset)
     return visible > 0 && visible * 2 >= minOf(size, viewportEnd - viewportStart)
 }
+
+/** Whether a card listed above [key] in [keys], the items on screen in list order, still loads (#2958). */
+internal fun loadingAbove(
+    key: Any,
+    keys: List<Any>,
+    laidOut: Map<Any, LaidOut>,
+): Boolean = keys.takeWhile { it != key }.any { laidOut[it] == LaidOut.PENDING }
 
 /** Where an item of the list is: its [key], and its [offset] and [size] along the list, in px. */
 internal data class ListSpot(

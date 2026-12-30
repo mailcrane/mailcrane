@@ -2,6 +2,8 @@ package app.mailcrane.ui.conversation
 
 import app.mailcrane.ui.message.LaidOut
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** #2272: which cards on screen count as seen, by how far each is laid out ([seenCards]). */
@@ -59,5 +61,14 @@ class SeenCardsTest {
     @Test
     fun aCardThatNeverSaysCountsAsLaidOut() {
         assertEquals(setOf(1L, 2L), seen(cards, emptyMap()))
+    }
+
+    /** #2958 review: a card brought back is scrolled to the top while one above it may still grow and push it off. */
+    @Test
+    fun onlyACardStillLoadingAboveCanPushOneOff() {
+        val keys = listOf<Any>(1L, 2L, 3L)
+        assertTrue(loadingAbove(2L, keys, mapOf(1L to LaidOut.PENDING)))
+        assertFalse(loadingAbove(2L, keys, mapOf(1L to LaidOut.DONE, 2L to LaidOut.PENDING, 3L to LaidOut.PENDING)))
+        assertFalse(loadingAbove(1L, keys, mapOf(1L to LaidOut.PENDING)))
     }
 }
