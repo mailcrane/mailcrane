@@ -119,6 +119,10 @@ try {
     $r = Invoke-Label (Comments-File 'drift' @((Comment $t0 $spec), (Comment $t1 $decline), (Comment $t2 "**mailbot.spec:** drift: #12 merged.`n<!-- mailcrane:spec -->")))
     Check ($r.Code -eq 4 -and -not $r.Labelled) "a drift note after the decline doesn't undo it (got $($r.Code))"
 
+    # The lead adds the marker to its own spec comment, so one comment is both.
+    $r = Invoke-Label (Comments-File 'both' @(, (Comment $t0 ("**mailbot.lead:**`n" + $spec + "`n<!-- mailcrane:declined -->"))))
+    Check ($r.Code -eq 4 -and -not $r.Labelled) "a spec comment with the marker added is declined (got $($r.Code))"
+
     # Not declined.
     $cases = @{
         'a new full spec undoes the decline' = @((Comment $t0 $spec), (Comment $t1 $decline), (Comment $t2 $spec))
@@ -126,6 +130,7 @@ try {
         'a decline by someone outside the fleet' = @((Comment $t0 $spec), (Comment $t1 $decline 'someone'))
         'a decision without the marker' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** Decision: go with the spec's default as written."))
         'a quoted marker' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** I wrote:`n> <!-- mailcrane:declined -->"))
+        'the marker in a code block' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** to decline a spec, post:`n``````text`n<!-- mailcrane:declined -->`n``````"))
         'the marker inside a sentence' = @((Comment $t0 $spec), (Comment $t1 '**mailbot.lead:** the line <!-- mailcrane:declined --> declines a spec.'))
         'the marker in another seat''s comment' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.spec:** noted.`n<!-- mailcrane:declined -->"))
     }

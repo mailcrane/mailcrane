@@ -13,7 +13,7 @@ who wrote a comment, never that it is a spec: the spec seat's drift notes and th
 marker instead. The callers check that the author is the fleet account.
 
 A body is a decline (Test-DeclineText) when it opens with `**mailbot.lead:**`, after white space and a BOM, and has a line
-that is exactly `<!-- mailcrane:declined -->`. The marker decides, never the words: a lead comment opening "Decision:"
+that is exactly `<!-- mailcrane:declined -->`, outside a code fence. The marker decides, never the words: a lead comment opening "Decision:"
 may as well accept the spec. Get-HoldingDecline says whether one holds an issue back: the newest decline, unless a full
 spec (a spec comment with every heading of $SpecHeadings) is as new or newer. A drift note can carry the spec marker, but
 without the headings it doesn't undo a decline (#3256).
@@ -31,18 +31,22 @@ function Test-SpecText([string] $Text) {
 $SpecHeadings = @('Goal', 'Files', 'Acceptance criteria', 'Tricky inputs', 'Who can forge or replay this input',
     'Test oracle', 'Test steps', 'Emulator')
 
-# The headings of $Required that $Text lacks. Each line outside a code fence is a heading candidate: no leading #, *, _
-# or spaces; lower case. It is the heading when it is the heading text alone, or the text then a colon, comma, bracket,
-# question mark, full stop or closing bold mark; "Files that must not change" is prose, not the Files heading.
-function Get-MissingSpecHeadings([string] $Text, [string[]] $Required = $SpecHeadings) {
-    $lines = New-Object Collections.Generic.List[string]
+# The lines of $Text outside a code fence.
+function Get-UnfencedLines([string] $Text) {
     $fence = ''   # the fence character that is open, or ''
     foreach ($l in ($Text -split "`r?`n")) {
         $t = $l.TrimStart()
         $mark = if ($t.StartsWith('```')) { '`' } elseif ($t.StartsWith('~~~')) { '~' } else { '' }
         if ($mark -and (-not $fence -or $fence -eq $mark)) { $fence = if ($fence) { '' } else { $mark }; continue }
-        if (-not $fence) { $lines.Add((($l -replace '^[\s#*_]+', '') -replace '[\s#]+$', '').ToLowerInvariant()) }
+        if (-not $fence) { $l }
     }
+}
+
+# The headings of $Required that $Text lacks. Each line outside a code fence is a heading candidate: no leading #, *, _
+# or spaces; lower case. It is the heading when it is the heading text alone, or the text then a colon, comma, bracket,
+# question mark, full stop or closing bold mark; "Files that must not change" is prose, not the Files heading.
+function Get-MissingSpecHeadings([string] $Text, [string[]] $Required = $SpecHeadings) {
+    $lines = @(Get-UnfencedLines $Text | ForEach-Object { (($_ -replace '^[\s#*_]+', '') -replace '[\s#]+$', '').ToLowerInvariant() })
     return @($Required | Where-Object {
             $re = '^' + [regex]::Escape($_.ToLowerInvariant()) + '\s*([:,(?.*_]|$)'
             -not ($lines | Where-Object { $_ -match $re })
@@ -51,7 +55,7 @@ function Get-MissingSpecHeadings([string] $Text, [string[]] $Required = $SpecHea
 
 function Test-DeclineText([string] $Text) {
     if ($Text -cnotmatch '^[\s\uFEFF]*\*\*mailbot\.lead:\*\*') { return $false }
-    foreach ($line in ($Text -split "`r?`n")) { if ($line.Trim() -ceq $DeclineMarker) { return $true } }
+    foreach ($line in @(Get-UnfencedLines $Text)) { if ($line.Trim() -ceq $DeclineMarker) { return $true } }
     return $false
 }
 
@@ -65,6 +69,8 @@ function Get-HoldingDecline($Comments, [string] $Fleet) {
     if ($decline.Count -eq 0) { return $null }
     $at = ([datetime]$decline[0].createdAt).ToUniversalTime()
     foreach ($c in $byFleet) {
+        # A spec the marker was added to declines itself.
+        if ([object]::ReferenceEquals($c, $decline[0])) { continue }
         if (([datetime]$c.createdAt).ToUniversalTime() -ge $at -and (Test-SpecText "$($c.body)") -and
             @(Get-MissingSpecHeadings "$($c.body)").Count -eq 0) { return $null }
     }
