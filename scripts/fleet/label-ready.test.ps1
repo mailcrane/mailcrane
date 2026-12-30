@@ -123,6 +123,13 @@ try {
     $r = Invoke-Label (Comments-File 'both' @(, (Comment $t0 ("**mailbot.lead:**`n" + $spec + "`n<!-- mailcrane:declined -->"))))
     Check ($r.Code -eq 4 -and -not $r.Labelled) "a spec comment with the marker added is declined (got $($r.Code))"
 
+    # Backticks above the marker that leave no fence open: one line of inline code, and a longer fence that shows a shorter.
+    $tick = '`' * 3
+    foreach ($above in "${tick}last_error = 1${tick}", "$tick`` md`n${tick}text`n$tick``", "~~~`n$tick`n~~~") {
+        $r = Invoke-Label (Comments-File 'fences' @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** no.`n$above`n<!-- mailcrane:declined -->")))
+        Check ($r.Code -eq 4 -and -not $r.Labelled) "declined below '$above' (got $($r.Code))"
+    }
+
     # Not declined.
     $cases = @{
         'a new full spec undoes the decline' = @((Comment $t0 $spec), (Comment $t1 $decline), (Comment $t2 $spec))
@@ -131,6 +138,7 @@ try {
         'a decision without the marker' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** Decision: go with the spec's default as written."))
         'a quoted marker' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** I wrote:`n> <!-- mailcrane:declined -->"))
         'the marker in a code block' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** to decline a spec, post:`n``````text`n<!-- mailcrane:declined -->`n``````"))
+        'the marker in a longer fence, after a shorter one' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.lead:** x`n````````md`n``````text`n<!-- mailcrane:declined -->`n````````"))
         'the marker inside a sentence' = @((Comment $t0 $spec), (Comment $t1 '**mailbot.lead:** the line <!-- mailcrane:declined --> declines a spec.'))
         'the marker in another seat''s comment' = @((Comment $t0 $spec), (Comment $t1 "**mailbot.spec:** noted.`n<!-- mailcrane:declined -->"))
     }

@@ -31,14 +31,17 @@ function Test-SpecText([string] $Text) {
 $SpecHeadings = @('Goal', 'Files', 'Acceptance criteria', 'Tricky inputs', 'Who can forge or replay this input',
     'Test oracle', 'Test steps', 'Emulator')
 
-# The lines of $Text outside a code fence.
+# The lines of $Text outside a code fence, by Markdown's rules (CommonMark 0.31.2, 4.5): three or more ` with no ` later on
+# the line, or three or more ~, open one; only a line of the same character alone, at least as many, closes it. Any indent counts, for a fence in a list.
 function Get-UnfencedLines([string] $Text) {
-    $fence = ''   # the fence character that is open, or ''
+    $fence = ''   # the run of characters that opened the fence, or ''
     foreach ($l in ($Text -split "`r?`n")) {
-        $t = $l.TrimStart()
-        $mark = if ($t.StartsWith('```')) { '`' } elseif ($t.StartsWith('~~~')) { '~' } else { '' }
-        if ($mark -and (-not $fence -or $fence -eq $mark)) { $fence = if ($fence) { '' } else { $mark }; continue }
-        if (-not $fence) { $l }
+        if ($fence) {
+            $t = $l.Trim()
+            if ($t.Length -ge $fence.Length -and $t.Trim($fence[0]) -eq '') { $fence = '' }
+        }
+        elseif ($l -match '^\s*(`{3,})[^`]*$' -or $l -match '^\s*(~{3,})') { $fence = $Matches[1] }
+        else { $l }
     }
 }
 
