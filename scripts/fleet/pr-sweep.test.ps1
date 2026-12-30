@@ -2639,9 +2639,9 @@ $owSaved = @{ Dir = $env:MAILCRANE_WAKE_DIR; Seat = $env:DEV_SYNC_SEAT }
 try {
     $owNow = [datetime]::Parse('2026-12-30T12:00:00Z').ToUniversalTime()
     function Set-Wake([string] $Seat, [string] $Text) { Set-Content -LiteralPath (Join-Path $owDir "wake-gate-$Seat.json") -Encoding utf8 -Value $Text }
-    function New-WakeBoard([string] $Seat, [string] $Status, [string] $State = 'OPEN') {
+    function New-WakeBoard([string] $Seat, [string] $Status, [string] $State = 'OPEN', $At = $null) {
         $item = @{ content = @{ number = 77; state = $State; __typename = 'Issue' }
-            fieldValues = @{ nodes = @(@{ name = $Seat; field = @{ name = 'Seat' } }, @{ name = $Status; field = @{ name = 'Status' } }) } }
+            fieldValues = @{ nodes = @(@{ name = $Seat; field = @{ name = 'Seat' } }, @{ name = $Status; updatedAt = $At; field = @{ name = 'Status' } }) } }
         return (@{ data = @{ organization = @{ projectV2 = @{ items = @{ nodes = @($item) } } }; repository = @{ pullRequests = @{ nodes = @() } } } } | ConvertTo-Json -Depth 12 | ConvertFrom-Json)
     }
     function Get-Ow([string] $Self = 'lead', $Data = (New-WakeBoard 'dev1' 'In review'), [bool] $Board = $true) {
@@ -2661,6 +2661,20 @@ try {
     Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'In progress' 'CLOSED')) -match 'dev1') 'OVERDUE-WAKE: a closed item In progress does not excuse dev1'
     Check ((Get-Ow 'lead' (New-WakeBoard 'review' 'In progress')) -match 'dev1.*review') "OVERDUE-WAKE: another seat's item excuses neither dev1 nor that seat"
     Check ((Get-Ow 'lead' $null $false) -eq $noDev1) 'OVERDUE-WAKE: with the board not read, dev1 is not judged'
+    # dev1's time also counts from the last Status change of its items: 65 min, and the later of the two.
+    Set-Wake 'dev1' '{"board":"x","nextWakeDue":"2026-12-30T09:00:00.0000000Z"}'
+    Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'In review' 'OPEN' '2026-12-30T11:58:00Z')) -eq $noDev1) 'OVERDUE-WAKE: dev1 just after its item left In progress has no row'
+    Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'Done' 'CLOSED' '2026-12-30T11:58:00Z')) -eq $noDev1) 'OVERDUE-WAKE: nor just after its item went to Done and closed'
+    Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'In review' 'OPEN' '2026-12-30T10:55:00Z')) -eq $noDev1) 'OVERDUE-WAKE: nor at exactly 65 min'
+    $owRow = @(Get-OverdueWakeRows $owDir $owNow 'lead' (New-WakeBoard 'dev1' 'In review' 'OPEN' '2026-12-30T10:54:00Z') $true | Where-Object { $_.Detail -match 'dev1' })
+    Check ($owRow.Count -eq 1 -and $owRow[0].Detail -match 'woken 1 min ago') "OVERDUE-WAKE: dev1 has a row once 65 min have passed, counted from the change (got '$($owRow.Detail)')"
+    foreach ($at in $null, 'soon') { Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'In review' 'OPEN' $at)) -match 'dev1') "OVERDUE-WAKE: a change time of '$at' doesn't excuse dev1" }
+    Check ((Get-Ow 'lead' (New-WakeBoard 'dev2' 'In review' 'OPEN' '2026-12-30T11:58:00Z')) -match 'dev1') "OVERDUE-WAKE: another seat's change doesn't excuse dev1"
+    Check ((Get-Ow 'lead' (New-WakeBoard 'review' 'In review' 'OPEN' '2026-12-30T11:58:00Z')) -match 'review') 'OVERDUE-WAKE: only dev1 is judged by the board'
+    Set-Wake 'dev1' '{"board":"x","nextWakeDue":"2026-12-30T11:50:00.0000000Z"}'
+    $owRow = @(Get-OverdueWakeRows $owDir $owNow 'lead' (New-WakeBoard 'dev1' 'In review' 'OPEN' '2026-12-30T08:00:00Z') $true | Where-Object { $_.Detail -match 'dev1' })
+    Check ($owRow.Count -eq 1 -and $owRow[0].Detail -match 'woken 10 min ago') "OVERDUE-WAKE: an older change doesn't bring dev1's time forward (got '$($owRow.Detail)')"
+    Check ((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'pr-sweep.ps1')) -match 'ProjectV2ItemFieldSingleSelectValue \{ name updatedAt field') "OVERDUE-WAKE: the board query asks for the value's updatedAt"
     Set-Wake 'dev1' '{"board":"x","nextWakeDue":"2026-12-30T12:00:01.0000000Z"}'   # not yet due
     Set-Wake 'review' '{"board":"x"}'                                               # an older script's state
     Set-Wake 'qa' '{"board":"x","nextWakeDue":"soon"}'

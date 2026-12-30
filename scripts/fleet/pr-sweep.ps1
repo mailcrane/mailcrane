@@ -68,8 +68,9 @@ or whose PR merged).
 
 OVERDUE-WAKE (#3257), in the issue table with Issue 0: an always-on seat (lead, dev1, review, qa; not the one running the
 sweep, by DEV_SYNC_SEAT, nor one left out of -ExpectedSeats) whose `nextWakeDue` in its wake-gate state has passed: its
-last wake-up may have ended without ScheduleWakeup. dev1 has no row while the board shows a dev1 item In progress (it skips the gate then), nor when the
-board isn't read (-NoBoard). Read on a live table sweep on this machine, or wherever MAILCRANE_WAKE_DIR names the folder.
+last wake-up may have ended without ScheduleWakeup. dev1 has no row while the board shows a dev1 item In progress (it
+skips the gate then), nor within 65 min of the last Status change of a dev1 item, nor when the board isn't read (-NoBoard).
+Read on a live table sweep on this machine, or wherever MAILCRANE_WAKE_DIR names the folder.
 
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
 so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
@@ -403,7 +404,7 @@ items(first: 100__AFTER__) {
         nodes {
           content { __typename ... on Issue { number state } ... on PullRequest { number state } }
           fieldValues(first: 20) {
-            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
+            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt field { ... on ProjectV2SingleSelectField { name } } } }
           }
         }
       }
@@ -1227,6 +1228,16 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
     $rows
 }
 
+# When a seat's board items last changed Status, in UTC, or $null: the newest `updatedAt` of the Status value itself (an
+# issue's or PR's updatedAt moves with comments and not with Status). A closed item counts: its move to Done is a change.
+function Get-LastStatusChange($Data, [string] $Seat) {
+    $times = @(foreach ($it in @($Data.data.organization.projectV2.items.nodes | Where-Object { $_ })) {
+            if ((Get-BoardField $it 'Seat') -ne $Seat) { continue }
+            foreach ($v in @($it.fieldValues.nodes)) { if ($v.field.name -eq 'Status') { ConvertTo-WakeTime $v.updatedAt } }
+        })
+    return $times | Where-Object { $_ } | Sort-Object | Select-Object -Last 1
+}
+
 # OVERDUE-WAKE (#3257): the always-on seats whose wake-gate state says their next wake-up was due before now. A missing or
 # unreadable state, or one with no due time, gives no row: a restarted seat has none.
 function Get-OverdueWakeRows([string] $Dir, [datetime] $At, [string] $Self, $Data, [bool] $BoardRead, [string[]] $Expected = $WakeSeats) {
@@ -1236,7 +1247,13 @@ function Get-OverdueWakeRows([string] $Dir, [datetime] $At, [string] $Self, $Dat
         # dev1 skips the gate while it works on an issue, so its time lapses then; without the board that can't be told.
         if ($seat -eq 'dev1' -and (-not $BoardRead -or @(Get-InProgressSeatTasks $Data @('dev1')).Count -gt 0)) { continue }
         $due = Get-WakeDue (Read-WakeState (Join-Path $Dir "wake-gate-$seat.json"))
-        if ($null -eq $due -or $due -ge $At) { continue }
+        if ($null -eq $due) { continue }
+        # An item that has just left In progress: dev1 gets the usual time from then to run the gate again.
+        if ($seat -eq 'dev1') {
+            $changed = Get-LastStatusChange $Data $seat
+            if ($changed -and $changed.AddMinutes($WakeDueMinutes) -gt $due) { $due = $changed.AddMinutes($WakeDueMinutes) }
+        }
+        if ($due -ge $At) { continue }
         [pscustomobject]@{ Issue = 0; Flag = 'OVERDUE-WAKE'
             Detail = "mailbot.$seat should have woken $([int][math]::Floor(($At - $due).TotalMinutes)) min ago (wake-gate state)" }
     }

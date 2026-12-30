@@ -6,8 +6,8 @@ Dot-source it; it only defines functions and the two values below.
 
 # The always-on seats (docs/fleet.md, Pace with ScheduleWakeup). Every other seat stops on an empty queue by design.
 $WakeSeats = @('lead', 'dev1', 'review', 'qa')
-# The longest sleep a quiet seat takes is 1,800 s (30 min); 5 more for the wake-up itself.
-$WakeDueMinutes = 35
+# The longest sleep docs/fleet.md allows is 3,600 s (the fallback while work is in flight); 5 more minutes for the wake-up itself.
+$WakeDueMinutes = 65
 
 function Get-WakeDir {
     if ($env:MAILCRANE_WAKE_DIR) { return $env:MAILCRANE_WAKE_DIR }
@@ -24,14 +24,18 @@ function Read-WakeState([string] $Path) {
     return $null
 }
 
-# The state's nextWakeDue in UTC, or $null when it has none or it isn't an ISO time (a hand edit).
-function Get-WakeDue($State) {
-    if ($null -eq $State) { return $null }
-    $v = $State.nextWakeDue
+# An ISO time in UTC, or $null when it is none.
+function ConvertTo-WakeTime($v) {
     # PowerShell 7's ConvertFrom-Json has already made it a date; 5.1 leaves the text.
     if ($v -is [datetime]) { return $v.ToUniversalTime() }
     $t = [datetime]::MinValue
     $style = [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
     if ("$v" -match '^\d{4}-\d\d-\d\dT' -and [datetime]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, $style, [ref]$t)) { return $t }
     return $null
+}
+
+# The state's nextWakeDue in UTC, or $null when it has none or it isn't an ISO time (a hand edit).
+function Get-WakeDue($State) {
+    if ($null -eq $State) { return $null }
+    return ConvertTo-WakeTime $State.nextWakeDue
 }

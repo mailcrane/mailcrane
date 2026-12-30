@@ -3,7 +3,7 @@
 Tests wake-gate.ps1 (#2014) with a fake gh and a fake bus: a first run (no state file) is CHANGED, an
 unchanged second run is NO CHANGE, and a new head, new check state, new DM, new board task, -Woken, an
 unreadable source and the race (a change after the check) each show as CHANGED. The result line stays under 200 bytes.
-The next wake-up's due time (#3257): NEXT ends every path, -Commit and NO CHANGE set nextWakeDue, a passed one is LATE.
+The next wake-up's due time (#3257): NEXT ends every path, every readable run and -Commit set nextWakeDue, a passed one is LATE.
 
 .EXAMPLE
 scripts/fleet/wake-gate.test.ps1
@@ -83,11 +83,11 @@ function Get-DueText([string] $Seat) {
     if ((Get-Content -Raw -LiteralPath (Join-Path $dir "wake-gate-$Seat.json")) -match '"nextWakeDue":"([^"]*)"') { return $Matches[1] }
     return ''
 }
-# Within 5 s of now + 35 min.
+# Within 5 s of now + 65 min.
 function Test-DueNow([string] $Text) {
     if (-not $Text) { return $false }
     $t = [datetime]::Parse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
-    return [math]::Abs(($t - [datetime]::UtcNow.AddMinutes(35)).TotalSeconds) -le 5
+    return [math]::Abs(($t - [datetime]::UtcNow.AddMinutes(65)).TotalSeconds) -le 5
 }
 # Plants a due time (or any other JSON value) in a seat's committed state, keeping the rest.
 function Set-Due([string] $Seat, [string] $Json) {
@@ -220,7 +220,7 @@ try {
     $null = & $script -Seat review -Commit 2>&1
     Check ((Invoke-Gate).Out -match '^CHANGED: PR #7') 'a change between the check and the commit is seen next time'
 
-    # #3257: every path ends with NEXT; the due time moves on -Commit and on NO CHANGE; a passed one is LATE.
+    # #3257: every path ends with NEXT; the due time moves on every readable run and on -Commit; a passed one is LATE.
     $next = 'NEXT: ScheduleWakeup <=1800 s, then stop.'
     $lateLine = 'LATE: previous wake-up never scheduled the next'
     $past = '"2026-01-02T03:04:05.0000000Z"'
@@ -229,7 +229,7 @@ try {
     Check (($r.Lines -join '|') -eq "CHANGED: no saved state|$next") "a first run is CHANGED, then NEXT, with no LATE (got '$($r.Lines -join '|')')"
     $c = @(& $script -Seat review -Commit 2>&1 | ForEach-Object { "$_" })
     Check (($c -join '|') -eq "COMMITTED|$next") "-Commit ends with NEXT (got '$($c -join '|')')"
-    Check (Test-DueNow (Get-DueText 'review')) "-Commit sets the due time to now + 35 min (got '$(Get-DueText 'review')')"
+    Check (Test-DueNow (Get-DueText 'review')) "-Commit sets the due time to now + 65 min (got '$(Get-DueText 'review')')"
     Check ((Get-Fields 'review') -eq 'board,prs,issues,ci,prHeads,dm,at,nextWakeDue') "and keeps the observation (got '$(Get-Fields 'review')')"
     $r = Invoke-Gate -NoCommit
     Check (($r.Lines -join '|') -eq "NO CHANGE|$next") "a run before the due time prints no LATE (got '$($r.Lines -join '|')')"
@@ -241,11 +241,19 @@ try {
     Check ((Get-StateText 'review') -ceq $before) 'and leaves the rest of the state byte for byte'
     Check ((Invoke-Gate -NoCommit).Lines -notcontains $lateLine) 'LATE shows once'
     Set-Due 'review' $past; Set-Prs $head2
+    $before = Get-StateText 'review'
     $r = Invoke-Gate -NoCommit
     Check (($r.Lines -join '|') -eq "$lateLine|CHANGED: PR #7|$next") "LATE comes before CHANGED too (got '$($r.Lines -join '|')')"
-    Check ((Get-DueText 'review') -eq $past.Trim('"')) 'a CHANGED run does not move the due time: only its -Commit does'
+    Check (Test-DueNow (Get-DueText 'review')) "a CHANGED run moves the due time (got '$(Get-DueText 'review')')"
+    Check ((Get-StateText 'review') -ceq $before) 'and leaves the rest of the committed state byte for byte'
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "CHANGED: PR #7|$next") "so the change is still there on the next run, without LATE (got '$($r.Lines -join '|')')"
+    Set-Due 'review' $past
     $null = & $script -Seat review -Commit 2>&1
-    Check (Test-DueNow (Get-DueText 'review')) 'the -Commit after it does'
+    Check (Test-DueNow (Get-DueText 'review')) 'the -Commit after it moves it too'
+    Set-Due 'review' $past
+    $r = Invoke-Gate -Woken -NoCommit
+    Check ($r.Lines[0] -eq $lateLine -and (Test-DueNow (Get-DueText 'review'))) "a woken run says LATE and moves it (got '$($r.Lines -join '|')')"
     # A source that can't be read: LATE and NEXT still print, the due time stays.
     foreach ($v in 'FAKE_GH_FAIL', 'FAKE_BUS_FAIL') {
         Set-Due 'review' $past
@@ -277,12 +285,14 @@ try {
     }
     Check (-not (Get-ChildItem $dir -Filter '*.tmp')) 'no temporary file is left'
     # A commit that can't replace the state (it's held open) keeps the old one with its old time, so the next run is LATE.
-    Reset-State; $null = Invoke-Gate; Set-Due 'review' $past; $null = Invoke-Gate -Woken -NoCommit
+    Reset-State; $null = Invoke-Gate; $null = Invoke-Gate -Woken -NoCommit; Set-Due 'review' $past
     $held = [IO.File]::Open((Join-Path $dir 'wake-gate-review.json'), 'Open', 'Read', 'Read')
     try { $c = Get-Result (& $script -Seat review -Commit 2>&1) } finally { $held.Dispose() }
     Check ($c -eq 'COMMIT FAILED' -and (Get-DueText 'review') -eq $past.Trim('"')) "a failed commit keeps the old due time (got '$c', '$(Get-DueText 'review')')"
     # A commit that can't move the pending file (a folder in the state's place) still ends with NEXT.
     Reset-State; $null = Invoke-Gate -NoCommit
+    Check ((Get-Fields 'review') -eq 'nextWakeDue') "a first run, before its commit, saves only the due time (got '$(Get-Fields 'review')')"
+    Remove-Item -Force (Join-Path $dir 'wake-gate-review.json')
     New-Item -ItemType Directory (Join-Path $dir 'wake-gate-review.json\sub\wake-gate-review.pending.json') -Force | Out-Null
     New-Item -ItemType Directory (Join-Path $dir 'wake-gate-review.json\wake-gate-review.pending.json') -Force | Out-Null
     $c = @(& $script -Seat review -Commit 2>&1 | ForEach-Object { "$_" })

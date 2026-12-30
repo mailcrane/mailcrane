@@ -19,7 +19,7 @@ maintainer comment) and the latest `main` ci.yml run (id, status, conclusion: a 
 
 It hashes these and compares them with the COMMITTED state, per seat, in
 %LOCALAPPDATA%\mailcrane\wake-gate-<seat>.json. Each run writes what it observed at that moment (never a later
-re-read) to wake-gate-<seat>.pending.json; the committed state only moves when the wake-up finishes and calls
+re-read) to wake-gate-<seat>.pending.json; the committed observation only moves when the wake-up finishes and calls
 `wake-gate.ps1 -Seat <seat> -Commit`, which promotes the pending observation. A wake-up that is killed or
 rate-limited before its commit therefore sees the same change again on the next run. A change that lands
 between the check and the commit differs from the committed state too and is reported next time (#2014).
@@ -33,10 +33,10 @@ the bus failing is a wake, never a silent sleep). On an unreadable source nothin
 still compares with the last good observation. The result line is under 200 bytes. Exit code 0 either way.
 
 A wake-up that ends without ScheduleWakeup leaves its seat silent for good (#3257), so the committed state also holds
-`nextWakeDue`, now + 35 min, for the always-on seats only (wake-due.ps1: lead, dev1, review, qa; the others stop on an
-empty queue by design). -Commit sets it, also on NOTHING PENDING, and so does a NO CHANGE run, which never commits. A
-CHANGED run doesn't: an unreadable source or a wake-up killed before its commit must not look healthy. A run that finds
-the time passed prints `LATE: previous wake-up never scheduled the next` before the result line. It is a hint, not a
+`nextWakeDue`, now + 65 min, for the always-on seats only (wake-due.ps1: lead, dev1, review, qa; the others stop on an
+empty queue by design). Every run sets it: NO CHANGE, CHANGED (only this field: the observation still waits for -Commit)
+and -Commit, also on NOTHING PENDING. A run that couldn't read gh or the bus doesn't. A run that finds
+the time passed (the old time, before it moves) prints `LATE: previous wake-up never scheduled the next` before the result line. It is a hint, not a
 failure (a rate-limit pause or a long wake-up shows it too). pr-sweep.ps1 reads the same field for its OVERDUE-WAKE row.
 
 A bus read has 20 s and, after a timeout or a dropped connection, one more try from a fresh proof (#2591): a busy
@@ -85,7 +85,7 @@ $dir = Get-WakeDir
 $statePath = Join-Path $dir "wake-gate-$bare.json"
 $pendingPath = Join-Path $dir "wake-gate-$bare.pending.json"
 
-# Sets an always-on seat's nextWakeDue to now + 35 min in one of its state files and keeps every other field as it was.
+# Sets an always-on seat's nextWakeDue to now + 65 min in one of its state files and keeps every other field as it was.
 # With no readable state the file holds only the new time. Written beside it and moved in, so pr-sweep never reads half
 # a file. Throws when it can't write; the file is then as it was.
 function Set-NextWakeDue([string] $Path) {
@@ -279,6 +279,8 @@ if (-not $unreadable) {
 }
 
 if ($late) { Write-Output 'LATE: previous wake-up never scheduled the next' }
-if ($why.Count -eq 0) { try { Set-NextWakeDue $statePath } catch { }; Write-Output 'NO CHANGE' } else { Out-Line ('CHANGED: ' + ($why -join ', ')) }
+# A failed write keeps the old time, which then shows as LATE.
+if (-not $unreadable) { try { Set-NextWakeDue $statePath } catch { } }
+if ($why.Count -eq 0) { Write-Output 'NO CHANGE' } else { Out-Line ('CHANGED: ' + ($why -join ', ')) }
 Write-Output $nextLine
 exit 0
