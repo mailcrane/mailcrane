@@ -79,27 +79,12 @@ if (-not $spec) {
 
 $labels = @($data.labels | ForEach-Object { $_.name }) + @($Labels -split '[,\s]+' | Where-Object { $_ })
 $required = New-Object Collections.Generic.List[string]
-foreach ($h in 'Goal', 'Files', 'Acceptance criteria', 'Tricky inputs', 'Who can forge or replay this input',
-    'Test oracle', 'Test steps', 'Emulator') { $required.Add($h) }
+foreach ($h in $SpecHeadings) { $required.Add($h) }
 if ($labels -contains 'bug') { $required.Add('Same root cause elsewhere') }
 if ($labels -contains 'area:ci') { $required.Add('Which fields does this automation trust') }
 if ($labels -contains 'area:android') { $required.Add('QA recipe') }
 
-# Each line outside a code fence is a heading candidate: no leading #, *, _ or spaces; lower case. It is the
-# heading when it is the heading text alone, or the text then a colon, comma, bracket, question mark, full
-# stop or closing bold mark; "Files that must not change" is prose, not the Files heading.
-$lines = New-Object Collections.Generic.List[string]
-$fence = ''   # the fence character that is open, or ''
-foreach ($l in ("$($spec.body)" -split "`r?`n")) {
-    $t = $l.TrimStart()
-    $mark = if ($t.StartsWith('```')) { '`' } elseif ($t.StartsWith('~~~')) { '~' } else { '' }
-    if ($mark -and (-not $fence -or $fence -eq $mark)) { $fence = if ($fence) { '' } else { $mark }; continue }
-    if (-not $fence) { $lines.Add((($l -replace '^[\s#*_]+', '') -replace '[\s#]+$', '').ToLowerInvariant()) }
-}
-$missing = @($required | Where-Object {
-        $re = '^' + [regex]::Escape($_.ToLowerInvariant()) + '\s*([:,(?.*_]|$)'
-        -not ($lines | Where-Object { $_ -match $re })
-    })
+$missing = @(Get-MissingSpecHeadings "$($spec.body)" $required)   # spec-text.ps1
 
 if ($missing.Count -eq 0) {
     Write-Output "spec-lint: #${Issue}: ok (spec: $($spec.url))"

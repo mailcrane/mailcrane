@@ -26,7 +26,7 @@ try {
     $jsonFile = Join-Path $tmp 'pr.json'
     [IO.File]::WriteAllText($jsonFile, $json, (New-Object Text.UTF8Encoding($false)))
     $issueFile = Join-Path $tmp 'issue.json'
-    [IO.File]::WriteAllText($issueFile, '{"labels":[],"title":"t"}', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($issueFile, '{"labels":[],"title":"t","comments":[]}', (New-Object Text.UTF8Encoding($false)))
     $stub = Join-Path $tmp 'gh.cmd'
     $cmd = @"
 @echo off
@@ -43,6 +43,7 @@ echo hint:   gh event listen 1>&2
 echo hint: to avoid polling 1>&2
 echo hint: see gh help 1>&2
 if "%1"=="pr" type "$jsonFile"
+if "%1"=="api" if "%2"=="user" echo fleet-account
 if "%1"=="issue" if "%2"=="view" type "$issueFile"
 exit /b 0
 "@
