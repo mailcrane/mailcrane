@@ -315,7 +315,7 @@ class ConversationViewModel
         private val _cardToShow = MutableStateFlow<Long?>(null)
 
         /** The message whose card a save-as result waits for (#2958), to scroll to if it's off screen; else null. */
-        internal val cardToShow: StateFlow<Long?> = _cardToShow.asStateFlow()
+        val cardToShow: StateFlow<Long?> = _cardToShow.asStateFlow()
 
         // Held while a card is brought back for a save-as result, and until it has saved (#2958).
         private val bringingBack = Mutex()
