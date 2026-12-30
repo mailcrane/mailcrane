@@ -24,7 +24,7 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 # found. FAKE_SHORT=n: a write ends up n KB smaller than asked. FAKE_DD_FULL=1: dd's last piece says No space left, exit 1.
 # FAKE_DF: the shape of df's answer. FAKE_DF_BREAK_AFTER=n: df fails from its call n+1 on. FAKE_RM_FAIL=1: rm does nothing.
 # FAKE_GROW=n: n KB get used by others during the write. FAKE_PARTIAL=1: fallocate leaves 5 MB and fails.
-# FAKE_STAT_FAIL=1: stat gives no usable answer. FAKE_LEAK=n: n KB get used by others while the filler is removed.
+# FAKE_STAT_FAIL=1: stat gives no usable answer; =once: only its first call. FAKE_HOLD=file: dd waits until that file exists. FAKE_LEAK=n: n KB get used by others while the filler is removed.
 # An exe, not a script: a run makes about ten adb calls, and a PowerShell for each took the test over its time limit.
 $env:QA_ADB = Join-Path $dir 'adb.exe'
 Add-Type -OutputAssembly $env:QA_ADB -OutputType ConsoleApplication -TypeDefinition @'
@@ -83,6 +83,7 @@ public static class FakeAdb {
             return 0;
         }
         if (tool == "timeout" && r[3] == "dd") {
+            for (int i = 0; On("FAKE_HOLD") && !File.Exists(E("FAKE_HOLD")) && i < 600; i++) System.Threading.Thread.Sleep(100);
             string of = Val(r, "of=", "");
             long count = long.Parse(Val(r, "count=", "")), seek = long.Parse(Val(r, "seek=", "0"));
             // A piece must go on from the end of the file, and the first one must start it afresh.
@@ -92,7 +93,8 @@ public static class FakeAdb {
             return On("FAKE_DD_FULL") && count < 256 ? Err("dd: " + of + ": No space left on device", 1) : 0;
         }
         if (tool == "stat") {
-            if (On("FAKE_STAT_FAIL")) return Err("error: closed", 1);
+            int stats = File.ReadAllLines(E("FAKE_LOG")).Count(l => l.Contains(" shell stat "));
+            if (On("FAKE_STAT_FAIL") && (E("FAKE_STAT_FAIL") != "once" || stats == 1)) return Err("error: closed", 1);
             if (!File.Exists(Local(r[4]))) return Err("stat: '" + r[4] + "': No such file or directory", 1);
             Console.WriteLine(Read(Local(r[4])) * 1024);
             return 0;
@@ -110,7 +112,7 @@ public static class FakeAdb {
 $S = '127.0.0.1:5557'
 $Path = '/data/local/tmp/qa-fill-storage.bin'
 $FreeKb = (1000 - 600) * 1024
-$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK', 'FAKE_GROW', 'FAKE_PARTIAL'
+$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK', 'FAKE_GROW', 'FAKE_PARTIAL', 'FAKE_HOLD'
 $n = 0
 # -Filler puts a filler of that many KB there first; -Used sets the KB used by everything else.
 function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}, [long] $Filler = -1, [long] $Used = 614400, [string] $Disk = '') {
@@ -205,10 +207,10 @@ try {
         CheckRun $r ($r.Code -eq 0 -and $r.Free -eq 1024) "df is read in the shape '$d'"
     }
     foreach ($d in 'garbage', 'nounit', 'human', 'nocolumn', 'root') {
-        foreach ($a in @(@('-LeaveMB', '1'), @('-Undo'))) {
-            $r = Run (@($a) + @('-Serial', $S)) @{ FAKE_DF = $d } -Filler 2048
-            CheckRun $r ($r.Code -eq 1 -and (Get-Writes $r).Count -eq 0 -and $r.FillerKb -eq 2048) "df in the shape '$d': '$($a -join ' ')' changes nothing and exits 1"
-        }
+        $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_DF = $d } -Filler 2048
+        CheckRun $r ($r.Code -eq 1 -and (Get-Writes $r).Count -eq 0 -and $r.FillerKb -eq 2048) "df in the shape '$d': -LeaveMB changes nothing and exits 1"
+        $r = Run @('-Undo', '-Serial', $S) @{ FAKE_DF = $d } -Filler 2048
+        CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 0 -and $r.Out -match "space isn't confirmed") "df in the shape '$d': -Undo removes the filler, and exits 1"
     }
     $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_DF_BREAK_AFTER = '1' }
     CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 1 -and $r.Out -match '-Undo') 'df failing after the write is exit 1 and says to run -Undo'
@@ -231,9 +233,49 @@ try {
     $r = Run @('-Undo', '-Serial', $S) @{ FAKE_LEAK = '81920' } -Filler 102400
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'did not come back') '-Undo is exit 1 when the space does not come back'
 
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_DF = 'garbage' }
+    CheckRun $r ($r.Code -eq 1 -and (Get-Writes $r).Count -eq 0 -and $r.Out -match 'no filler is left') '-Undo with no filler and no df removes nothing and exits 1'
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_DF = 'garbage'; FAKE_RM_FAIL = '1' } -Filler 2048
+    CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 1 -and $r.Out -match 'could not confirm') '-Undo without df does not say a filler that stays is gone'
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_STAT_FAIL = 'once' } -Filler 2048
+    CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 0 -and $r.Out -match "size couldn't be read") '-Undo removes a filler whose size could not be read, and exits 1'
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_STAT_FAIL = '1' } -Filler 2048
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'could not confirm') '-Undo is exit 1 when stat never says the filler is gone'
+
+    # ---- one run at a time: a dd fill held at its first piece, then a second run on the same disk
+    $held = Join-Path $dir 'held'
+    $disk = Join-Path $held 'disk'
+    New-Item -ItemType Directory -Force $disk | Out-Null
+    Set-Content -LiteralPath (Join-Path $disk 'used') -Value 614400
+    foreach ($k in $fakes) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    $env:FAKE_LOG = Join-Path $held 'log.txt'
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    $env:FAKE_DISK = $disk
+    $env:FAKE_NO_FALLOCATE = '1'
+    $env:FAKE_HOLD = Join-Path $held 'go'
+    $heldLog = $env:FAKE_LOG
+    $go = $env:FAKE_HOLD
+    $fill = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" -LeaveMB 1 -Serial $S"
+    $null = $fill.Handle
+    try {
+        $until = (Get-Date).AddSeconds(60)
+        while (-not (Select-String -LiteralPath $heldLog -Pattern ' dd ' -Quiet) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
+        Check ([bool](Select-String -LiteralPath $heldLog -Pattern ' dd ' -Quiet)) 'the held fill reached dd'
+        foreach ($a in @(@('-Undo'), @('-LeaveMB', '50'))) {
+            $r = Run (@($a) + @('-Serial', $S)) -Disk $disk
+            CheckRun $r ($r.Code -eq 1 -and (Test-OnlyChecks $r) -and $r.Out -match 'still under way') "'$($a -join ' ')' during a fill changes nothing and exits 1"
+        }
+        $r = Run @('-Undo', '-Serial', '127.0.0.1:5559')
+        CheckRun $r ($r.Code -eq 0) 'a fill on one emulator does not hold up another'
+    }
+    finally { Set-Content -LiteralPath $go -Value '' }
+    Check ($fill.WaitForExit(60000) -and $fill.ExitCode -eq 0) 'the held fill ends well'
+    $r = Run @('-Undo', '-Serial', $S) -Disk $disk
+    CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 0) '-Undo works once the fill has ended'
+
     # ---- every remote path and serial, over all the runs above
     $all = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter 'log.txt' | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ })
-    Check (@($all | Where-Object { $_ -notmatch "^adb -s $([regex]::Escape($S)) " }).Count -eq 0) 'every adb call carries the serial'
+    Check (@($all | Where-Object { $_ -notmatch "^adb -s ($([regex]::Escape($S))|127\.0\.0\.1:5559) " }).Count -eq 0) 'every adb call carries the serial'
     $odd = @($all | Where-Object { $_ -match ' shell ' } | ForEach-Object { ($_ -replace "^adb -s \S+ shell ", '') -split ' ' } | Where-Object { $_ -match '/' -and $_ -notin '/data', 'if=/dev/zero', $Path, "of=$Path" } | Sort-Object -Unique)
     Check ($odd.Count -eq 0) "no adb call names another remote path (saw: $($odd -join ', '))"
     $rm = @($all | Where-Object { $_ -match ' shell rm ' })

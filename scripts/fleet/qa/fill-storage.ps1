@@ -20,8 +20,12 @@ zeros), so it goes in 256 MB pieces, one adb call each: when this script is stop
 goes on, and it ends by itself. Give it a moment, then run -Undo. Free space is what `df -k /data` calls Available, read again after the write. The
 app's own StatFs may differ a little, because of the file system's reserved blocks.
 
+One run at a time per emulator: while a fill is under way, a second fill or an -Undo changes nothing and exits 1, so a
+fill can't write its file again after an -Undo.
+
 -Undo removes the filler, checks it is gone and that the space came back, and prints the free space before and after.
-With no filler there it says so. What waited for space may write as soon as there is some, so up to 64 MB less than
+It removes the filler even when `df` or the filler's size can't be read; it then exits 1, because the space isn't
+confirmed. With no filler there it says so. What waited for space may write as soon as there is some, so up to 64 MB less than
 the filler's size still counts as the space being back.
 
 Exit 0: done, or nothing to do. Exit 1: adb failed, `df` could not be read, or the free space afterwards isn't the
@@ -91,12 +95,35 @@ function Remove-Filler {
     if ((Get-FillerBytes) -ne -1) { Exit-Failed "could not confirm that $Filler is gone (rm exit $($r.Code)): run -Undo again. $($r.Out)" }
 }
 
+# One run at a time per adb and serial: a dd fill still going would write its file again after an -Undo. Windows frees the
+# lock when the process ends, however it ends; a mutex that can't be opened counts as held.
+$md5 = [Security.Cryptography.MD5]::Create()
+$hash = [BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$adbExe|$Serial".ToLowerInvariant()))).Replace('-', '')
+try {
+    $runLock = New-Object Threading.Mutex($false, "Global\mailcrane-fill-storage-$hash")
+    $got = $runLock.WaitOne(0)
+}
+catch {
+    $e = $_.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    $got = $e -is [Threading.AbandonedMutexException]
+}
+if (-not $got) { Exit-Failed 'another run of this script is still under way there: nothing was changed. Wait for it to end or stop it, then run this again.' }
+
 $before = Read-DataDf
-if ($null -eq $before) { Exit-Failed "can't read /data's free space from df: nothing was changed." }
+if ($null -eq $before -and -not $Undo) { Exit-Failed "can't read /data's free space from df: nothing was changed." }
 $old = Get-FillerBytes
-if ($null -eq $old) { Exit-Failed "can't tell whether $Filler exists: nothing was changed." }
+if ($null -eq $old -and -not $Undo) { Exit-Failed "can't tell whether $Filler exists: nothing was changed." }
 
 if ($Undo) {
+    # -Undo is QA's only way to delete the filler, so an unclear df or stat doesn't stop the removal, only the exit 0.
+    if ($null -eq $before -or $null -eq $old) {
+        if ($old -ne -1) { Remove-Filler }
+        $after = Read-DataDf
+        $now = if ($null -eq $after) { "df can't be read" } else { "$(Format-MB $after.FreeKb) free on /data now" }
+        $unread = if ($null -eq $before) { "df couldn't be read before" } else { "the filler's size couldn't be read before" }
+        Exit-Failed "no filler is left, but the space isn't confirmed: $unread; $now."
+    }
     if ($old -lt 0) {
         [Console]::Out.WriteLine("${QaName}: nothing to undo on ${Serial}: no filler; $(Format-MB $before.FreeKb) free on /data.")
         exit 0
