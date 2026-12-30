@@ -2652,6 +2652,8 @@ try {
     Check ((Get-Ow) -eq 'dev1:OVERDUE-WAKE,review:OVERDUE-WAKE,qa:OVERDUE-WAKE') "OVERDUE-WAKE: one row per always-on seat but the sweeping one (got '$(Get-Ow)')"
     Check ((Get-Ow 'mailbot.review') -eq 'lead:OVERDUE-WAKE,dev1:OVERDUE-WAKE,qa:OVERDUE-WAKE') "OVERDUE-WAKE: the sweeping seat with the mailbot. prefix (got '$(Get-Ow 'mailbot.review')')"
     Check ((Get-Ow '') -eq 'lead:OVERDUE-WAKE,dev1:OVERDUE-WAKE,review:OVERDUE-WAKE,qa:OVERDUE-WAKE') "OVERDUE-WAKE: a sweep by no seat names all four (got '$(Get-Ow '')')"
+    $owWant = @(Get-OverdueWakeRows $owDir $owNow 'lead' (New-WakeBoard 'dev1' 'In review') $true @('lead,dev1, review') | ForEach-Object { $_.Detail }) -join ','
+    Check ($owWant -match 'dev1.*review' -and $owWant -notmatch 'qa') "OVERDUE-WAKE: a seat left out of -ExpectedSeats has no row (got '$owWant')"
     $owRow = @(Get-OverdueWakeRows $owDir $owNow 'lead' (New-WakeBoard 'dev1' 'In review') $true | Where-Object { $_.Detail -match 'review' })
     Check ($owRow.Count -eq 1 -and $owRow[0].Issue -eq 0 -and $owRow[0].Detail -eq 'mailbot.review should have woken 11 min ago (wake-gate state)') "OVERDUE-WAKE: the row's text (got '$($owRow.Detail)')"
     $noDev1 = 'review:OVERDUE-WAKE,qa:OVERDUE-WAKE'

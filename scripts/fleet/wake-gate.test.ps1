@@ -276,6 +276,11 @@ try {
         Check (($r.Lines -join '|') -eq "CHANGED: no saved state|$next" -and (Get-Fields 'review') -like 'board,*,nextWakeDue') "a corrupt state ('$bad') is no saved state, not LATE, and is overwritten (got '$($r.Lines -join '|')')"
     }
     Check (-not (Get-ChildItem $dir -Filter '*.tmp')) 'no temporary file is left'
+    # A commit that can't replace the state (it's held open) keeps the old one with its old time, so the next run is LATE.
+    Reset-State; $null = Invoke-Gate; Set-Due 'review' $past; $null = Invoke-Gate -Woken -NoCommit
+    $held = [IO.File]::Open((Join-Path $dir 'wake-gate-review.json'), 'Open', 'Read', 'Read')
+    try { $c = Get-Result (& $script -Seat review -Commit 2>&1) } finally { $held.Dispose() }
+    Check ($c -eq 'COMMIT FAILED' -and (Get-DueText 'review') -eq $past.Trim('"')) "a failed commit keeps the old due time (got '$c', '$(Get-DueText 'review')')"
     # A commit that can't move the pending file (a folder in the state's place) still ends with NEXT.
     Reset-State; $null = Invoke-Gate -NoCommit
     New-Item -ItemType Directory (Join-Path $dir 'wake-gate-review.json\sub\wake-gate-review.pending.json') -Force | Out-Null

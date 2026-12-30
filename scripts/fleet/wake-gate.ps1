@@ -85,15 +85,15 @@ $dir = Get-WakeDir
 $statePath = Join-Path $dir "wake-gate-$bare.json"
 $pendingPath = Join-Path $dir "wake-gate-$bare.pending.json"
 
-# Moves an always-on seat's nextWakeDue to now + 35 min in its committed state and keeps every other field as it was.
+# Sets an always-on seat's nextWakeDue to now + 35 min in one of its state files and keeps every other field as it was.
 # With no readable state the file holds only the new time. Written beside it and moved in, so pr-sweep never reads half
-# a file. A failed write leaves the old time, which shows as LATE.
-function Set-NextWakeDue {
+# a file. Throws when it can't write; the file is then as it was.
+function Set-NextWakeDue([string] $Path) {
     if ($bare -notin $WakeSeats) { return }
-    $tmp = "$statePath.$PID.tmp"
+    $tmp = "$Path.$PID.tmp"
     try {
         $new = [ordered]@{}
-        $old = Read-WakeState $statePath
+        $old = Read-WakeState $Path
         if ($old) {
             # PowerShell 7 reads `at` as a date: 'o' gives back the text this script wrote.
             foreach ($p in $old.PSObject.Properties) { $new[$p.Name] = if ($p.Value -is [datetime]) { $p.Value.ToString('o') } else { $p.Value } }
@@ -101,17 +101,18 @@ function Set-NextWakeDue {
         $new['nextWakeDue'] = [datetime]::UtcNow.AddMinutes($WakeDueMinutes).ToString('o')
         New-Item -ItemType Directory -Force $dir -ErrorAction Stop | Out-Null
         Set-Content -LiteralPath $tmp -Encoding utf8 -Value ($new | ConvertTo-Json -Compress) -ErrorAction Stop
-        Move-Item -LiteralPath $tmp -Destination $statePath -Force -ErrorAction Stop
-    } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+    } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw }
 }
 
 if ($Commit) {
     try {
         if (Test-Path -LiteralPath $pendingPath) {
+            # Before the move, so a failed write keeps the old state with its old time (it then shows as LATE).
+            Set-NextWakeDue $pendingPath
             Move-Item -LiteralPath $pendingPath -Destination $statePath -Force -ErrorAction Stop
             $done = 'COMMITTED'
-        } else { $done = 'NOTHING PENDING' }
-        Set-NextWakeDue
+        } else { Set-NextWakeDue $statePath; $done = 'NOTHING PENDING' }
     } catch { $done = 'COMMIT FAILED' }
     Write-Output $done
     Write-Output $nextLine
@@ -278,6 +279,6 @@ if (-not $unreadable) {
 }
 
 if ($late) { Write-Output 'LATE: previous wake-up never scheduled the next' }
-if ($why.Count -eq 0) { Set-NextWakeDue; Write-Output 'NO CHANGE' } else { Out-Line ('CHANGED: ' + ($why -join ', ')) }
+if ($why.Count -eq 0) { try { Set-NextWakeDue $statePath } catch { }; Write-Output 'NO CHANGE' } else { Out-Line ('CHANGED: ' + ($why -join ', ')) }
 Write-Output $nextLine
 exit 0
