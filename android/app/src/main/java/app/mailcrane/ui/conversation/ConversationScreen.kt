@@ -325,6 +325,9 @@ class ConversationViewModel
         // Held while a card is brought back for a save-as result (#2958).
         private val bringingBack = Mutex()
 
+        // True while [bringingBack]'s holder scrolls to its card: any other card may be on its way off screen.
+        private val bringing = MutableStateFlow(false)
+
         private val cardSaves = CardSaves()
 
         /**
@@ -359,19 +362,13 @@ class ConversationViewModel
                             cardSaves.hand(card, attachment, target)
                             kept = true
                         }
-                        // One at a time, once no card is saving: bringing this card on screen could scroll that one
-                        // off, which drops its save.
-                        protected ->
-                            bringingBack.withLock {
-                                cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
-                                val back = cardBack(id, visit, waitMs)
-                                if (back != null) {
-                                    cardSaves.hand(back, attachment, target)
-                                    kept = true
-                                } else {
-                                    notices.post(R.string.attachment_cant_save)
-                                }
+                        protected -> {
+                            onceCardReturns(id, visit, waitMs) { back ->
+                                cardSaves.hand(back, attachment, target)
+                                kept = true
                             }
+                            if (!kept) notices.post(R.string.attachment_cant_save)
+                        }
                         else -> {
                             kept = plainFile(id, attachment.partId, dir)?.let { target.copy(it) } == true
                             notices.post(if (kept) R.string.attachment_saved else R.string.attachment_cant_save)
@@ -381,6 +378,48 @@ class ConversationViewModel
                     if (!kept) withContext(NonCancellable) { target.remove() }
                 }
             }
+        }
+
+        /**
+         * Calls [hand] once with the Save as of message [id]'s card. A card that composes by itself, as after a
+         * rotation, gets it at once, whatever else is saving. Otherwise its card is brought back ([cardBack]): one at a
+         * time, once no card is saving, as bringing it on screen could scroll that one off, which drops its save.
+         * Returns without calling [hand] if no card comes.
+         */
+        private suspend fun onceCardReturns(
+            id: Long,
+            visit: Int,
+            waitMs: Long,
+            hand: (CardSave) -> Unit,
+        ) = coroutineScope {
+            var handed = false
+            val turn =
+                launch {
+                    bringingBack.withLock {
+                        cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
+                        bringing.value = true
+                        try {
+                            cardBack(id, visit, waitMs)?.let {
+                                handed = true
+                                hand(it)
+                            }
+                        } finally {
+                            bringing.value = false
+                        }
+                    }
+                }
+            val byItself =
+                launch {
+                    cardSavers.awaitChange(id, bringing) { card, busy ->
+                        if (card == null || busy || handed) return@awaitChange false
+                        handed = true
+                        hand(card)
+                        true
+                    }
+                    turn.cancel()
+                }
+            turn.join()
+            byItself.cancel()
         }
 
         /**

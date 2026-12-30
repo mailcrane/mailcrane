@@ -1732,6 +1732,40 @@ class ConversationViewModelTest {
             assertEquals(1L, vm.cardToShow.value)
         }
 
+    /** #2958 review: a card that composes by itself, as after a rotation, saves at once while another still saves. */
+    @Test
+    fun aCardBackByItselfDoesntWaitForAnotherSave() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.cardSavers.register(2, savingCard(mutableListOf()))
+            vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
+            val target = RecordingTarget()
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), target)
+            val handed = mutableListOf<String>()
+            vm.cardSavers.register(1, savingCard(handed))
+            assertEquals(listOf("pgp/1"), handed)
+            testScheduler.advanceTimeBy(CARD_SAVE_WAIT_MS + CARD_RETURN_WAIT_MS + 1)
+            testScheduler.runCurrent()
+            assertEquals("handed once", listOf("pgp/1"), handed)
+            assertFalse(target.removed)
+            assertNull("nothing left to bring back", vm.cardToShow.value)
+        }
+
+    /** #2958 review: a card passing by while another is scrolled to gets its save only after, or it'd be dropped. */
+    @Test
+    fun aCardThatComposesWhileAnotherIsBroughtBackWaitsForIt() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), RecordingTarget())
+            vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
+            assertEquals(1L, vm.cardToShow.value)
+            val handed = mutableListOf<String>()
+            vm.cardSavers.register(2, savingCard(handed))
+            assertEquals(emptyList<String>(), handed)
+            vm.cardSavers.register(1, savingCard(handed))
+            assertEquals(listOf("pgp/1", "pgp/2"), handed)
+        }
+
     /** #2958 review: closed before its first read, the next visit's read doesn't open the old save's card. */
     @Test
     fun closingBeforeTheFirstReadLeavesTheNextVisitAlone() =
