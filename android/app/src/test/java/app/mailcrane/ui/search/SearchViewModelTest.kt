@@ -2223,7 +2223,8 @@ class SearchViewModelTest {
 
     @Test
     fun aRefreshIsReadAgainOnceHoweverFarTheListScrolls() {
-        // #3166 self-review: scrolling on during each read again would read from the first page every time.
+        // #3166 self-review: scrolling on during each read again would read from the first page every time. #3231:
+        // nor is the read again set short of where the list now is; it reads on from where it stopped.
         val all = matches(2_500)
         val core = FakeSearch().apply { local = mapOf("lun" to all) }
         val vm = deepPaged(core, pages = 10, onScreen = 50)
@@ -2241,13 +2242,15 @@ class SearchViewModelTest {
         vm.onShown(1_950)
         second.complete(Unit)
         scheduler.runCurrent()
-        // The read again is set; paging reads on from it.
-        assertEquals(listOf(0, 200) + (0..1_600 step 200).toList(), core.pagesRead)
-        assertEquals(1_800, vm.state.value.localRead)
+        // The read again reads on from row 1,800, not from the first page, and the rows to 1,950 stay listed.
+        assertEquals(listOf(0, 200) + (0..1_800 step 200).toList(), core.pagesRead)
+        assertEquals(2_000, vm.state.value.localRead)
+        assertEquals(2_000, vm.shownIds()?.size)
+        assertEquals(all.take(2_000).map { it.id }, vm.shownIds()?.take(2_000))
         assertTrue(vm.state.value.moreResults)
         vm.loadMore()
         scheduler.runCurrent()
-        assertEquals(2_000, vm.state.value.localRead)
+        assertEquals(2_200, vm.state.value.localRead)
     }
 
     @Test

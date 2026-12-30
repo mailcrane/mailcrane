@@ -877,8 +877,8 @@ class SearchViewModel
 
         /**
          * Reads this device's results for [query] and lists them. [outgrown]: this is already the read again of one
-         * the list scrolled past (#3166 self-review); if the list outgrows it too, it is set, and paging reads on,
-         * so scrolling on during a refresh can't keep it reading from the first page.
+         * the list scrolled past (#3166 self-review); if the list outgrows it too, it reads on from where it stopped
+         * (#3231), so scrolling on during a refresh neither reads from the first page again nor shrinks the list.
          */
         private suspend fun searchLocal(
             query: String,
@@ -889,13 +889,33 @@ class SearchViewModel
                 return
             }
             val startedAt = readFor(query.trim())
-            val read = findLocal(query) { pagesFor(query.trim()) }
-            if (read == null) {
-                failedFor(query)
-                return
+            val typed = typings
+            var read = findLocal(query, typed) { pagesFor(query.trim()) }
+            while (true) {
+                if (read == null) {
+                    failedFor(query)
+                    return
+                }
+                // Cut short by typing (#3228 review): the search the typing started lists its own rows.
+                if (read.cut) return
+                if (!listLocal(query, outgrown, startedAt, read)) return
+                // The list outgrew the read again too (#3231): the pages after it, then listed again. By offset, as
+                // paging reads ([nextPage]): a sync that moves rows meanwhile starts a refresh of its own, from the
+                // first page. A page that can't be read fails like the first read: the rows shown stay.
+                read = findLocal(query, typed, from = read) { pagesFor(query.trim()) }
             }
-            // Cut short by typing (#3228 review): the search the typing started lists its own rows.
-            if (read.cut) return
+        }
+
+        /**
+         * Lists [read], this device's results for [query] (see [searchLocal]); false when done, true when it is a
+         * read again ([outgrown]) the list scrolled past once more, which reads on from where it stopped (#3231).
+         */
+        private suspend fun listLocal(
+            query: String,
+            outgrown: Boolean,
+            startedAt: Int,
+            read: LocalRows,
+        ): Boolean {
             val found = read.rows
             // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves,
             // and one its filters no longer keep is hidden but kept, to show again when they do (#1339 review).
@@ -912,9 +932,11 @@ class SearchViewModel
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
             var shorter = false
             var again = outgrown
+            var readOn = false
             _state.update {
                 shorter = false
                 again = outgrown
+                readOn = false
                 when {
                     it.query.trim() != query.trim() -> it
                     // A fresh list per answer, so identity tells a newer one even with the same ids.
@@ -925,6 +947,11 @@ class SearchViewModel
                         (it.localRead > startedAt || (!outgrown && it.outgrew(query.trim(), read))) -> {
                         shorter = true
                         again = outgrown || it.localRead <= startedAt
+                        it
+                    }
+                    // Scrolled past the read again too (#3231): read on rather than shrink the list.
+                    outgrown && it.resultsQuery == query.trim() && it.outgrew(query.trim(), read) -> {
+                        readOn = true
                         it
                     }
                     else ->
@@ -941,6 +968,7 @@ class SearchViewModel
                 }
             }
             if (shorter) searchLocal(query, again)
+            return readOn
         }
 
         /**
@@ -1009,16 +1037,18 @@ class SearchViewModel
          * This device's results for [query], at least [upTo] rows of them where there are as many (#2135), or null
          * when they couldn't be read. [upTo] is asked after each page, so a list scrolled on meanwhile is read as far
          * (#3166). Another query typed meanwhile ends the read after its page, [LocalRows.cut]: the bound, reset for
-         * the new query, would read every page paged in (#3228 review).
+         * the new query, would read every page paged in (#3228 review); [typed] is the count of queries typed when the
+         * search began. [from]: a read to go on from, its rows kept and the pages after it read (#3231).
          */
         private suspend fun findLocal(
             query: String,
+            typed: Int = typings,
+            from: LocalRows? = null,
             upTo: () -> Int,
         ): LocalRows? {
-            val rows = mutableListOf<MessageSummary>()
-            val seen = HashSet<Long>()
-            var read = 0
-            val typed = typings
+            val rows = from?.rows.orEmpty().toMutableList()
+            val seen = rows.mapTo(HashSet()) { it.id }
+            var read = from?.read ?: 0
             while (true) {
                 val page = pageOf(query, read) ?: return null
                 read += page.size
