@@ -540,6 +540,40 @@ Noon?\r\n";
         assert_eq!(files_in(&built.raw), [pdf]);
     }
 
+    /// A HEIC with an item of an unknown type beside its Exif (#3237): the
+    /// status is "couldn't check", and it still goes without the location.
+    #[test]
+    fn strip_photo_details_from_a_heic_that_cant_be_checked_in_full() {
+        let mut heic = photo("gps-xmp.heic");
+        let kind = heic
+            .windows(4)
+            .position(|w| w == b"hvc1")
+            .expect("the image item's type");
+        heic[kind..kind + 4].copy_from_slice(b"uri ");
+        assert_eq!(
+            mailcrane_mime::photo_details_status(&heic),
+            mailcrane_mime::PhotoDetails::Unreadable
+        );
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            })
+            .expect("account");
+        let d = with_photo(account, "beach.heic", heic);
+        let built = build_for_sending(&store, &d).expect("built");
+        assert_stripped(&built.raw, 1);
+        assert!(has(&files_in(&built.raw)[0], b"uri "), "the item stays");
+    }
+
     /// Path 4 and 5 (#3013): the outbox, a scheduled send, Undo and Edit.
     #[test]
     fn strip_photo_details_in_the_outbox_and_undo_keeps_the_choice() {

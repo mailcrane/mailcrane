@@ -16,17 +16,23 @@
 //! track) loses its user data (`udta`) and metadata (`meta`) boxes, where a
 //! location is kept, and the dates in its headers. Top-level `free`, `skip`,
 //! `wide`, `uuid` and `jumb` boxes, which the image doesn't need but which
-//! can hold old details, are dropped. Anything else this can't follow (a box
-//! it doesn't know, a timed metadata track, a `udes` description, bytes in
-//! `mdat` or `idat` that no item or track chunk claims, an item whose bytes
-//! are in another file or built by `iloc` construction method 2, a reference
-//! into the removed bytes, a size past its container) makes it `None`, and
-//! the file is sent as it is with the note that its details couldn't be
-//! checked.
+//! can hold old details, are dropped.
+//!
+//! An item whose bytes could be details, but which this can't tell (of a type
+//! it doesn't know, a `mime` item that isn't XMP, a `uri ` item, a `jpeg` item
+//! with details of its own, one `iloc` places but `iinf` doesn't list), is
+//! kept, since the picture may need it, and the copy is marked as not checked
+//! in full (#3237). The Exif and XMP items still go.
+//!
+//! Anything else this can't follow (a box it doesn't know, a timed metadata
+//! track, a `udes` description, bytes in `mdat` or `idat` that no item or
+//! track chunk claims, an item whose bytes are in another file or built by
+//! `iloc` construction method 2, a reference into the removed bytes, a size
+//! past its container) makes it `None`: no copy can be written safely.
 
 use std::collections::BTreeSet;
 
-use super::{u32_at, HEIF_BRANDS};
+use super::{jpeg, u32_at, HEIF_BRANDS};
 
 /// The most items, extents, references and boxes in one container this
 /// reads: a phone's photo has a few dozen at most (a grid of tiles).
@@ -44,6 +50,25 @@ const DROPPED_META: [&[u8; 4]; 7] = [
 /// unreadable, since it could hold details.
 const KNOWN_META: [&[u8; 4]; 9] = [
     b"hdlr", b"pitm", b"iloc", b"iinf", b"iref", b"iprp", b"idat", b"dinf", b"grpl",
+];
+
+/// The item types that are pictures; the bytes of any other but `Exif` and
+/// XMP could be details (a `uri ` item, ISO/IEC 14496-12 §8.11.6, holds
+/// whatever its URI says), so the photo isn't checked in full.
+///
+/// A `jpeg` item is a whole JPEG, which can hold an Exif segment or a comment
+/// of its own: it's a picture only when it holds none (`Item::Jpeg`). `j2k1`
+/// (JPEG 2000) is left out on purpose, since it can hold a comment that this
+/// doesn't look for. The listed coded types are copied without a look inside:
+/// user data written into the coded picture itself (an HEVC SEI message, an
+/// AV1 metadata OBU) isn't found (#3241).
+const KNOWN_ITEMS: [&[u8; 4]; 15] = [
+    // Coded images: HEVC (whole, tile and layered), AVC, VVC, EVC and masks
+    // (ISO/IEC 23008-12), AV1 (AVIF) and uncompressed (ISO/IEC 23001-17).
+    b"hvc1", b"hvt1", b"lhv1", b"avc1", b"vvc1", b"evc1", b"mski", b"av01", b"unci",
+    // Derived images: grid, overlay, identity, tone map (a gain map) and
+    // colour format enhancement (ISO/IEC 23008-12), sample transform (AVIF).
+    b"grid", b"iovl", b"iden", b"tmap", b"cfen", b"sato",
 ];
 
 /// The boxes in a movie (`moov`) this drops: user data, metadata, padding
@@ -184,8 +209,9 @@ fn heif_brand(ftyp: &[u8]) -> bool {
 }
 
 /// The file without its Exif and XMP items and the boxes that hold details,
-/// or `None` when it can't be read safely.
-pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
+/// and whether everything left in it was checked: `false` when an item is
+/// kept whose bytes could be details. `None` when it can't be read safely.
+pub(super) fn strip(bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
     let top = boxes(bytes, 0, bytes.len())?;
     let mut ftyp = None;
     let mut meta = None;
@@ -258,7 +284,7 @@ pub(super) fn strip(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(out)
+    Some((out, meta.is_none_or(|meta| meta.checked)))
 }
 
 /// A top-level `mdat`: the ranges (absolute, sorted, not overlapping) of
@@ -517,6 +543,8 @@ struct Meta {
     head: [u8; 4],
     children: Vec<BoxAt>,
     removed: BTreeSet<u32>,
+    /// Whether every item kept is known to be a picture.
+    checked: bool,
     iloc: Option<Iloc>,
     idat: Option<BoxAt>,
     /// The removed items' bytes in `idat`, relative to its payload.
@@ -536,8 +564,8 @@ impl Meta {
         }
         let children = boxes(bytes, at.payload.checked_add(4)?, at.end)?;
         let mut seen = BTreeSet::new();
-        let mut removed = BTreeSet::new();
-        let mut iloc = None;
+        let mut items = Items::default();
+        let mut iloc: Option<Iloc> = None;
         let mut idat = None;
         let mut primary = None;
         let mut groups = Vec::new();
@@ -551,7 +579,7 @@ impl Meta {
             }
             let payload = child.payload(bytes)?;
             match &child.kind {
-                b"iinf" => removed = metadata_items(bytes, *child)?,
+                b"iinf" => items = Items::read(bytes, *child)?,
                 b"iloc" => iloc = Some(Iloc::read(payload)?),
                 b"idat" => idat = Some(*child),
                 b"pitm" => {
@@ -567,6 +595,18 @@ impl Meta {
                 _ => return None,
             }
         }
+        let Items {
+            listed,
+            removed,
+            jpegs,
+            unknown,
+        } = items;
+        // An item with a place but no entry has no type: its bytes could be
+        // anything.
+        let untyped = iloc
+            .iter()
+            .flat_map(|iloc| &iloc.entries)
+            .any(|loc| !listed.contains(&loc.id));
         // The image itself, or an item a group names, can't go.
         if primary.is_some_and(|id| removed.contains(&id))
             || groups.iter().any(|id| removed.contains(id))
@@ -577,12 +617,47 @@ impl Meta {
             head,
             children,
             removed,
+            checked: !unknown && !untyped,
             iloc,
             idat,
             idat_removed: Vec::new(),
         };
         meta.plan(mdats)?;
+        meta.checked = meta.checked && meta.jpegs_are_clean(bytes, &jpegs);
         Some(meta)
+    }
+
+    /// Whether each of the `jpegs` items is a JPEG with no details of its own:
+    /// one its stripper gives back unchanged. Together they are read up to
+    /// the file's own length, so extents that name the same bytes over and
+    /// over can't make this copy more than that.
+    fn jpegs_are_clean(&self, bytes: &[u8], jpegs: &BTreeSet<u32>) -> bool {
+        let mut left = bytes.len();
+        jpegs.iter().all(|&id| {
+            self.item_bytes(bytes, id, &mut left)
+                .is_some_and(|data| jpeg(&data).is_some_and(|out| out == data))
+        })
+    }
+
+    /// An item's bytes, its extents joined, or `None` when it has no place or
+    /// they are longer than `left`, which they are taken from.
+    fn item_bytes(&self, bytes: &[u8], id: u32, left: &mut usize) -> Option<Vec<u8>> {
+        let loc = self.iloc.as_ref()?.entries.iter().find(|l| l.id == id)?;
+        let origin = match loc.method {
+            0 => 0,
+            1 => self.idat?.payload,
+            _ => return None,
+        };
+        let mut out = Vec::new();
+        for e in &loc.extents {
+            let start = usize::try_from(loc.base.checked_add(e.offset)?)
+                .ok()?
+                .checked_add(origin)?;
+            let len = usize::try_from(e.length).ok()?;
+            *left = left.checked_sub(len)?;
+            out.extend_from_slice(bytes.get(start..start.checked_add(len)?)?);
+        }
+        Some(out)
     }
 
     /// Marks the removed items' bytes, and checks that every item's bytes are
@@ -708,9 +783,22 @@ impl Meta {
     }
 }
 
-/// Whether an `infe` payload is an Exif or XMP item, and its ID. Only
-/// versions 2 and 3, which HEIF uses, are read.
-fn item_entry(payload: &[u8]) -> Option<(u32, bool)> {
+/// What an item is, by its type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Item {
+    /// Exif or XMP: it goes.
+    Details,
+    /// One of [`KNOWN_ITEMS`].
+    Picture,
+    /// A whole JPEG: a picture when it has no details of its own.
+    Jpeg,
+    /// Any other type: kept, but its bytes could be details.
+    Unknown,
+}
+
+/// An `infe` payload's item ID and what the item is. Only versions 2 and 3,
+/// which HEIF uses, are read.
+fn item_entry(payload: &[u8]) -> Option<(u32, Item)> {
     let mut r = Reader::new(payload);
     let version = *r.take(4)?.first()?;
     if !(2..=3).contains(&version) {
@@ -720,12 +808,14 @@ fn item_entry(payload: &[u8]) -> Option<(u32, bool)> {
     r.take(2)?; // protection index
     let kind = r.take(4)?;
     r.string()?; // name
-    let metadata = match kind {
-        b"Exif" => true,
-        b"mime" => is_xmp(r.string()?),
-        _ => false,
+    let item = match kind {
+        b"Exif" => Item::Details,
+        b"mime" if is_xmp(r.string()?) => Item::Details,
+        b"jpeg" => Item::Jpeg,
+        kind if KNOWN_ITEMS.iter().any(|known| kind == *known) => Item::Picture,
+        _ => Item::Unknown,
     };
-    Some((id, metadata))
+    Some((id, item))
 }
 
 /// Whether an item's content type is XMP's: compared without regard to
@@ -740,25 +830,42 @@ fn is_xmp(content_type: &[u8]) -> bool {
         .eq_ignore_ascii_case(b"application/rdf+xml")
 }
 
-/// The IDs of the Exif and XMP items an `iinf` box lists.
-fn metadata_items(bytes: &[u8], at: BoxAt) -> Option<BTreeSet<u32>> {
-    let entries = item_entries(bytes, at)?;
-    let mut ids = BTreeSet::new();
-    let mut removed = BTreeSet::new();
-    for (id, metadata, _) in entries {
-        if !ids.insert(id) {
-            return None;
-        }
-        if metadata {
-            removed.insert(id);
-        }
-    }
-    Some(removed)
+/// The items an `iinf` box lists, by ID.
+#[derive(Default)]
+struct Items {
+    listed: BTreeSet<u32>,
+    /// The Exif and XMP ones.
+    removed: BTreeSet<u32>,
+    jpegs: BTreeSet<u32>,
+    /// Whether any is of a type this doesn't know.
+    unknown: bool,
 }
 
-/// An `iinf` box's entries: ID, whether it's Exif or XMP, and its box. The
-/// count must match the boxes.
-fn item_entries(bytes: &[u8], at: BoxAt) -> Option<Vec<(u32, bool, BoxAt)>> {
+impl Items {
+    fn read(bytes: &[u8], at: BoxAt) -> Option<Self> {
+        let mut items = Self::default();
+        for (id, item, _) in item_entries(bytes, at)? {
+            if !items.listed.insert(id) {
+                return None;
+            }
+            match item {
+                Item::Details => {
+                    items.removed.insert(id);
+                }
+                Item::Jpeg => {
+                    items.jpegs.insert(id);
+                }
+                Item::Unknown => items.unknown = true,
+                Item::Picture => {}
+            }
+        }
+        Some(items)
+    }
+}
+
+/// An `iinf` box's entries: ID, what the item is, and its box. The count must
+/// match the boxes.
+fn item_entries(bytes: &[u8], at: BoxAt) -> Option<Vec<(u32, Item, BoxAt)>> {
     let mut r = Reader::new(at.payload(bytes)?);
     let wide = r.take(4)?.first() != Some(&0);
     let count = usize::try_from(if wide { r.u32()? } else { u32::from(r.u16()?) }).ok()?;
@@ -775,8 +882,8 @@ fn item_entries(bytes: &[u8], at: BoxAt) -> Option<Vec<(u32, bool, BoxAt)>> {
             if &b.kind != b"infe" {
                 return None;
             }
-            let (id, metadata) = item_entry(b.payload(bytes)?)?;
-            Some((id, metadata, b))
+            let (id, item) = item_entry(b.payload(bytes)?)?;
+            Some((id, item, b))
         })
         .collect()
 }

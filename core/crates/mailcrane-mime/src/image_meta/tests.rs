@@ -762,6 +762,8 @@ fn image_meta_grows_by_at_most_40_bytes() {
 fn image_meta_debug_shows_no_bytes() {
     let shown = format!("{:?}", Stripped::Removed(b"Ann Example".to_vec()));
     assert_eq!(shown, "Removed(11 bytes)");
+    let shown = format!("{:?}", Stripped::Partly(b"Ann Example".to_vec()));
+    assert_eq!(shown, "Partly(11 bytes)");
 }
 
 /// Starts that reach each format's reader.
@@ -808,6 +810,8 @@ fn check(bytes: &[u8]) -> Result<(), TestCaseError> {
             prop_assert_ne!(&out[..], bytes);
             prop_assert_eq!(strip_photo_details(&out), Stripped::Clean);
         }
+        // Only a HEIF can be `Partly` (`bmff_tests`).
+        Stripped::Partly(_) => prop_assert!(false, "not a HEIF"),
         Stripped::Clean | Stripped::Unreadable => {}
     }
     Ok(())
