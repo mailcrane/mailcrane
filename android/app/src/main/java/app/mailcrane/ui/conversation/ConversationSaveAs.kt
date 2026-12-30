@@ -3,8 +3,6 @@ package app.mailcrane.ui.conversation
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.ui.message.SaveTarget
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
@@ -100,15 +98,11 @@ internal class CardSavers {
         waitMs: Long,
     ): CardSave? = withTimeoutOrNull(waitMs) { savers.mapNotNull { it[messageId] }.first() }
 
-    /**
-     * Calls [take] with [messageId]'s card and [busy], as they are now and at each change of either, until it returns
-     * true. Both are read at the call, so neither is out of date in it.
-     */
-    suspend fun awaitChange(
+    /** Waits until [take] accepts [messageId]'s card: asked now, and at each change of the composed cards. */
+    suspend fun first(
         messageId: Long,
-        busy: StateFlow<Boolean>,
-        take: (card: CardSave?, busy: Boolean) -> Boolean,
+        take: (CardSave) -> Boolean,
     ) {
-        combine(savers, busy) { _, _ -> }.first { take(now(messageId), busy.value) }
+        savers.first { now(messageId)?.let(take) == true }
     }
 }

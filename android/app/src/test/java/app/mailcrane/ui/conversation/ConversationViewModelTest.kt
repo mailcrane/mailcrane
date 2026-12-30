@@ -1751,19 +1751,58 @@ class ConversationViewModelTest {
             assertNull("nothing left to bring back", vm.cardToShow.value)
         }
 
-    /** #2958 review: a card passing by while another is scrolled to gets its save only after, or it'd be dropped. */
+    /** #2958 review: a card passing by while another is scrolled to may be leaving, so it waits for its own turn. */
     @Test
-    fun aCardThatComposesWhileAnotherIsBroughtBackWaitsForIt() =
+    fun aCardThatComposesWhileAnotherIsBroughtBackWaitsForItsTurn() =
         runTest {
             val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
             vm.saveAttachment(1, attachment("pgp/1"), tempDir(), RecordingTarget())
             vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
             assertEquals(1L, vm.cardToShow.value)
             val handed = mutableListOf<String>()
+            val targets = mutableListOf<app.mailcrane.ui.message.SaveTarget>()
+            val passing = savingCard(handed)
+            vm.cardSavers.register(2, passing)
+            vm.cardSavers.register(1, savingCard(handed, targets))
+            assertEquals("not to the card leaving", listOf("pgp/1"), handed)
+            vm.cardSavers.unregister(2, passing)
+            assertTrue(targets.single().copy(java.io.File("a.pdf")))
+            assertEquals("brought back in its turn", 2L, vm.cardToShow.value)
             vm.cardSavers.register(2, savingCard(handed))
-            assertEquals(emptyList<String>(), handed)
-            vm.cardSavers.register(1, savingCard(handed))
             assertEquals(listOf("pgp/1", "pgp/2"), handed)
+        }
+
+    /** #2958 review: a card on screen isn't given a save while the list is about to scroll to another. */
+    @Test
+    fun aSaveForACardOnScreenWaitsWhileAnotherIsBroughtBack() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val handed = mutableListOf<String>()
+            val targets = mutableListOf<app.mailcrane.ui.message.SaveTarget>()
+            vm.cardSavers.register(2, savingCard(handed))
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), RecordingTarget())
+            vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
+            assertEquals(emptyList<String>(), handed)
+            vm.cardSavers.register(1, savingCard(handed, targets))
+            assertEquals(listOf("pgp/1"), handed)
+            assertTrue(targets.single().copy(java.io.File("a.pdf")))
+            assertEquals(listOf("pgp/1", "pgp/2"), handed)
+        }
+
+    /** #2958 review: closing ends a waiting save at once, so a card of a later visit never gets it. */
+    @Test
+    fun closingEndsASaveThatWaitsForItsCard() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val target = RecordingTarget()
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), target)
+            vm.close()
+            assertTrue(target.removed)
+            assertEquals(R.string.attachment_cant_save, vm.notices.first())
+            vm.shown()
+            val handed = mutableListOf<String>()
+            vm.cardSavers.register(1, savingCard(handed))
+            assertEquals(emptyList<String>(), handed)
         }
 
     /** #2958 review: closed before its first read, the next visit's read doesn't open the old save's card. */

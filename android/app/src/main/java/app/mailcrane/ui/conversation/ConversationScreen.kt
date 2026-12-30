@@ -325,8 +325,13 @@ class ConversationViewModel
         // Held while a card is brought back for a save-as result (#2958).
         private val bringingBack = Mutex()
 
-        // True while [bringingBack]'s holder scrolls to its card: any other card may be on its way off screen.
-        private val bringing = MutableStateFlow(false)
+        // Whether [bringingBack]'s holder scrolls to its card now, and how often one did: any other card may then be on
+        // its way off screen.
+        private var bringing = false
+        private var brought = 0
+
+        // The save-as results waiting for a card (#2958), which end with the visit.
+        private val cardWaits = mutableSetOf<Job>()
 
         private val cardSaves = CardSaves()
 
@@ -358,7 +363,7 @@ class ConversationViewModel
                     val protected = isProtectedPart(attachment.partId)
                     val card = cardSavers.now(id)
                     when {
-                        card != null -> {
+                        card != null && !(protected && bringing) -> {
                             cardSaves.hand(card, attachment, target)
                             kept = true
                         }
@@ -382,9 +387,9 @@ class ConversationViewModel
 
         /**
          * Calls [hand] once with the Save as of message [id]'s card. A card that composes by itself, as after a
-         * rotation, gets it at once, whatever else is saving. Otherwise its card is brought back ([cardBack]): one at a
-         * time, once no card is saving, as bringing it on screen could scroll that one off, which drops its save.
-         * Returns without calling [hand] if no card comes.
+         * rotation, gets it at once, even while another card saves. Otherwise its card is brought back ([cardBack]): one
+         * at a time, once no card is saving, as bringing it on screen could scroll that one off, which drops its save.
+         * Returns without calling [hand] if no card comes, or once the conversation closes.
          */
         private suspend fun onceCardReturns(
             id: Long,
@@ -392,33 +397,33 @@ class ConversationViewModel
             waitMs: Long,
             hand: (CardSave) -> Unit,
         ) = coroutineScope {
-            var handed = false
             val turn =
                 launch {
                     bringingBack.withLock {
                         cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
-                        bringing.value = true
+                        brought++
+                        bringing = true
                         try {
-                            cardBack(id, visit, waitMs)?.let {
-                                handed = true
-                                hand(it)
-                            }
+                            cardBack(id, visit, waitMs)?.let(hand)
                         } finally {
-                            bringing.value = false
+                            bringing = false
                         }
                     }
                 }
+            cardWaits += turn
+            // Only until any card is brought back: from then on this one may be on its way off screen, so it waits for
+            // its turn.
+            val at = brought.takeUnless { bringing }
             val byItself =
                 launch {
-                    cardSavers.awaitChange(id, bringing) { card, busy ->
-                        if (card == null || busy || handed) return@awaitChange false
-                        handed = true
-                        hand(card)
-                        true
-                    }
+                    cardSavers.first(id) { card -> (brought == at).also { if (it) hand(card) } }
                     turn.cancel()
                 }
-            turn.join()
+            try {
+                turn.join()
+            } finally {
+                cardWaits -= turn
+            }
             byItself.cancel()
         }
 
@@ -607,6 +612,8 @@ class ConversationViewModel
             closes++
             // A later visit opens at its own place (#2958).
             _cardToShow.value = null
+            // A save still waiting for its card says it can't, rather than ask for the screen lock in a later visit.
+            cardWaits.toList().forEach { it.cancel() }
             paging?.cancel()
             _older.update { it.copy(loading = false) }
             cardsOn.clear()
