@@ -1065,6 +1065,28 @@ Check ($lifeNoBoard -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED') "-NoBoa
 $unknown = (@(Get-LifecycleRows (Life-Data) $lifeNow '') | Where-Object { $_.Flag -eq 'SPECCED-UNLABELLED' }).Count
 Check ($unknown -eq 0) 'with the fleet''s account unknown, no comment counts as a spec'
 
+# #3256: a lead comment with the declined marker, newer than the last full spec, holds the issue. Expected flags written by hand from the rule.
+$fullSpec = "**mailbot.spec:**`n<!-- mailcrane:spec -->`n`n## Goal`nx`n## Files`nx`n## Acceptance criteria`nx`n## Tricky inputs`nx`n" +
+    "## Who can forge or replay this input, and what does the user see?`nx`n## Test oracle`nx`n## Test steps`nx`n## Emulator`nno"
+$declined = "**mailbot.lead:** Decision: not planned as specced.`n<!-- mailcrane:declined -->"
+$t0 = '2026-11-29T10:00:00Z'; $t1 = '2026-11-29T12:00:00Z'; $t2 = '2026-11-29T14:00:00Z'
+$drift = "**mailbot.spec:** drift: #12 merged since.`n<!-- mailcrane:spec -->`nFiles: one path moved."
+$declineData = Life-Data $false
+$declineData.data.openIssues = [pscustomobject]@{ nodes = @(
+        (Life-Issue 821 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 $declined))),
+        (Life-Issue 822 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 $declined), (Spec-Comment $t2 $fullSpec))),
+        (Life-Issue 823 -Comments @((Spec-Comment $t0 $declined), (Spec-Comment $t1 $fullSpec))),
+        (Life-Issue 824 -Comments @((Spec-Comment $t1 $fullSpec), (Spec-Comment $t1 $declined))),
+        (Life-Issue 825 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 $declined -Author 'someone'))),
+        (Life-Issue 826 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 $declined), (Spec-Comment $t2 $drift))),
+        (Life-Issue 827 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 "$([char]0xFEFF)`r`n$($declined -replace "`n", "`r`n")`r`nWhy."))),
+        (Life-Issue 828 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 "**mailbot.lead:** earlier I wrote:`n> <!-- mailcrane:declined -->"))),
+        (Life-Issue 829 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 "**mailbot.lead:** Decision: go with the spec's default as written."))),
+        (Life-Issue 830 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 $declined), (Spec-Comment $t2 $fullSpec -Author 'someone'))),
+        (Life-Issue 831 -Comments @((Spec-Comment $t0 $fullSpec), (Spec-Comment $t1 $declined), (Spec-Comment $t2 '**mailbot.dev1:** noted.')))) }
+$declineRows = (@(Get-LifecycleRows ($declineData | ConvertTo-Json -Depth 20 | ConvertFrom-Json) $lifeNow $fleet) | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
+Check ($declineRows -eq '822:SPECCED-UNLABELLED,823:SPECCED-UNLABELLED,824:SPECCED-UNLABELLED,825:SPECCED-UNLABELLED,828:SPECCED-UNLABELLED,829:SPECCED-UNLABELLED') "a lead decline holds a spec back until a new full spec: held 821 (declined), 826 (a drift note after it), 827 (BOM, CRLF), 830 (an outsider's spec), 831 (a later note); not 822 (re-specced), 823 (older), 824 (same time), 825 (an outsider's decline), 828 (quoted), 829 (a decision without the marker) (got '$declineRows')"
+
 # #1822: review's findings on the head put the PR on its owner, not on review; QA's findings likewise.
 $oldHead = '1111111111111111111111111111111111111111'
 $newHead = '2222222222222222222222222222222222222222'
