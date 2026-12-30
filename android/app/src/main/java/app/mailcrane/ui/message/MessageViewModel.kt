@@ -1770,7 +1770,7 @@ class MessageViewModel
             attachment: AttachmentInfo,
             dir: java.io.File,
             target: SaveTarget,
-        ) = save(attachment, dir, target, afterUnlock = false)
+        ): Job = save(attachment, dir, target, afterUnlock = false)
 
         private fun save(
             attachment: AttachmentInfo,
