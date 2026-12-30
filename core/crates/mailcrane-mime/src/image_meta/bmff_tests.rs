@@ -746,7 +746,9 @@ fn image_meta_bmff_items_of_an_unknown_type_still_lose_the_exif_and_xmp() {
     // Types are case-sensitive, and a j2k1 item can hold details of its own.
     let original = fixture("gps-xmp.heic");
     let stripped = removed(&original);
-    for kind in [b"uri ", b"zzzz", b"exif", b"HVC1", b"j2k1", b"it35"] {
+    for kind in [
+        b"uri ", b"zzzz", b"exif", b"HVC1", b"j2k1", b"evc1", b"it35",
+    ] {
         let out = partly(&patched(&original, b"hvc1", kind), &show(*kind));
         assert_no_details(&out);
         assert!(out == patched(&stripped, b"hvc1", kind), "{}", show(*kind));
@@ -803,6 +805,11 @@ fn image_meta_bmff_an_unknown_item_and_nothing_to_remove_is_unreadable() {
 /// A photo with `items` (type and bytes) as items 1, 2 and so on, their bytes
 /// in one `mdat`. The bytes at `split` of an item start its second extent.
 fn photo_of(items: &[(&[u8; 4], &[u8])], split: Option<usize>) -> Vec<u8> {
+    photo_with(items, split, &[])
+}
+
+/// As [`photo_of`], with `extra` as `meta`'s last children.
+fn photo_with(items: &[(&[u8; 4], &[u8])], split: Option<usize>, extra: &[u8]) -> Vec<u8> {
     let count = (items.len() as u16).to_be_bytes();
     let mut infes = count.to_vec();
     for (n, (kind, _)) in (1u16..).zip(items) {
@@ -834,6 +841,7 @@ fn photo_of(items: &[(&[u8; 4], &[u8])], split: Option<usize>) -> Vec<u8> {
         }
         let mut children = full(b"iinf", 0, &infes);
         children.extend(full(b"iloc", 0, &iloc));
+        children.extend_from_slice(extra);
         full(b"meta", 0, &children)
     };
     let mut bytes = FTYP_HEIC.to_vec();
@@ -849,7 +857,7 @@ fn image_meta_bmff_a_jpeg_item_with_no_details_is_a_picture() {
     let exif = b"\0\0\0\0Ann Example";
     let jpeg = removed(&fixture("gps-camera-owner.jpg"));
     for split in [None, Some(30)] {
-        let photo = photo_of(&[(b"hvc1", b"image"), (b"jpeg", &jpeg)], split);
+        let photo = photo_of(&[(b"grid", b"image"), (b"jpeg", &jpeg)], split);
         assert_eq!(strip_photo_details(&photo), Stripped::Clean, "{split:?}");
         // Beside an Exif, which goes, and the JPEG's offset moves.
         let photo = photo_of(&[(b"Exif", exif), (b"jpeg", &jpeg)], split);
@@ -864,7 +872,7 @@ fn image_meta_bmff_a_jpeg_item_with_details_is_not_checked_in_full() {
     let exif = b"\0\0\0\0Ann Example";
     let jpeg = fixture("gps-camera-owner.jpg");
     for split in [None, Some(30)] {
-        let photo = photo_of(&[(b"hvc1", b"image"), (b"jpeg", &jpeg)], split);
+        let photo = photo_of(&[(b"grid", b"image"), (b"jpeg", &jpeg)], split);
         unreadable(&photo, "a JPEG with an Exif of its own");
         let photo = photo_of(&[(b"Exif", exif), (b"jpeg", &jpeg)], split);
         let out = partly(&photo, "an Exif item and a JPEG with one of its own");
@@ -918,17 +926,406 @@ fn image_meta_bmff_reads_jpeg_items_up_to_the_file_s_length() {
 #[test]
 fn image_meta_bmff_keeps_every_picture_type() {
     // The grid item in turn as each type: the same file as the grid's comes
-    // out, but for the type.
+    // out, but for the type. The types whose bitstream is looked into are in
+    // image_meta_bmff_looks_into_every_coded_item.
     let original = fixture("exif-in-idat.heic");
     let stripped = removed(&original);
     for kind in [
-        b"hvc1", b"hvt1", b"lhv1", b"avc1", b"vvc1", b"evc1", b"mski", b"av01", b"unci", b"grid",
-        b"iovl", b"iden", b"tmap", b"cfen", b"sato",
+        b"mski", b"unci", b"grid", b"iovl", b"iden", b"tmap", b"cfen", b"sato",
     ] {
         let out = removed(&patched(&original, b"grid", kind));
         assert_no_details(&out);
         assert!(out == patched(&stripped, b"grid", kind), "{}", show(*kind));
     }
+}
+
+/// `meta`'s `iprp`: `props` in an `ipco`, all of them item 1's and 2's.
+fn iprp_of(props: &[Vec<u8>]) -> Vec<u8> {
+    let mut ipma = vec![0, 0, 0, 2];
+    for id in 1..=2 {
+        ipma.extend_from_slice(&[0, id, props.len() as u8]);
+        ipma.extend(1..=props.len() as u8);
+    }
+    let inner = [bx(b"ipco", &props.concat()), full(b"ipma", 0, &ipma)].concat();
+    bx(b"iprp", &inner)
+}
+
+/// An `hvcC` box for `width`-byte lengths, with `nals` in an array each.
+fn hvcc(width: u8, nals: &[&[u8]]) -> Vec<u8> {
+    let mut payload = vec![1; 21];
+    payload.extend_from_slice(&[width - 1, nals.len() as u8]);
+    for nal in nals {
+        payload.extend_from_slice(&[nal[0] >> 1, 0, 1, 0, nal.len() as u8]);
+        payload.extend_from_slice(nal);
+    }
+    bx(b"hvcC", &payload)
+}
+
+/// An `avcC` with no parameter sets and 4-byte lengths, a `vvcC` with
+/// neither profile nor parameter sets, and an `av1C`.
+fn avcc() -> Vec<u8> {
+    bx(b"avcC", &[1, 100, 0, 40, 0xFF, 0xE0, 0])
+}
+fn vvcc() -> Vec<u8> {
+    bx(b"vvcC", &[0, 0, 0, 0, 0xFE, 0])
+}
+fn av1c() -> Vec<u8> {
+    bx(b"av1C", &[0x81, 0, 0x0C, 0])
+}
+fn lhvc() -> Vec<u8> {
+    bx(b"lhvC", &[1, 0xF0, 0, 0xFC, 3, 0])
+}
+
+const EXIF: &[u8] = b"\0\0\0\0Ann Example";
+/// An HEVC slice, and a prefix SEI unit of an unregistered message.
+const HEVC_SLICE: &[u8] = b"\x26\x01slice";
+const HEVC_USER: &[u8] = b"\x4E\x01\x05\x1B0123456789abcdefAnn Example\x80";
+
+fn sized(nals: &[&[u8]]) -> Vec<u8> {
+    nals.iter()
+        .flat_map(|nal| [&(nal.len() as u32).to_be_bytes()[..], nal].concat())
+        .collect()
+}
+
+#[test]
+fn image_meta_bmff_looks_into_every_coded_item() {
+    let hevc = (sized(&[HEVC_SLICE]), sized(&[HEVC_USER, HEVC_SLICE]));
+    let avc = (
+        sized(&[b"\x65slice"]),
+        sized(&[b"\x06\x05\x1B0123456789abcdefAnn Example\x80", b"\x65slice"]),
+    );
+    let vvc = (
+        sized(&[b"\0\x39slice"]),
+        sized(&[
+            b"\0\xB9\x05\x1B0123456789abcdefAnn Example\x80",
+            b"\0\x39slice",
+        ]),
+    );
+    let av1 = (
+        b"\x32\x05frame".to_vec(),
+        b"\x2A\x0D\x06Ann Example\x80\x32\x05frame".to_vec(),
+    );
+    for (kind, config, (clean, user)) in [
+        (b"hvc1", hvcc(4, &[]), &hevc),
+        (b"hvt1", hvcc(4, &[]), &hevc),
+        (b"lhv1", lhvc(), &hevc),
+        (b"avc1", avcc(), &avc),
+        (b"vvc1", vvcc(), &vvc),
+        (b"av01", av1c(), &av1),
+    ] {
+        let what = show(*kind);
+        let iprp = iprp_of(&[config]);
+        // Whole, and with its lengths and the message in two extents.
+        for split in [None, Some(3), Some(20)] {
+            let photo = photo_with(&[(b"iden", b"i"), (kind, clean)], split, &iprp);
+            assert_eq!(strip_photo_details(&photo), Stripped::Clean, "{what}");
+            let photo = photo_with(&[(b"Exif", EXIF), (kind, clean)], split, &iprp);
+            assert_eq!(items(&removed(&photo))[&2].1, *clean, "{what}");
+            // The user data stays, since it's in the picture; the Exif goes.
+            let photo = photo_with(&[(b"iden", b"i"), (kind, user)], split, &iprp);
+            unreadable(&photo, &what);
+            let photo = photo_with(&[(b"Exif", EXIF), (kind, user)], split, &iprp);
+            let out = partly(&photo, &what);
+            assert_eq!(items(&out).len(), 1, "{what}: the Exif item goes");
+            assert_eq!(items(&out)[&2].1, *user, "{what}");
+        }
+        // Cut short, the bitstream can't be read to its end.
+        let cut = &clean[..clean.len() - 1];
+        let photo = photo_with(&[(b"Exif", EXIF), (kind, cut)], None, &iprp);
+        partly(&photo, &format!("{what}, cut short"));
+    }
+}
+
+#[test]
+fn image_meta_bmff_reads_a_coded_item_s_lengths_as_its_configuration_says() {
+    let item = |width: usize| {
+        let mut data = (HEVC_SLICE.len() as u64).to_be_bytes()[8 - width..].to_vec();
+        data.extend_from_slice(HEVC_SLICE);
+        data
+    };
+    let photo = |data: &[u8], props: &[Vec<u8>]| {
+        photo_with(&[(b"iden", b"i"), (b"hvc1", data)], None, &iprp_of(props))
+    };
+    for width in 1..=4 {
+        let own = hvcc(width as u8, &[]);
+        let clean = photo(&item(width), std::slice::from_ref(&own));
+        assert_eq!(strip_photo_details(&clean), Stripped::Clean, "{width}");
+        // Twice the same is no contradiction; two that differ are.
+        let twice = photo(&item(width), &[own.clone(), own.clone()]);
+        assert_eq!(strip_photo_details(&twice), Stripped::Clean, "{width}");
+        let other = hvcc(width as u8 % 4 + 1, &[]);
+        unreadable(&photo(&item(width), &[own, other]), "two length sizes");
+    }
+    unreadable(&photo(&item(4), &[]), "no configuration");
+    unreadable(&photo(&item(4), &[avcc()]), "another codec's configuration");
+    unreadable(
+        &photo_of(&[(b"iden", b"i"), (b"hvc1", &item(4))], None),
+        "no properties at all",
+    );
+}
+
+#[test]
+fn image_meta_bmff_user_data_in_a_configuration_is_not_checked_in_full() {
+    let data = sized(&[HEVC_SLICE]);
+    let items = [(b"Exif", EXIF), (b"hvc1", &data[..])];
+    let photo = photo_with(&items, None, &iprp_of(&[hvcc(4, &[b"\x40\x01VPS"])]));
+    removed(&photo);
+    let user = hvcc(4, &[b"\x40\x01VPS", HEVC_USER]);
+    let photo = photo_with(&items, None, &iprp_of(std::slice::from_ref(&user)));
+    partly(&photo, "user data in the hvcC");
+    // The same in a configuration no item has.
+    let photo = photo_with(
+        &[(b"Exif", EXIF), (b"iden", b"i")],
+        None,
+        &bx(b"iprp", &bx(b"ipco", &user)),
+    );
+    partly(&photo, "user data in an hvcC of no item");
+}
+
+#[test]
+fn image_meta_bmff_looks_into_a_coded_item_in_idat_and_a_thumbnail() {
+    // The grid's description in idat becomes an AV1 picture: a metadata OBU
+    // of a private type, then of mastering display, 6 bytes long.
+    let original = fixture("exif-in-idat.heic");
+    let grid = b"\0\0\0\x01\0\x80\0\x30";
+    let coded = patched(&original, b"grid", b"av01");
+    let private = patched(&coded, grid, b"\x2A\x06\x06Ann E");
+    let out = partly(&private, "a private OBU in idat");
+    assert!(!contains(&out, &gps_latitude()));
+    removed(&patched(&coded, grid, b"\x2A\x06\x02\0\0\0\0\x80"));
+
+    // The thumbnail's slice becomes an SEI unit. Its text isn't messages.
+    let original = fixture("thumbnail.heic");
+    let sei = patched(&original, b"\x26\x01HEVC-THUMB", b"\x4E\x01HEVC-THUMB");
+    partly(&sei, "an SEI in the thumbnail");
+}
+
+#[test]
+fn image_meta_bmff_coded_items_in_one_place_are_read_once() {
+    // Two items on the same bytes, longer than the file together: layers of
+    // one picture, or two equal tiles.
+    let long = [&b"\x26\x01"[..], &[b's'; 2000]].concat();
+    let short = b"\x26\x01tttttttttt";
+    let data = sized(&[&long, short]);
+    let iprp = iprp_of(&[hvcc(4, &[])]);
+    let photo = photo_with(&[(b"hvc1", &data), (b"hvc1", b"x")], None, &iprp);
+    let iloc = one(&meta_children(&photo), b"iloc").payload;
+    let mut shared = photo.clone();
+    shared.copy_within(iloc + 14..iloc + 22, iloc + 28);
+    let mdat = one(&top(&photo), b"mdat");
+    shared.pop();
+    let size = (mdat.end - mdat.start - 1) as u32;
+    shared[mdat.start..mdat.start + 4].copy_from_slice(&size.to_be_bytes());
+    assert_eq!(strip_photo_details(&shared), Stripped::Clean);
+
+    // User data in it is found all the same.
+    let user = patched(&shared, short, b"\x4E\x01\x05\x070123456\x80");
+    unreadable(&user, "user data in a shared place");
+
+    // In places that overlap but differ, each is read: up to the file's
+    // length, as for JPEG items.
+    let whole = u32::from_be_bytes(shared[iloc + 32..iloc + 36].try_into().unwrap());
+    shared[iloc + 32..iloc + 36].copy_from_slice(&(whole - 16).to_be_bytes());
+    unreadable(&shared, "most of the same picture twice");
+}
+
+/// An `infe` box: version 2 with a 16-bit ID or 3 with a 32-bit one, its
+/// flags' last byte, and what comes after the type.
+fn infe(version: u8, flags: u8, id: u8, kind: &[u8; 4], tail: &[u8]) -> Vec<u8> {
+    let mut payload = vec![version, 0, 0, flags];
+    if version == 3 {
+        payload.extend_from_slice(&[0, 0]);
+    }
+    payload.extend_from_slice(&[0, id, 0, 0]);
+    payload.extend_from_slice(kind);
+    payload.extend_from_slice(tail);
+    bx(b"infe", &payload)
+}
+
+/// A photo of a `grid` in mdat, an `iden` in idat and an Exif when `exif`,
+/// with `tail` after the first two's types.
+fn named(version: u8, iinf_version: u8, tail: &[u8], exif: bool) -> Vec<u8> {
+    let mut entries = vec![
+        infe(version, 0, 1, b"grid", tail),
+        infe(version, 1, 2, b"iden", tail),
+    ];
+    if exif {
+        entries.insert(0, infe(version, 0, 3, b"Exif", tail));
+    }
+    let mut iinf = if iinf_version == 0 {
+        vec![]
+    } else {
+        vec![0, 0]
+    };
+    iinf.extend_from_slice(&[0, entries.len() as u8]);
+    iinf.extend(entries.concat());
+    let meta = |mdat: usize| {
+        // Version 1, one extent each: ID, method, data reference.
+        let mut iloc = vec![0x44, 0, 0, 2 + u8::from(exif)];
+        let mut entry = |id: u8, method: u8, at: usize, len: usize| {
+            iloc.extend_from_slice(&[0, id, 0, method, 0, 0, 0, 1]);
+            iloc.extend_from_slice(&(at as u32).to_be_bytes());
+            iloc.extend_from_slice(&(len as u32).to_be_bytes());
+        };
+        if exif {
+            entry(3, 0, mdat, EXIF.len());
+        }
+        entry(1, 0, mdat + if exif { EXIF.len() } else { 0 }, 8);
+        entry(2, 1, 0, 4);
+        let children = [
+            full(b"iinf", iinf_version, &iinf),
+            full(b"iloc", 1, &iloc),
+            bx(b"idat", b"iden"),
+        ];
+        full(b"meta", 0, &children.concat())
+    };
+    let mdat = FTYP_HEIC.len() + meta(0).len() + 8;
+    let data = [if exif { EXIF } else { &[] }, b"the grid"].concat();
+    [FTYP_HEIC.to_vec(), meta(mdat), bx(b"mdat", &data)].concat()
+}
+
+#[test]
+fn image_meta_bmff_items_lose_their_names() {
+    // The name is what an editor, or a person, called the item: with 70 KB
+    // of it, and bytes after its NUL or none.
+    let long = [&[b'n'; 70_000][..], b"\0"].concat();
+    for tail in [
+        &b"Jane Doe, Lisbon\0"[..],
+        b"\0Jane D",
+        b"a\0Jane\0",
+        b"Jane Doe, no NUL",
+        &long,
+    ] {
+        for (version, iinf_version) in [(2, 0), (2, 1), (3, 0), (3, 1)] {
+            let what = format!("{} {version} {iinf_version}", tail.len());
+            let plain = named(version, iinf_version, b"\0", false);
+            assert_eq!(strip_photo_details(&plain), Stripped::Clean, "{what}");
+            for exif in [false, true] {
+                let photo = named(version, iinf_version, tail, exif);
+                assert_eq!(photo_details_status(&photo), PhotoDetails::Has, "{what}");
+                // The bytes of a photo with no names and no Exif: every
+                // offset moved, and the hidden flag kept.
+                assert!(removed(&photo) == plain, "{what} {exif}");
+            }
+        }
+    }
+}
+
+#[test]
+fn image_meta_bmff_an_entry_with_no_name_at_all_never_grows() {
+    let photo = named(2, 0, b"", false);
+    assert_eq!(strip_photo_details(&photo), Stripped::Clean);
+}
+
+#[test]
+fn image_meta_bmff_an_unknown_item_loses_its_name_and_keeps_its_content_type() {
+    let photo = |kind: &[u8; 4], tail: &[u8]| {
+        let entries = [infe(2, 0, 1, b"Exif", b"\0"), infe(2, 0, 2, kind, tail)];
+        let mut children = full(b"iinf", 0, &[&[0, 2][..], &entries.concat()].concat());
+        let mut iloc = vec![0x44, 0, 0, 2];
+        for (id, at) in [(1, 0), (2, 4)] {
+            iloc.extend_from_slice(&[0, id, 0, 1, 0, 0, 0, 1, 0, 0, 0, at, 0, 0, 0, 4]);
+        }
+        children.extend(full(b"iloc", 1, &iloc));
+        children.extend(bx(b"idat", b"exifdata"));
+        [FTYP_HEIC.to_vec(), full(b"meta", 0, &children)].concat()
+    };
+    for (kind, tail, kept) in [
+        (
+            b"mime",
+            &b"Jane\0text/plain\0gzip\0"[..],
+            &b"mime\0text/plain\0gzip\0"[..],
+        ),
+        (b"uri ", b"Jane\0urn:example:a\0", b"uri \0urn:example:a\0"),
+        (b"zzzz", b"Jane\0Doe", b"zzzz\0"),
+    ] {
+        let out = partly(&photo(kind, tail), &show(*kind));
+        let iinf = one(&meta_children(&out), b"iinf");
+        assert!(
+            out[iinf.payload..iinf.end].ends_with(kept),
+            "{}",
+            show(*kind)
+        );
+        assert!(!contains(&out, b"Jane") && !contains(&out, b"Doe"));
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_property_of_an_unknown_kind_is_not_checked_in_full() {
+    let original = fixture("gps-xmp.heic");
+    let stripped = removed(&original);
+    // Written text, times, anything, and the case of a known type changed.
+    for kind in [
+        b"udes", b"altt", b"uuid", b"itai", b"taic", b"crtt", b"mdft", b"jpgC", b"j2kH", b"evcC",
+        b"zzzz", b"IROT", b"free", b"skip",
+    ] {
+        let out = partly(&patched(&original, b"irot", kind), &show(*kind));
+        assert_no_details(&out);
+        assert!(out == patched(&stripped, b"irot", kind), "{}", show(*kind));
+    }
+    // Nothing to take out beside it.
+    unreadable(&patched(&stripped, b"irot", b"udes"), "a description alone");
+    // One that no item has.
+    let photo = |iprp: &[u8]| photo_with(&[(b"Exif", EXIF), (b"iden", b"i")], None, iprp);
+    let ipco = |prop: &[u8]| bx(b"ipco", prop);
+    let text = bx(b"altt", b"\0\0\0\0Ann Example\0en\0");
+    partly(&photo(&bx(b"iprp", &ipco(&text))), "an altt of no item");
+}
+
+#[test]
+fn image_meta_bmff_empty_padding_between_properties_is_no_detail() {
+    let photo =
+        |prop: Vec<u8>| photo_with(&[(b"Exif", EXIF), (b"iden", b"i")], None, &iprp_of(&[prop]));
+    for kind in [b"free", b"skip"] {
+        removed(&photo(bx(kind, &[0; 8])));
+        removed(&photo(bx(kind, &[])));
+        partly(&photo(bx(kind, b"\0\0Ann Example")), &show(*kind));
+    }
+    partly(&photo(bx(b"zzzz", &[0; 8])), "zeros of an unknown kind");
+}
+
+#[test]
+fn image_meta_bmff_property_containers_hold_one_ipco_and_associations() {
+    let ispe = full(b"ispe", 0, &[0; 8]);
+    let ipco = bx(b"ipco", &ispe);
+    let ipma = full(b"ipma", 0, &[0, 0, 0, 1, 0, 2, 1, 1]);
+    let extra = bx(b"abcd", b"Ann Example");
+    let photo = |parts: &[&[u8]]| {
+        let iprp = bx(b"iprp", &parts.concat());
+        photo_with(&[(b"Exif", EXIF), (b"iden", b"i")], None, &iprp)
+    };
+    removed(&photo(&[&ipco, &ipma]));
+    removed(&photo(&[&bx(b"ipco", &[]), &full(b"ipma", 0, &[0; 4])]));
+    partly(&photo(&[&extra, &ipco, &ipma]), "a box before the ipco");
+    partly(&photo(&[&ipco, &ipma, &extra]), "a box after the ipma");
+    partly(&photo(&[&ipco, &ipco, &ipma]), "two ipco");
+}
+
+#[test]
+fn image_meta_bmff_an_hdr_photo_with_a_gain_map_strips() {
+    // A tone-mapped image (tmap) of an AV1 picture and its gain map, with
+    // the light, colour and auxiliary properties such a photo has.
+    let props = [
+        av1c(),
+        full(b"ispe", 0, &[0, 0, 0, 64, 0, 0, 0, 48]),
+        full(b"pixi", 0, &[3, 10, 10, 10]),
+        bx(b"colr", b"nclx\0\x09\0\x10\0\x09\x80"),
+        bx(b"clli", &[3, 232, 1, 144]),
+        bx(b"mdcv", &[0; 24]),
+        full(b"auxC", 0, b"urn:com:photo:aux:hdrgainmap\0"),
+    ];
+    let photo = photo_with(
+        &[
+            (b"Exif", EXIF),
+            (b"av01", b"\x32\x05frame"),
+            (b"tmap", &[0; 62]),
+        ],
+        None,
+        &iprp_of(&props),
+    );
+    let out = removed(&photo);
+    assert_eq!(items(&out).len(), 2);
+    assert_eq!(properties(&out).0, bx(b"ipco", &props.concat()));
 }
 
 #[test]
@@ -954,7 +1351,7 @@ fn image_meta_bmff_bytes_no_item_claims_are_unreadable() {
 }
 
 #[test]
-fn image_meta_bmff_metadata_tracks_and_descriptions_are_unreadable() {
+fn image_meta_bmff_metadata_tracks_and_unknown_boxes_are_unreadable() {
     // A timed metadata track: a location for every frame.
     let original = fixture("sequence.heic");
     let mut bytes = original.clone();
@@ -962,14 +1359,8 @@ fn image_meta_bmff_metadata_tracks_and_descriptions_are_unreadable() {
     bytes[hdlr..hdlr + 4].copy_from_slice(b"meta");
     unreadable(&bytes, "a timed metadata track");
 
-    // A user description property: written text.
-    let original = fixture("gps-xmp.heic");
-    let mut bytes = original.clone();
-    let irot = at(&original, b"irot");
-    bytes[irot..irot + 4].copy_from_slice(b"udes");
-    unreadable(&bytes, "a user description");
-
     // A box this doesn't know, in meta and in a sample table.
+    let original = fixture("gps-xmp.heic");
     let mut bytes = original.clone();
     let iref = one(&meta_children(&original), b"iref");
     bytes[iref.start + 4..iref.start + 8].copy_from_slice(b"abcd");
