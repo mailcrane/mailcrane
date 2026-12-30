@@ -1,5 +1,6 @@
 package app.mailcrane.ui.conversation
 
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
@@ -12,8 +13,8 @@ import org.junit.Test
  * a decrypted part composed again after a restore, and gives up when it doesn't come back.
  */
 class ConversationSaveAsTest {
-    private val first: CardSave = { _, _ -> }
-    private val second: CardSave = { _, _ -> }
+    private val first: CardSave = { _, _ -> Job().apply { complete() } }
+    private val second: CardSave = { _, _ -> Job().apply { complete() } }
 
     @Test
     fun aRegisteredCardIsFoundByItsMessage() {

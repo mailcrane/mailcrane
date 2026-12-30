@@ -165,6 +165,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -174,10 +175,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -1333,6 +1338,8 @@ fun ConversationContent(
     older: OlderMessages = OlderMessages(),
     /** "Show older messages" tapped (#2931). */
     onShowOlder: () -> Unit = {},
+    /** The message whose card a save-as result waits for, brought on screen (#2958); else null. */
+    cardToShow: Long? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()

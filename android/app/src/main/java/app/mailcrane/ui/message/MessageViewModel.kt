@@ -1777,9 +1777,9 @@ class MessageViewModel
             dir: java.io.File,
             target: SaveTarget,
             afterUnlock: Boolean,
-        ) {
+        ): Job {
             val generation = openGeneration.get()
-            viewModelScope.launch {
+            return viewModelScope.launch {
                 // The document is the prompt's once it's asked for: its answer removes it or saves again.
                 var kept = false
                 try {
