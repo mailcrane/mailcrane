@@ -16,6 +16,7 @@ Paths are `<trusted>/qa/<name>.ps1` and `<trusted>/<name>.ps1`, as in [fleet.md]
 - `dev-mail-move.ps1`: moves the dev-mail messages whose subject holds the text given from one folder to another, on the server (#3104).
 - `dev-mail-thread.ps1`: puts N synthetic messages, some unseen, into one thread of the Inbox (#2948).
 - `device-state.ps1`: reboots the emulator, forces Doze, reads the app's notification and service state (#3044).
+- `fill-storage.ps1`: fills the emulator's /data to a chosen free space, for "storage full" checks (#3246). Run it with `-Undo` before any install and before the session ends: a full /data can stop the app, `adb install` and the dev-mail state, and `teardown.ps1` doesn't remove the filler.
 - `foreground.ps1`: asserts the debug app is in the foreground before any tap or text (#722).
 - `install-main.ps1`: installs main's newest debug APK, for a device check after a merge (#2884).
 - `install-pr.ps1`: installs a PR's debug APK from the CI run for its current head (#722).
