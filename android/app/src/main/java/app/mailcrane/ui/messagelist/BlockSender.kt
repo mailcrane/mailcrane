@@ -57,6 +57,12 @@ data class BlockedUndo(
     val display: String,
 )
 
+/** Whether [choice] is this sender or their domain, with no message that isn't among theirs. */
+internal fun BlockCandidate.offers(choice: BlockChoice): Boolean =
+    choice.accountId == accountId &&
+        choice.value == (if (choice.kind == BlockedSenderKind.DOMAIN) domain else address) &&
+        messageIds.containsAll(choice.messageIds)
+
 /** The offer's block part for [choices], which the core [applied]; [candidates] give the name to show. */
 internal fun blockedUndo(
     applied: BlockApplied,
@@ -133,7 +139,7 @@ internal fun ViewModel.undoBlocked(
 
 /**
  * [candidates] as they were when the sheet opened: a sync may read them again meanwhile (#3025), and the rows must not
- * change under a finger, nor the sheet close and come back. The core refuses if the messages changed since.
+ * change under a finger, nor the sheet close and come back. Blocking is refused if what is selected, or a message, changed since.
  */
 @Composable
 internal fun rememberOffered(candidates: List<BlockCandidate>): List<BlockCandidate> {

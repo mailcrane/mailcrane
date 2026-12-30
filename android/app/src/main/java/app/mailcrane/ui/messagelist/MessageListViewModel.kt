@@ -248,10 +248,13 @@ class MessageListViewModel
          */
         val deletedForGood = PendingEvents<Int>()
 
-        private val _blockCandidates = MutableStateFlow<List<BlockCandidate>>(emptyList())
+        /** The senders last read, with the selection they were read for: another selection isn't offered them. */
+        private val blockRead = MutableStateFlow<Pair<BulkSelection, List<BlockCandidate>>?>(null)
 
-        /** Whom "Block sender" offers for the selection (#3025); empty hides it. */
-        val blockCandidates: StateFlow<List<BlockCandidate>> = _blockCandidates.asStateFlow()
+        /** Whom "Block sender" offers for the selection (#3025); empty hides it, also until a new one is read. */
+        val blockCandidates: StateFlow<List<BlockCandidate>> =
+            combine(_state, blockRead) { _, _ -> offeredToBlock() }
+                .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
         /** Counts up when the selection's messages may have changed, so [blockCandidates] are read again. */
         private val blockStale = MutableStateFlow(0)
@@ -728,23 +731,37 @@ class MessageListViewModel
         suspend fun followBlockCandidates() {
             val selections = _state.map { currentSelection() }.distinctUntilChanged()
             combine(selections, blockStale) { selection, _ -> selection }.conflate().collect { selection ->
-                _blockCandidates.value =
-                    try {
-                        selection?.let { core.blockCandidates(it) }.orEmpty()
-                    } catch (_: BlockFailure) {
-                        emptyList()
+                blockRead.value =
+                    selection?.let {
+                        try {
+                            it to core.blockCandidates(it)
+                        } catch (_: BlockFailure) {
+                            null
+                        }
                     }
             }
         }
 
+        /** The senders read for what is selected now; none while its own read is still running. */
+        private fun offeredToBlock(): List<BlockCandidate> =
+            blockRead.value
+                ?.takeIf { (selection, _) -> selection == currentSelection() }
+                ?.second
+                .orEmpty()
+
         /**
          * Blocks [choices] and moves their selected messages to Trash, with one Undo for both, then ends selection
-         * (#3025). When the core refuses, nothing changed: it says why and the selection stays.
+         * (#3025). When the core refuses, nothing changed: it says why and the selection stays. The same when a
+         * choice isn't on offer for the selection any more, as an open sheet keeps the senders it opened with.
          */
         fun block(choices: List<BlockChoice>) {
             if (blocking || choices.isEmpty()) return
+            val candidates = offeredToBlock()
+            if (!choices.all { choice -> candidates.any { it.offers(choice) } }) {
+                notices.post(R.string.block_sender_messages_gone)
+                return
+            }
             blocking = true
-            val candidates = _blockCandidates.value
             viewModelScope.launch {
                 try {
                     // Before the call, as for bulk actions: the core's hold starts inside it.

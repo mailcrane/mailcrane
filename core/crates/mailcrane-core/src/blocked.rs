@@ -20,6 +20,7 @@ use crate::actions::{
     MAX_BULK,
 };
 use crate::events::EventListener;
+use crate::links::check::{imitates_latin, one_script_per_label};
 use mailcrane_store::TrustKind;
 use mailcrane_store::{
     AccountId, BlockInsert, FolderRole, MessageId, RuleCondition, Store, StoreError,
@@ -466,14 +467,21 @@ fn take_back(
 }
 
 /// An entry as the user reads it: the domain in Unicode, but only when that
-/// normalises back to the same entry; else as stored. Bidi, control and
+/// normalises back to the same entry and can't pass for a Latin name, as for
+/// links ([`crate::links`]); else as stored (`xn--`). Bidi, control and
 /// invisible characters never normalise, so none is shown.
 pub fn display(kind: BlockKind, value: &str) -> String {
-    let unicode = match value.rsplit_once('@') {
-        Some((local, domain)) => {
-            format!("{local}@{}", url::quirks::domain_to_unicode(domain))
-        }
-        None => url::quirks::domain_to_unicode(value),
+    let (local, domain) = match value.rsplit_once('@') {
+        Some((local, domain)) => (Some(local), domain),
+        None => (None, value),
+    };
+    let host = url::quirks::domain_to_unicode(domain);
+    if !one_script_per_label(&host) || imitates_latin(&host) {
+        return value.to_owned();
+    }
+    let unicode = match local {
+        Some(local) => format!("{local}@{host}"),
+        None => host,
     };
     if normalize(kind, &unicode).as_deref() == Some(value) {
         unicode

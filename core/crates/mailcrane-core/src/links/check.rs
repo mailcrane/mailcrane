@@ -476,7 +476,7 @@ fn script_of(c: char) -> Script {
 /// under an ASCII top-level domain. A host under its own script's domain
 /// (`пример.рф`) or in a script without Latin lookalikes (`例え.jp`) is not
 /// one.
-fn imitates_latin(host: &str) -> bool {
+pub(crate) fn imitates_latin(host: &str) -> bool {
     let mut labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
     let Some(tld) = labels.pop() else {
         return false;
@@ -495,7 +495,7 @@ fn imitates_latin(host: &str) -> bool {
 
 /// Whether every label of `host` is written in a single script. ASCII
 /// digits and `-` go with any script; an unknown script counts as mixed.
-fn one_script_per_label(host: &str) -> bool {
+pub(crate) fn one_script_per_label(host: &str) -> bool {
     host.split('.').all(|label| {
         let mut seen: Option<Script> = None;
         for c in label.chars().filter(|c| !c.is_ascii_digit() && *c != '-') {

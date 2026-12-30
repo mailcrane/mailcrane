@@ -744,3 +744,29 @@ fn an_entry_is_shown_in_unicode_only_when_it_reads_back() {
         assert_eq!(display(kind, value), want);
     }
 }
+
+/// Two rows that look the same must not be two senders: a domain that can
+/// pass for a Latin one is shown as mail carries it.
+#[test]
+fn a_lookalike_domain_is_shown_as_stored() {
+    for (unicode, shown_in_unicode) in [
+        // Cyrillic a in a Latin word.
+        ("ex\u{430}mple.com", false),
+        // All Cyrillic, reads "apple".
+        ("\u{430}\u{440}\u{440}\u{4cf}\u{435}.example", false),
+        ("b\u{fc}cher.example", true),
+        (
+            "\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}.\u{440}\u{444}",
+            true,
+        ),
+    ] {
+        let stored = normalize(BlockKind::Domain, unicode).expect("a domain");
+        assert!(stored.contains("xn--"), "{stored}");
+        let want = if shown_in_unicode { unicode } else { &stored };
+        assert_eq!(display(BlockKind::Domain, &stored), want);
+        assert_eq!(
+            display(BlockKind::Address, &format!("a@{stored}")),
+            format!("a@{want}")
+        );
+    }
+}

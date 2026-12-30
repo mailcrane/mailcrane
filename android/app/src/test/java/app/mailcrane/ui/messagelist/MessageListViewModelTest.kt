@@ -279,6 +279,7 @@ private class FakeMailbox(
     /** #3025: what "Block sender" offers and answers. */
     var candidates: List<BlockCandidate> = emptyList()
     val candidateReads = mutableListOf<BulkSelection>()
+    var candidateGate: CompletableDeferred<Unit>? = null
     val blockCalls = mutableListOf<List<BlockChoice>>()
     var blockFailure: BlockFailure? = null
     var blockGate: CompletableDeferred<Unit>? = null
@@ -289,7 +290,9 @@ private class FakeMailbox(
 
     override suspend fun blockCandidates(selection: BulkSelection): List<BlockCandidate> {
         candidateReads += selection
-        return candidates
+        val answer = candidates
+        candidateGate?.await()
+        return answer
     }
 
     override suspend fun blockSenders(choices: List<BlockChoice>): BlockApplied {
@@ -1960,6 +1963,45 @@ class MessageListViewModelTest {
             vm.clearSelection()
             assertTrue("nobody to block", vm.blockCandidates.value.isEmpty())
             assertEquals("nothing read without a selection", reads, core.candidateReads.size)
+        }
+
+    /** #3238 review: until the new selection is read, the old one's senders must be neither offered nor blocked. */
+    @Test
+    fun aDeselectedSenderIsNeitherOfferedNorBlockedWhileTheNewReadRuns() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = blockingList(core)
+            core.candidates = listOf(ANN, BOB)
+            vm.toggleMessage(1)
+            assertEquals(listOf(ANN, BOB), vm.blockCandidates.value)
+            val blockBob = BlockChoice(1, BlockedSenderKind.ADDRESS, "bob@example.com", listOf(1L))
+
+            core.candidates = listOf(ANN)
+            core.candidateGate = CompletableDeferred()
+            vm.toggleMessage(1)
+            assertTrue("not offered", vm.blockCandidates.value.isEmpty())
+            vm.block(listOf(BLOCK_ANN, blockBob))
+            assertEquals(R.string.block_sender_messages_gone, vm.notices.first())
+
+            core.candidateGate?.complete(Unit)
+            assertEquals(listOf(ANN), vm.blockCandidates.value)
+            // A sheet opened before still lists Bob.
+            vm.block(listOf(BLOCK_ANN, blockBob))
+            assertTrue("nobody blocked", core.blockCalls.isEmpty())
+            assertTrue("still selected", vm.state.value.selecting)
+            vm.block(listOf(BLOCK_ANN))
+            assertEquals(listOf(listOf(BLOCK_ANN)), core.blockCalls)
+        }
+
+    /** A re-read of the same selection keeps its senders on offer meanwhile. */
+    @Test
+    fun aReReadOfTheSameSelectionKeepsTheOffer() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = blockingList(core)
+            core.candidateGate = CompletableDeferred()
+            core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+            assertEquals(listOf(ANN), vm.blockCandidates.value)
         }
 
     /** A sync can add or remove messages of a selected conversation: "Try again" must not send the old ones. */

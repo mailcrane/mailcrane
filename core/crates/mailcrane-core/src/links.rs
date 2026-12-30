@@ -1,7 +1,7 @@
 //! Removing tracking parameters from links before they are opened, and
 //! showing where a link really goes.
 
-mod check;
+pub(crate) mod check;
 mod params;
 
 pub use check::{check_link, check_tapped_link, link_text_for, LinkCheck, LinkWarning};
