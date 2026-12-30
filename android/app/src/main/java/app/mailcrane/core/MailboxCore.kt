@@ -23,7 +23,7 @@ import java.util.concurrent.CopyOnWriteArraySet
  * Reading and syncing mail through the core. An interface so view models can be tested with a fake.
  * Every call runs off the main thread. Sync calls throw [SyncFailure] when they fail.
  */
-interface MailboxCore {
+interface MailboxCore : BlockCore {
     /** Core events (messages or folders changed, sync errors) for as long as the flow is collected. */
     val events: Flow<CoreEvent>
 
@@ -616,6 +616,28 @@ class UniffiMailboxCore(
 
     override suspend fun undoBulk(messageIds: List<Long>): BulkUndo =
         withContext(io) { engine.undoBulkAction(messageIds) }
+
+    override suspend fun blockCandidates(selection: BulkSelection): List<BlockCandidate> =
+        withContext(io) { blockCandidates(dbPath, selection) }
+
+    override suspend fun blockSenders(choices: List<BlockChoice>): BlockApplied {
+        val applied = withContext(io) { engine.blockSenders(choices) }
+        applied.accountIds.forEach { replaySoon(it, UNDO_HOLD_MS + HOLD_SLACK_MS) }
+        return applied
+    }
+
+    override suspend fun undoBlock(applied: BlockApplied): BlockUndone =
+        withContext(io) {
+            undoBlockSteps(applied, engine::undoBulkAction) { unblockSender(dbPath, it.accountId, it.kind, it.value) }
+        }
+
+    override suspend fun blockAgain(
+        accountId: Long,
+        entry: BlockedSenderInfo,
+    ) {
+        // No messages to move, so it needs no Trash and queues nothing.
+        withContext(io) { engine.blockSender(accountId, entry.kind, entry.value, emptyList()) }
+    }
 
     override suspend fun pendingColourNotices(): List<Long> = withContext(io) { engine.pendingColourNotices() }
 

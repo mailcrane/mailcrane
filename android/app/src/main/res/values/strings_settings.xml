@@ -161,6 +161,28 @@
     <string name="settings_trusted_images_undo">Undo</string>
     <!-- #2024: when Undo couldn't add the sender back. %1$s: the address or domain -->
     <string name="settings_trusted_images_undo_failed">Couldn’t add %1$s back.</string>
+    <!-- #3025: the page listing every account's blocked senders, its row on Privacy & security and its search result. -->
+    <string name="settings_blocked_senders_title">Blocked senders</string>
+    <!-- #3025: under the row that opens it. -->
+    <string name="settings_blocked_senders_summary">See and unblock senders whose mail goes to the Trash</string>
+    <!-- #3025: on the page when no sender is blocked, and above the list otherwise. -->
+    <string name="settings_blocked_senders_explain">Mail from blocked senders goes to the Trash without a notification.</string>
+    <!-- #3025: under one of several accounts that blocks no sender. -->
+    <string name="settings_blocked_senders_none">No blocked senders</string>
+    <!-- #3025: under a blocked email address, and under a blocked domain. -->
+    <string name="settings_blocked_senders_address">Only this address</string>
+    <string name="settings_blocked_senders_domain">Everyone at this domain and its subdomains</string>
+    <!-- #3025: an entry's button, and what TalkBack reads for it. %1$s: the address or domain. -->
+    <string name="settings_blocked_senders_unblock">Unblock</string>
+    <string name="settings_blocked_senders_unblock_one">Unblock %1$s</string>
+    <!-- #3025: the snackbar after Unblock, beside Undo. %1$s: the address or domain. -->
+    <string name="settings_blocked_senders_unblocked">Unblocked %1$s</string>
+    <!-- #3025: errors on the page. %1$s: the address or domain. -->
+    <string name="settings_blocked_senders_unreadable">Couldn’t read the blocked senders.</string>
+    <string name="settings_blocked_senders_unblock_failed">Couldn’t unblock %1$s.</string>
+    <string name="settings_blocked_senders_undo_failed">Couldn’t block %1$s again.</string>
+    <!-- #3025: words that find Blocked senders in settings search, comma-separated. -->
+    <string name="search_syn_block">block, unblock, blacklist, spam, junk</string>
     <!-- Under a bundled dataset's name, such as Public Suffix List (#1655). %1$s: its version, a date or a commit; %2$s: its licence, such as MPL-2.0 -->
     <string name="about_licence_data">Data %1$s · %2$s</string>
     <!-- Above a licence text, before the web address where the library or data can be obtained (shown after it, left to right) -->

@@ -2,6 +2,7 @@
 //! mail from the address or domain, on every account type. The core holds
 //! the rules (`mailcrane_core::blocked`); the app passes what the user chose.
 
+use crate::actions::{expand, ActionFailure, BulkSelection};
 use crate::sync::{ListenerAdapter, SyncEngine};
 use mailcrane_core::actions;
 use mailcrane_core::blocked::{self, BlockError};
@@ -40,6 +41,8 @@ pub struct BlockedSenderInfo {
     pub kind: BlockedSenderKind,
     /// Lower case; a domain as A-labels (`xn--…`).
     pub value: String,
+    /// `value` as the user reads it: the domain in Unicode when that is safe.
+    pub display: String,
     /// Unix seconds.
     pub created_at: i64,
 }
@@ -62,6 +65,9 @@ pub enum BlockFailure {
     /// The account already has 2,000 blocked senders.
     #[error("too many blocked senders")]
     TooMany,
+    /// The account has no Trash folder to move the messages to.
+    #[error("the account has no Trash folder")]
+    NoTrash,
     /// A chosen message is gone, or belongs to another account or folder.
     #[error("the chosen messages can't be moved")]
     Messages,
@@ -74,10 +80,90 @@ impl From<BlockError> for BlockFailure {
             BlockError::OwnAddress => Self::OwnAddress,
             BlockError::SharedDomain => Self::SharedDomain,
             BlockError::TooMany => Self::TooMany,
+            BlockError::NoTrash => Self::NoTrash,
             BlockError::OtherAccount | BlockError::Action(_) => Self::Messages,
             BlockError::Store(_) => Self::Storage,
         }
     }
+}
+
+/// A sender the chosen messages offer to block (#3025).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BlockCandidate {
+    pub account_id: i64,
+    /// The From address, normalised; never the display name.
+    pub address: String,
+    /// `address` as the user reads it, an IDN domain in Unicode.
+    pub address_display: String,
+    /// Its domain, or `None` for one many people share: only the address
+    /// can be blocked then.
+    pub domain: Option<String>,
+    pub domain_display: Option<String>,
+    /// The chosen messages from this sender.
+    pub message_ids: Vec<i64>,
+}
+
+/// One entry to block, with the messages to move to the Trash.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BlockChoice {
+    pub account_id: i64,
+    pub kind: BlockedSenderKind,
+    pub value: String,
+    pub message_ids: Vec<i64>,
+}
+
+/// An entry [`SyncEngine::block_senders`] added.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BlockedEntry {
+    pub account_id: i64,
+    pub kind: BlockedSenderKind,
+    pub value: String,
+}
+
+/// What [`SyncEngine::block_senders`] did. Undo it with
+/// [`SyncEngine::undo_bulk_action`] of `message_ids`, then [`unblock_sender`]
+/// for each entry in `added`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BlockApplied {
+    /// Accounts whose queue to replay after the Undo window.
+    pub account_ids: Vec<i64>,
+    /// The messages that moved to the Trash.
+    pub message_ids: Vec<i64>,
+    /// The new entries; one blocked before isn't among them.
+    pub added: Vec<BlockedEntry>,
+    /// Messages left where they are because a snooze is ending right now.
+    pub skipped_waking: u32,
+}
+
+/// The senders of the selected messages and conversations, each once per
+/// account. Empty when "Block sender" isn't offered: no message has a From
+/// address that can be blocked, or there are more than 20 senders.
+#[uniffi::export]
+pub fn block_candidates(
+    db_path: String,
+    selection: BulkSelection,
+) -> Result<Vec<BlockCandidate>, BlockFailure> {
+    let store = open(&db_path)?;
+    let ids = match expand(&store, selection) {
+        Ok(ids) => ids,
+        Err(ActionFailure::TooMany) => return Ok(Vec::new()),
+        Err(_) => return Err(BlockFailure::Storage),
+    };
+    let found = blocked::candidates(&store, &ids).map_err(|_| BlockFailure::Storage)?;
+    Ok(found
+        .into_iter()
+        .map(|c| BlockCandidate {
+            account_id: c.account.0,
+            address_display: blocked::display(blocked::BlockKind::Address, &c.address),
+            address: c.address,
+            domain_display: c
+                .domain
+                .as_deref()
+                .map(|d| blocked::display(blocked::BlockKind::Domain, d)),
+            domain: c.domain,
+            message_ids: c.messages.into_iter().map(|m| m.0).collect(),
+        })
+        .collect())
 }
 
 fn open(db_path: &str) -> Result<Store, BlockFailure> {
@@ -114,6 +200,46 @@ impl SyncEngine {
         )?;
         Ok(outcome.applied.filter(|a| a.queued).map(|a| a.account.0))
     }
+
+    /// Blocks every one of `choices` and moves their messages, from any
+    /// folders, to their account's Trash with Undo (#3025). All or nothing:
+    /// on a failure, [`BlockFailure::NoTrash`] included, nothing changed.
+    /// Replay [`BlockApplied::account_ids`] after the Undo window.
+    pub fn block_senders(&self, choices: Vec<BlockChoice>) -> Result<BlockApplied, BlockFailure> {
+        let store = self.open_store().map_err(|_| BlockFailure::Storage)?;
+        let choices: Vec<blocked::BlockChoice> = choices
+            .into_iter()
+            .map(|c| blocked::BlockChoice {
+                entry: blocked::BlockEntry {
+                    account: AccountId(c.account_id),
+                    kind: c.kind.into(),
+                    value: c.value,
+                },
+                messages: c.message_ids.into_iter().map(MessageId).collect(),
+            })
+            .collect();
+        let done = blocked::block_many(
+            &store,
+            &choices,
+            self.now(),
+            actions::undo_due(self.now_ms()),
+            &ListenerAdapter(self.listener.clone()),
+        )?;
+        Ok(BlockApplied {
+            account_ids: done.accounts.into_iter().map(|a| a.0).collect(),
+            message_ids: done.messages.into_iter().map(|m| m.0).collect(),
+            added: done
+                .added
+                .into_iter()
+                .map(|e| BlockedEntry {
+                    account_id: e.account.0,
+                    kind: e.kind.into(),
+                    value: e.value,
+                })
+                .collect(),
+            skipped_waking: u32::try_from(done.skipped_waking.len()).unwrap_or(u32::MAX),
+        })
+    }
 }
 
 /// Unblocks `value` on the account; mail already binned stays in the Trash.
@@ -147,6 +273,7 @@ pub fn list_blocked_senders(
         .into_iter()
         .map(|r| BlockedSenderInfo {
             kind: r.kind.into(),
+            display: blocked::display(r.kind, &r.value),
             value: r.value,
             created_at: r.created_at,
         })
@@ -192,6 +319,34 @@ mod tests {
             .expect("folder")
     }
 
+    fn store_message(path: &str, folder_id: FolderId, uid: u32, from: &str) -> i64 {
+        let store = Store::open(path).expect("store");
+        let id = store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id,
+                uid,
+                message_id_header: Some(format!("m{uid}@example.net")),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Hi".into(),
+                from_name: Some("Bea".into()),
+                from_addr: Some(from.into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1_000,
+                internal_date: 1_000,
+                size: 100,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: "Hello".into(),
+                attachment_names: None,
+            })
+            .expect("message");
+        id.0
+    }
+
     #[test]
     fn block_list_and_unblock() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -212,30 +367,8 @@ mod tests {
             .expect("account");
         let inbox = folder(&store, account, "INBOX", Some(FolderRole::Inbox));
         folder(&store, account, "Trash", Some(FolderRole::Trash));
-        let message = store
-            .upsert_message_header(&NewMessageHeader {
-                folder_id: inbox,
-                uid: 1,
-                message_id_header: Some("m1@example.net".into()),
-                in_reply_to: None,
-                references_json: "[]".into(),
-                thread_id: None,
-                subject: "Hi".into(),
-                from_name: Some("Bea".into()),
-                from_addr: Some("bea@example.net".into()),
-                to_json: "[]".into(),
-                cc_json: "[]".into(),
-                date: 1_000,
-                internal_date: 1_000,
-                size: 100,
-                flags: Flags::default(),
-                keywords_json: "[]".into(),
-                has_attachments: false,
-                snippet: "Hello".into(),
-                attachment_names: None,
-            })
-            .expect("message");
         drop(store);
+        let message = store_message(&path, inbox, 1, "bea@example.net");
         let engine = SyncEngine::new(path.clone(), std::sync::Arc::new(Quiet));
         let a = account.0;
 
@@ -310,7 +443,7 @@ mod tests {
                 a,
                 BlockedSenderKind::Address,
                 "bea@example.net".into(),
-                vec![message.0]
+                vec![message]
             ),
             Ok(Some(a)),
             "the chosen message's move is queued"
@@ -372,6 +505,63 @@ mod tests {
             unblock_sender(path.clone(), a, BlockedSenderKind::Domain, "".into()),
             Err(BlockFailure::Invalid)
         );
+
+        // #3025: what a selection offers, block all of it, and undo.
+        let mail = store_message(&path, inbox, 2, "x@news.b\u{fc}cher.example");
+        let selection = |ids: Vec<i64>| BulkSelection {
+            message_ids: ids,
+            folder_id: inbox.0,
+            thread_ids: vec![],
+        };
+        let offered = block_candidates(path.clone(), selection(vec![mail])).expect("offered");
+        assert_eq!(
+            offered,
+            [BlockCandidate {
+                account_id: a,
+                address: "x@news.xn--bcher-kva.example".into(),
+                address_display: "x@news.b\u{fc}cher.example".into(),
+                domain: Some("news.xn--bcher-kva.example".into()),
+                domain_display: Some("news.b\u{fc}cher.example".into()),
+                message_ids: vec![mail],
+            }]
+        );
+        let applied = engine
+            .block_senders(vec![BlockChoice {
+                account_id: a,
+                kind: BlockedSenderKind::Address,
+                value: "x@news.xn--bcher-kva.example".into(),
+                message_ids: vec![mail],
+            }])
+            .expect("blocked");
+        assert_eq!((applied.account_ids.len(), applied.added.len()), (1, 1));
+        assert_eq!(applied.message_ids, [mail]);
+        // Its Undo, from the calls there already are.
+        let undone = engine
+            .undo_bulk_action(applied.message_ids)
+            .expect("undone");
+        assert_eq!((undone.undone, undone.too_late), (1, 0));
+        for e in applied.added {
+            assert_eq!(
+                unblock_sender(path.clone(), e.account_id, e.kind, e.value),
+                Ok(true)
+            );
+        }
+        let left = list_blocked_senders(path.clone(), a).expect("list");
+        let idn = left
+            .iter()
+            .find(|b| b.kind == BlockedSenderKind::Domain)
+            .expect("the domain entry");
+        assert_eq!(idn.display, "b\u{fc}cher.example");
+        assert_eq!(left.len(), 2, "the undone one is gone");
+        unblock_sender(path.clone(), a, idn.kind, idn.value.clone()).expect("unblock");
+        // Undo of an unblock: blocked again with no message to move.
+        assert_eq!(
+            engine.block_sender(a, idn.kind, idn.value.clone(), vec![]),
+            Ok(None)
+        );
+        let again = list_blocked_senders(path.clone(), a).expect("list");
+        assert_eq!(again.last().map(|b| &b.value), Some(&idn.value));
+        assert_eq!(again.len(), 2);
         assert_eq!(is_blocked(path, a, "ann@example.org".into()), Ok(false));
     }
 }

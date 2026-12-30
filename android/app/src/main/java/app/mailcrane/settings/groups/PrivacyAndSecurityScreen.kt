@@ -49,6 +49,14 @@ internal fun PrivacyAndSecurityScreen(
             onClick = { onOpen(SettingsScreenId.TrustedImages) },
             modifier = Modifier.testTag("group-${SettingsScreenId.TrustedImages.name}"),
         )
+        Highlightable(listOf("blocked_senders")) {
+            OpeningRow(
+                title = stringResource(SettingsScreenId.BlockedSenders.title),
+                summary = stringResource(R.string.settings_blocked_senders_summary),
+                onClick = { onOpen(SettingsScreenId.BlockedSenders) },
+                modifier = Modifier.testTag("group-${SettingsScreenId.BlockedSenders.name}"),
+            )
+        }
         Highlightable(listOf("hide_content_outside_app")) {
             SwitchRow(
                 title = R.string.settings_hide_outside,

@@ -313,6 +313,10 @@ fun SettingsScreen(
                         TrustedImageSendersPage(accounts, onBack = back, key = TRUSTED_IMAGES_ALL)
                     }
                 },
+                // As the trusted senders' (#3025): read again each time it opens.
+                blockedSenders = { back ->
+                    PageViewModels(BLOCKED_SENDERS_PAGE) { BlockedSendersPage(accounts, onBack = back) }
+                },
                 // Only with the crypto flag on (#669): off, Advanced has no row and nothing opens the screen.
                 smimeCertificates =
                     if (CryptoUi.enabled) {
@@ -528,6 +532,7 @@ internal fun groupStatus(
         SettingsScreenId.Encryption,
         SettingsScreenId.PushWakeUps,
         SettingsScreenId.TrustedImages,
+        SettingsScreenId.BlockedSenders,
         SettingsScreenId.SmimeCertificates,
         SettingsScreenId.PgpKeys,
         SettingsScreenId.Top,

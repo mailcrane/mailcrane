@@ -77,6 +77,9 @@ class SelectionBarTest {
     private var width by mutableStateOf(411.dp)
     private var state by mutableStateOf(MessageListState(isLoading = false))
 
+    /** #3025: whether the selection has senders to block. */
+    private var canBlock by mutableStateOf(false)
+
     /** Each handler's name, once per call. */
     private val calls = mutableListOf<String>()
 
@@ -108,6 +111,11 @@ class SelectionBarTest {
                                 onMove = { calls += "move" },
                                 onColourFlags = { calls += "colours" },
                                 onSelectAll = { calls += "all" },
+                                onBlockSender =
+                                    {
+                                        calls += "block"
+                                        Unit
+                                    }.takeIf { canBlock },
                             ),
                         )
                     }
@@ -139,6 +147,19 @@ class SelectionBarTest {
     }
 
     private fun inMenu(label: String) = compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+
+    /** #3025: Block sender is in More only when the core offers somebody to block. */
+    @Test
+    fun blockSenderIsOfferedOnlyWithSendersToBlock() {
+        select(2)
+        show()
+        openMore()
+        assertFalse(inMenu(text(R.string.block_sender_action)))
+        canBlock = true
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.block_sender_action)).performClick()
+        assertEquals(listOf("block"), calls)
+    }
 
     /** Fails on main: six actions leave "1 selected" about 50 dp, so it reads "1 se…". */
     @Test
