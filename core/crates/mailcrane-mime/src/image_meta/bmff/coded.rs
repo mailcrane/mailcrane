@@ -259,14 +259,16 @@ fn sei_is_clean(codec: Codec, escaped: &[u8]) -> Option<bool> {
         let clean = match kind {
             4 => payload.starts_with(&HDR10_PLUS),
             5 => payload.starts_with(&X265_INFO),
-            // Buffering period, recovery point, film grain, tone mapping,
-            // frame packing, display orientation, mastering display, content
-            // light level, transfer characteristics, ambient viewing
-            // environment and content colour volume.
-            0 | 6 | 19 | 23 | 45 | 47 | 137 | 144 | 147 | 148 | 149 => true,
+            // Buffering period, film grain, frame packing, display
+            // orientation, mastering display, content light level, transfer
+            // characteristics, ambient viewing environment and content colour
+            // volume.
+            0 | 19 | 45 | 47 | 137 | 144 | 147 | 148 | 149 => true,
             // Picture timing (in H.264 it can hold a clock time), parameter
             // sets, decoding unit, picture hash and alpha channel.
             1 | 129 | 130 | 132 | 165 => codec != Codec::Avc,
+            // Recovery point and tone mapping, which are H.264's and H.265's.
+            6 | 23 => codec != Codec::Vvc,
             // Among the rest are a time code (136), labels (202) and nested
             // messages (30, 37 and 133), which this doesn't read.
             _ => false,

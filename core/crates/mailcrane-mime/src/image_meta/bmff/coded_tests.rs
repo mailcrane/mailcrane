@@ -135,6 +135,10 @@ fn image_meta_coded_leaves_hdr_and_encoder_settings_alone() {
         for kind in [1, 132] {
             assert_eq!(check(&[message(kind, &[0; 17])]), codec != Codec::Avc);
         }
+        // Recovery point and tone mapping are H.264's and H.265's.
+        for kind in [6, 23] {
+            assert_eq!(check(&[message(kind, &[0; 3])]), codec != Codec::Vvc);
+        }
         // Filler, a time code, labels and a type no one has defined.
         for kind in [3, 136, 202, 254] {
             assert!(!check(&[message(kind, b"Ann Example")]), "{codec:?} {kind}");
