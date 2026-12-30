@@ -1,0 +1,228 @@
+<#
+.SYNOPSIS
+Tests scripts/fleet/qa/fill-storage.ps1 (#3246) against a fake adb that keeps a fake /data of 1000 MB with 600 MB used:
+the argument checks, the emulator-only guard, the one fixed remote path, the fill, the dd fallback, reading df, -Undo.
+
+.EXAMPLE
+scripts/fleet/qa-fill-storage.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'qa\fill-storage.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "qa-fill-storage-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+function CheckRun($Run, [bool] $ok, [string] $what) {
+    Check $ok $what
+    if (-not $ok) { Write-Output "     exit $($Run.Code)"; Write-Output "     out: $($Run.Out)"; Write-Output "     log: $($Run.Log -join ' | ')" }
+}
+
+# Fake adb. FAKE_DISK holds one file per remote file (a / in its path is a !), whose text is its size in KB.
+# FAKE_USED: KB used by everything else. FAKE_PHONE, FAKE_OFFLINE: as in the other qa/ tests. FAKE_NO_FALLOCATE=1: not
+# found. FAKE_SHORT=n: a write ends up n KB smaller than asked. FAKE_DD_FULL=1: dd says No space left and exits 1.
+# FAKE_DF: the shape of df's answer. FAKE_DF_BREAK_AFTER=n: df fails from its call n+1 on. FAKE_RM_FAIL=1: rm does nothing.
+# FAKE_STAT_FAIL=1: stat gives no usable answer. FAKE_LEAK=n: n KB get used by others while the filler is removed.
+Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
+$all = $args -join ' '
+Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
+if ($args[0] -ne '-s') { [Console]::Error.WriteLine('no -s'); exit 1 }
+$rest = @($args | Select-Object -Skip 2)
+$j = $rest -join ' '
+$total = 1024000L
+$disk = $env:FAKE_DISK
+$usedFile = Join-Path $disk 'used'
+function Get-Local([string] $Remote) { Join-Path $disk ('f' + $Remote.Replace('/', '!')) }
+function Get-Free {
+    $u = [long](Get-Content -LiteralPath $usedFile)
+    foreach ($f in Get-ChildItem -LiteralPath $disk -Filter 'f!*') { $u += [long](Get-Content -LiteralPath $f.FullName) }
+    return $total - $u
+}
+function Write-Fake([string] $Remote, [long] $Kb) {
+    if ($env:FAKE_SHORT) { $Kb -= [long]$env:FAKE_SHORT }
+    Set-Content -LiteralPath (Get-Local $Remote) -Value $Kb
+}
+if ($rest[0] -eq 'get-state') { if ($env:FAKE_OFFLINE) { 'offline' } else { 'device' } }
+elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
+elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
+elseif ($j -eq 'shell df -k /data') {
+    $calls = @(Get-Content -LiteralPath $env:FAKE_LOG | Where-Object { $_ -match ' df -k ' }).Count
+    if ($env:FAKE_DF_BREAK_AFTER -and $calls -gt [int]$env:FAKE_DF_BREAK_AFTER) { 'df: broken'; exit 1 }
+    $free = Get-Free
+    $used = $total - $free
+    $h = 'Filesystem     1K-blocks    Used Available Use% Mounted on'
+    switch ("$env:FAKE_DF") {
+        'garbage' { 'nothing to read here' }
+        'nounit' { $h -replace '1K-blocks', 'Size'; "/dev/block/dm-5 $total $used $free 60% /data" }
+        'human' { $h; "/dev/block/dm-5 1.0G 600M 400M 60% /data" }
+        'nocolumn' { $h -replace 'Available', 'Whatever'; "/dev/block/dm-5 $total $used $free 60% /data" }
+        'root' { $h; "/dev/root $total $used $free 60% /" }
+        'twice' { $h; "/dev/block/dm-5 $total $used $free 60% /data"; "/dev/fuse $total $used 7 60% /data/media" }
+        'bind' { $h; "/dev/block/dm-5 $total $used $free 60% /data/user/0" }
+        'wrapped' { $h; '/dev/block/mapper/a-very-long-device-name'; "               $total $used $free 60% /data" }
+        '1M' { $h -replace '1K-blocks', '1M-blocks'; "/dev/block/dm-5 1000 $([math]::Ceiling($used / 1024)) $([math]::Floor($free / 1024)) 60% /data" }
+        default { $h; "/dev/block/dm-5 $total $used $free 60% /data" }
+    }
+}
+elseif ($rest[1] -eq 'fallocate' -and $rest[2] -eq '-l') {
+    if ($env:FAKE_NO_FALLOCATE) { [Console]::Error.WriteLine('/system/bin/sh: fallocate: inaccessible or not found'); exit 127 }
+    Write-Fake $rest[4] ([long]$rest[3] / 1024)
+}
+elseif ($rest[1] -eq 'timeout' -and $rest[3] -eq 'dd') {
+    $of = ($rest | Where-Object { $_ -like 'of=*' }).Substring(3)
+    $count = [long](($rest | Where-Object { $_ -like 'count=*' }).Substring(6))
+    Write-Fake $of ($count * 1024)
+    if ($env:FAKE_DD_FULL) { [Console]::Error.WriteLine("dd: ${of}: No space left on device"); exit 1 }
+}
+elseif ($rest[1] -eq 'stat') {
+    if ($env:FAKE_STAT_FAIL) { [Console]::Error.WriteLine('error: closed'); exit 1 }
+    $f = Get-Local $rest[4]
+    if (-not (Test-Path -LiteralPath $f)) { [Console]::Error.WriteLine("stat: '$($rest[4])': No such file or directory"); exit 1 }
+    [long](Get-Content -LiteralPath $f) * 1024
+}
+elseif ($rest[1] -eq 'rm') {
+    if (-not $env:FAKE_RM_FAIL) { Remove-Item -LiteralPath (Get-Local $rest[3]) -ErrorAction SilentlyContinue }
+    if ($env:FAKE_LEAK) { Set-Content -LiteralPath $usedFile -Value ([long](Get-Content -LiteralPath $usedFile) + [long]$env:FAKE_LEAK) }
+}
+else { [Console]::Error.WriteLine("unexpected: $j"); exit 1 }
+exit 0
+'@
+Set-Content -LiteralPath (Join-Path $dir 'adb.cmd') -Encoding ascii -Value @"
+@echo off
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0adb.ps1" %*
+exit /b %ERRORLEVEL%
+"@
+$env:QA_ADB = Join-Path $dir 'adb.cmd'
+
+$S = '127.0.0.1:5557'
+$Path = '/data/local/tmp/qa-fill-storage.bin'
+$FreeKb = (1000 - 600) * 1024
+$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK'
+$n = 0
+# -Filler puts a filler of that many KB there first; -Used sets the KB used by everything else.
+function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}, [long] $Filler = -1, [long] $Used = 614400, [string] $Disk = '') {
+    $script:n++
+    $work = Join-Path $dir "run$($script:n)"
+    New-Item -ItemType Directory -Force $work | Out-Null
+    $env:FAKE_LOG = Join-Path $work 'log.txt'
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    if (-not $Disk) {
+        $Disk = Join-Path $work 'disk'
+        New-Item -ItemType Directory -Force $Disk | Out-Null
+        Set-Content -LiteralPath (Join-Path $Disk 'used') -Value $Used
+        if ($Filler -ge 0) { Set-Content -LiteralPath (Join-Path $Disk ('f' + $Path.Replace('/', '!'))) -Value $Filler }
+    }
+    $env:FAKE_DISK = $Disk
+    foreach ($k in $fakes) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
+    $o = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @HelperArgs 2>&1
+    $code = $LASTEXITCODE
+    $log = @(Get-Content -LiteralPath $env:FAKE_LOG | Where-Object { $_ })
+    $files = @(Get-ChildItem -LiteralPath $Disk -Filter 'f!*')
+    $kb = 0L; foreach ($f in $files) { $kb += [long](Get-Content -LiteralPath $f.FullName) }
+    return [pscustomobject]@{ Code = $code; Out = (@($o) -join "`n"); Log = $log; Disk = $Disk; Files = $files.Count; FillerKb = $kb; Free = 1024000 - [long](Get-Content -LiteralPath (Join-Path $Disk 'used')) - $kb }
+}
+function Get-Writes($Run) { @($Run.Log | Where-Object { $_ -match ' shell (fallocate|dd|timeout|rm) ' }) }
+function Test-OnlyChecks($Run) { @($Run.Log | Where-Object { $_ -notmatch ' get-state$' -and $_ -notmatch ' shell getprop ro\.(kernel|boot)\.qemu$' }).Count -eq 0 }
+
+try {
+    Check (Test-Path -LiteralPath $script) 'qa/fill-storage.ps1 exists'
+
+    # ---- arguments: refused with no adb call
+    foreach ($a in @(@(), @('-LeaveMB', '0'), @('-LeaveMB', '-5'), @('-LeaveMB', '4097'), @('-LeaveMB', '1', '-Undo'), @('-Undo', '-LeaveMB', '0'))) {
+        $r = Run (@($a) + @('-Serial', $S))
+        CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) "refused with no adb call: '$($a -join ' ')'"
+    }
+    foreach ($a in @(@('-LeaveMB', 'lots'), @('-LeaveMB', '99999999999'), @('-LeaveMB', '1', '-Path', '/sdcard/x'), @('/sdcard/x'))) {
+        $r = Run (@($a) + @('-Serial', $S))
+        CheckRun $r ($r.Code -ne 0 -and $r.Log.Count -eq 0) "not taken, no adb call: '$($a -join ' ')'"
+    }
+    $r = Run @('-LeaveMB', '1', '-Serial', 'x;reboot')
+    CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) 'an odd serial is refused before any adb call'
+    $cfg = Join-Path $dir 'none.json'
+    Set-Content -LiteralPath $cfg -Value '{ "emulators": [] }'
+    $r = Run @('-LeaveMB', '1', '-Config', $cfg)
+    CheckRun $r ($r.Code -eq 2 -and $r.Log.Count -eq 0) 'an empty config is refused before any adb call'
+
+    # ---- a phone or an offline device: exit 2, not even df
+    foreach ($a in @(@('-LeaveMB', '1'), @('-Undo'))) {
+        foreach ($k in 'FAKE_PHONE', 'FAKE_OFFLINE') {
+            $r = Run (@($a) + @('-Serial', $S)) @{ $k = '1' } -Filler 1024
+            CheckRun $r ($r.Code -eq 2 -and (Test-OnlyChecks $r) -and $r.FillerKb -eq 1024) "$k refuses '$($a -join ' ')' with exit 2 before df or any write"
+        }
+    }
+
+    # ---- filling
+    $r = Run @('-LeaveMB', '1', '-Serial', $S)
+    CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 1 -and $r.FillerKb -eq ($FreeKb - 1024) -and $r.Free -eq 1024) '-LeaveMB 1 writes one filler and leaves 1 MB'
+    CheckRun $r (@($r.Out -split "`n" | Where-Object { $_.Trim() }).Count -eq 1 -and $r.Out -match [regex]::Escape($S) -and $r.Out -match 'filler 399\.0 MB' -and $r.Out -match 'says 1\.0 MB free') 'one line names the serial, the filler and the free space'
+    $first = $r
+    $r = Run @('-LeaveMB', '50', '-Serial', $S) -Disk $first.Disk
+    CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 1 -and $r.Free -eq 50 * 1024) 'a second run with -LeaveMB 50 replaces the filler'
+    $again = $r
+    $r = Run @('-LeaveMB', '500', '-Serial', $S)
+    CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 0 -and (Get-Writes $r).Count -eq 0 -and $r.Out -match 'nothing to fill') 'less free than asked: nothing written, exit 0'
+    $cfg = Join-Path $dir 'one.json'
+    Set-Content -LiteralPath $cfg -Value '{ "emulators": [ { "name": "vm1", "port": 5557, "host": "127.0.0.1", "enabled": true } ] }'
+    $r = Run @('-LeaveMB', '1', '-Config', $cfg)
+    CheckRun $r ($r.Code -eq 0 -and $r.Free -eq 1024) 'without -Serial the config picks the emulator'
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_SHORT = '1024' }
+    CheckRun $r ($r.Code -eq 0) '1 MB more free than asked is within the tolerance'
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_SHORT = '10240' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match '11\.0 MB still free' -and $r.Out -match '-Undo' -and $r.Out -match '/dev/block/dm-5') '10 MB more free than asked is exit 1, with the df line and the -Undo hint'
+
+    # ---- dd when fallocate is missing
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1' }
+    CheckRun $r ($r.Code -eq 0 -and $r.Free -eq 1024 -and $r.Files -eq 1 -and $r.Out -match '\(dd\)') 'without fallocate it falls back to dd'
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1'; FAKE_DD_FULL = '1' }
+    CheckRun $r ($r.Code -eq 0) "dd's No space left is fine when the free space is right"
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1'; FAKE_DD_FULL = '1'; FAKE_SHORT = '102400' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'No space left') "dd's No space left with 100 MB still free is exit 1"
+
+    # ---- reading df
+    foreach ($d in 'twice', 'bind', 'wrapped', '1M') {
+        $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_DF = $d }
+        CheckRun $r ($r.Code -eq 0 -and $r.Free -eq 1024) "df is read in the shape '$d'"
+    }
+    foreach ($d in 'garbage', 'nounit', 'human', 'nocolumn', 'root') {
+        foreach ($a in @(@('-LeaveMB', '1'), @('-Undo'))) {
+            $r = Run (@($a) + @('-Serial', $S)) @{ FAKE_DF = $d } -Filler 2048
+            CheckRun $r ($r.Code -eq 1 -and (Get-Writes $r).Count -eq 0 -and $r.FillerKb -eq 2048) "df in the shape '$d': '$($a -join ' ')' changes nothing and exits 1"
+        }
+    }
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_DF_BREAK_AFTER = '1' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 1 -and $r.Out -match '-Undo') 'df failing after the write is exit 1 and says to run -Undo'
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_STAT_FAIL = '1' }
+    CheckRun $r ($r.Code -eq 1 -and (Get-Writes $r).Count -eq 0) 'not knowing whether a filler exists writes nothing and exits 1'
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_RM_FAIL = '1' } -Filler 2048
+    CheckRun $r ($r.Code -eq 1 -and $r.FillerKb -eq 2048) 'an earlier filler that stays is exit 1, nothing written'
+
+    # ---- -Undo
+    $r = Run @('-Undo', '-Serial', $S) -Disk $again.Disk
+    CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 0 -and $r.Free -eq $FreeKb -and $r.Out -match '50\.0 MB free on /data before, 400\.0 MB after') '-Undo removes the filler and prints the space before and after'
+    $r = Run @('-Undo', '-Serial', $S) -Disk $again.Disk
+    CheckRun $r ($r.Code -eq 0 -and (Get-Writes $r).Count -eq 0 -and $r.Out -match 'nothing to undo') 'a second -Undo says nothing to undo'
+    $r = Run @('-Undo', '-Serial', $S) -Filler $FreeKb
+    CheckRun $r ($r.Code -eq 0 -and $r.Free -eq $FreeKb -and $r.Out -match '0\.0 MB free on /data before') '-Undo works with 0 free'
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_RM_FAIL = '1' } -Filler 102400
+    CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 1) '-Undo is exit 1 when the filler stays'
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_LEAK = '51200' } -Filler 102400
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'did not come back') '-Undo is exit 1 when the space does not come back'
+
+    # ---- every remote path and serial, over all the runs above
+    $all = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter 'log.txt' | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ })
+    Check (@($all | Where-Object { $_ -notmatch "^adb -s $([regex]::Escape($S)) " }).Count -eq 0) 'every adb call carries the serial'
+    $odd = @($all | Where-Object { $_ -match ' shell ' } | ForEach-Object { ($_ -replace "^adb -s \S+ shell ", '') -split ' ' } | Where-Object { $_ -match '/' -and $_ -notin '/data', 'if=/dev/zero', $Path, "of=$Path" } | Sort-Object -Unique)
+    Check ($odd.Count -eq 0) "no adb call names another remote path (saw: $($odd -join ', '))"
+    $rm = @($all | Where-Object { $_ -match ' shell rm ' })
+    Check ($rm.Count -gt 0 -and @($rm | Where-Object { $_ -notmatch " shell rm -f $([regex]::Escape($Path))$" }).Count -eq 0) 'the only removal is rm -f of the filler'
+}
+finally {
+    Remove-Item Env:QA_ADB, Env:FAKE_LOG, Env:FAKE_DISK -ErrorAction SilentlyContinue
+    foreach ($k in $fakes) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'qa-fill-storage: ok'
+exit 0
