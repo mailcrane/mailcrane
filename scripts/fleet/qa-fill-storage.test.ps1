@@ -21,8 +21,9 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 
 # Fake adb. FAKE_DISK holds one file per remote file (a / in its path is a !), whose text is its size in KB.
 # FAKE_USED: KB used by everything else. FAKE_PHONE, FAKE_OFFLINE: as in the other qa/ tests. FAKE_NO_FALLOCATE=1: not
-# found. FAKE_SHORT=n: a write ends up n KB smaller than asked. FAKE_DD_FULL=1: dd says No space left and exits 1.
+# found. FAKE_SHORT=n: a write ends up n KB smaller than asked. FAKE_DD_FULL=1: dd's last piece says No space left, exit 1.
 # FAKE_DF: the shape of df's answer. FAKE_DF_BREAK_AFTER=n: df fails from its call n+1 on. FAKE_RM_FAIL=1: rm does nothing.
+# FAKE_GROW=n: n KB get used by others during the write. FAKE_PARTIAL=1: fallocate leaves 5 MB and fails.
 # FAKE_STAT_FAIL=1: stat gives no usable answer. FAKE_LEAK=n: n KB get used by others while the filler is removed.
 Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
 $all = $args -join ' '
@@ -66,14 +67,23 @@ elseif ($j -eq 'shell df -k /data') {
     }
 }
 elseif ($rest[1] -eq 'fallocate' -and $rest[2] -eq '-l') {
+    if ($env:FAKE_GROW) { Set-Content -LiteralPath $usedFile -Value ([long](Get-Content -LiteralPath $usedFile) + [long]$env:FAKE_GROW) }
+    if ($env:FAKE_PARTIAL) { Write-Fake $rest[4] 5120; [Console]::Error.WriteLine('fallocate: Operation not supported'); exit 1 }
     if ($env:FAKE_NO_FALLOCATE) { [Console]::Error.WriteLine('/system/bin/sh: fallocate: inaccessible or not found'); exit 127 }
     Write-Fake $rest[4] ([long]$rest[3] / 1024)
 }
 elseif ($rest[1] -eq 'timeout' -and $rest[3] -eq 'dd') {
     $of = ($rest | Where-Object { $_ -like 'of=*' }).Substring(3)
     $count = [long](($rest | Where-Object { $_ -like 'count=*' }).Substring(6))
-    Write-Fake $of ($count * 1024)
-    if ($env:FAKE_DD_FULL) { [Console]::Error.WriteLine("dd: ${of}: No space left on device"); exit 1 }
+    $seek = 0L
+    $at = @($rest | Where-Object { $_ -like 'seek=*' })
+    if ($at.Count) { $seek = [long]$at[0].Substring(5) }
+    $keep = $rest -contains 'conv=notrunc'
+    # A piece must go on from the end of the file, and the first one must start it afresh.
+    $have = if ($keep -and (Test-Path -LiteralPath (Get-Local $of))) { [long](Get-Content -LiteralPath (Get-Local $of)) } else { 0L }
+    if (-not $env:FAKE_SHORT -and $have -ne $seek * 1024) { [Console]::Error.WriteLine("dd: gap at $seek"); exit 1 }
+    Write-Fake $of (($seek + $count) * 1024)
+    if ($env:FAKE_DD_FULL -and $count -lt 256) { [Console]::Error.WriteLine("dd: ${of}: No space left on device"); exit 1 }
 }
 elseif ($rest[1] -eq 'stat') {
     if ($env:FAKE_STAT_FAIL) { [Console]::Error.WriteLine('error: closed'); exit 1 }
@@ -98,7 +108,7 @@ $env:QA_ADB = Join-Path $dir 'adb.cmd'
 $S = '127.0.0.1:5557'
 $Path = '/data/local/tmp/qa-fill-storage.bin'
 $FreeKb = (1000 - 600) * 1024
-$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK'
+$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK', 'FAKE_GROW', 'FAKE_PARTIAL'
 $n = 0
 # -Filler puts a filler of that many KB there first; -Used sets the KB used by everything else.
 function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}, [long] $Filler = -1, [long] $Used = 614400, [string] $Disk = '') {
@@ -172,9 +182,16 @@ try {
     $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_SHORT = '10240' }
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match '11\.0 MB still free' -and $r.Out -match '-Undo' -and $r.Out -match '/dev/block/dm-5') '10 MB more free than asked is exit 1, with the df line and the -Undo hint'
 
+    $r = Run @('-LeaveMB', '50', '-Serial', $S) @{ FAKE_GROW = '51200' }
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'only 0\.0 MB free, asked to leave 50 MB' -and $r.Out -match '-Undo') 'much less free than asked, because others wrote meanwhile, is exit 1'
+
     # ---- dd when fallocate is missing
     $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1' }
     CheckRun $r ($r.Code -eq 0 -and $r.Free -eq 1024 -and $r.Files -eq 1 -and $r.Out -match '\(dd\)') 'without fallocate it falls back to dd'
+    $dd = @($r.Log | Where-Object { $_ -match ' dd ' })
+    CheckRun $r ($dd.Count -eq 2 -and $dd[0] -match 'count=256$' -and $dd[1] -match 'count=143 seek=256 conv=notrunc$') 'dd writes in pieces of 256 MB at most'
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_PARTIAL = '1' }
+    CheckRun $r ($r.Code -eq 0 -and $r.Free -eq 1024) 'what a failed fallocate left does not count twice'
     $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1'; FAKE_DD_FULL = '1' }
     CheckRun $r ($r.Code -eq 0) "dd's No space left is fine when the free space is right"
     $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1'; FAKE_DD_FULL = '1'; FAKE_SHORT = '102400' }
@@ -207,7 +224,9 @@ try {
     CheckRun $r ($r.Code -eq 0 -and $r.Free -eq $FreeKb -and $r.Out -match '0\.0 MB free on /data before') '-Undo works with 0 free'
     $r = Run @('-Undo', '-Serial', $S) @{ FAKE_RM_FAIL = '1' } -Filler 102400
     CheckRun $r ($r.Code -eq 1 -and $r.Files -eq 1) '-Undo is exit 1 when the filler stays'
-    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_LEAK = '51200' } -Filler 102400
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_LEAK = '10240' } -Filler 102400
+    CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 0) '-Undo is fine when 10 MB was written as soon as there was space'
+    $r = Run @('-Undo', '-Serial', $S) @{ FAKE_LEAK = '81920' } -Filler 102400
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'did not come back') '-Undo is exit 1 when the space does not come back'
 
     # ---- every remote path and serial, over all the runs above

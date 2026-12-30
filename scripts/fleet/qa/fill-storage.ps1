@@ -15,12 +15,14 @@ free. A filler from an earlier run is removed first, so there is never more than
 that free already, nothing is written. The path is fixed and no parameter names another; every remote command is
 made of constants and one number computed here.
 
-The file is made with `fallocate`, or with `dd` when `fallocate` is missing or fails (slow: gigabytes of zeros;
-it is stopped after 30 minutes). Free space is what `df -k /data` calls Available, read again after the write. The
+The file is made with `fallocate`, or with `dd` when `fallocate` is missing or fails. That is slow (gigabytes of
+zeros), so it goes in 256 MB pieces, one adb call each: when this script is stopped, no more than the piece under way
+goes on, and it ends by itself. Give it a moment, then run -Undo. Free space is what `df -k /data` calls Available, read again after the write. The
 app's own StatFs may differ a little, because of the file system's reserved blocks.
 
 -Undo removes the filler, checks it is gone and that the space came back, and prints the free space before and after.
-With no filler there it says so.
+With no filler there it says so. What waited for space may write as soon as there is some, so up to 64 MB less than
+the filler's size still counts as the space being back.
 
 Exit 0: done, or nothing to do. Exit 1: adb failed, `df` could not be read, or the free space afterwards isn't the
 expected one within 2 MB (the line says whether a filler may be left: run -Undo). Exit 2: refused (wrong arguments,
@@ -33,7 +35,9 @@ $QaName = 'qa/fill-storage'
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Filler = '/data/local/tmp/qa-fill-storage.bin'
 $ToleranceMB = 2
-$DdSeconds = 1800
+$UndoToleranceMB = 64
+$DdPieceMB = 256
+$DdPieceSeconds = 300
 
 if ($Undo -and $PSBoundParameters.ContainsKey('LeaveMB')) { Exit-Refused 'use -LeaveMB or -Undo, not both.' }
 if (-not $Undo -and ($LeaveMB -lt 1 -or $LeaveMB -gt 4096)) { Exit-Refused 'give -LeaveMB from 1 to 4096, or -Undo.' }
@@ -101,7 +105,7 @@ if ($Undo) {
     $after = Read-DataDf
     if ($null -eq $after) { Exit-Failed "the filler is gone, but df can't be read, so the space isn't confirmed." }
     $said = "$(Format-MB $before.FreeKb) free on /data before, $(Format-MB $after.FreeKb) after"
-    if (($after.FreeKb - $before.FreeKb) -lt ($old / 1024 - $ToleranceMB * 1024)) {
+    if (($after.FreeKb - $before.FreeKb) -lt ($old / 1024 - $UndoToleranceMB * 1024)) {
         Exit-Failed "the filler ($(Format-MB ($old / 1024))) is gone, but its space did not come back: $said. df: $($after.Line)"
     }
     [Console]::Out.WriteLine("${QaName}: filler removed on ${Serial} ($(Format-MB ($old / 1024))): $said.")
@@ -122,10 +126,16 @@ if ($needKb -lt 1024) {
 $how = 'fallocate'
 $w = Invoke-Adb $Serial @('shell', 'fallocate', '-l', "$($needKb * 1024)", $Filler) -KeepErr
 if ($w.Code -ne 0) {
-    # dd starts the file afresh, so nothing a failed fallocate left counts twice. Its exit code isn't the verdict:
-    # "No space left" at the very end is fine when df says the free space is right.
+    # The first piece starts the file afresh, so nothing a failed fallocate left counts twice. dd's exit code isn't the
+    # verdict: "No space left" at the very end is fine when df says the free space is right.
     $how = 'dd'
-    $w = Invoke-Adb $Serial @('shell', 'timeout', "$DdSeconds", 'dd', 'if=/dev/zero', "of=$Filler", 'bs=1048576', "count=$([long][math]::Floor($needKb / 1024))") -KeepErr
+    $total = [long][math]::Floor($needKb / 1024)
+    for ($done = 0L; $done -lt $total; $done += $DdPieceMB) {
+        $piece = @('shell', 'timeout', "$DdPieceSeconds", 'dd', 'if=/dev/zero', "of=$Filler", 'bs=1048576', "count=$([math]::Min($DdPieceMB, $total - $done))")
+        if ($done -gt 0) { $piece += @("seek=$done", 'conv=notrunc') }
+        $w = Invoke-Adb $Serial $piece -KeepErr
+        if ($w.Code -ne 0) { break }
+    }
 }
 $size = Get-FillerBytes
 $after = Read-DataDf
@@ -134,6 +144,9 @@ if ($null -eq $size -or $size -lt 0 -or $null -eq $after) {
 }
 if ($after.FreeKb -gt ($LeaveMB + $ToleranceMB) * 1024) {
     Exit-Failed "$(Format-MB $after.FreeKb) still free, asked to leave $LeaveMB MB ($how exit $($w.Code)); the filler is left, so run -Undo. df: $($after.Line) $($w.Out)"
+}
+if ($after.FreeKb -lt ($LeaveMB - $ToleranceMB) * 1024) {
+    Exit-Failed "only $(Format-MB $after.FreeKb) free, asked to leave $LeaveMB MB: something else used the space meanwhile; the filler is left, so run -Undo. df: $($after.Line)"
 }
 [Console]::Out.WriteLine("${QaName}: filled /data on ${Serial}: filler $(Format-MB ($size / 1024)) ($how), df now says $(Format-MB $after.FreeKb) free (asked $LeaveMB MB). Run it with -Undo before any install and before the session ends.")
 exit 0
