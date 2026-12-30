@@ -17,6 +17,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -140,7 +141,13 @@ internal fun BlockSenderSheet(
     onBlock: (List<BlockChoice>) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag(BLOCK_SENDER_SHEET)) {
+    // Fully open at once: half open, the Block button for several senders is below the edge of a small screen.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag(BLOCK_SENDER_SHEET),
+        sheetState = sheetState,
+    ) {
         BlockSenderSheetContent(candidates, accountNames, onBlock)
     }
 }
