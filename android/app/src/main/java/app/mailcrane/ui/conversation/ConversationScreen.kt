@@ -346,6 +346,8 @@ class ConversationViewModel
         ) {
             // The copy its card followed the message to while the picker was open, if any (#748): the original is gone.
             val id = follows[messageId]?.first ?: messageId
+            // Before any wait: a save queued when the conversation closes is no later visit's.
+            val visit = closes
             viewModelScope.launch {
                 // The document is the card's once handed to it, or kept once copied into.
                 var kept = false
@@ -362,7 +364,7 @@ class ConversationViewModel
                         protected ->
                             bringingBack.withLock {
                                 cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
-                                val back = cardBack(id, waitMs)
+                                val back = cardBack(id, visit, waitMs)
                                 if (back != null) {
                                     cardSaves.hand(back, attachment, target)
                                     kept = true
@@ -385,19 +387,20 @@ class ConversationViewModel
          * The Save as of message [id]'s card, brought back within [waitMs] (#2958): after a process death only the
          * newest and unread messages come back expanded, and a card off screen isn't composed. Its message is expanded
          * once it's listed, and [cardToShow] has the screen scroll to it. Null if the card doesn't come: the message is
-         * then collapsed again if this expanded it. A card that comes stays expanded, as it was at the tap.
+         * then collapsed again if this expanded it. Nothing is opened or scrolled once [visit], the [closes] the save
+         * came in, is over. A card that comes stays expanded, as it was at the tap.
          */
         private suspend fun cardBack(
             id: Long,
+            visit: Int,
             waitMs: Long,
         ): CardSave? =
             coroutineScope {
-                val visit = closes
                 var expandedHere: Long? = null
                 val showing =
                     launch {
                         val row = _messages.mapNotNull { list -> list?.let { rowOf(id, it) } }.first()
-                        // Closed meanwhile: a later visit opens at its own place.
+                        // Closed since the save came: a later visit opens at its own place.
                         if (visit != closes) return@launch
                         if (row !in _expanded.value) {
                             expandedHere = row

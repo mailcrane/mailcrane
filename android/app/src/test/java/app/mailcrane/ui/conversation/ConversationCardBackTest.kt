@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import android.app.Application
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,7 +71,7 @@ class ConversationCardBackTest {
                             registerCardSave(vm.cardSavers, message.id, null) { a, _ ->
                                 handed += message.id to a.partId
                             }
-                            Box(Modifier.height(2000.dp).testTag("card-${message.id}"))
+                            Box(Modifier.fillMaxWidth().height(2000.dp).testTag("card-${message.id}"))
                         }
                     },
                 )
@@ -83,6 +84,7 @@ class ConversationCardBackTest {
     fun aCollapsedCardOffScreenIsOpenedScrolledToAndSaves() {
         show()
         compose.onNodeWithTag("card-12").assertIsDisplayed()
+        compose.onNodeWithTag("card-5").assertDoesNotExist()
         val target = Target()
         compose.runOnIdle { vm.saveAttachment(5, attachment(), java.io.File("unused"), target) }
         compose.waitForIdle()

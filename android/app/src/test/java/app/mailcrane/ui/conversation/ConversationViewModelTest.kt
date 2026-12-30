@@ -1746,6 +1746,27 @@ class ConversationViewModelTest {
             assertNull(vm.cardToShow.value)
         }
 
+    /** #2958 review: a save still queued behind another when the conversation closes opens no card after it. */
+    @Test
+    fun aSaveQueuedWhenTheConversationClosesOpensNothing() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val targets = mutableListOf<app.mailcrane.ui.message.SaveTarget>()
+            vm.cardSavers.register(2, savingCard(mutableListOf(), targets))
+            vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
+            val queued = RecordingTarget()
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), queued)
+            vm.close()
+            targets.single().remove()
+            assertEquals(setOf(2L), vm.expanded.value)
+            vm.shown()
+            assertEquals(setOf(2L), vm.expanded.value)
+            assertNull(vm.cardToShow.value)
+            testScheduler.advanceTimeBy(CARD_RETURN_WAIT_MS + 1)
+            testScheduler.runCurrent()
+            assertTrue(queued.removed)
+        }
+
     /** #2958: a plain part needs no card, so nothing opens or moves. */
     @Test
     fun aPlainPartLeavesItsCardCollapsed() =
