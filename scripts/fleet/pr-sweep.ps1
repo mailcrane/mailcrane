@@ -66,6 +66,11 @@ comment over 2 hours old, by the `<!-- mailcrane:spec -->` marker or a comment o
 In review; sev 1-3 only, ordered by sev, lowest milestone, oldest, pipeline items marked; sev 4-5 issues are counted on one READY-HELD-SEV row and unrated ones get an UNRATED row, #1844) and STALE-TASK (a board item not Done whose issue is closed
 or whose PR merged).
 
+OVERDUE-WAKE (#3257), in the issue table with Issue 0: an always-on seat (lead, dev1, review, qa; not the one running the
+sweep, by DEV_SYNC_SEAT) whose `nextWakeDue` in its wake-gate state has passed: its last wake-up may have ended without
+ScheduleWakeup. dev1 has no row while the board shows a dev1 item In progress (it skips the gate then), nor when the
+board isn't read (-NoBoard). Read on a live table sweep on this machine, or wherever MAILCRANE_WAKE_DIR names the folder.
+
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
 so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
 main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
@@ -1222,6 +1227,20 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
     $rows
 }
 
+# OVERDUE-WAKE (#3257): the always-on seats whose wake-gate state says their next wake-up was due before now. A missing or
+# unreadable state, or one with no due time, gives no row: a restarted seat has none.
+function Get-OverdueWakeRows([string] $Dir, [datetime] $At, [string] $Self, $Data, [bool] $BoardRead) {
+    foreach ($seat in $WakeSeats) {
+        if ($seat -eq ($Self -replace '^mailbot\.', '')) { continue }
+        # dev1 skips the gate while it works on an issue, so its time lapses then; without the board that can't be told.
+        if ($seat -eq 'dev1' -and (-not $BoardRead -or @(Get-InProgressSeatTasks $Data @('dev1')).Count -gt 0)) { continue }
+        $due = Get-WakeDue (Read-WakeState (Join-Path $Dir "wake-gate-$seat.json"))
+        if ($null -eq $due -or $due -ge $At) { continue }
+        [pscustomobject]@{ Issue = 0; Flag = 'OVERDUE-WAKE'
+            Detail = "mailbot.$seat should have woken $([int][math]::Floor(($At - $due).TotalMinutes)) min ago (wake-gate state)" }
+    }
+}
+
 # The owner report's figures and layout (#1070), and one definition of a failed CI run (#1119).
 . (Join-Path $PSScriptRoot 'owner-report.ps1')
 . (Join-Path $PSScriptRoot 'escape-hatches.ps1')   # qa-pass -Force and forced prepush counts for -Report (#2291)
@@ -1351,6 +1370,7 @@ function Get-OverlapRows($Data, $Rows, [datetime] $At) {
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
 . (Join-Path $PSScriptRoot 'bus-client.ps1')     # Invoke-Bus, for -Notify's FINDINGS-STALE messages (#2591)
+. (Join-Path $PSScriptRoot 'wake-due.ps1')       # the wake-gate state's due time, for OVERDUE-WAKE (#3257)
 . (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129), SEAT-BLOCKED and MAIN PUSH FAILED (#1464)
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -1501,7 +1521,11 @@ $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
 # as one element (an empty list counted as one issue, #1979). Get-LifecycleRows emits its rows plainly.
 $issueRows = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
 $lifecycleRows = Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin
-$issues = @(@($issueRows) + @($lifecycleRows) | Where-Object { $_ })
+# A test (-Json, PR_SWEEP_GH) reads only the folder it names, never this machine's own state.
+$overdueRows = @(if ($env:MAILCRANE_WAKE_DIR -or (-not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
+        Get-OverdueWakeRows (Get-WakeDir) $Now.ToUniversalTime() "$env:DEV_SYNC_SEAT" $data ([bool](-not $NoBoard -and $data.data.organization.projectV2))
+    })
+$issues = @(@($issueRows) + @($lifecycleRows) + $overdueRows | Where-Object { $_ })
 # Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
 # a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
 # variables ($Now, $ProcessFile) to its defaults. It also gives the seats that are running (#1234), so a

@@ -2632,6 +2632,56 @@ try {
     Remove-Item -LiteralPath $mgFile, $mgStateFile -ErrorAction SilentlyContinue
 }
 
+# OVERDUE-WAKE (#3257): an always-on seat whose wake-gate state says its next wake-up was due before now.
+$owDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-wake-$PID"
+New-Item -ItemType Directory -Force $owDir | Out-Null
+$owSaved = @{ Dir = $env:MAILCRANE_WAKE_DIR; Seat = $env:DEV_SYNC_SEAT }
+try {
+    $owNow = [datetime]::Parse('2026-12-30T12:00:00Z').ToUniversalTime()
+    function Set-Wake([string] $Seat, [string] $Text) { Set-Content -LiteralPath (Join-Path $owDir "wake-gate-$Seat.json") -Encoding utf8 -Value $Text }
+    function New-WakeBoard([string] $Seat, [string] $Status, [string] $State = 'OPEN') {
+        $item = @{ content = @{ number = 77; state = $State; __typename = 'Issue' }
+            fieldValues = @{ nodes = @(@{ name = $Seat; field = @{ name = 'Seat' } }, @{ name = $Status; field = @{ name = 'Status' } }) } }
+        return (@{ data = @{ organization = @{ projectV2 = @{ items = @{ nodes = @($item) } } }; repository = @{ pullRequests = @{ nodes = @() } } } } | ConvertTo-Json -Depth 12 | ConvertFrom-Json)
+    }
+    function Get-Ow([string] $Self = 'lead', $Data = (New-WakeBoard 'dev1' 'In review'), [bool] $Board = $true) {
+        return (@(Get-OverdueWakeRows $owDir $owNow $Self $Data $Board | ForEach-Object { "$($_.Detail -replace '^mailbot\.(\S+) .*$', '$1'):$($_.Flag)" }) -join ',')
+    }
+    Check ((Get-Ow) -eq '') "OVERDUE-WAKE: no state files, no rows (got '$(Get-Ow)')"
+    foreach ($s in 'lead', 'dev1', 'review', 'qa', 'dev2', 'coach') { Set-Wake $s '{"board":"x","nextWakeDue":"2026-12-30T11:48:30.0000000Z"}' }
+    Check ((Get-Ow) -eq 'dev1:OVERDUE-WAKE,review:OVERDUE-WAKE,qa:OVERDUE-WAKE') "OVERDUE-WAKE: one row per always-on seat but the sweeping one (got '$(Get-Ow)')"
+    Check ((Get-Ow 'mailbot.review') -eq 'lead:OVERDUE-WAKE,dev1:OVERDUE-WAKE,qa:OVERDUE-WAKE') "OVERDUE-WAKE: the sweeping seat with the mailbot. prefix (got '$(Get-Ow 'mailbot.review')')"
+    Check ((Get-Ow '') -eq 'lead:OVERDUE-WAKE,dev1:OVERDUE-WAKE,review:OVERDUE-WAKE,qa:OVERDUE-WAKE') "OVERDUE-WAKE: a sweep by no seat names all four (got '$(Get-Ow '')')"
+    $owRow = @(Get-OverdueWakeRows $owDir $owNow 'lead' (New-WakeBoard 'dev1' 'In review') $true | Where-Object { $_.Detail -match 'review' })
+    Check ($owRow.Count -eq 1 -and $owRow[0].Issue -eq 0 -and $owRow[0].Detail -eq 'mailbot.review should have woken 11 min ago (wake-gate state)') "OVERDUE-WAKE: the row's text (got '$($owRow.Detail)')"
+    $noDev1 = 'review:OVERDUE-WAKE,qa:OVERDUE-WAKE'
+    Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'In progress')) -eq $noDev1) 'OVERDUE-WAKE: dev1 with an item In progress has no row'
+    Check ((Get-Ow 'lead' (New-WakeBoard 'dev1' 'In progress' 'CLOSED')) -match 'dev1') 'OVERDUE-WAKE: a closed item In progress does not excuse dev1'
+    Check ((Get-Ow 'lead' (New-WakeBoard 'review' 'In progress')) -match 'dev1.*review') "OVERDUE-WAKE: another seat's item excuses neither dev1 nor that seat"
+    Check ((Get-Ow 'lead' $null $false) -eq $noDev1) 'OVERDUE-WAKE: with the board not read, dev1 is not judged'
+    Set-Wake 'dev1' '{"board":"x","nextWakeDue":"2026-12-30T12:00:01.0000000Z"}'   # not yet due
+    Set-Wake 'review' '{"board":"x"}'                                               # an older script's state
+    Set-Wake 'qa' '{"board":"x","nextWakeDue":"soon"}'
+    Check ((Get-Ow) -eq '') "OVERDUE-WAKE: a future, missing or unparseable time gives no row (got '$(Get-Ow)')"
+    foreach ($bad in '{"nextWakeDue":', '[]', '5', '') { Set-Wake 'qa' $bad; Check ((Get-Ow) -eq '') "OVERDUE-WAKE: a corrupt state ('$bad') gives no row (got '$(Get-Ow)')" }
+
+    # The whole sweep: the row prints, counts and fails it; without MAILCRANE_WAKE_DIR a -Json sweep reads no state.
+    Set-Wake 'qa' '{"board":"x","nextWakeDue":"2026-12-30T11:00:00.0000000Z"}'
+    $owFix = Join-Path $owDir 'fixture.json'
+    Set-Content -LiteralPath $owFix -Encoding utf8 -Value '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'
+    $env:DEV_SYNC_SEAT = 'lead'; $env:MAILCRANE_WAKE_DIR = $owDir
+    $owRun = { (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $owFix -NoBoard -NoBus -NoHeavy -NoMemory -Now '2026-12-30T12:00:00Z' 2>&1 | ForEach-Object { "$_" }) -join "`n" }
+    $owOut = & $owRun
+    Check ($LASTEXITCODE -eq 1 -and $owOut -match '(?m)^\s*0\s+OVERDUE-WAKE\s+mailbot\.qa should have woken 60 min ago \(wake-gate state\)' -and $owOut -match '; 1 issue\(s\) flagged;') "OVERDUE-WAKE: the sweep prints and counts the row and exits 1: $owOut"
+    Remove-Item Env:\MAILCRANE_WAKE_DIR
+    $owOut = & $owRun
+    Check ($LASTEXITCODE -eq 0 -and $owOut -notmatch 'OVERDUE-WAKE') "OVERDUE-WAKE: a -Json sweep with no folder named reads no state: $owOut"
+} finally {
+    if ($owSaved.Dir) { $env:MAILCRANE_WAKE_DIR = $owSaved.Dir } else { Remove-Item Env:\MAILCRANE_WAKE_DIR -ErrorAction SilentlyContinue }
+    if ($owSaved.Seat) { $env:DEV_SYNC_SEAT = $owSaved.Seat } else { Remove-Item Env:\DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force -LiteralPath $owDir -ErrorAction SilentlyContinue
+}
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
