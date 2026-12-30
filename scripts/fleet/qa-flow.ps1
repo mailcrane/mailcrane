@@ -344,7 +344,11 @@ function Send-RunAsKill([string] $Pids) {
             $notes += "run-as kill failed for pid $p ($said)$hint"
         }
     }
-    if ($sent.Count -gt 0 -and $refused -eq 0) { Write-Host "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as." }
+    # A pid that refused is named next to the ones that were sent: the step can still pass, and says how.
+    if ($sent.Count -gt 0) {
+        $also = if ($refused -gt 0) { " Per pid: $($notes -join '; ')." } else { '' }
+        Write-Host "qa-flow: kill-app: am kill left $debugPackage running (foreground service?), so SIGKILL was sent by pid with run-as.$also"
+    }
     return ($notes -join '; ')
 }
 function Stop-AppProcess {
