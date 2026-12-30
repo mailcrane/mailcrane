@@ -1363,6 +1363,25 @@ class ConversationViewModelTest {
             assertTrue(vm.cardOn(2))
         }
 
+    /** #3234 review: a card torn down for a rotation leaves for good once the new composition is up without it. */
+    @Test
+    fun onlyACardNotPutUpAgainLeavesForGood() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val left = mutableListOf<Long>()
+            for (id in 1L..3L) {
+                vm.cardOn(id)
+                vm.cardKept(id) { left += id }
+            }
+            vm.cardsRotated()
+            vm.cardOn(1)
+            vm.cardOff(2)
+            assertEquals("not before the first frame", emptyList<Long>(), left)
+            vm.rotationSettled()
+            vm.rotationSettled()
+            assertEquals("once, and only the card neither put up again nor already gone", listOf(3L), left)
+        }
+
     /** #1869: a close empties the bookkeeping, as on any close. */
     @Test
     fun aCloseWhileRotatedForgetsTheCards() =

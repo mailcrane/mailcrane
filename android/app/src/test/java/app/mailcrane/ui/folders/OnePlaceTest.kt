@@ -23,21 +23,40 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import app.mailcrane.core.BulkSelection
+import app.mailcrane.core.InlinePart
+import app.mailcrane.core.LinkCheck
+import app.mailcrane.core.LinkWarning
 import app.mailcrane.core.MailboxCore
+import app.mailcrane.core.MessageAction
+import app.mailcrane.core.MessageCore
+import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.SenderTrustChanges
+import app.mailcrane.core.SnoozeInfo
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
+import app.mailcrane.security.AppLock
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.MailPanes
+import app.mailcrane.ui.conversation.CardOnAndOff
 import app.mailcrane.ui.conversation.ConversationContent
 import app.mailcrane.ui.conversation.ConversationScreen
 import app.mailcrane.ui.conversation.ConversationViewModel
 import app.mailcrane.ui.conversation.FakeThreadCore
 import app.mailcrane.ui.conversation.LoadWhenVisible
 import app.mailcrane.ui.conversation.threadMessage
+import app.mailcrane.ui.message.MessageEffect
+import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.search.SearchScreen
@@ -46,6 +65,8 @@ import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -246,6 +267,27 @@ class OnePlaceTest {
         assertEquals(scrolled, position())
     }
 
+    /** The same for J and K in one pane with the message open, after two panes had followed one (#3234 review). */
+    @Test
+    fun aStepInOnePaneIsntFollowedAfterTheRotationBack() {
+        layout = MailLayout.TWO_PANES
+        marked = 1L
+        messageOpen = true
+        showConversation()
+        marked = 2L
+        compose.waitForIdle()
+        val start = position()
+        rotate(MailLayout.ONE_PANE)
+        marked = MESSAGES - 5
+        compose.waitForIdle()
+        rotate(MailLayout.TWO_PANES)
+        assertEquals("the step in one pane moved nothing", start, position())
+        // One in two panes still does.
+        marked = MESSAGES - 4
+        compose.waitForIdle()
+        assertNotEquals("a step in two panes", start, position())
+    }
+
     /** #1869: a card a message covers after the rotation is off the screen, so it reads again on Back. */
     @Test
     fun aCardCoveredByTheRotationReadsAgainOnBack() {
@@ -368,6 +410,102 @@ class OnePlaceTest {
         assertTrue("closed: its cards' view models go", model.cleared)
     }
 
+    /** The view model of the one expanded card, each time it's composed: the same object if its store lived on. */
+    private val cardModels = mutableListOf<MessageViewModel>()
+
+    /** Shows the conversation with cards that come on and leave as the app's do, in a store like the app's. */
+    private fun showCards() =
+        show { id ->
+            val store = key(id) { rememberViewModelStoreOwner() }
+            ConversationScreen(
+                threadId = id,
+                title = "Lunch",
+                onBack = {},
+                onOpenMessage = {},
+                viewModel = models.getValue(id),
+                closing = { openThread != id },
+                expandedBody = { message ->
+                    val card =
+                        viewModel<MessageViewModel>(
+                            viewModelStoreOwner = store,
+                            key = "message-${message.id}",
+                            factory = viewModelFactory { initializer { cardModel(message.id) } },
+                        )
+                    CardOnAndOff(message.id, shown = true, models.getValue(id), card)
+                    SideEffect { if (cardModels.lastOrNull() !== card) cardModels += card }
+                },
+            )
+        }
+
+    private fun cardModel(id: Long): MessageViewModel {
+        val settings = FakeAppSettings()
+        return MessageViewModel(
+            UnreadableMessages,
+            settings,
+            { it },
+            // Every web link stops at the preview.
+            { _, _, _ -> LinkCheck("192.0.2.1", "", false, listOf(LinkWarning.IpAddress)) },
+            SenderTrustChanges(),
+            TestUndoClock(),
+            UndoHandOff(),
+            {},
+            {},
+            AppLock(settings),
+            SavedStateHandle(),
+            id,
+            true,
+        )
+    }
+
+    /** A link waiting to open and a link's preview, as after two taps the screen hasn't acted on yet. */
+    private fun leaveWaiting(card: MessageViewModel) {
+        compose.runOnIdle {
+            card.effects.post(MessageEffect.OpenLink("https://example.org/"))
+            card.onLinkTapped("https://192.0.2.1/")
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertNotNull("the preview is up", card.linkPreview.value) }
+    }
+
+    /**
+     * #3234 review: the covered cards' view models live on, so what they had waiting must be dropped, or it would open
+     * by itself on Back.
+     */
+    @Test
+    fun aCardCoveredByTheRotationOpensNothingByItselfOnBack() {
+        layout = MailLayout.TWO_PANES
+        messageOpen = true
+        showCards()
+        val card = compose.runOnIdle { cardModels.single() }
+        leaveWaiting(card)
+        rotate(MailLayout.ONE_PANE)
+        compose.onNodeWithTag("conversation").assertDoesNotExist()
+        messageOpen = false
+        compose.waitForIdle()
+        compose.onNodeWithTag("conversation").assertExists()
+        compose.runOnIdle {
+            assertSame("its view model outlived the cover", card, cardModels.single())
+            assertEquals(emptyList<Any>(), card.effects.items.value)
+            assertNull(card.linkPreview.value)
+        }
+    }
+
+    /** A card the rotation puts up again keeps what waits, as before. */
+    @Test
+    fun aCardShownAgainAfterTheRotationKeepsWhatWaits() {
+        layout = MailLayout.TWO_PANES
+        messageOpen = true
+        showCards()
+        val card = compose.runOnIdle { cardModels.single() }
+        leaveWaiting(card)
+        rotate(MailLayout.THREE_PANES)
+        compose.runOnIdle {
+            assertSame(card, cardModels.single())
+            assertEquals(1, card.effects.items.value.size)
+            assertNotNull(card.linkPreview.value)
+        }
+    }
+
     /** The search results are placed the same way. */
     @Test
     fun theSearchResultsKeepTheirScrollAndQuery() {
@@ -409,4 +547,45 @@ class OnePlaceTest {
             compose.onNodeWithText("lunch").assertExists()
         }
     }
+}
+
+/** A core none of whose messages can be read: the cards' tests are about what waits, not about the message. */
+private object UnreadableMessages : MessageCore {
+    override suspend fun getMessage(
+        messageId: Long,
+        allowRemote: Boolean,
+    ): MessageDetail = throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+
+    override suspend fun fetchBody(messageId: Long) = Unit
+
+    override suspend fun markRead(messageId: Long) = Unit
+
+    override suspend fun applyAction(
+        messageId: Long,
+        action: MessageAction,
+    ) = Unit
+
+    override suspend fun swipeAction(
+        messageId: Long,
+        action: MessageAction,
+        undoable: Boolean,
+    ) = Unit
+
+    override suspend fun countDeletedForGood(selection: BulkSelection): Int = 0
+
+    override suspend fun snooze(
+        messageId: Long,
+        wakeAt: Long,
+    ) = Unit
+
+    override suspend fun unsnooze(messageId: Long) = Unit
+
+    override suspend fun snoozeInfo(messageId: Long): SnoozeInfo? = null
+
+    override fun inlineParts(messageId: Long): Map<String, InlinePart?>? = null
+
+    override fun inlinePart(
+        messageId: Long,
+        contentId: String,
+    ): InlinePart? = null
 }
