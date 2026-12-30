@@ -27,7 +27,8 @@
 //! kept, since the picture may need it, and the copy is marked as not checked
 //! in full (#3237). So are a property it doesn't know, such as a `udes`
 //! description (#3240), and a coded picture with user data in its bitstream
-//! (`coded`, #3241). The Exif and XMP items still go.
+//! (`coded`, #3241), and a grid or an identity image with bytes past its own
+//! fields. The Exif and XMP items still go.
 //!
 //! Anything else this can't follow (a box it doesn't know, a timed metadata
 //! track, bytes in `mdat` or `idat` that no item or track chunk claims, an
@@ -73,7 +74,9 @@ const KNOWN_META: [&[u8; 4]; 9] = [
 /// of its own: it's a picture only when it holds none (`Item::Jpeg`). `j2k1`
 /// (JPEG 2000) and `evc1` (EVC) are left out on purpose, since their coded
 /// bytes can hold a comment or user data that this doesn't look for. HEVC,
-/// AVC, VVC and AV1 pictures are looked into (`coded`).
+/// AVC, VVC and AV1 pictures are looked into (`coded`), and a grid or an
+/// identity image may hold only its own fields (`derived_are_clean`). The bytes
+/// of the other types aren't looked at (#3251).
 const KNOWN_ITEMS: [&[u8; 4]; 14] = [
     // Coded images: HEVC (whole, tile and layered), AVC, VVC and masks
     // (ISO/IEC 23008-12), AV1 (AVIF) and uncompressed (ISO/IEC 23001-17).
@@ -641,6 +644,8 @@ impl Meta {
             removed,
             jpegs,
             coded,
+            grids,
+            identities,
             unknown,
         } = items;
         // An item with a place but no entry has no type: its bytes could be
@@ -670,9 +675,36 @@ impl Meta {
         // bytes over and over can't make this copy more.
         let mut left = bytes.len();
         meta.checked = meta.checked
+            && meta.derived_are_clean(bytes, &grids, &identities)
             && meta.jpegs_are_clean(bytes, &jpegs, &mut left)
             && meta.coded_are_clean(bytes, &coded, &properties);
         Some(meta)
+    }
+
+    /// Whether each of the `grids` items holds a grid's fields and nothing
+    /// else, and none of the `identities` items holds any bytes (ISO/IEC
+    /// 23008-12 §6.6.2). One with no place has no bytes to look at.
+    fn derived_are_clean(
+        &self,
+        bytes: &[u8],
+        grids: &BTreeSet<u32>,
+        identities: &BTreeSet<u32>,
+    ) -> bool {
+        let mut entries = self.iloc.iter().flat_map(|iloc| &iloc.entries);
+        entries.all(|loc| {
+            if loc.extents.is_empty() {
+                return true;
+            }
+            // `plan` refuses an extent of no length, so these have bytes.
+            if identities.contains(&loc.id) {
+                return false;
+            }
+            let mut left = GRID_WIDE;
+            !grids.contains(&loc.id)
+                || self
+                    .item_bytes(bytes, loc.id, &mut left)
+                    .is_some_and(|data| is_grid(&data))
+        })
     }
 
     /// Whether each of the `jpegs` items is a JPEG with no details of its own:
@@ -880,6 +912,10 @@ enum Item {
     Picture,
     /// One of [`KNOWN_ITEMS`] whose bitstream can hold user data.
     Coded(Codec),
+    /// A grid of tiles: a picture when it holds only its own fields.
+    Grid,
+    /// An identity image: a picture when it holds no bytes.
+    Identity,
     /// A whole JPEG: a picture when it has no details of its own.
     Jpeg,
     /// Any other type: kept, but its bytes could be details.
@@ -902,6 +938,8 @@ fn item_entry(payload: &[u8]) -> Option<(u32, Item)> {
         b"Exif" => Item::Details,
         b"mime" if is_xmp(r.string()?) => Item::Details,
         b"jpeg" => Item::Jpeg,
+        b"grid" => Item::Grid,
+        b"iden" => Item::Identity,
         kind if KNOWN_ITEMS.iter().any(|known| kind == *known) => {
             Codec::of_item(kind).map_or(Item::Picture, Item::Coded)
         }
@@ -952,6 +990,8 @@ struct Items {
     removed: BTreeSet<u32>,
     jpegs: BTreeSet<u32>,
     coded: Vec<(u32, Codec)>,
+    grids: BTreeSet<u32>,
+    identities: BTreeSet<u32>,
     /// Whether any is of a type this doesn't know.
     unknown: bool,
 }
@@ -971,6 +1011,12 @@ impl Items {
                     items.jpegs.insert(id);
                 }
                 Item::Coded(codec) => items.coded.push((id, codec)),
+                Item::Grid => {
+                    items.grids.insert(id);
+                }
+                Item::Identity => {
+                    items.identities.insert(id);
+                }
                 Item::Unknown => items.unknown = true,
                 Item::Picture => {}
             }
@@ -1078,11 +1124,19 @@ impl Properties {
     fn read(bytes: &[u8], at: BoxAt) -> Option<Self> {
         let mut out = Self::default();
         let mut containers = 0usize;
+        let mut associated = 0usize;
         for b in boxes(bytes, at.payload, at.end)? {
             match &b.kind {
                 b"ipco" => {
                     containers = containers.saturating_add(1);
-                    for p in boxes(bytes, b.payload, b.end)? {
+                    let properties = boxes(bytes, b.payload, b.end)?;
+                    // With two, a property's number could mean either's: only
+                    // the first is kept, so many can't fill the memory.
+                    if containers > 1 {
+                        out.unknown = true;
+                        continue;
+                    }
+                    for p in properties {
                         let data = p.payload(bytes)?;
                         let config = match Codec::of_config(&p.kind) {
                             Some(codec) => {
@@ -1100,15 +1154,20 @@ impl Properties {
                     }
                 }
                 b"ipma" => {
-                    for a in associations(b.payload(bytes)?)?.1 {
+                    let entries = associations(b.payload(bytes)?)?.1;
+                    // An item has one entry over all the boxes, so they are
+                    // counted together: each box can hold `MAX_ITEMS`.
+                    associated = associated.saturating_add(entries.len());
+                    if associated > MAX_ITEMS {
+                        return None;
+                    }
+                    for a in entries {
                         out.of_item.entry(a.id).or_default().extend(a.properties);
                     }
                 }
                 _ => out.unknown = true,
             }
         }
-        // With two, a property's number could mean either's.
-        out.unknown |= containers > 1;
         Some(out)
     }
 
@@ -1129,6 +1188,17 @@ impl Properties {
         let first = widths.next()?;
         widths.all(|width| width == first).then_some(first)
     }
+}
+
+/// The length of a grid with 32-bit sizes, the longest there is.
+const GRID_WIDE: usize = 12;
+
+/// Whether an item's bytes are a grid's fields and no more (ISO/IEC 23008-12
+/// §6.6.2.3): version, flags, rows, columns, and a width and height of 16 bits
+/// each, or 32 with the lowest flag set.
+fn is_grid(data: &[u8]) -> bool {
+    data.get(1)
+        .is_some_and(|flags| data.len() == if flags & 1 == 1 { GRID_WIDE } else { 8 })
 }
 
 /// Whether a property is a `free` or `skip` box with nothing left in it: some
