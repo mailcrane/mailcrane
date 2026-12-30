@@ -573,6 +573,27 @@ fn candidates_leave_out_what_would_be_refused() {
     assert_eq!(of(&[me]), [(ME.into(), None)], "alone, it says why not");
 }
 
+/// A wildcard identity can make many senders own addresses.
+#[test]
+fn many_own_addresses_do_not_hide_the_others() {
+    let f = fixture(true);
+    f.store
+        .apply_jmap_identities(
+            f.account,
+            &IdentityChange::Full(vec![identity("1", "*@team.example")]),
+            "s1",
+        )
+        .expect("identities");
+    let mut ids: Vec<MessageId> = (1..=21)
+        .map(|i| f.add(i, Some(&format!("s{i}@team.example"))))
+        .collect();
+    assert!(candidates(&f.store, &ids).expect("own").is_empty());
+    ids.push(f.add(22, Some("ann@example.org")));
+    let found = candidates(&f.store, &ids).expect("ann");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].address, "ann@example.org");
+}
+
 #[test]
 fn over_twenty_senders_offer_nothing() {
     let f = fixture(true);

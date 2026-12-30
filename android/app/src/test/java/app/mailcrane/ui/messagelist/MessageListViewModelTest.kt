@@ -1993,6 +1993,24 @@ class MessageListViewModelTest {
             assertEquals(listOf(listOf(BLOCK_ANN)), core.blockCalls)
         }
 
+    /** A sync while the sheet is open must not swap the rows under a finger, or close it. */
+    @Test
+    fun theOpenBlockSheetKeepsItsSenders() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = blockingList(core)
+            vm.openBlockSheet()
+            for (later in listOf(listOf(ANN, BOB), emptyList())) {
+                core.candidates = later
+                core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+                assertEquals(later, vm.blockCandidates.value)
+                assertEquals(listOf(ANN), vm.blockSheet.value)
+            }
+            vm.closeBlockSheet()
+            vm.openBlockSheet()
+            assertTrue("nobody on offer, no sheet", vm.blockSheet.value.isEmpty())
+        }
+
     /** A re-read of the same selection keeps its senders on offer meanwhile. */
     @Test
     fun aReReadOfTheSameSelectionKeepsTheOffer() =

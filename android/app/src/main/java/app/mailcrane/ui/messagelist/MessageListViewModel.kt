@@ -256,6 +256,14 @@ class MessageListViewModel
             combine(_state, blockRead) { _, _ -> offeredToBlock() }
                 .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+        private val _blockSheet = MutableStateFlow<List<BlockCandidate>>(emptyList())
+
+        /**
+         * The open block sheet's senders (#3025); empty when it's closed. They stay as they were when it opened: a
+         * sync may read them again meanwhile, and the rows must not change under a finger, nor the sheet close.
+         */
+        val blockSheet: StateFlow<List<BlockCandidate>> = _blockSheet.asStateFlow()
+
         /** Counts up when the selection's messages may have changed, so [blockCandidates] are read again. */
         private val blockStale = MutableStateFlow(0)
 
@@ -748,6 +756,15 @@ class MessageListViewModel
                 ?.takeIf { (selection, _) -> selection == currentSelection() }
                 ?.second
                 .orEmpty()
+
+        /** Opens the sheet with the senders on offer now, if any. */
+        fun openBlockSheet() {
+            _blockSheet.value = offeredToBlock()
+        }
+
+        fun closeBlockSheet() {
+            _blockSheet.value = emptyList()
+        }
 
         /**
          * Blocks [choices] and moves their selected messages to Trash, with one Undo for both, then ends selection

@@ -286,21 +286,18 @@ fun MessageListScreen(
     // "Block sender" for the selection (#3025): the sheet goes with the selection.
     val blockCandidates by viewModel.blockCandidates.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) { viewModel.followBlockCandidates() }
-    var blocking by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(state.selecting) { if (!state.selecting) blocking = false }
-    if (blocking && state.selecting) {
-        val offered = rememberOffered(blockCandidates)
-        if (offered.isNotEmpty()) {
-            BlockSenderSheet(
-                candidates = offered,
-                accountNames = accountLabels,
-                onBlock = {
-                    blocking = false
-                    viewModel.block(it)
-                },
-                onDismiss = { blocking = false },
-            )
-        }
+    val blockSheet by viewModel.blockSheet.collectAsStateWithLifecycle()
+    LaunchedEffect(state.selecting) { if (!state.selecting) viewModel.closeBlockSheet() }
+    if (state.selecting && blockSheet.isNotEmpty()) {
+        BlockSenderSheet(
+            candidates = blockSheet,
+            accountNames = accountLabels,
+            onBlock = {
+                viewModel.closeBlockSheet()
+                viewModel.block(it)
+            },
+            onDismiss = viewModel::closeBlockSheet,
+        )
     }
     val selection =
         SelectionHandlers(
@@ -310,7 +307,7 @@ fun MessageListScreen(
             onAction = viewModel::bulk,
             onMove = { viewModel.startMove(folders) },
             onColourFlags = { colouring = true },
-            onBlockSender = { blocking = true }.takeIf { blockCandidates.isNotEmpty() },
+            onBlockSender = viewModel::openBlockSheet.takeIf { blockCandidates.isNotEmpty() },
             onDragStart = viewModel::startDragSelect,
             onDragTo = viewModel::dragSelectTo,
             onDragEnd = viewModel::endDragSelect,

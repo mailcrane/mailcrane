@@ -138,18 +138,6 @@ internal fun ViewModel.undoBlocked(
     }
 
 /**
- * [candidates] as they were when the sheet opened: a sync may read them again meanwhile (#3025), and the rows must not
- * change under a finger, nor the sheet close and come back. Blocking is refused if what is selected, or a message, changed since.
- */
-@Composable
-internal fun rememberOffered(candidates: List<BlockCandidate>): List<BlockCandidate> {
-    var offered by remember { mutableStateOf(candidates) }
-    // Opened before the first read, as after the system ended the app.
-    if (offered.isEmpty() && candidates.isNotEmpty()) offered = candidates
-    return offered
-}
-
-/**
  * Asks whom to block (#3025): the address, or everyone at its domain where the core offers that. Always the real
  * address, never the display name, which the sender chooses. For several senders, each is listed with its own choice of
  * the domain, and one button blocks them all. [accountNames] are the accounts' addresses by id: with more than one,
