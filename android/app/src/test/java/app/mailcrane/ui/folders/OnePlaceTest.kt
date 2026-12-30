@@ -337,7 +337,8 @@ class OnePlaceTest {
         assertEquals(before, position())
     }
 
-    private class CardModel : ViewModel() {
+    /** Not private: the factory makes it by reflection. */
+    internal class CardModel : ViewModel() {
         var cleared = false
 
         override fun onCleared() {
