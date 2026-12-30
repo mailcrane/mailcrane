@@ -18,11 +18,13 @@ import app.mailcrane.core.PgpSecretState
 import app.mailcrane.security.AppLock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import kotlin.random.Random
 
@@ -532,7 +534,8 @@ class PgpKeysViewModel
                 // Nothing to write: the app was closed while the "save as" was open, and the key went with it. The
                 // screen says the key wasn't saved.
                 if (uri != null) {
-                    // The document is left as it is: it may be one the user chose to replace, not a new empty one.
+                    // Only an empty document goes (#2969): it may be one the user chose to replace, which stays.
+                    viewModelScope.launch { discardIf(uri) { files.isEmpty(uri) } }
                     mutableState.update {
                         it.copy(save = null, error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost))
                     }
@@ -548,15 +551,26 @@ class PgpKeysViewModel
                 return
             }
             viewModelScope.launch {
+                // To its end even when the screen is left meanwhile (#2969 review), so no new file is left empty.
                 val ok =
-                    try {
-                        files.write(uri, bytes)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        false
-                    } finally {
-                        bytes.fill(0)
+                    withContext(NonCancellable) {
+                        // Asked before the write: only the picker's new, empty document may go after a failure.
+                        var wasEmpty = false
+                        val written =
+                            try {
+                                wasEmpty = files.isEmpty(uri)
+                                files.write(uri, bytes)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                false
+                            } finally {
+                                bytes.fill(0)
+                            }
+                        // A failed write leaves no empty or part-written new file behind (#2969); a file the user
+                        // chose to replace stays.
+                        if (!written) discardIf(uri) { wasEmpty }
+                        written
                     }
                 mutableState.update {
                     if (ok) {
@@ -564,6 +578,23 @@ class PgpKeysViewModel
                     } else {
                         it.copy(error = PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed))
                     }
+                }
+            }
+        }
+
+        /**
+         * [PgpKeyFiles.discard] when [empty], to its end even when the screen is left meanwhile (#2969 review). Its
+         * failure changes nothing the user sees: the error says the file wasn't saved.
+         */
+        private suspend fun discardIf(
+            uri: Uri,
+            empty: suspend () -> Boolean,
+        ) {
+            withContext(NonCancellable) {
+                try {
+                    if (empty()) files.discard(uri)
+                } catch (_: Exception) {
+                    // Left as it is.
                 }
             }
         }

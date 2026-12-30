@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import android.app.Application
 import android.net.Uri
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.PgpFailure
@@ -9,8 +10,10 @@ import app.mailcrane.core.PgpKeySource
 import app.mailcrane.core.PgpSecretKind
 import app.mailcrane.core.PgpSecretState
 import app.mailcrane.security.AppLock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -344,6 +347,66 @@ class PgpKeysViewModelTest {
     }
 
     @Test
+    fun aFailedWriteDiscardsOnlyADocumentThatWasEmpty() {
+        // #2969: the picker made the document before the write, so a write that failed or threw discards it, part-written
+        // or not. A file the user chose to replace (not empty before the write) stays: its provider may still have it
+        // whole (#2969 review).
+        for ((empty, throws) in listOf(true to false, true to true, false to false, false to true)) {
+            files.writeOk = false
+            files.empty = empty
+            files.writeThrows = if (throws) java.io.IOException("disk full") else null
+            files.discarded.clear()
+            val vm = viewModel()
+            vm.savePublic(pgpKey())
+            vm.saveTo(saveUri)
+            assertEquals("empty $empty, throws $throws", if (empty) listOf(saveUri) else emptyList(), files.discarded)
+            assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
+        }
+    }
+
+    @Test
+    fun leavingTheScreenDuringASaveStillWritesTheKeyOrDiscardsTheDocument() {
+        // #2969 review: left while the size is asked for, the save goes on, so no empty key file stays behind.
+        for (works in listOf(true, false)) {
+            val gate = CompletableDeferred<Unit>()
+            files.empty = true
+            files.beforeEmpty = { gate.await() }
+            files.writeOk = works
+            files.written.clear()
+            files.discarded.clear()
+            val vm = viewModel()
+            vm.savePublic(pgpKey())
+            vm.saveTo(saveUri)
+            vm.viewModelScope.cancel()
+            gate.complete(Unit)
+            assertEquals("works $works", 1, files.written.size)
+            assertEquals("works $works", if (works) emptyList() else listOf(saveUri), files.discarded)
+        }
+    }
+
+    @Test
+    fun aDiscardThatFailsChangesNothingElse() {
+        files.writeOk = false
+        files.discardThrows = SecurityException("refused")
+        val vm = viewModel()
+        vm.savePublic(pgpKey())
+        vm.saveTo(saveUri)
+        assertEquals(listOf(saveUri), files.discarded)
+        assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_failed), vm.state.value.error)
+    }
+
+    @Test
+    fun aGoodWriteOrACancelledPickerDiscardsNothing() {
+        val vm = viewModel()
+        vm.savePublic(pgpKey())
+        vm.saveTo(saveUri)
+        vm.savePublic(pgpKey())
+        vm.saveTo(null)
+        assertEquals(1, files.written.size)
+        assertTrue(files.discarded.isEmpty())
+    }
+
+    @Test
     fun aKeyBehindTheScreenLockAsksForTheUnlockThenRetries() {
         core.authFirst += "export"
         val key = pgpKey()
@@ -443,10 +506,16 @@ class PgpKeysViewModelTest {
 
     @Test
     fun aSaveReturningToANewViewModelSaysTheKeyWasntSaved() {
-        // The app was closed while the "save as" was open: the export it held is gone, and the file is left alone.
+        // The app was closed while the "save as" was open: the export it held is gone. The document is discarded
+        // with nothing written to it (#2969), so only an empty one goes and a file the user chose to replace stays.
         val vm = viewModel()
+        files.empty = false
+        vm.saveTo(saveUri)
+        assertTrue(files.discarded.isEmpty())
+        files.empty = true
         vm.saveTo(saveUri)
         assertTrue(files.written.isEmpty())
+        assertEquals(listOf(saveUri), files.discarded)
         assertEquals(PgpError(R.string.pgp_save_failed_title, R.string.pgp_save_lost), vm.state.value.error)
         vm.errorShown()
         vm.saveTo(null)
