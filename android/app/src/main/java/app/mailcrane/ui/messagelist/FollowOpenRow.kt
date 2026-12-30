@@ -150,10 +150,16 @@ internal fun FollowOpenRow(
     val maxStep = with(LocalDensity.current) { FOLLOW_STEP_MAX.roundToPx() }
     val target by rememberUpdatedState(targetIndex)
     val found = targetIndex != null
-    // Saved, so a rotation or the list coming back doesn't take it back to the open row the user scrolled away from.
-    var followed by rememberSaveable {
-        mutableStateOf(if (followAtStart) LongArray(0) else openMessageIds.toLongArray())
-    }
+    var followed by
+        if (followAtStart) {
+            // Saved, so a rotation or the list coming back doesn't take it back to the open row the user scrolled
+            // away from.
+            rememberSaveable { mutableStateOf(LongArray(0)) }
+        } else {
+            // Not saved (#3234 review): composed anew, after a rotation or once no message covers it, a conversation
+            // keeps its own place. Whatever was opened or stepped to meanwhile isn't a step in this list.
+            remember { mutableStateOf(openMessageIds.toLongArray()) }
+        }
     // A new open message restarts this, cancelling a scroll still running: holding J, the latest one wins.
     LaunchedEffect(openMessageIds, found) {
         // A conversation composed before the reader had a message open (#2324 self-review): the first one it shows

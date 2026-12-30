@@ -21,6 +21,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -547,45 +548,62 @@ fun MailboxScreen(
                     NoMessageSelected()
                 }
             }
+            // Search and an open conversation, each called from the one-pane branch and from the list pane below: the
+            // same lambda in one place, so a rotation to the other layout keeps their scroll and saved state (#3234).
+            val searchPlace = rememberOnePlace()
+            val search: @Composable () -> Unit = {
+                saved.SaveableStateProvider(SEARCH_KEY) {
+                    SearchScreen(
+                        accountId = accountId,
+                        folderId = selected.id,
+                        onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
+                        onBack = { showSearch = false },
+                        onOpenDraft = { onOpenDraft(DraftRequest(draftId = it)) },
+                        accounts = accounts,
+                        opening = searchOpenings,
+                        openMessageIds = rememberMarkedMessages(layout, shownId, messageId),
+                    )
+                }
+            }
+            val conversationPlace = rememberOnePlace()
+            val conversation: @Composable () -> Unit = {
+                openThread?.let { thread ->
+                    // Keyed, so another conversation never takes over this one's state.
+                    key(thread.first) {
+                        saved.SaveableStateProvider("thread-${thread.first}") {
+                            ConversationScreen(
+                                threadId = thread.first,
+                                title = thread.second,
+                                originFolderId = thread.third,
+                                onBack = { openThread = null },
+                                onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
+                                onReply = onReply,
+                                onComposeTo = onComposeTo,
+                                onShownMessages = {
+                                    threadOrder = it
+                                    threadOrderOf = thread.first
+                                },
+                                closing = { openThread == null || openMessage == null },
+                                openMessageIds = rememberMarkedMessages(layout, shownId, messageId),
+                            )
+                        }
+                    }
+                }
+            }
             if (layout == MailLayout.ONE_PANE) {
                 if (showSearch && messageId == null) {
                     BackHandler { showSearch = false }
-                    saved.SaveableStateProvider(SEARCH_KEY) {
-                        SearchScreen(
-                            accountId = accountId,
-                            folderId = selected.id,
-                            onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
-                            onBack = { showSearch = false },
-                            onOpenDraft = { onOpenDraft(DraftRequest(draftId = it)) },
-                            accounts = accounts,
-                            opening = searchOpenings,
-                        )
-                    }
+                    searchPlace(search)
                     return
                 }
-                val thread = openThread
-                if (thread != null && messageId == null) {
+                if (openThread != null && messageId == null) {
                     BackHandler { openThread = null }
-                    saved.SaveableStateProvider("thread-${thread.first}") {
-                        ConversationScreen(
-                            threadId = thread.first,
-                            title = thread.second,
-                            originFolderId = thread.third,
-                            onBack = { openThread = null },
-                            onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
-                            onReply = onReply,
-                            onComposeTo = onComposeTo,
-                            onShownMessages = {
-                                threadOrder = it
-                                threadOrderOf = thread.first
-                            },
-                            closing = { openThread == null || openMessage == null },
-                        )
-                    }
+                    conversationPlace(conversation)
                     return
                 }
                 if (messageId != null) {
                     BackHandler { openMessage = null }
+                    openThread?.let { CoveredConversation(it.first, it.third, messageId) }
                     Box(Modifier.mailShortcuts(onCompose, { openMessageAt(1) }, { openMessageAt(-1) })) { detail() }
                     return
                 }
@@ -668,40 +686,10 @@ fun MailboxScreen(
                 )
             }
             val list: @Composable () -> Unit = {
-                val thread = openThread
                 val openMessageIds = rememberMarkedMessages(layout, shownId, messageId)
                 when {
-                    layout != MailLayout.ONE_PANE && showSearch ->
-                        saved.SaveableStateProvider(SEARCH_KEY) {
-                            SearchScreen(
-                                accountId = accountId,
-                                folderId = selected.id,
-                                onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
-                                onBack = { showSearch = false },
-                                onOpenDraft = { onOpenDraft(DraftRequest(draftId = it)) },
-                                accounts = accounts,
-                                opening = searchOpenings,
-                                openMessageIds = openMessageIds,
-                            )
-                        }
-                    layout != MailLayout.ONE_PANE && thread != null ->
-                        saved.SaveableStateProvider("thread-${thread.first}") {
-                            ConversationScreen(
-                                threadId = thread.first,
-                                title = thread.second,
-                                originFolderId = thread.third,
-                                onBack = { openThread = null },
-                                onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
-                                onReply = onReply,
-                                onComposeTo = onComposeTo,
-                                onShownMessages = {
-                                    threadOrder = it
-                                    threadOrderOf = thread.first
-                                },
-                                closing = { openThread == null || openMessage == null },
-                                openMessageIds = openMessageIds,
-                            )
-                        }
+                    layout != MailLayout.ONE_PANE && showSearch -> searchPlace(search)
+                    layout != MailLayout.ONE_PANE && openThread != null -> conversationPlace(conversation)
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {
                             // Accounts whose sign-in expired (#663): this one, or in All inboxes every one.

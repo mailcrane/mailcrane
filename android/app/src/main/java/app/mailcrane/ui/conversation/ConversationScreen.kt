@@ -442,6 +442,9 @@ class ConversationViewModel
         // that wasn't composed in it left the screen, so it reads again when it comes back (#1869).
         private val keptOver = HashSet<Long>()
 
+        // Main thread only: how each card torn down for a rotation leaves for good, run if it isn't put up again.
+        private val leaveForGood = HashMap<Long, (open: Set<Long>) -> Unit>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -491,7 +494,7 @@ class ConversationViewModel
             paging?.cancel()
             _older.update { it.copy(loading = false) }
             cardsOn.clear()
-            keptOver.clear()
+            rotationSettled()
             _readThisVisit.value = false
             // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
             cancelDeleteForGood()
@@ -593,6 +596,7 @@ class ConversationViewModel
         /** [id]'s card is composed: true when it wasn't already, so a card back after leaving reads again. */
         fun cardOn(id: Long): Boolean {
             val kept = keptOver.remove(id)
+            leaveForGood -= id
             return cardsOn.add(id) && !kept
         }
 
@@ -605,15 +609,35 @@ class ConversationViewModel
             cardsOn.clear()
         }
 
-        /** The new composition's first frame is done: the cards it didn't compose are off for good (#1869). */
-        fun rotationSettled() {
+        /**
+         * [id]'s card was torn down for a rotation, so its view model keeps what waits (a file or link to open, a
+         * dialog). [leave] drops that, run by [rotationSettled] unless the card is put up again first (#3234 review).
+         * It gets the ids of the message the reader shows, and outlives the activity, so it must not hold it.
+         */
+        fun cardKept(
+            id: Long,
+            leave: (open: Set<Long>) -> Unit,
+        ) {
+            leaveForGood[id] = leave
+        }
+
+        /**
+         * The new composition's first frame is done, or a message covers the conversation: the cards not composed are
+         * off for good (#1869), so nothing they had waiting opens by itself when they come back (#3234 review). [open]
+         * is the message the reader shows, over the conversation or beside it.
+         */
+        fun rotationSettled(open: Set<Long> = emptySet()) {
             keptOver.clear()
+            val left = leaveForGood.values.toList()
+            leaveForGood.clear()
+            left.forEach { it(open) }
         }
 
         /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
         fun cardOff(id: Long) {
             cardsOn -= id
             keptOver -= id
+            leaveForGood -= id
         }
 
         /** Holds [id]'s rows away; returns this hold's number, for [letGo]. */
@@ -1137,7 +1161,7 @@ fun ConversationScreen(
         if (list != null) {
             withFrameNanos { }
             withFrameNanos { }
-            viewModel.rotationSettled()
+            viewModel.rotationSettled(open = openMessageIds)
         }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
@@ -1769,25 +1793,10 @@ private fun LoadedMessageBody(
     LaunchedEffect(viewModel, shown, failed) { if (shown && !failed) viewModel.onShownEnough() }
     val context = LocalContext.current
     val resources = LocalResources.current
-    val activity = LocalActivity.current
-    ReadAgainWhenBack(
-        key = viewModel,
-        // A failed card is never seen (#2311), so its error back on screen reads again as soon as it peeks in, as a
-        // card's first read does (#2220): Try again needn't be tapped once the network is back. Its error row stays
-        // until the body is there, so the list doesn't jump (#2311 review).
-        shown = shown || (failed && visible),
-        firstShowDone = { viewModel.firstShowDone },
-        cardOn = { conversation.cardOn(message.id) },
-        onShown = { viewModel.onShown(keepShown = true) },
-        onLeft = {
-            cardLeft(
-                leaving = activity?.isChangingConfigurations != true,
-                hidden = { viewModel.onHidden(leftForGood = it) },
-                closeFiles = { viewModel.closeDecryptedAttachments(keepOpened = it) },
-                cardOff = { conversation.cardOff(message.id) },
-            )
-        },
-    )
+    // A failed card is never seen (#2311), so its error back on screen reads again as soon as it peeks in, as a
+    // card's first read does (#2220): Try again needn't be tapped once the network is back. Its error row stays
+    // until the body is there, so the list doesn't jump (#2311 review).
+    CardOnAndOff(message.id, shown = shown || (failed && visible), conversation, viewModel)
     // "Mark as read: After 2 seconds" (M4-15): counts only while this message is on screen enough and the app is in
     // front, so collapsing it or scrolling it away sooner keeps it unread. The view model marks it once.
     val markReadMode by viewModel.markReadMode.collectAsStateWithLifecycle()
@@ -2004,6 +2013,51 @@ internal fun ReadAgainWhenBack(
             onShown()
         }
     }
+}
+
+/**
+ * Tells [viewModel], the view model of message [id]'s card, and [conversation] when the card comes on ([shown] as in
+ * [ReadAgainWhenBack]) and when it leaves ([cardLeft]). After a rotation that doesn't put the card up again (a message
+ * covers the conversation in one pane), it has left for good after all: the view model outlives that, so it's told
+ * then, and a file, link or dialog still waiting is dropped instead of opening by itself on Back (#3234 review).
+ */
+@Composable
+internal fun CardOnAndOff(
+    id: Long,
+    shown: Boolean,
+    conversation: ConversationViewModel,
+    viewModel: MessageViewModel,
+) {
+    val activity = LocalActivity.current
+    ReadAgainWhenBack(
+        key = viewModel,
+        shown = shown,
+        firstShowDone = { viewModel.firstShowDone },
+        cardOn = { conversation.cardOn(id) },
+        onShown = { viewModel.onShown(keepShown = true) },
+        onLeft = {
+            val leaving = activity?.isChangingConfigurations != true
+            cardLeft(
+                leaving = leaving,
+                hidden = { viewModel.onHidden(leftForGood = it) },
+                closeFiles = { viewModel.closeDecryptedAttachments(keepOpened = it) },
+                cardOff = { conversation.cardOff(id) },
+            )
+            if (!leaving) {
+                conversation.cardKept(id) { open ->
+                    viewModel.onHidden(leftForGood = true)
+                    // The core's decrypted copy is one per message: the reader that shows this one still reads from it,
+                    // maybe after the key's unlock window, and closes it itself (#1514).
+                    if (id in open || viewModel.shownId.value in open) {
+                        viewModel.closeDecryptedAttachments(release = {})
+                    } else {
+                        viewModel.closeDecryptedAttachments()
+                    }
+                    viewModel.dismissLinkPreview()
+                }
+            }
+        },
+    )
 }
 
 /**
