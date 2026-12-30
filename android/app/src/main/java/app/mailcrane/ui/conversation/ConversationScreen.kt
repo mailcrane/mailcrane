@@ -333,16 +333,15 @@ class ConversationViewModel
 
         // The save-as results waiting for a card (#2958), which end with the visit.
         private val cardWaits = mutableSetOf<Job>()
-
         private val cardSaves = CardSaves()
 
         /**
          * The conversation's save-as result (#1871 review): [attachment] of [messageId] goes into the picked
          * document [target]. Its card's view model saves it when the card is composed, asking for the screen lock
          * there if the key needs it (#2764). With no card, or while another is brought back, which could scroll this one
-         * off and drop its save, the core writes a plain part from the message and part alone; a decrypted part needs its card's keys and prompt, so its card is expanded and brought on screen
-         * ([cardBack], #2958), or it says it can't save. Whenever nothing is copied here, [target] is removed, as the
-         * card does.
+         * off and drop its save, the core writes a plain part from the message and part alone; a decrypted part needs its
+         * card's keys and prompt, so its card is expanded and brought on screen ([cardBack], #2958), or it says it can't
+         * save. Whenever nothing is copied here, [target] is removed, as the card does.
          *
          * A save names the copy its card showed (#2959). One moved again before the result is gone, and can't be saved.
          */
@@ -373,7 +372,7 @@ class ConversationViewModel
                                 cardSaves.hand(back, attachment, target)
                                 kept = true
                             }
-                            if (!kept) notices.post(R.string.attachment_cant_save)
+                            if (!kept) cardNeverCame(id, visit)
                         }
                         else -> {
                             kept = plainFile(id, attachment.partId, dir)?.let { target.copy(it) } == true
@@ -387,10 +386,28 @@ class ConversationViewModel
         }
 
         /**
+         * A save's card didn't come: said here, or on the list once [visit], the [closes] the save came in, is over
+         * (#2958), as for a refused swipe (#815). Kept for a later visit it would seem to be about that one.
+         */
+        private fun cardNeverCame(
+            id: Long,
+            visit: Int,
+        ) {
+            val list = _messages.value.orEmpty()
+            val account = list.firstOrNull { it.id == rowOf(id, list) }?.accountId
+            if (visit != closes && account != null) {
+                handOff.notice(R.string.attachment_cant_save, account, clock.now())
+            } else {
+                notices.post(R.string.attachment_cant_save)
+            }
+        }
+
+        /**
          * Calls [hand] once with the Save as of message [id]'s card. A card that composes by itself, as after a
          * rotation, gets it at once, even while another card saves. Otherwise its card is brought back ([cardBack]): one
          * at a time, once no card is saving, as bringing it on screen could scroll that one off, which drops its save.
-         * Returns without calling [hand] if no card comes, or once the conversation closes.
+         * Returns without calling [hand] if no card comes, if another is still saving after [CARD_SAVE_WAIT_MS], or once
+         * the conversation closes.
          */
         private suspend fun onceCardReturns(
             id: Long,
@@ -401,7 +418,7 @@ class ConversationViewModel
             val turn =
                 launch {
                     bringingBack.withLock {
-                        cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
+                        if (!cardSaves.awaitNone(CARD_SAVE_WAIT_MS)) return@withLock
                         brought++
                         bringing = true
                         try {
@@ -1545,12 +1562,16 @@ fun ConversationContent(
             }
         }
         // A save-as result waits for this message's card (#2958): scrolled to if it's off screen, where it isn't composed.
-        // One on screen stays where it is, as after a rotation, whose first frame has no card yet.
+        // One on screen stays where it is, as after a rotation, whose first frame has no card yet, unless a card above it
+        // still loads: that one could grow and push it off, which drops its save.
         LaunchedEffect(listState, cardToShow) {
             val key: Any = cardToShow ?: return@LaunchedEffect
             snapshotFlow { key in currentKeys && listState.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
             withFrameNanos {}
-            while (key !in partlyVisible) {
+            while (
+                key !in partlyVisible ||
+                loadingAbove(key, listState.layoutInfo.visibleItemsInfo.map { it.key }, laidOut)
+            ) {
                 // The user's own scroll goes first.
                 snapshotFlow { listState.isScrollInProgress }.first { !it }
                 val index = currentKeys.indexOf(key)
@@ -2262,6 +2283,13 @@ internal fun shownEnough(
     val visible = minOf(viewportEnd, offset + size) - maxOf(viewportStart, offset)
     return visible > 0 && visible * 2 >= minOf(size, viewportEnd - viewportStart)
 }
+
+/** Whether a card listed above [key] in [keys], the items on screen in list order, still loads (#2958). */
+internal fun loadingAbove(
+    key: Any,
+    keys: List<Any>,
+    laidOut: Map<Any, LaidOut>,
+): Boolean = keys.takeWhile { it != key }.any { laidOut[it] == LaidOut.PENDING }
 
 /** Where an item of the list is: its [key], and its [offset] and [size] along the list, in px. */
 internal data class ListSpot(

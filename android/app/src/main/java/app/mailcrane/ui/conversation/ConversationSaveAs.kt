@@ -18,7 +18,7 @@ internal typealias CardSave = (attachment: AttachmentInfo, target: SaveTarget) -
 
 /**
  * How long a save-as result waits, at most, for the cards still saving before it brings its own on screen (#2958): long
- * enough to answer the screen lock.
+ * enough to answer the screen lock. Past it this save gives up, rather than scroll the other away and drop it.
  */
 internal const val CARD_SAVE_WAIT_MS = 60_000L
 
@@ -40,10 +40,8 @@ internal class CardSaves {
         card(attachment, Counted(target))
     }
 
-    /** Waits until no card is saving, [waitMs] at most. */
-    suspend fun awaitNone(waitMs: Long) {
-        withTimeoutOrNull(waitMs) { running.first { it == 0 } }
-    }
+    /** Waits until no card is saving, [waitMs] at most: false if one still is. */
+    suspend fun awaitNone(waitMs: Long): Boolean = withTimeoutOrNull(waitMs) { running.first { it == 0 } } != null
 
     private inner class Counted(
         private val target: SaveTarget,

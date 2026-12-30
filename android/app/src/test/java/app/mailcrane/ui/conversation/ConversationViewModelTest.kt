@@ -25,6 +25,7 @@ import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.first
 import app.mailcrane.ui.message.removeDocument
 import app.mailcrane.ui.messagelist.TestUndoClock
+import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1719,17 +1720,21 @@ class ConversationViewModelTest {
             assertEquals(1L, vm.cardToShow.value)
         }
 
-    /** #2958 review: a card that never says it's done holds the next one back for a while only. */
+    /** #2958 review: the next one waits a while only, then says so: scrolling to its card would drop the first's save. */
     @Test
-    fun aSaveThatNeverEndsHoldsTheNextOnlyForAWhile() =
+    fun aSaveBehindOneThatNeverEndsGivesUpAndLeavesItAlone() =
         runTest {
             val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
             vm.cardSavers.register(2, savingCard(mutableListOf()))
             vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
-            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), RecordingTarget())
+            val queued = RecordingTarget()
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), queued)
             testScheduler.advanceTimeBy(CARD_SAVE_WAIT_MS + 1)
             testScheduler.runCurrent()
-            assertEquals(1L, vm.cardToShow.value)
+            assertNull(vm.cardToShow.value)
+            assertEquals(setOf(2L), vm.expanded.value)
+            assertTrue(queued.removed)
+            assertEquals(R.string.attachment_cant_save, vm.notices.first())
         }
 
     /** #2958 review: a card that composes by itself, as after a rotation, saves at once while another still saves. */
@@ -1824,13 +1829,15 @@ class ConversationViewModelTest {
     @Test
     fun closingEndsASaveThatWaitsForItsCard() =
         runTest {
-            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val handOff = UndoHandOff()
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock(), handOff)
             val target = RecordingTarget()
             vm.saveAttachment(1, attachment("pgp/1"), tempDir(), target)
             vm.close()
             assertTrue(target.removed)
-            assertEquals(R.string.attachment_cant_save, vm.notices.first())
+            assertEquals("said on the list", R.string.attachment_cant_save, handOff.notice.value?.message)
             vm.shown()
+            assertEquals("not in a later visit", 0, vm.notices.items.value.size)
             val handed = mutableListOf<String>()
             vm.cardSavers.register(1, savingCard(handed))
             assertEquals(emptyList<String>(), handed)
