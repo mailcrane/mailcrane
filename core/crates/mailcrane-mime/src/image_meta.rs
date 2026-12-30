@@ -26,9 +26,11 @@ pub enum PhotoDetails {
     Has,
     /// Nothing to remove: an image without them, or not an image.
     Clean,
-    /// It starts like an image but couldn't be read, or it's laid out in a
-    /// way this doesn't follow (such as a HEIC whose items are in another
-    /// file). It's sent unchanged.
+    /// It couldn't be checked in full: it starts like an image but couldn't
+    /// be read, it's laid out in a way this doesn't follow (such as a HEIC
+    /// whose items are in another file), or it holds data of a kind this
+    /// doesn't know. Sending still removes the details it does know
+    /// ([`Stripped::Partly`]).
     Unreadable,
 }
 
@@ -37,11 +39,16 @@ pub enum PhotoDetails {
 pub enum Stripped {
     /// The image without its details: send these bytes.
     Removed(Vec<u8>),
+    /// The image without the details this knows, but with data left in it
+    /// that could be details too (a HEIF item of an unknown type, #3237):
+    /// send these bytes, but don't say the photo is clean.
+    Partly(Vec<u8>),
     /// Nothing to remove: send the file as it is.
     Clean,
     /// It starts like an image but couldn't be read, or it's laid out in a
-    /// way this doesn't follow: send it as it is (the user chose to attach
-    /// it).
+    /// way this doesn't follow, or it holds data of an unknown kind and no
+    /// details this knows: there is nothing this can take out, so send it as
+    /// it is (the user chose to attach it).
     Unreadable,
 }
 
@@ -50,6 +57,7 @@ impl fmt::Debug for Stripped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Removed(bytes) => write!(f, "Removed({} bytes)", bytes.len()),
+            Self::Partly(bytes) => write!(f, "Partly({} bytes)", bytes.len()),
             Self::Clean => f.write_str("Clean"),
             Self::Unreadable => f.write_str("Unreadable"),
         }
@@ -64,26 +72,30 @@ pub const MAX_GROWTH: usize = 40;
 /// `bytes` without their location, camera and owner details, or why it
 /// can't be.
 pub fn strip_photo_details(bytes: &[u8]) -> Stripped {
+    let checked = |out| (out, true);
     let out = match kind(bytes) {
-        Kind::Jpeg => jpeg(bytes),
-        Kind::Png => png(bytes),
-        Kind::Webp => webp(bytes),
+        Kind::Jpeg => jpeg(bytes).map(checked),
+        Kind::Png => png(bytes).map(checked),
+        Kind::Webp => webp(bytes).map(checked),
         Kind::Heif => bmff::strip(bytes),
         Kind::Other => return Stripped::Clean,
     };
     match out {
         None => Stripped::Unreadable,
-        Some(out) if out == bytes => Stripped::Clean,
-        Some(out) => Stripped::Removed(out),
+        Some((out, true)) if out == bytes => Stripped::Clean,
+        Some((out, true)) => Stripped::Removed(out),
+        Some((out, false)) if out == bytes => Stripped::Unreadable,
+        Some((out, false)) => Stripped::Partly(out),
     }
 }
 
-/// Whether sending `bytes` with the details removed changes them.
+/// Whether `bytes` hold details that sending removes, or couldn't be checked
+/// in full.
 pub fn photo_details_status(bytes: &[u8]) -> PhotoDetails {
     match strip_photo_details(bytes) {
         Stripped::Removed(_) => PhotoDetails::Has,
         Stripped::Clean => PhotoDetails::Clean,
-        Stripped::Unreadable => PhotoDetails::Unreadable,
+        Stripped::Partly(_) | Stripped::Unreadable => PhotoDetails::Unreadable,
     }
 }
 

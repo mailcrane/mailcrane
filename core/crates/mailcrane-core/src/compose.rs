@@ -497,7 +497,8 @@ fn sent_as_own(
 /// The draft's own attachments, then the forwarded message's that the user
 /// didn't remove (#1349): every file that's sent, so photos lose their
 /// details here (#3013), before the message is built, signed or encrypted.
-/// One that can't be read, or isn't a photo, goes as it is.
+/// One that can't be checked in full loses the details that are known
+/// (#3237). One that can't be read, or isn't a photo, goes as it is.
 fn all_attachments(
     store: &Store,
     draft: &ComposeDraft,
@@ -505,10 +506,10 @@ fn all_attachments(
     let mut out = own_and_forwarded(store, draft)?;
     if !draft.keep_photo_details {
         for file in &mut out {
-            if let mailcrane_mime::Stripped::Removed(bytes) =
-                mailcrane_mime::strip_photo_details(&file.bytes)
-            {
-                file.bytes = bytes;
+            use mailcrane_mime::Stripped;
+            match mailcrane_mime::strip_photo_details(&file.bytes) {
+                Stripped::Removed(bytes) | Stripped::Partly(bytes) => file.bytes = bytes,
+                Stripped::Clean | Stripped::Unreadable => {}
             }
         }
     }

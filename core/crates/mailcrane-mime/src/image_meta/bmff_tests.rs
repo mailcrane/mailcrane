@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 
-use super::super::tests::{assert_no_details, contains, fixture, removed};
+use super::super::tests::{assert_no_details, contains, fixture, gps_latitude, removed};
 use super::super::{photo_details_status, strip_photo_details, PhotoDetails, Stripped};
 
 const HEIFS: [&str; 5] = [
@@ -722,28 +722,49 @@ fn patched(original: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     bytes
 }
 
-#[test]
-fn image_meta_bmff_items_of_an_unknown_type_are_unreadable() {
-    // A picture item beside the Exif and XMP, its type changed. Types are
-    // case-sensitive, and a jpeg or j2k1 item can hold details of its own.
-    let original = fixture("gps-xmp.heic");
-    for kind in [
-        b"uri ", b"zzzz", b"exif", b"HVC1", b"jpeg", b"j2k1", b"it35",
-    ] {
-        unreadable(&patched(&original, b"hvc1", kind), &show(*kind));
-    }
-    // 32-bit item IDs (infe version 3), and an item in idat.
-    let avif = fixture("gps-xmp.avif");
-    unreadable(
-        &patched(&avif, b"av01\0", b"uri \0"),
-        "a uri item, version 3",
+/// The copy of a photo that isn't checked in full: the details this knows
+/// gone, and the status `Unreadable`.
+fn partly(bytes: &[u8], what: &str) -> Vec<u8> {
+    let out = match strip_photo_details(bytes) {
+        Stripped::Partly(out) => out,
+        other => panic!("{what}: expected Partly, got {other:?}"),
+    };
+    assert_eq!(
+        photo_details_status(bytes),
+        PhotoDetails::Unreadable,
+        "{what}"
     );
-    let grid = fixture("exif-in-idat.heic");
-    unreadable(&patched(&grid, b"grid", b"uri "), "a uri item in idat");
+    // Nothing more to take out of the copy, and still not called clean.
+    unreadable(&out, what);
+    out
 }
 
 #[test]
-fn image_meta_bmff_mime_items_other_than_xmp_are_unreadable() {
+fn image_meta_bmff_items_of_an_unknown_type_still_lose_the_exif_and_xmp() {
+    // A picture item beside the Exif (with a GPS location) and XMP, its type
+    // changed: the same file as the picture's comes out, but for the type.
+    // Types are case-sensitive, and a j2k1 item can hold details of its own.
+    let original = fixture("gps-xmp.heic");
+    let stripped = removed(&original);
+    for kind in [b"uri ", b"zzzz", b"exif", b"HVC1", b"j2k1", b"it35"] {
+        let out = partly(&patched(&original, b"hvc1", kind), &show(*kind));
+        assert_no_details(&out);
+        assert!(out == patched(&stripped, b"hvc1", kind), "{}", show(*kind));
+    }
+    // 32-bit item IDs (infe version 3), and an item in idat.
+    let avif = fixture("gps-xmp.avif");
+    let out = partly(
+        &patched(&avif, b"av01\0", b"uri \0"),
+        "a uri item, version 3",
+    );
+    assert!(out == patched(&removed(&avif), b"av01\0", b"uri \0"));
+    let grid = fixture("exif-in-idat.heic");
+    let out = partly(&patched(&grid, b"grid", b"uri "), "a uri item in idat");
+    assert!(out == patched(&removed(&grid), b"grid", b"uri "));
+}
+
+#[test]
+fn image_meta_bmff_mime_items_other_than_xmp_stay_and_the_exif_goes() {
     let original = fixture("gps-xmp.heic");
     for content_type in [
         b"application/rdf+xmx",
@@ -752,21 +773,146 @@ fn image_meta_bmff_mime_items_other_than_xmp_are_unreadable() {
         b"image/jpeg         ",
         b"\0pplication/rdf+xml",
     ] {
-        unreadable(
+        let what = String::from_utf8_lossy(content_type);
+        let out = partly(
             &patched(&original, b"application/rdf+xml", content_type),
-            &String::from_utf8_lossy(content_type),
+            &what,
         );
+        assert!(!contains(&out, &gps_latitude()), "{what}: the Exif's GPS");
+        let kinds: Vec<_> = items(&out).into_values().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, [b"hvc1", b"mime"], "{what}");
     }
 }
 
 #[test]
-fn image_meta_bmff_an_item_with_a_place_but_no_entry_is_unreadable() {
+fn image_meta_bmff_an_item_with_a_place_but_no_entry_still_loses_the_exif() {
     // The image's location names item 9, which iinf doesn't list.
     let mut bytes = fixture("gps-xmp.heic");
     let id = iloc_entry(&bytes, 1);
     assert_eq!(&bytes[id..id + 2], &[0, 1]);
     bytes[id + 1] = 9;
-    unreadable(&bytes, "an item with no type");
+    assert_no_details(&partly(&bytes, "an item with no type"));
+}
+
+#[test]
+fn image_meta_bmff_an_unknown_item_and_nothing_to_remove_is_unreadable() {
+    let stripped = removed(&fixture("gps-xmp.heic"));
+    unreadable(&patched(&stripped, b"hvc1", b"uri "), "a uri item alone");
+}
+
+/// A photo with `items` (type and bytes) as items 1, 2 and so on, their bytes
+/// in one `mdat`. The bytes at `split` of an item start its second extent.
+fn photo_of(items: &[(&[u8; 4], &[u8])], split: Option<usize>) -> Vec<u8> {
+    let count = (items.len() as u16).to_be_bytes();
+    let mut infes = count.to_vec();
+    for (n, (kind, _)) in (1u16..).zip(items) {
+        let mut infe = n.to_be_bytes().to_vec();
+        infe.extend_from_slice(&[0, 0]);
+        infe.extend_from_slice(*kind);
+        infe.push(0);
+        infes.extend(full(b"infe", 2, &infe));
+    }
+    // Written twice: its length doesn't depend on where the mdat starts.
+    let meta = |mdat: usize| {
+        let mut iloc = vec![0x44, 0];
+        iloc.extend_from_slice(&count);
+        let mut pos = mdat;
+        for (n, (_, data)) in (1u16..).zip(items) {
+            let cut = split.filter(|&at| at < data.len());
+            let extents = match cut {
+                Some(at) => vec![at, data.len() - at],
+                None => vec![data.len()],
+            };
+            iloc.extend_from_slice(&n.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0]);
+            iloc.extend_from_slice(&(extents.len() as u16).to_be_bytes());
+            for len in extents {
+                iloc.extend_from_slice(&(pos as u32).to_be_bytes());
+                iloc.extend_from_slice(&(len as u32).to_be_bytes());
+                pos += len;
+            }
+        }
+        let mut children = full(b"iinf", 0, &infes);
+        children.extend(full(b"iloc", 0, &iloc));
+        full(b"meta", 0, &children)
+    };
+    let mut bytes = FTYP_HEIC.to_vec();
+    let mdat = bytes.len() + meta(0).len() + 8;
+    bytes.extend(meta(mdat));
+    let data: Vec<u8> = items.iter().flat_map(|(_, data)| data.to_vec()).collect();
+    bytes.extend(bx(b"mdat", &data));
+    bytes
+}
+
+#[test]
+fn image_meta_bmff_a_jpeg_item_with_no_details_is_a_picture() {
+    let exif = b"\0\0\0\0Ann Example";
+    let jpeg = removed(&fixture("gps-camera-owner.jpg"));
+    for split in [None, Some(30)] {
+        let photo = photo_of(&[(b"hvc1", b"image"), (b"jpeg", &jpeg)], split);
+        assert_eq!(strip_photo_details(&photo), Stripped::Clean, "{split:?}");
+        // Beside an Exif, which goes, and the JPEG's offset moves.
+        let photo = photo_of(&[(b"Exif", exif), (b"jpeg", &jpeg)], split);
+        let out = removed(&photo);
+        assert_no_details(&out);
+        assert!(items(&out)[&2].1 == jpeg, "{split:?}: the JPEG is whole");
+    }
+}
+
+#[test]
+fn image_meta_bmff_a_jpeg_item_with_details_is_not_checked_in_full() {
+    let exif = b"\0\0\0\0Ann Example";
+    let jpeg = fixture("gps-camera-owner.jpg");
+    for split in [None, Some(30)] {
+        let photo = photo_of(&[(b"hvc1", b"image"), (b"jpeg", &jpeg)], split);
+        unreadable(&photo, "a JPEG with an Exif of its own");
+        let photo = photo_of(&[(b"Exif", exif), (b"jpeg", &jpeg)], split);
+        let out = partly(&photo, "an Exif item and a JPEG with one of its own");
+        assert!(!items(&out).contains_key(&1), "the Exif item goes");
+    }
+    // Not a JPEG at all (its header can be in a property of its own).
+    unreadable(&photo_of(&[(b"jpeg", b"Ann Example")], None), "no SOI");
+}
+
+#[test]
+fn image_meta_bmff_reads_a_jpeg_item_in_idat() {
+    let photo = |jpeg: &[u8]| {
+        let mut children = full(
+            b"iinf",
+            0,
+            &[&[0, 1][..], &full(b"infe", 2, b"\0\x01\0\0jpeg\0")].concat(),
+        );
+        // Version 1: item 1, construction method 1, one extent from 0.
+        let mut iloc = vec![0x44, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0];
+        iloc.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        children.extend(full(b"iloc", 1, &iloc));
+        children.extend(bx(b"idat", jpeg));
+        [FTYP_HEIC.to_vec(), full(b"meta", 0, &children)].concat()
+    };
+    let original = fixture("gps-camera-owner.jpg");
+    let clean = photo(&removed(&original));
+    assert_eq!(strip_photo_details(&clean), Stripped::Clean);
+    unreadable(&photo(&original), "a JPEG in idat with an Exif of its own");
+}
+
+#[test]
+fn image_meta_bmff_reads_jpeg_items_up_to_the_file_s_length() {
+    // Two items on the same clean JPEG, which together are longer than the
+    // file: a file could name the same bytes thousands of times.
+    let jpeg = removed(&fixture("gps-camera-owner.jpg"));
+    let photo = photo_of(&[(b"jpeg", &jpeg), (b"jpeg", b"x")], None);
+    let iloc = one(&meta_children(&photo), b"iloc").payload;
+    // Version 0 entries of 14 bytes after the 8-byte header.
+    let (first, second) = (iloc + 8, iloc + 22);
+    let mut shared = photo.clone();
+    shared.copy_within(first + 6..first + 14, second + 6);
+    // The mdat's last byte is no item's now: cut it off.
+    let mdat = one(&top(&photo), b"mdat");
+    shared.pop();
+    let size = (mdat.end - mdat.start - 1) as u32;
+    shared[mdat.start..mdat.start + 4].copy_from_slice(&size.to_be_bytes());
+    assert!(2 * jpeg.len() > shared.len());
+    unreadable(&shared, "the same JPEG twice");
 }
 
 #[test]
@@ -1143,11 +1289,15 @@ fn image_meta_bmff_a_video_is_not_a_photo() {
 // ---------------------------------------------------------------- hostile bytes
 
 fn check(bytes: &[u8]) -> Result<(), TestCaseError> {
-    if let Stripped::Removed(out) = strip_photo_details(bytes) {
-        prop_assert!(out.len() <= bytes.len());
-        prop_assert_ne!(&out[..], bytes);
-        prop_assert_eq!(strip_photo_details(&out), Stripped::Clean);
-    }
+    // A second time finds nothing more to take out.
+    let (out, again) = match strip_photo_details(bytes) {
+        Stripped::Removed(out) => (out, Stripped::Clean),
+        Stripped::Partly(out) => (out, Stripped::Unreadable),
+        Stripped::Clean | Stripped::Unreadable => return Ok(()),
+    };
+    prop_assert!(out.len() <= bytes.len());
+    prop_assert_ne!(&out[..], bytes);
+    prop_assert_eq!(strip_photo_details(&out), again);
     Ok(())
 }
 

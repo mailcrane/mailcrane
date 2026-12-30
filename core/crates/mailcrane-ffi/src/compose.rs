@@ -422,8 +422,9 @@ pub enum PhotoDetails {
     Has,
     /// Nothing to remove: a photo without them, or not a photo.
     Clean,
-    /// It looks like a photo but couldn't be checked (damaged, or laid out
-    /// in a way the strip doesn't follow). It's sent as it is.
+    /// It looks like a photo but couldn't be checked in full (damaged, laid
+    /// out in a way the strip doesn't follow, or holding data of a kind it
+    /// doesn't know). Sending still removes the details the strip can find.
     Unreadable,
 }
 
