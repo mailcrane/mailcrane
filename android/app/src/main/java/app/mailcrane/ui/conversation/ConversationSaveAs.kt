@@ -24,7 +24,8 @@ internal const val CARD_SAVE_WAIT_MS = 60_000L
 
 /**
  * The saves handed to a card and not over yet (#2958). Scrolling such a card away would drop its save, or the screen
- * lock it waits for. A save is over once its document is copied into, or removed.
+ * lock it waits for. A save is over once its document is copied into or removed, or its screen lock closed with no
+ * answer, which may never come.
  */
 internal class CardSaves {
     private val running = MutableStateFlow(0)
@@ -61,6 +62,11 @@ internal class CardSaves {
             } finally {
                 end()
             }
+
+        override fun promptClosed() {
+            target.promptClosed()
+            end()
+        }
     }
 }
 

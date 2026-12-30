@@ -261,6 +261,9 @@ interface SaveTarget {
 
     /** Deletes the document, best effort. */
     suspend fun remove()
+
+    /** The screen lock closed with no answer: the user was told so, though a late one may still copy or remove (#2958). */
+    fun promptClosed() {}
 }
 
 /** What a screen-lock prompt is for, retried once when it succeeds (#2764). */
@@ -2037,7 +2040,10 @@ class MessageViewModel
                     openingAttachment.set(false)
                     effects.post(MessageEffect.AttachmentNeedsUnlock)
                 }
-                is UnlockPurpose.Save -> effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK))
+                is UnlockPurpose.Save -> {
+                    effects.post(MessageEffect.AttachmentNotSaved(SaveRefusal.NEEDS_UNLOCK))
+                    purpose.target.promptClosed()
+                }
                 UnlockPurpose.Body -> Unit
             }
             return true

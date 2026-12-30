@@ -339,8 +339,8 @@ class ConversationViewModel
         /**
          * The conversation's save-as result (#1871 review): [attachment] of [messageId] goes into the picked
          * document [target]. Its card's view model saves it when the card is composed, asking for the screen lock
-         * there if the key needs it (#2764). With no card, the core writes a plain part from the message and part
-         * alone; a decrypted part needs its card's keys and prompt, so its card is expanded and brought on screen
+         * there if the key needs it (#2764). With no card, or while another is brought back, which could scroll this one
+         * off and drop its save, the core writes a plain part from the message and part alone; a decrypted part needs its card's keys and prompt, so its card is expanded and brought on screen
          * ([cardBack], #2958), or it says it can't save. Whenever nothing is copied here, [target] is removed, as the
          * card does.
          *
@@ -364,7 +364,7 @@ class ConversationViewModel
                     val protected = isProtectedPart(attachment.partId)
                     val card = cardSavers.now(id)
                     when {
-                        card != null && !(protected && bringing) -> {
+                        card != null && !bringing -> {
                             cardSaves.hand(card, attachment, target)
                             kept = true
                         }
@@ -1977,6 +1977,8 @@ private fun LoadedMessageBody(
             context = context,
             resources = resources,
             notify = { snackbar.showSnackbar(it) },
+            // Not cut short when the card scrolls away, as the next save's card may make it (#2958 review).
+            notifyAttachment = conversation.notices::post,
             composeTo = composeTo,
         )
     }
@@ -2069,6 +2071,7 @@ internal fun cardAccount(
  * What a conversation card does with its message's [effect] (#1383): what the full reader does, for each effect a card
  * can send. A mail link opens Compose from [accountId], the card's message's account (#2359). [notify] shows a
  * notice, the card's snackbar: a plain callback, so the tests write no Compose state outside a composition (#2370).
+ * [notifyAttachment] posts an attachment's or the screen lock's notice, a string resource, to the conversation.
  */
 internal suspend fun cardEffect(
     effect: MessageEffect,
@@ -2076,6 +2079,7 @@ internal suspend fun cardEffect(
     context: Context,
     resources: Resources,
     notify: suspend (String) -> Unit,
+    notifyAttachment: (Int) -> Unit,
     composeTo: (ComposePrefill) -> Unit,
 ) {
     when (effect) {
@@ -2103,7 +2107,7 @@ internal suspend fun cardEffect(
         MessageEffect.AttachmentNeedsUnlock, MessageEffect.StillLocked, MessageEffect.ScreenLockMissing,
         MessageEffect.AttachmentKeysUnavailable, MessageEffect.UnlockBusy, MessageEffect.AttachmentSaved,
         is MessageEffect.AttachmentNotSaved,
-        -> notify(resources.getString(attachmentNoticeText(effect)))
+        -> notifyAttachment(attachmentNoticeText(effect))
         // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
         // actions, Block sender (#3025) among them, are the full reader's: nothing here sends them.
         MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,

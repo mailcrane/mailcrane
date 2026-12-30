@@ -1789,6 +1789,37 @@ class ConversationViewModelTest {
             assertEquals(listOf("pgp/1", "pgp/2"), handed)
         }
 
+    /** #2958 review: the scroll to another card could drop a plain part's save, which needs no card. */
+    @Test
+    fun aPlainPartIsSavedWithoutItsCardWhileAnotherIsBroughtBack() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val handed = mutableListOf<String>()
+            vm.cardSavers.register(4, savingCard(handed))
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), RecordingTarget())
+            assertEquals(1L, vm.cardToShow.value)
+            val target = RecordingTarget()
+            vm.saveAttachment(4, attachment("2"), tempDir(), target)
+            assertEquals("not to a card that may be leaving", emptyList<String>(), handed)
+            assertEquals(1, target.copied.size)
+            assertFalse(target.removed)
+            assertEquals(R.string.attachment_saved, vm.notices.first())
+        }
+
+    /** #2958 review: after Back on the screen lock no answer may ever come, so the next save doesn't wait for one. */
+    @Test
+    fun aSaveWhosePromptClosedUnansweredHoldsUpNoOther() =
+        runTest {
+            val vm = ConversationViewModel(savingCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            val targets = mutableListOf<app.mailcrane.ui.message.SaveTarget>()
+            vm.cardSavers.register(2, savingCard(mutableListOf(), targets))
+            vm.saveAttachment(2, attachment("pgp/2"), tempDir(), RecordingTarget())
+            vm.saveAttachment(1, attachment("pgp/1"), tempDir(), RecordingTarget())
+            assertNull("the first still runs", vm.cardToShow.value)
+            targets.single().promptClosed()
+            assertEquals(1L, vm.cardToShow.value)
+        }
+
     /** #2958 review: closing ends a waiting save at once, so a card of a later visit never gets it. */
     @Test
     fun closingEndsASaveThatWaitsForItsCard() =
