@@ -114,8 +114,10 @@
     <string name="block_sender_failed">Couldn’t block the sender. Nothing was changed.</string>
     <!-- #3025: the Undo after blocking failed. -->
     <string name="block_sender_undo_failed">Couldn’t undo. The sender is still blocked.</string>
-    <!-- #3025: the Undo moved the mail back, but unblocking one or more of the senders failed. -->
-    <string name="block_sender_undo_still_blocked">The mail is back, but not every sender could be unblocked. Unblock them in Settings, under Privacy &amp; security.</string>
+    <!-- #3025: the Undo did the rest, but unblocking one or more of the senders failed. -->
+    <string name="block_sender_undo_still_blocked">Not every sender could be unblocked. Unblock them in Settings, under Privacy &amp; security.</string>
+    <!-- #3025: as block_sender_undo_still_blocked, and some messages had also already moved on the server. -->
+    <string name="block_sender_undo_still_blocked_too_late">Not every sender could be unblocked, and it was too late to move all the mail back from the Trash. Unblock them in Settings, under Privacy &amp; security.</string>
     <!-- #3025: the Undo unblocked the sender, but the messages had already moved on the server. -->
     <string name="block_sender_undo_too_late">Unblocked, but it was too late to move the mail back from the Trash.</string>
 </resources>

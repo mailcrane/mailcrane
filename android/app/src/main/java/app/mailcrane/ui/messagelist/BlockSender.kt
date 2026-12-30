@@ -21,6 +21,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -118,7 +119,10 @@ internal fun ViewModel.undoBlocked(
             }
         onDone()
         val moves = result.moves
+        val someStayed = blocked.applied.messageIds.isNotEmpty() && (moves.undone == 0u || moves.tooLate > 0u)
         when {
+            result.stillBlocked && someStayed ->
+                notices.post(R.string.block_sender_undo_still_blocked_too_late)
             result.stillBlocked -> notices.post(R.string.block_sender_undo_still_blocked)
             // Nothing had moved (already in Trash): unblocking was all there was to undo.
             blocked.applied.messageIds.isEmpty() -> Unit
@@ -126,6 +130,18 @@ internal fun ViewModel.undoBlocked(
             moves.tooLate > 0u -> notices.post(R.string.bulk_undo_partly_late)
         }
     }
+
+/**
+ * [candidates] as they were when the sheet opened: a sync may read them again meanwhile (#3025), and the rows must not
+ * change under a finger, nor the sheet close and come back. The core refuses if the messages changed since.
+ */
+@Composable
+internal fun rememberOffered(candidates: List<BlockCandidate>): List<BlockCandidate> {
+    var offered by remember { mutableStateOf(candidates) }
+    // Opened before the first read, as after the system ended the app.
+    if (offered.isEmpty() && candidates.isNotEmpty()) offered = candidates
+    return offered
+}
 
 /**
  * Asks whom to block (#3025): the address, or everyone at its domain where the core offers that. Always the real

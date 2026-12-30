@@ -582,6 +582,9 @@ fn over_twenty_senders_offer_nothing() {
     // 100 messages from the same senders are still 20 candidates.
     ids.extend((21..=100).map(|i| f.add(i, Some(&format!("s{}@example.org", i % 20 + 1)))));
     assert_eq!(candidates(&f.store, &ids).expect("20").len(), 20);
+    // The user's own reply among them isn't a 21st.
+    ids.insert(0, f.add(102, Some(ME)));
+    assert_eq!(candidates(&f.store, &ids).expect("20 and me").len(), 20);
     ids.push(f.add(101, Some("one-more@example.org")));
     assert!(candidates(&f.store, &ids).expect("21").is_empty());
 }

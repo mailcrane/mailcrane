@@ -280,6 +280,8 @@ pub fn candidates(
         return Ok(Vec::new());
     }
     let mut out: Vec<BlockCandidate> = Vec::new();
+    // Own addresses: offered only when nobody else is, and not counted.
+    let mut own: Vec<BlockCandidate> = Vec::new();
     let mut accounts = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::with_capacity(messages.len());
     for id in messages {
@@ -306,37 +308,29 @@ pub fn candidates(
         };
         if let Some(known) = out
             .iter_mut()
+            .chain(&mut own)
             .find(|c| c.account == account && c.address == address)
         {
             known.messages.push(*id);
             continue;
         }
-        if out.len() >= MAX_BLOCK_CANDIDATES {
+        let refused = refusal(store, BlockKind::Address, &address)?.is_some();
+        let list = if refused { &mut own } else { &mut out };
+        if list.len() >= MAX_BLOCK_CANDIDATES {
             return Ok(Vec::new());
         }
         let domain = match address_domain(&address) {
             Some(d) if refusal(store, BlockKind::Domain, &d)?.is_none() => Some(d),
             _ => None,
         };
-        out.push(BlockCandidate {
+        list.push(BlockCandidate {
             account,
             address,
             domain,
             messages: vec![*id],
         });
     }
-    if out.len() > 1 {
-        let mut others = Vec::with_capacity(out.len());
-        for c in &out {
-            if refusal(store, BlockKind::Address, &c.address)?.is_none() {
-                others.push(c.clone());
-            }
-        }
-        if !others.is_empty() {
-            return Ok(others);
-        }
-    }
-    Ok(out)
+    Ok(if out.is_empty() { own } else { out })
 }
 
 /// An entry of an account's block list.

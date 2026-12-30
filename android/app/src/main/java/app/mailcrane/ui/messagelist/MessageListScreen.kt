@@ -283,21 +283,24 @@ fun MessageListScreen(
             onDismiss = { colouring = false },
         )
     }
-    // "Block sender" for the selection (#3025): the sheet goes with the selection, and with its last sender.
+    // "Block sender" for the selection (#3025): the sheet goes with the selection.
     val blockCandidates by viewModel.blockCandidates.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) { viewModel.followBlockCandidates() }
     var blocking by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.selecting) { if (!state.selecting) blocking = false }
-    if (blocking && state.selecting && blockCandidates.isNotEmpty()) {
-        BlockSenderSheet(
-            candidates = blockCandidates,
-            accountNames = accountLabels,
-            onBlock = {
-                blocking = false
-                viewModel.block(it)
-            },
-            onDismiss = { blocking = false },
-        )
+    if (blocking && state.selecting) {
+        val offered = rememberOffered(blockCandidates)
+        if (offered.isNotEmpty()) {
+            BlockSenderSheet(
+                candidates = offered,
+                accountNames = accountLabels,
+                onBlock = {
+                    blocking = false
+                    viewModel.block(it)
+                },
+                onDismiss = { blocking = false },
+            )
+        }
     }
     val selection =
         SelectionHandlers(

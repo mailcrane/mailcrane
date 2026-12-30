@@ -2053,6 +2053,8 @@ class MessageListViewModelTest {
                     BlockUndone(BulkUndo(0u, 2u)) to R.string.block_sender_undo_too_late,
                     BlockUndone(BulkUndo(1u, 1u)) to R.string.bulk_undo_partly_late,
                     BlockUndone(BulkUndo(2u, 0u), stillBlocked = true) to R.string.block_sender_undo_still_blocked,
+                    BlockUndone(BulkUndo(0u, 2u), stillBlocked = true) to
+                        R.string.block_sender_undo_still_blocked_too_late,
                     null to R.string.block_sender_undo_failed,
                 )
             for ((result, text) in cases) {

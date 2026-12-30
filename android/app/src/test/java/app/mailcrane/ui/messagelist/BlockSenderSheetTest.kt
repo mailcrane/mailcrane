@@ -1,6 +1,9 @@
 package app.mailcrane.ui.messagelist
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsOn
@@ -89,6 +92,21 @@ class BlockSenderSheetTest {
             .performClick()
         // The core gets its own form back, not the shown one.
         assertEquals("xn--bcher-kva.example", chosen.single().single().value)
+    }
+
+    /** A sync while the sheet is open must not swap the rows under a finger, or close it. */
+    @Test
+    fun theOpenSheetKeepsItsSenders() {
+        var read by mutableStateOf(emptyList<BlockCandidate>())
+        compose.setContent {
+            MailcraneTheme {
+                BlockSenderSheetContent(rememberOffered(read), ONE_ACCOUNT) { chosen += it }
+            }
+        }
+        for (later in listOf(listOf(ANN, BOOKS), listOf(ANN), emptyList(), listOf(ANN, BOB, BOOKS))) {
+            read = later
+            compose.onNodeWithText("Block 2 senders").assertExists()
+        }
     }
 
     @Test
