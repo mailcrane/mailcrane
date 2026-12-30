@@ -2034,7 +2034,8 @@ class MessageListViewModelTest {
             assertEquals("after a change", listOf(fewer), vm.blockCandidates.value)
             core.candidates = listOf(ANN)
             core.blockFailure = BlockFailure.Messages()
-            vm.block(listOf(BLOCK_ANN))
+            vm.block(listOf(BLOCK_ANN.copy(messageIds = listOf(3L))))
+            assertEquals("the core refused", 1, core.blockCalls.size)
             assertEquals("after a refusal", listOf(ANN), vm.blockCandidates.value)
         }
 
