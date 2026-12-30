@@ -364,7 +364,7 @@ class ConversationViewModel
                         protected ->
                             bringingBack.withLock {
                                 cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
-                                val back = cardBack(id, visit, waitMs)
+                                val back = cardSavers.await(id, waitMs)
                                 if (back != null) {
                                     cardSaves.hand(back, attachment, target)
                                     kept = true
