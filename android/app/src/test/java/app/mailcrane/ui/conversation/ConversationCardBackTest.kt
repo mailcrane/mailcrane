@@ -53,8 +53,7 @@ class ConversationCardBackTest {
         }
     }
 
-    private fun attachment() =
-        AttachmentInfo(name = "a.pdf", mimeType = "application/pdf", size = 4u, partId = "pgp/1")
+    private fun attachment() = AttachmentInfo(name = "a.pdf", mimeType = "application/pdf", size = 4u, partId = "pgp/1")
 
     /** The conversation, each card taller than the screen, its Save as registered once it loads, as the real one's. */
     private fun show() {
