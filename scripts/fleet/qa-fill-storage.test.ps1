@@ -24,7 +24,8 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 # found. FAKE_SHORT=n: a write ends up n KB smaller than asked. FAKE_DD_FULL=1: dd's last piece says No space left, exit 1.
 # FAKE_DF: the shape of df's answer. FAKE_DF_BREAK_AFTER=n: df fails from its call n+1 on. FAKE_RM_FAIL=1: rm does nothing.
 # FAKE_GROW=n: n KB get used by others during the write. FAKE_PARTIAL=1: fallocate leaves 5 MB and fails.
-# FAKE_STAT_FAIL=1: stat gives no usable answer; =once: only its first call. FAKE_HOLD=file: dd waits until that file exists. FAKE_LEAK=n: n KB get used by others while the filler is removed.
+# FAKE_STAT_FAIL=1: stat gives no usable answer; =once: only its first call. FAKE_HOLD=file: dd waits until that file exists.
+# FAKE_META=1: a filler takes 1 % more space than its size. FAKE_DD_LEFT=1: a dd of a stopped run still goes. FAKE_LEAK=n: n KB get used by others while the filler is removed.
 # An exe, not a script: a run makes about ten adb calls, and a PowerShell for each took the test over its time limit.
 $env:QA_ADB = Join-Path $dir 'adb.exe'
 Add-Type -OutputAssembly $env:QA_ADB -OutputType ConsoleApplication -TypeDefinition @'
@@ -46,7 +47,7 @@ public static class FakeAdb {
     static int Df() {
         int calls = File.ReadAllLines(E("FAKE_LOG")).Count(l => l.Contains(" df -k "));
         if (On("FAKE_DF_BREAK_AFTER") && calls > int.Parse(E("FAKE_DF_BREAK_AFTER"))) { Console.WriteLine("df: broken"); return 1; }
-        long used = Read(UsedFile) + Directory.GetFiles(Disk, "f!*").Sum(f => Read(f));
+        long used = Read(UsedFile) + Directory.GetFiles(Disk, "f!*").Sum(f => On("FAKE_META") ? Read(f) * 101 / 100 : Read(f));
         long free = Total - used;
         string h = "Filesystem     1K-blocks    Used Available Use% Mounted on";
         string nums = " " + Total + " " + used + " " + free + " 60% ";
@@ -92,6 +93,7 @@ public static class FakeAdb {
             Write(of, (seek + count) * 1024);
             return On("FAKE_DD_FULL") && count < 256 ? Err("dd: " + of + ": No space left on device", 1) : 0;
         }
+        if (j == "shell pgrep -f qa-fill-storage[.]bin") { if (On("FAKE_DD_LEFT")) Console.WriteLine("4711"); return On("FAKE_DD_LEFT") ? 0 : 1; }
         if (tool == "stat") {
             int stats = File.ReadAllLines(E("FAKE_LOG")).Count(l => l.Contains(" shell stat "));
             if (On("FAKE_STAT_FAIL") && (E("FAKE_STAT_FAIL") != "once" || stats == 1)) return Err("error: closed", 1);
@@ -112,7 +114,7 @@ public static class FakeAdb {
 $S = '127.0.0.1:5557'
 $Path = '/data/local/tmp/qa-fill-storage.bin'
 $FreeKb = (1000 - 600) * 1024
-$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK', 'FAKE_GROW', 'FAKE_PARTIAL', 'FAKE_HOLD'
+$fakes = 'FAKE_PHONE', 'FAKE_OFFLINE', 'FAKE_NO_FALLOCATE', 'FAKE_SHORT', 'FAKE_DD_FULL', 'FAKE_DF', 'FAKE_DF_BREAK_AFTER', 'FAKE_RM_FAIL', 'FAKE_STAT_FAIL', 'FAKE_LEAK', 'FAKE_GROW', 'FAKE_PARTIAL', 'FAKE_HOLD', 'FAKE_META', 'FAKE_DD_LEFT'
 $n = 0
 # -Filler puts a filler of that many KB there first; -Used sets the KB used by everything else.
 function Run([string[]] $HelperArgs, [hashtable] $EnvVars = @{}, [long] $Filler = -1, [long] $Used = 614400, [string] $Disk = '') {
@@ -188,6 +190,13 @@ try {
 
     $r = Run @('-LeaveMB', '50', '-Serial', $S) @{ FAKE_GROW = '51200' }
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'only 0\.0 MB free, asked to leave 50 MB' -and $r.Out -match '-Undo') 'much less free than asked, because others wrote meanwhile, is exit 1'
+
+    foreach ($e in @(@{ FAKE_META = '1' }, @{ FAKE_META = '1'; FAKE_NO_FALLOCATE = '1' })) {
+        $r = Run @('-LeaveMB', '50', '-Serial', $S) $e
+        CheckRun $r ($r.Code -eq 0 -and $r.Files -eq 1 -and $r.Out -match 'says (49|50)\.\d MB free') "the file system's own overhead is made up for ($($e.Count) switch(es) set)"
+    }
+    $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_DD_LEFT = '1' } -Filler 2048
+    CheckRun $r ($r.Code -eq 1 -and (Get-Writes $r).Count -eq 0 -and $r.Out -match 'stopped run') 'a dd left by a stopped run: nothing written, exit 1'
 
     # ---- dd when fallocate is missing
     $r = Run @('-LeaveMB', '1', '-Serial', $S) @{ FAKE_NO_FALLOCATE = '1' }
@@ -265,6 +274,8 @@ try {
             $r = Run (@($a) + @('-Serial', $S)) -Disk $disk
             CheckRun $r ($r.Code -eq 1 -and (Test-OnlyChecks $r) -and $r.Out -match 'still under way') "'$($a -join ' ')' during a fill changes nothing and exits 1"
         }
+        $r = Run @('-Undo', '-Serial', 'localhost:5557') -Disk $disk
+        CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still under way') 'localhost and 127.0.0.1 are the same emulator'
         $r = Run @('-Undo', '-Serial', '127.0.0.1:5559')
         CheckRun $r ($r.Code -eq 0) 'a fill on one emulator does not hold up another'
     }
@@ -275,7 +286,7 @@ try {
 
     # ---- every remote path and serial, over all the runs above
     $all = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter 'log.txt' | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ })
-    Check (@($all | Where-Object { $_ -notmatch "^adb -s ($([regex]::Escape($S))|127\.0\.0\.1:5559) " }).Count -eq 0) 'every adb call carries the serial'
+    Check (@($all | Where-Object { $_ -notmatch "^adb -s ($([regex]::Escape($S))|127\.0\.0\.1:5559|localhost:5557) " }).Count -eq 0) 'every adb call carries the serial'
     $odd = @($all | Where-Object { $_ -match ' shell ' } | ForEach-Object { ($_ -replace "^adb -s \S+ shell ", '') -split ' ' } | Where-Object { $_ -match '/' -and $_ -notin '/data', 'if=/dev/zero', $Path, "of=$Path" } | Sort-Object -Unique)
     Check ($odd.Count -eq 0) "no adb call names another remote path (saw: $($odd -join ', '))"
     $rm = @($all | Where-Object { $_ -match ' shell rm ' })

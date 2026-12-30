@@ -21,7 +21,9 @@ goes on, and it ends by itself. Give it a moment, then run -Undo. Free space is 
 app's own StatFs may differ a little, because of the file system's reserved blocks.
 
 One run at a time per emulator: while a fill is under way, a second fill or an -Undo changes nothing and exits 1, so a
-fill can't write its file again after an -Undo.
+fill can't write its file again after an -Undo. A `dd` piece left by a stopped run also stops a new fill (exit 1) until
+it ends, because the space it holds would come free later. The file system's own bookkeeping for a big filler takes
+space too: when less is free than asked, the filler is made again once, smaller by the difference.
 
 -Undo removes the filler, checks it is gone and that the space came back, and prints the free space before and after.
 It removes the filler even when `df` or the filler's size can't be read; it then exits 1, because the space isn't
@@ -95,10 +97,29 @@ function Remove-Filler {
     if ((Get-FillerBytes) -ne -1) { Exit-Failed "could not confirm that $Filler is gone (rm exit $($r.Code)): run -Undo again. $($r.Out)" }
 }
 
-# One run at a time per adb and serial: a dd fill still going would write its file again after an -Undo. Windows frees the
-# lock when the process ends, however it ends; a mutex that can't be opened counts as held.
+# Writes a filler of that many KB; $how and $w say how the last write went.
+function Write-Filler([long] $Kb) {
+    $script:how = 'fallocate'
+    $script:w = Invoke-Adb $Serial @('shell', 'fallocate', '-l', "$($Kb * 1024)", $Filler) -KeepErr
+    if ($w.Code -ne 0) {
+        # The first piece starts the file afresh, so nothing a failed fallocate left counts twice. dd's exit code isn't the
+        # verdict: "No space left" at the very end is fine when df says the free space is right.
+        $script:how = 'dd'
+        $total = [long][math]::Floor($Kb / 1024)
+        for ($done = 0L; $done -lt $total; $done += $DdPieceMB) {
+            $piece = @('shell', 'timeout', "$DdPieceSeconds", 'dd', 'if=/dev/zero', "of=$Filler", 'bs=1048576', "count=$([math]::Min($DdPieceMB, $total - $done))")
+            if ($done -gt 0) { $piece += @("seek=$done", 'conv=notrunc') }
+            $script:w = Invoke-Adb $Serial $piece -KeepErr
+            if ($w.Code -ne 0) { break }
+        }
+    }
+}
+
+# One run at a time per serial: a dd fill still going would write its file again after an -Undo. Windows frees the lock
+# when the process ends, however it ends; a mutex that can't be opened counts as held. QA_ADB, set only by the tests,
+# keeps their fake device apart from the real one.
 $md5 = [Security.Cryptography.MD5]::Create()
-$hash = [BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$adbExe|$Serial".ToLowerInvariant()))).Replace('-', '')
+$hash = [BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$env:QA_ADB|$($Serial -replace '^localhost:', '127.0.0.1:')".ToLowerInvariant()))).Replace('-', '')
 try {
     $runLock = New-Object Threading.Mutex($false, "Global\mailcrane-fill-storage-$hash")
     $got = $runLock.WaitOne(0)
@@ -139,6 +160,10 @@ if ($Undo) {
     exit 0
 }
 
+# The [.] keeps pgrep from finding the shell that runs it. Exit 0: a dd of this filler, left by a stopped run, still goes.
+if ((Invoke-Adb $Serial @('shell', 'pgrep', '-f', 'qa-fill-storage[.]bin')).Code -eq 0) {
+    Exit-Failed 'a dd piece of a stopped run is still writing: nothing was changed. It ends by itself; run this again in a few minutes.'
+}
 if ($old -ge 0) {
     Remove-Filler
     $before = Read-DataDf
@@ -150,22 +175,18 @@ if ($needKb -lt 1024) {
     [Console]::Out.WriteLine("${QaName}: nothing to fill on ${Serial}: /data has $(Format-MB $before.FreeKb) free, asked to leave $LeaveMB MB. No filler was written.")
     exit 0
 }
-$how = 'fallocate'
-$w = Invoke-Adb $Serial @('shell', 'fallocate', '-l', "$($needKb * 1024)", $Filler) -KeepErr
-if ($w.Code -ne 0) {
-    # The first piece starts the file afresh, so nothing a failed fallocate left counts twice. dd's exit code isn't the
-    # verdict: "No space left" at the very end is fine when df says the free space is right.
-    $how = 'dd'
-    $total = [long][math]::Floor($needKb / 1024)
-    for ($done = 0L; $done -lt $total; $done += $DdPieceMB) {
-        $piece = @('shell', 'timeout', "$DdPieceSeconds", 'dd', 'if=/dev/zero', "of=$Filler", 'bs=1048576', "count=$([math]::Min($DdPieceMB, $total - $done))")
-        if ($done -gt 0) { $piece += @("seek=$done", 'conv=notrunc') }
-        $w = Invoke-Adb $Serial $piece -KeepErr
-        if ($w.Code -ne 0) { break }
-    }
-}
+Write-Filler $needKb
 $size = Get-FillerBytes
 $after = Read-DataDf
+if ($size -gt 0 -and $null -ne $after -and $after.FreeKb -lt ($LeaveMB - $ToleranceMB) * 1024) {
+    $needKb = [long][math]::Floor($size / 1024) - ([long]$LeaveMB * 1024 - $after.FreeKb)
+    if ($needKb -ge 1024) {
+        Remove-Filler
+        Write-Filler $needKb
+        $size = Get-FillerBytes
+        $after = Read-DataDf
+    }
+}
 if ($null -eq $size -or $size -lt 0 -or $null -eq $after) {
     Exit-Failed "can't confirm the filler ($how exit $($w.Code)); one may be left, so run -Undo. $($w.Out)"
 }
