@@ -66,6 +66,12 @@ comment over 2 hours old, by the `<!-- mailcrane:spec -->` marker or a comment o
 In review; sev 1-3 only, ordered by sev, lowest milestone, oldest, pipeline items marked; sev 4-5 issues are counted on one READY-HELD-SEV row and unrated ones get an UNRATED row, #1844) and STALE-TASK (a board item not Done whose issue is closed
 or whose PR merged).
 
+OVERDUE-WAKE (#3257), in the issue table with Issue 0: an always-on seat (lead, dev1, review, qa; not the one running the
+sweep, by DEV_SYNC_SEAT, nor one left out of -ExpectedSeats) whose `nextWakeDue` in its wake-gate state has passed: its
+last wake-up may have ended without ScheduleWakeup. dev1 has no row while the board shows a dev1 item In progress (it
+skips the gate then), nor within 65 min of the last Status change of a dev1 item, nor when the board isn't read in full (-NoBoard, a failed page).
+Read on a live table sweep on this machine, or wherever MAILCRANE_WAKE_DIR names the folder.
+
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
 so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
 main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
@@ -398,7 +404,7 @@ items(first: 100__AFTER__) {
         nodes {
           content { __typename ... on Issue { number state } ... on PullRequest { number state } }
           fieldValues(first: 20) {
-            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
+            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt field { ... on ProjectV2SingleSelectField { name } } } }
           }
         }
       }
@@ -410,6 +416,9 @@ $query = $query.Replace('__BOARD__', $(if ($NoBoard) { '' } else { $boardPart })
 $numberedBoardQuery = "query(`$o: String!, `$pn: Int!, `$after: String) {`n  organization(login: `$o) {`n    projectV2(number: `$pn) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
 # One further page of the board, after a cursor.
 $boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
+
+# Marks a board read that stopped early, so dev1 isn't called overdue for an item that wasn't read (#3257).
+function Set-BoardPartial($Data) { $Data | Add-Member -NotePropertyName boardPartial -NotePropertyValue $true -Force }
 
 # The fleet board's items, every page (#1015): pipeline work moved off project 1, and the seat and
 # board-gap signals read both boards. $FetchPage takes the board's number and a cursor ('' for the first
@@ -424,7 +433,7 @@ function Add-FleetBoardItems($Data, [scriptblock] $FetchPage, [int] $MaxPages = 
     $cursor = ''
     for ($i = 0; $i -lt $MaxPages; $i++) {
         $page = & $FetchPage ([int]$fleet.number) $cursor
-        if (-not $page) { break }
+        if (-not $page) { Set-BoardPartial $Data; break }
         $all += @($page.nodes)
         if (-not $page.pageInfo -or -not $page.pageInfo.hasNextPage -or -not $page.pageInfo.endCursor) { break }
         $cursor = "$($page.pageInfo.endCursor)"
@@ -442,7 +451,7 @@ function Merge-BoardPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 19)
     $page = $items.pageInfo
     for ($i = 0; $i -lt $MaxPages -and $page -and $page.hasNextPage -and $page.endCursor; $i++) {
         $next = & $FetchPage "$($page.endCursor)"
-        if (-not $next) { break }
+        if (-not $next) { Set-BoardPartial $Data; break }
         $all += @($next.nodes)
         $page = $next.pageInfo
     }
@@ -1222,6 +1231,37 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
     $rows
 }
 
+# When a seat's board items last changed Status, in UTC, or $null: the newest `updatedAt` of the Status value itself (an
+# issue's or PR's updatedAt moves with comments and not with Status). A closed item counts: its move to Done is a change.
+function Get-LastStatusChange($Data, [string] $Seat) {
+    $times = @(foreach ($it in @($Data.data.organization.projectV2.items.nodes | Where-Object { $_ })) {
+            if ((Get-BoardField $it 'Seat') -ne $Seat) { continue }
+            foreach ($v in @($it.fieldValues.nodes)) { if ($v.field.name -eq 'Status') { ConvertTo-WakeTime $v.updatedAt } }
+        })
+    return $times | Where-Object { $_ } | Sort-Object | Select-Object -Last 1
+}
+
+# OVERDUE-WAKE (#3257): the always-on seats whose wake-gate state says their next wake-up was due before now. A missing or
+# unreadable state, or one with no due time, gives no row: a restarted seat has none.
+function Get-OverdueWakeRows([string] $Dir, [datetime] $At, [string] $Self, $Data, [bool] $BoardRead, [string[]] $Expected = $WakeSeats) {
+    $want = @($Expected | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() })
+    foreach ($seat in @($WakeSeats | Where-Object { $_ -in $want })) {
+        if ($seat -eq ($Self -replace '^mailbot\.', '')) { continue }
+        # dev1 skips the gate while it works on an issue, so its time lapses then; without the board that can't be told.
+        if ($seat -eq 'dev1' -and (-not $BoardRead -or @(Get-InProgressSeatTasks $Data @('dev1')).Count -gt 0)) { continue }
+        $due = Get-WakeDue (Read-WakeState (Join-Path $Dir "wake-gate-$seat.json"))
+        if ($null -eq $due) { continue }
+        # An item that has just left In progress: dev1 gets the usual time from then to run the gate again.
+        if ($seat -eq 'dev1') {
+            $changed = Get-LastStatusChange $Data $seat
+            if ($changed -and $changed.AddMinutes($WakeDueMinutes) -gt $due) { $due = $changed.AddMinutes($WakeDueMinutes) }
+        }
+        if ($due -ge $At) { continue }
+        [pscustomobject]@{ Issue = 0; Flag = 'OVERDUE-WAKE'
+            Detail = "mailbot.$seat should have woken $([int][math]::Floor(($At - $due).TotalMinutes)) min ago (wake-gate state)" }
+    }
+}
+
 # The owner report's figures and layout (#1070), and one definition of a failed CI run (#1119).
 . (Join-Path $PSScriptRoot 'owner-report.ps1')
 . (Join-Path $PSScriptRoot 'escape-hatches.ps1')   # qa-pass -Force and forced prepush counts for -Report (#2291)
@@ -1351,6 +1391,7 @@ function Get-OverlapRows($Data, $Rows, [datetime] $At) {
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
 . (Join-Path $PSScriptRoot 'bus-client.ps1')     # Invoke-Bus, for -Notify's FINDINGS-STALE messages (#2591)
+. (Join-Path $PSScriptRoot 'wake-due.ps1')       # the wake-gate state's due time, for OVERDUE-WAKE (#3257)
 . (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129), SEAT-BLOCKED and MAIN PUSH FAILED (#1464)
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -1501,7 +1542,11 @@ $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
 # as one element (an empty list counted as one issue, #1979). Get-LifecycleRows emits its rows plainly.
 $issueRows = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
 $lifecycleRows = Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin
-$issues = @(@($issueRows) + @($lifecycleRows) | Where-Object { $_ })
+# A test (-Json, PR_SWEEP_GH) reads only the folder it names, never this machine's own state.
+$overdueRows = @(if ($env:MAILCRANE_WAKE_DIR -or (-not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
+        Get-OverdueWakeRows (Get-WakeDir) $Now.ToUniversalTime() "$env:DEV_SYNC_SEAT" $data ([bool](-not $NoBoard -and $data.data.organization.projectV2 -and -not $data.boardPartial)) $ExpectedSeats
+    })
+$issues = @(@($issueRows) + @($lifecycleRows) + $overdueRows | Where-Object { $_ })
 # Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
 # a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
 # variables ($Now, $ProcessFile) to its defaults. It also gives the seats that are running (#1234), so a

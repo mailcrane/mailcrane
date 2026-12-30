@@ -3,8 +3,12 @@ package app.mailcrane.ui.message
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AttachmentInfo
+import app.mailcrane.core.BlockCandidate
+import app.mailcrane.core.BlockChoice
+import app.mailcrane.core.BlockFailure
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
@@ -40,6 +44,8 @@ import app.mailcrane.ui.components.undoTimeLeft
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.blockRefusalText
+import app.mailcrane.ui.messagelist.blockedUndo
 import app.mailcrane.work.FolderRefresher
 import app.mailcrane.work.SnoozeWakeSchedule
 import dagger.assisted.Assisted
@@ -90,7 +96,8 @@ sealed interface MessageEffect {
                 this !is AttachmentKeysUnavailable &&
                 this !is UnlockBusy &&
                 this !is AttachmentSaved &&
-                this !is AttachmentNotSaved
+                this !is AttachmentNotSaved &&
+                this !is BlockRefused
 
     /** The message was marked unread or snoozed: close it. */
     data object Close : MessageEffect
@@ -107,6 +114,11 @@ sealed interface MessageEffect {
     /** The action couldn't be applied; nothing changed. */
     data class ActionRefused(
         val reason: ActionRefusal,
+    ) : MessageEffect
+
+    /** The sender couldn't be blocked (#3025): [text] says why, a string resource; nothing changed. */
+    data class BlockRefused(
+        val text: Int,
     ) : MessageEffect
 
     /** Open compose with an unsubscribe email for the user to send. */
@@ -506,6 +518,7 @@ class MessageViewModel
         private val accountKey = "follow-$openedId-account"
         private val quoteKey = "quote-shown-$openedId"
         private val plainShownKey = "plain-shown-$openedId"
+        private val blockSheetKey = "block-sheet-$openedId"
 
         /** Forgets where it went: the message opened, or a follow said something new. */
         private fun forgetWhereItWent() {
@@ -752,6 +765,8 @@ class MessageViewModel
          */
         private fun showFailed(failed: MessageState.Failed) {
             _state.value = failed
+            // The message went: the sheet doesn't come back by itself with a retry (#3025).
+            closeBlockSheet()
             seenWhileLoading = false
             if (!markWhenShown) return
             seenEnough = false
@@ -835,6 +850,28 @@ class MessageViewModel
 
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
+
+        private val _blockCandidates = MutableStateFlow<List<BlockCandidate>>(emptyList())
+
+        /** Whom "Block sender" offers for the message shown (#3025); empty hides it. */
+        val blockCandidates: StateFlow<List<BlockCandidate>> = _blockCandidates.asStateFlow()
+
+        /** The message [blockCandidates] were read for. */
+        private var candidatesFor: Long? = null
+
+        /**
+         * Whether the block sheet is open (#3025). Kept here, not by the screen: a rotation can move the message to
+         * the other pane, where the screen's own saved state isn't found, and the message is read again after it.
+         */
+        val blockSheetOpen: StateFlow<Boolean> = saved.getStateFlow(blockSheetKey, false)
+
+        fun openBlockSheet() {
+            saved[blockSheetKey] = true
+        }
+
+        fun closeBlockSheet() {
+            saved[blockSheetKey] = false
+        }
 
         // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
         // ticks run on IO threads and could otherwise reach the core in either order.
@@ -1000,6 +1037,8 @@ class MessageViewModel
                             val stillShown = followed.messageId == messageId
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
+                            // An open block sheet waits for the copy's own senders: a block names the message shown.
+                            if (!stillShown) _blockCandidates.value = emptyList()
                             saved[copyKey] = followed.messageId
                             // The follow's answer is the news, whatever was kept: where it went (#979), kept for the
                             // screen's return (#1120), or nothing found, or another failure, which forget it.
@@ -1399,6 +1438,53 @@ class MessageViewModel
                 } catch (e: ActionFailure) {
                     leaving = false
                     refused(e)
+                }
+            }
+        }
+
+        /**
+         * Reads [blockCandidates] for [message] (#3025). The full reader's screen asks: a conversation's card offers
+         * no block, so it doesn't read them. Read again for the same message (a rotation), they stay meanwhile, so an
+         * open sheet doesn't close.
+         */
+        suspend fun readBlockCandidates(message: MessageDetail) {
+            if (candidatesFor != message.id) _blockCandidates.value = emptyList()
+            candidatesFor = message.id
+            _blockCandidates.value =
+                try {
+                    core.blockCandidates(oneMessage(message.id, message.folderId))
+                } catch (_: BlockFailure) {
+                    emptyList()
+                }
+            // Nobody to offer hides the sheet: closed, so a later read doesn't open it again by itself.
+            if (_blockCandidates.value.isEmpty()) closeBlockSheet()
+        }
+
+        /**
+         * Blocks [choices] and moves the message to Trash, then hands one Undo for both to the list and leaves, as
+         * [actWithUndo] does (#3025). A refusal is said and nothing changed.
+         */
+        fun block(choices: List<BlockChoice>) {
+            closeBlockSheet()
+            if (leaving || choices.isEmpty()) return
+            leaving = true
+            val id = messageId
+            val account = choices.first().accountId
+            val candidates = _blockCandidates.value
+            viewModelScope.launch {
+                try {
+                    val offeredAt = clock.now()
+                    val applied = core.blockSenders(choices)
+                    val offer =
+                        UndoOffer(id, SwipeAction.DELETE, offeredAt, blockedUndo(applied, choices, candidates))
+                    if (undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS) > 0) handOff.handToList(offer, account)
+                    if (applied.skippedWaking > 0u) {
+                        handOff.notice(R.string.bulk_skipped_waking, account, clock.now())
+                    }
+                    effects.post(MessageEffect.Left(id))
+                } catch (e: BlockFailure) {
+                    leaving = false
+                    effects.post(MessageEffect.BlockRefused(blockRefusalText(e)))
                 }
             }
         }
@@ -2149,6 +2235,7 @@ class MessageViewModel
             linkTap = null
             if (leftForGood) {
                 effects.drop { it.onlyOnce }
+                closeBlockSheet()
                 // The dialog and a save under way go with the screen, as they did when they were its own
                 // state; a rotation keeps both (#1547 review).
                 openGeneration.incrementAndGet()

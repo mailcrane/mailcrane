@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-Wake-gate (#2014): a seat's first step on every wake-up. Prints one line, `NO CHANGE` or `CHANGED: <what>`,
-so a seat with nothing new goes straight back to sleep instead of re-reading the board, the PRs and the bus.
+Wake-gate (#2014): a seat's first step on every wake-up. Prints a result line, `NO CHANGE` or `CHANGED: <what>`,
+so a seat with nothing new goes straight back to sleep instead of re-reading the board, the PRs and the bus, and
+then `NEXT: ScheduleWakeup <=1800 s, then stop.` (#3257), how every wake-up ends.
 
 .DESCRIPTION
 Wake-ups that found nothing cost about 4.5M tokens a day (review 29 a day, QA 21, the lead 13, dev1 6, at
@@ -18,7 +19,7 @@ maintainer comment) and the latest `main` ci.yml run (id, status, conclusion: a 
 
 It hashes these and compares them with the COMMITTED state, per seat, in
 %LOCALAPPDATA%\mailcrane\wake-gate-<seat>.json. Each run writes what it observed at that moment (never a later
-re-read) to wake-gate-<seat>.pending.json; the committed state only moves when the wake-up finishes and calls
+re-read) to wake-gate-<seat>.pending.json; the committed observation only moves when the wake-up finishes and calls
 `wake-gate.ps1 -Seat <seat> -Commit`, which promotes the pending observation. A wake-up that is killed or
 rate-limited before its commit therefore sees the same change again on the next run. A change that lands
 between the check and the commit differs from the committed state too and is reported next time (#2014).
@@ -29,7 +30,15 @@ moved, the PR hash moved, (lead and coach) the issue or main CI hash moved, a ne
 this seat arrived (broadcasts and messages to the base `mailbot` name are not counted), -Woken is given (the
 wake came from a message or a lead wake, not the timer: it always counts), or anything can't be read (gh or
 the bus failing is a wake, never a silent sleep). On an unreadable source nothing is written, so the next run
-still compares with the last good observation. The line is under 200 bytes. Exit code 0 either way.
+still compares with the last good observation. The result line is under 200 bytes. Exit code 0 either way.
+
+A wake-up that ends without ScheduleWakeup leaves its seat silent for good (#3257), so the committed state also holds
+`nextWakeDue`, now + 65 min, for the always-on seats only (wake-due.ps1: lead, dev1, review, qa; the others stop on an
+empty queue by design). Every run sets it: NO CHANGE, CHANGED (only this field: the observation still waits for -Commit)
+and -Commit, also on NOTHING PENDING. A run that couldn't read gh or the bus doesn't. A run that finds
+the time passed (the old time, before it moves) prints `LATE: previous wake-up never scheduled the next` before the result line. It is a hint, not a
+failure (a rate-limit pause or a long wake-up shows it too). pr-sweep.ps1 reads the same field for its OVERDUE-WAKE row.
+
 A bus read has 20 s and, after a timeout or a dropped connection, one more try from a fresh proof (#2591): a busy
 bus that answers in 10 s reads normally. A bus that took the connection and still gave no answer in time is
 `bus slow`; a refusal, a failed proof or a missing key is `bus unreadable`. Either one is CHANGED with nothing
@@ -51,12 +60,13 @@ The seat name: `review`, `qa`, `lead`, `dev1`, `mailbot.dev1`, ... A bare name g
 The wake was a message or a lead wake, not the timer: print CHANGED whatever the state says.
 
 .PARAMETER Commit
-The wake-up is done: promote the pending observation to the committed state. Prints `COMMITTED` (or
-`NOTHING PENDING`). Call it as the last step of a wake-up.
+The wake-up is done: promote the pending observation to the committed state and set when the next wake-up is due.
+Prints `COMMITTED` (or `NOTHING PENDING`), then the NEXT line. Call it as the last step of a wake-up.
 
 .EXAMPLE
 scripts/fleet/wake-gate.ps1 -Seat review
 NO CHANGE
+NEXT: ScheduleWakeup <=1800 s, then stop.
 #>
 [CmdletBinding()]
 param(
@@ -65,20 +75,47 @@ param(
     [switch] $Commit
 )
 
+# The last line of every path (#3257).
+$nextLine = 'NEXT: ScheduleWakeup <=1800 s, then stop.'
 $bare = ($Seat -replace '^mailbot\.', '').ToLowerInvariant()
-if ($bare -notmatch '^[a-z0-9][a-z0-9_-]*$') { Write-Output 'CHANGED: bad seat name'; exit 0 }
+if ($bare -notmatch '^[a-z0-9][a-z0-9_-]*$') { Write-Output 'CHANGED: bad seat name'; Write-Output $nextLine; exit 0 }
 $full = "mailbot.$bare"
-$dir = if ($env:MAILCRANE_WAKE_DIR) { $env:MAILCRANE_WAKE_DIR } else { Join-Path $env:LOCALAPPDATA 'mailcrane' }
+. (Join-Path $PSScriptRoot 'wake-due.ps1')
+$dir = Get-WakeDir
 $statePath = Join-Path $dir "wake-gate-$bare.json"
 $pendingPath = Join-Path $dir "wake-gate-$bare.pending.json"
+
+# Sets an always-on seat's nextWakeDue to now + 65 min in one of its state files and keeps every other field as it was.
+# With no readable state the file holds only the new time. Written beside it and moved in, so pr-sweep never reads half
+# a file. Throws when it can't write; the file is then as it was.
+function Set-NextWakeDue([string] $Path) {
+    if ($bare -notin $WakeSeats) { return }
+    $tmp = "$Path.$PID.tmp"
+    try {
+        $new = [ordered]@{}
+        $old = Read-WakeState $Path
+        if ($old) {
+            # PowerShell 7 reads `at` as a date: 'o' gives back the text this script wrote.
+            foreach ($p in $old.PSObject.Properties) { $new[$p.Name] = if ($p.Value -is [datetime]) { $p.Value.ToString('o') } else { $p.Value } }
+        }
+        $new['nextWakeDue'] = [datetime]::UtcNow.AddMinutes($WakeDueMinutes).ToString('o')
+        New-Item -ItemType Directory -Force $dir -ErrorAction Stop | Out-Null
+        Set-Content -LiteralPath $tmp -Encoding utf8 -Value ($new | ConvertTo-Json -Compress) -ErrorAction Stop
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+    } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw }
+}
 
 if ($Commit) {
     try {
         if (Test-Path -LiteralPath $pendingPath) {
+            # Before the move, so a failed write keeps the old state with its old time (it then shows as LATE).
+            Set-NextWakeDue $pendingPath
             Move-Item -LiteralPath $pendingPath -Destination $statePath -Force -ErrorAction Stop
-            Write-Output 'COMMITTED'
-        } else { Write-Output 'NOTHING PENDING' }
-    } catch { Write-Output 'COMMIT FAILED' }
+            $done = 'COMMITTED'
+        } else { Set-NextWakeDue $statePath; $done = 'NOTHING PENDING' }
+    } catch { $done = 'COMMIT FAILED' }
+    Write-Output $done
+    Write-Output $nextLine
     exit 0
 }
 
@@ -153,6 +190,12 @@ Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
 $why = [Collections.Generic.List[string]]::new()
 $unreadable = $false
 
+# The committed state. Its due time is read before anything is rewritten; a file with only that field is no saved state.
+$state = Read-WakeState $statePath
+$due = if ($bare -in $WakeSeats) { Get-WakeDue $state } else { $null }
+$late = $null -ne $due -and $due -lt [datetime]::UtcNow
+if ($state -and -not $state.board) { $state = $null }
+
 # Board tasks.
 $boardLines = @()
 try {
@@ -163,8 +206,6 @@ try {
 
 # Direct messages above the cursor.
 $maxDm = $null; $newDms = 0
-$state = $null
-if (Test-Path -LiteralPath $statePath) { try { $state = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json } catch { $state = $null } }
 if (-not $unreadable) {
     try {
         $m = Read-Bus 'messages'
@@ -237,5 +278,9 @@ if (-not $unreadable) {
     } catch { }
 }
 
+if ($late) { Write-Output 'LATE: previous wake-up never scheduled the next' }
+# A failed write keeps the old time, which then shows as LATE.
+if (-not $unreadable) { try { Set-NextWakeDue $statePath } catch { } }
 if ($why.Count -eq 0) { Write-Output 'NO CHANGE' } else { Out-Line ('CHANGED: ' + ($why -join ', ')) }
+Write-Output $nextLine
 exit 0

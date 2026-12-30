@@ -2,7 +2,8 @@
 .SYNOPSIS
 Tests wake-gate.ps1 (#2014) with a fake gh and a fake bus: a first run (no state file) is CHANGED, an
 unchanged second run is NO CHANGE, and a new head, new check state, new DM, new board task, -Woken, an
-unreadable source and the race (a change after the check) each show as CHANGED. Output stays under 200 bytes.
+unreadable source and the race (a change after the check) each show as CHANGED. The result line stays under 200 bytes.
+The next wake-up's due time (#3257): NEXT ends every path, every readable run and -Commit set nextWakeDue, a passed one is LATE.
 
 .EXAMPLE
 scripts/fleet/wake-gate.test.ps1
@@ -56,6 +57,8 @@ function Set-Issues([string] $Updated = '2026-12-01T00:00:00Z', [string] $Label 
 function Set-Ci([string] $Conclusion = 'success') {
     Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding utf8 -Value (ConvertTo-Json @(@{ databaseId = 55; status = 'completed'; conclusion = $Conclusion }) -Depth 5)
 }
+# The gate's result line: the first one, after a LATE line if there is one (#3257).
+function Get-Result($Lines) { return "$(@($Lines | ForEach-Object { "$_" } | Where-Object { $_ -notlike 'LATE:*' })[0])".Trim() }
 # The gate runs in this process (a child scope, `exit` only ends the script), not in a fresh powershell.exe each time: that start-up
 # was most of the test's time (#2051).
 # Runs the gate, then (unless -NoCommit) the wake-up's -Commit, the way a seat that finishes its wake-up does.
@@ -63,10 +66,33 @@ function Invoke-Gate([string] $Seat = 'review', [switch] $Woken, [switch] $NoCom
     $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:WAKE_GATE_BUS = $fakeBus; $env:FAKE_DIR = $dir
     $a = @{ Seat = $Seat }
     if ($Woken) { $a.Woken = $true }
-    $out = (& $script @a 2>&1) -join "`n"
+    $lines = @(& $script @a 2>&1 | ForEach-Object { "$_" })
     $code = $LASTEXITCODE
     if (-not $NoCommit) { $null = & $script -Seat $Seat -Commit 2>&1 }
-    [pscustomobject]@{ Code = $code; Out = $out.Trim() }
+    [pscustomobject]@{ Code = $code; Out = (Get-Result $lines); Lines = $lines }
+}
+# The names of the fields in a seat's committed state, in order, or 'none' without a file.
+function Get-Fields([string] $Seat) {
+    $f = Join-Path $dir "wake-gate-$Seat.json"
+    if (-not (Test-Path -LiteralPath $f)) { return 'none' }
+    return (@((Get-Content -Raw -LiteralPath $f | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $_.Name }) -join ',')
+}
+# The raw text of a seat's state, without its due time; and that due time's text.
+function Get-StateText([string] $Seat) { return (Get-Content -Raw -LiteralPath (Join-Path $dir "wake-gate-$Seat.json")).Trim() -replace ',"nextWakeDue":"[^"]*"', '' }
+function Get-DueText([string] $Seat) {
+    if ((Get-Content -Raw -LiteralPath (Join-Path $dir "wake-gate-$Seat.json")) -match '"nextWakeDue":"([^"]*)"') { return $Matches[1] }
+    return ''
+}
+# Within 5 s of now + 65 min.
+function Test-DueNow([string] $Text) {
+    if (-not $Text) { return $false }
+    $t = [datetime]::Parse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
+    return [math]::Abs(($t - [datetime]::UtcNow.AddMinutes(65)).TotalSeconds) -le 5
+}
+# Plants a due time (or any other JSON value) in a seat's committed state, keeping the rest.
+function Set-Due([string] $Seat, [string] $Json) {
+    $f = Join-Path $dir "wake-gate-$Seat.json"
+    Set-Content -LiteralPath $f -Encoding utf8 -Value ((Get-StateText $Seat) -replace '\}$', ",`"nextWakeDue`":$Json}")
 }
 function Reset-State { Remove-Item -Force (Join-Path $dir 'wake-gate-*.json') -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GH_FAIL, Env:FAKE_BUS_FAIL -ErrorAction SilentlyContinue }
 
@@ -180,13 +206,13 @@ try {
     Check ($r.Out -match '^CHANGED: PR #7, 1 new DM$') "a change is CHANGED (got '$($r.Out)')"
     $r = Invoke-Gate -NoCommit
     Check ($r.Out -match '^CHANGED: PR #7, 1 new DM$') "an uncommitted change (a killed wake-up) is reported again (got '$($r.Out)')"
-    $c = (& $script -Seat review -Commit 2>&1) -join ''
+    $c = Get-Result (& $script -Seat review -Commit 2>&1)
     Check ($c -eq 'COMMITTED') "-Commit promotes the pending observation (got '$c')"
     Check ((Invoke-Gate -NoCommit).Out -eq 'NO CHANGE') 'after the commit it settles'
     Reset-State
-    $c = (& $script -Seat review -Commit 2>&1) -join ''
+    $c = Get-Result (& $script -Seat review -Commit 2>&1)
     Check ($c -eq 'NOTHING PENDING') "-Commit with nothing observed does nothing (got '$c')"
-    Check (-not (Test-Path (Join-Path $dir 'wake-gate-review.json'))) 'and writes no state'
+    Check ((Get-Fields 'review') -eq 'nextWakeDue') "and writes only the next due time (got '$(Get-Fields 'review')')"
     # A change landing between the check and the commit is not lost: the commit saves what was checked.
     Reset-State; Set-Prs; $null = Invoke-Gate
     Set-Prs $head2; $null = Invoke-Gate -NoCommit
@@ -194,11 +220,106 @@ try {
     $null = & $script -Seat review -Commit 2>&1
     Check ((Invoke-Gate).Out -match '^CHANGED: PR #7') 'a change between the check and the commit is seen next time'
 
+    # #3257: every path ends with NEXT; the due time moves on every readable run and on -Commit; a passed one is LATE.
+    $next = 'NEXT: ScheduleWakeup <=1800 s, then stop.'
+    $lateLine = 'LATE: previous wake-up never scheduled the next'
+    $past = '"2026-01-02T03:04:05.0000000Z"'
+    Reset-State; Set-Prs; Set-Tasks; Set-Messages @(5)
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "CHANGED: no saved state|$next") "a first run is CHANGED, then NEXT, with no LATE (got '$($r.Lines -join '|')')"
+    $c = @(& $script -Seat review -Commit 2>&1 | ForEach-Object { "$_" })
+    Check (($c -join '|') -eq "COMMITTED|$next") "-Commit ends with NEXT (got '$($c -join '|')')"
+    Check (Test-DueNow (Get-DueText 'review')) "-Commit sets the due time to now + 65 min (got '$(Get-DueText 'review')')"
+    Check ((Get-Fields 'review') -eq 'board,prs,issues,ci,prHeads,dm,at,nextWakeDue') "and keeps the observation (got '$(Get-Fields 'review')')"
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "NO CHANGE|$next") "a run before the due time prints no LATE (got '$($r.Lines -join '|')')"
+    Set-Due 'review' $past
+    $before = Get-StateText 'review'
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "$lateLine|NO CHANGE|$next") "a run after the due time says LATE before NO CHANGE (got '$($r.Lines -join '|')')"
+    Check (Test-DueNow (Get-DueText 'review')) "NO CHANGE moves the due time (got '$(Get-DueText 'review')')"
+    Check ((Get-StateText 'review') -ceq $before) 'and leaves the rest of the state byte for byte'
+    Check ((Invoke-Gate -NoCommit).Lines -notcontains $lateLine) 'LATE shows once'
+    Set-Due 'review' $past; Set-Prs $head2
+    $before = Get-StateText 'review'
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "$lateLine|CHANGED: PR #7|$next") "LATE comes before CHANGED too (got '$($r.Lines -join '|')')"
+    Check (Test-DueNow (Get-DueText 'review')) "a CHANGED run moves the due time (got '$(Get-DueText 'review')')"
+    Check ((Get-StateText 'review') -ceq $before) 'and leaves the rest of the committed state byte for byte'
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "CHANGED: PR #7|$next") "so the change is still there on the next run, without LATE (got '$($r.Lines -join '|')')"
+    Set-Due 'review' $past
+    $null = & $script -Seat review -Commit 2>&1
+    Check (Test-DueNow (Get-DueText 'review')) 'the -Commit after it moves it too'
+    Set-Due 'review' $past
+    $r = Invoke-Gate -Woken -NoCommit
+    Check ($r.Lines[0] -eq $lateLine -and (Test-DueNow (Get-DueText 'review'))) "a woken run says LATE and moves it (got '$($r.Lines -join '|')')"
+    # A source that can't be read: LATE and NEXT still print, the due time stays.
+    foreach ($v in 'FAKE_GH_FAIL', 'FAKE_BUS_FAIL') {
+        Set-Due 'review' $past
+        Set-Item "Env:$v" '1'; $r = Invoke-Gate -NoCommit; Remove-Item "Env:$v"
+        Check ($r.Lines.Count -eq 3 -and $r.Lines[0] -eq $lateLine -and $r.Lines[1] -match '^CHANGED: (gh|bus) unreadable$' -and $r.Lines[2] -eq $next) "${v}: LATE, CHANGED, NEXT (got '$($r.Lines -join '|')')"
+        Check ((Get-DueText 'review') -eq $past.Trim('"')) "${v}: the due time is not moved"
+    }
+    # A state with no due time (an older script's) or one that is no time: no LATE, and NO CHANGE sets it.
+    foreach ($j in 'null', '"soon"', '5', '""') {
+        Set-Due 'review' $j
+        $r = Invoke-Gate -NoCommit
+        Check (($r.Lines -join '|') -eq "NO CHANGE|$next" -and (Test-DueNow (Get-DueText 'review'))) "a due time of $j is unset (got '$($r.Lines -join '|')')"
+        Set-Content -LiteralPath (Join-Path $dir 'wake-gate-review.json') -Encoding utf8 -Value (Get-StateText 'review' | ForEach-Object { $_ -replace ',"nextWakeDue":[^,}]*', '' })
+    }
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "NO CHANGE|$next" -and (Test-DueNow (Get-DueText 'review'))) "a state without the field: no LATE, and it is set (got '$($r.Lines -join '|')')"
+    # A file with only the due time is no saved state, and still LATE when it has passed; a corrupt file is neither.
+    Set-Content -LiteralPath (Join-Path $dir 'wake-gate-review.json') -Encoding utf8 -Value "{`"nextWakeDue`":$past}"
+    $r = Invoke-Gate -NoCommit
+    Check (($r.Lines -join '|') -eq "$lateLine|CHANGED: no saved state|$next") "only a due time is no saved state (got '$($r.Lines -join '|')')"
+    foreach ($bad in '{"board":', '[]', '5', '') {
+        Remove-Item -Force (Join-Path $dir 'wake-gate-review.pending.json') -ErrorAction SilentlyContinue
+        Set-Content -LiteralPath (Join-Path $dir 'wake-gate-review.json') -Encoding utf8 -Value $bad
+        $c = @(& $script -Seat review -Commit 2>&1 | ForEach-Object { "$_" })
+        Check (($c -join '|') -eq "NOTHING PENDING|$next" -and (Get-Fields 'review') -eq 'nextWakeDue') "-Commit over a corrupt state ('$bad') writes only the due time (got '$($c -join '|')', '$(Get-Fields 'review')')"
+        Set-Content -LiteralPath (Join-Path $dir 'wake-gate-review.json') -Encoding utf8 -Value $bad
+        $r = Invoke-Gate
+        Check (($r.Lines -join '|') -eq "CHANGED: no saved state|$next" -and (Get-Fields 'review') -like 'board,*,nextWakeDue') "a corrupt state ('$bad') is no saved state, not LATE, and is overwritten (got '$($r.Lines -join '|')')"
+    }
+    Check (-not (Get-ChildItem $dir -Filter '*.tmp')) 'no temporary file is left'
+    # A commit that can't replace the state (it's held open) keeps the old one with its old time, so the next run is LATE.
+    Reset-State; $null = Invoke-Gate; $null = Invoke-Gate -Woken -NoCommit; Set-Due 'review' $past
+    $held = [IO.File]::Open((Join-Path $dir 'wake-gate-review.json'), 'Open', 'Read', 'Read')
+    try { $c = Get-Result (& $script -Seat review -Commit 2>&1) } finally { $held.Dispose() }
+    Check ($c -eq 'COMMIT FAILED' -and (Get-DueText 'review') -eq $past.Trim('"')) "a failed commit keeps the old due time (got '$c', '$(Get-DueText 'review')')"
+    # A commit that can't move the pending file (a folder in the state's place) still ends with NEXT.
+    Reset-State; $null = Invoke-Gate -NoCommit
+    Check ((Get-Fields 'review') -eq 'nextWakeDue') "a first run, before its commit, saves only the due time (got '$(Get-Fields 'review')')"
+    Remove-Item -Force (Join-Path $dir 'wake-gate-review.json')
+    New-Item -ItemType Directory (Join-Path $dir 'wake-gate-review.json\sub\wake-gate-review.pending.json') -Force | Out-Null
+    New-Item -ItemType Directory (Join-Path $dir 'wake-gate-review.json\wake-gate-review.pending.json') -Force | Out-Null
+    $c = @(& $script -Seat review -Commit 2>&1 | ForEach-Object { "$_" })
+    Check (($c -join '|') -eq "COMMIT FAILED|$next") "a failed commit ends with NEXT (got '$($c -join '|')')"
+    Remove-Item -Recurse -Force (Join-Path $dir 'wake-gate-review.json')
+    $c = @(& $script -Seat 'bad name' 2>&1 | ForEach-Object { "$_" })
+    Check (($c -join '|') -eq "CHANGED: bad seat name|$next") "a bad seat name ends with NEXT (got '$($c -join '|')')"
+    # Only the always-on seats get a due time; the others never say LATE, even with one planted.
+    Set-Issues; Set-Ci
+    foreach ($s in 'lead', 'dev1', 'qa') {
+        Reset-State; $null = Invoke-Gate "mailbot.$s"
+        Check (Test-DueNow (Get-DueText $s)) "$s gets a due time, with the mailbot. prefix too"
+    }
+    foreach ($s in 'dev2', 'dev3', 'coach', 'docs') {
+        Reset-State; $c = Get-Result (& $script -Seat $s -Commit 2>&1)
+        Check ($c -eq 'NOTHING PENDING' -and (Get-Fields $s) -eq 'none') "${s}: -Commit with nothing observed writes no state (got '$c')"
+        $null = Invoke-Gate $s; $r = Invoke-Gate $s
+        Check ((Get-Fields $s) -eq 'board,prs,issues,ci,prHeads,dm,at' -and ($r.Lines -join '|') -eq "NO CHANGE|$next") "$s gets no due time (got '$(Get-Fields $s)')"
+        Set-Due $s $past
+        Check (((Invoke-Gate $s -NoCommit).Lines -join '|') -eq "NO CHANGE|$next") "$s never says LATE"
+    }
+
     # A stale pending file is not promoted after an unreadable run.
     Reset-State; Set-Prs; $null = Invoke-Gate
     Set-Prs $head2; $null = Invoke-Gate -NoCommit
     $env:FAKE_GH_FAIL = '1'; $null = Invoke-Gate -NoCommit; Remove-Item Env:FAKE_GH_FAIL
-    $c = (& $script -Seat review -Commit 2>&1) -join ''
+    $c = Get-Result (& $script -Seat review -Commit 2>&1)
     Check ($c -eq 'NOTHING PENDING') "-Commit after an unreadable run has no stale pending to promote (got '$c')"
 
     # Finding 1: the key goes only to a process that proves it is the bus (a real HTTP server on loopback).
@@ -239,9 +360,9 @@ try {
     function Invoke-RealBusGate {
         $env:SYNAPSE_HOME = $home1; $env:SYNAPSE_KEY_MAILCRANE = 'sekrit-key'; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir
         Remove-Item Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
-        $out = (& $script -Seat review 2>&1) -join "`n"
+        $out = Get-Result (& $script -Seat review 2>&1)
         Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE
-        $out.Trim()
+        $out
     }
 
     # #2051: with no key in the environment, the key comes from <SYNAPSE_HOME>/.env as the Synapse client reads it.
@@ -253,9 +374,9 @@ try {
         $env:SYNAPSE_HOME = $home1; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir
         Remove-Item Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
         if ($EnvValue) { $env:SYNAPSE_KEY_MAILCRANE = $EnvValue } else { Remove-Item Env:SYNAPSE_KEY_MAILCRANE -ErrorAction SilentlyContinue }
-        $o = (& $script -Seat review 2>&1) -join "`n"
+        $o = Get-Result (& $script -Seat review 2>&1)
         Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE -ErrorAction SilentlyContinue
-        $o.Trim()
+        $o
     }
     $envFileCases = {
         $cases = @(
@@ -281,7 +402,7 @@ try {
         Remove-Item -Force (Join-Path $home1 '.env') -ErrorAction SilentlyContinue
         New-Item -ItemType Directory (Join-Path $home1 '.env') | Out-Null
         $env:SYNAPSE_HOME = $home1; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir; Remove-Item Env:SYNAPSE_KEY_MAILCRANE, Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
-        $out = ((& $script -Seat review 2>&1) -join "`n").Trim()
+        $out = Get-Result (& $script -Seat review 2>&1)
         Remove-Item Env:SYNAPSE_HOME -ErrorAction SilentlyContinue
         Remove-Item -Recurse -Force (Join-Path $home1 '.env')
         Check ($out -match 'bus unreadable' -and -not (Test-Path $keyLog)) "an unreadable .env is bus unreadable (got '$out')"
@@ -353,7 +474,7 @@ try {
     Reset-State; Set-Prs; $null = Invoke-Gate
     Set-Content -LiteralPath (Join-Path $dir 'prs.json') -Encoding utf8 -Value (ConvertTo-Json @($many) -Depth 6)
     $r = Invoke-Gate
-    Check ($r.Out -notmatch "`n" -and [Text.Encoding]::UTF8.GetByteCount($r.Out) -lt 200) "output is one line under 200 bytes (got $([Text.Encoding]::UTF8.GetByteCount($r.Out)))"
+    Check ($r.Lines.Count -eq 2 -and $r.Lines[0] -eq $r.Out -and [Text.Encoding]::UTF8.GetByteCount($r.Out) -lt 200) "the result is one line under 200 bytes (got $([Text.Encoding]::UTF8.GetByteCount($r.Out)))"
 } finally {
     Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE, Env:MAILCRANE_WAKE_DIR, Env:WAKE_GATE_GH, Env:WAKE_GATE_BUS, Env:FAKE_DIR, Env:FAKE_GH_FAIL, Env:FAKE_BUS_FAIL -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue

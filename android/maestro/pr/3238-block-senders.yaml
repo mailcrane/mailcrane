@@ -1,0 +1,30 @@
+# #3025: Block sender from a selection. The conversation's two messages are
+# from two senders: one sheet lists both, one button blocks them, and the
+# conversation moves to Trash.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Lunch on Friday.*"
+    direction: DOWN
+    timeout: 60000
+- longPressOn: ".*Lunch on Friday.*"
+- tapOn: "More options"
+- tapOn: "Block sender"
+# The real addresses, from the core (in bidi isolate marks).
+- extendedWaitUntil:
+    visible: ".*carol@example.net.*"
+    timeout: 10000
+- assertVisible: ".*ann@example.com.*"
+- takeScreenshot: 3238-block-senders-sheet
+- tapOn: "Block 2 senders"
+- extendedWaitUntil:
+    notVisible: ".*Lunch on Friday.*"
+    timeout: 10000
+# It is in Trash now.
+- tapOn: "Open folders"
+- tapOn: ".*Trash.*"
+- extendedWaitUntil:
+    visible: ".*Lunch on Friday.*"
+    timeout: 30000

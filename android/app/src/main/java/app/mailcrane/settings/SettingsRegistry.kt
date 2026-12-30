@@ -29,6 +29,9 @@ enum class SettingsScreenId(
     /** Every account's trusted picture senders, opened from Privacy & security (#2024). */
     TrustedImages(R.string.settings_trusted_images_title),
 
+    /** Every account's blocked senders, opened from Privacy & security (#3025). */
+    BlockedSenders(R.string.settings_blocked_senders_title),
+
     /** Own S/MIME certificates, opened from Advanced behind the crypto flag (#669) until an Encryption keys screen. */
     SmimeCertificates(R.string.smime_certificates_title),
 
@@ -42,8 +45,8 @@ enum class SettingsScreenId(
 
     /**
      * The screen Back returns to, and the first part of a breadcrumb when it isn't the top level: Advanced for Push
-     * wake-ups (#1282), Privacy & security for the trusted picture senders (#2024), the top level for every other
-     * screen, none for the top level itself.
+     * wake-ups (#1282), Privacy & security for the trusted picture senders (#2024) and the blocked senders (#3025), the top level for
+     * every other screen, none for the top level itself.
      */
     val parent: SettingsScreenId?
         get() =
@@ -52,7 +55,7 @@ enum class SettingsScreenId(
                 PushWakeUps -> Advanced
                 SmimeCertificates -> Advanced
                 PgpKeys -> Advanced
-                TrustedImages -> PrivacyAndSecurity
+                TrustedImages, BlockedSenders -> PrivacyAndSecurity
                 else -> Top
             }
 }
@@ -242,6 +245,13 @@ val settingsRegistry: List<SettingEntry> =
             SettingsScreenId.Appearance,
         ),
         // Privacy and security.
+        SettingEntry(
+            "blocked_senders",
+            R.string.settings_blocked_senders_title,
+            R.string.settings_blocked_senders_summary,
+            listOf(R.string.search_syn_block),
+            SettingsScreenId.PrivacyAndSecurity,
+        ),
         SettingEntry(
             "clean_links",
             R.string.settings_clean_links,

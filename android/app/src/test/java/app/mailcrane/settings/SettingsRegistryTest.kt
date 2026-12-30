@@ -136,6 +136,15 @@ class SettingsRegistryTest {
         assertEquals("General", search("swipe").first { it.entry.key == "swipe_left" }.breadcrumb)
     }
 
+    /** #3025: Blocked senders is found by its name and by what people call it. */
+    @Test
+    fun blockedSendersIsFoundOnPrivacyAndSecurity() {
+        for (query in listOf("blocked senders", "unblock", "spam")) {
+            val result = search(query).firstOrNull { it.entry.key == "blocked_senders" }
+            assertEquals(query, SettingsScreenId.PrivacyAndSecurity, result?.entry?.screen)
+        }
+    }
+
     @Test
     fun soundAndVibrationLandOnNotifications() {
         // #1503: each account's sound and vibration are rows on Notifications, under this entry's header.
@@ -160,6 +169,8 @@ class SettingsRegistryTest {
         // #2024: the trusted picture senders' page Back returns to Privacy & security, where it opened.
         assertEquals(SettingsScreenId.PrivacyAndSecurity, SettingsScreenId.TrustedImages.parent)
         assertEquals(SettingsScreenId.PrivacyAndSecurity, settingsBack(SettingsScreenId.TrustedImages))
+        // #3025: as the blocked senders' page.
+        assertEquals(SettingsScreenId.PrivacyAndSecurity, settingsBack(SettingsScreenId.BlockedSenders))
         assertEquals(SettingsScreenId.Top, SettingsScreenId.Advanced.parent)
         assertEquals(null, SettingsScreenId.Top.parent)
         // #669: the S/MIME certificates' Back returns to Advanced, where they opened.

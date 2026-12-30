@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.LocalSettingsHighlight
@@ -48,6 +49,7 @@ class SettingsGroupsTest {
             advanced = { Text("advanced") },
             debugTools = { Text("debug tools") },
             trustedImages = { Text("trusted images page") },
+            blockedSenders = { Text("blocked senders page") },
             smimeCertificates = { Text("smime page") },
             pgpKeys = { Text("pgp page") },
         )
@@ -80,6 +82,7 @@ class SettingsGroupsTest {
             "contact_photos" to SettingsScreenId.Appearance,
             "clean_links" to SettingsScreenId.PrivacyAndSecurity,
             "confirm_links" to SettingsScreenId.PrivacyAndSecurity,
+            "blocked_senders" to SettingsScreenId.PrivacyAndSecurity,
             "hide_content_outside_app" to SettingsScreenId.PrivacyAndSecurity,
             "app_lock_enabled" to SettingsScreenId.PrivacyAndSecurity,
             "app_lock_timeout_seconds" to SettingsScreenId.PrivacyAndSecurity,
@@ -241,6 +244,25 @@ class SettingsGroupsTest {
     fun theTrustedPictureSendersScreenIsThePage() {
         show(SettingsScreenId.TrustedImages)
         compose.onAllNodesWithText("trusted images page").assertCountEquals(1)
+    }
+
+    /** #3025: Privacy & security opens every account's blocked senders. */
+    @Test
+    fun privacyOpensTheBlockedSendersPage() {
+        val opened = mutableListOf<SettingsScreenId>()
+        show(SettingsScreenId.PrivacyAndSecurity, onOpen = { opened += it })
+        compose
+            .onNodeWithTag("group-BlockedSenders")
+            .performScrollTo()
+            .assert(hasText("Blocked senders"))
+            .performClick()
+        assertEquals(listOf(SettingsScreenId.BlockedSenders), opened)
+    }
+
+    @Test
+    fun theBlockedSendersScreenIsThePage() {
+        show(SettingsScreenId.BlockedSenders)
+        compose.onAllNodesWithText("blocked senders page").assertCountEquals(1)
     }
 
     @Test

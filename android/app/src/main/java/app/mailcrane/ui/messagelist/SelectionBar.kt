@@ -48,6 +48,8 @@ data class SelectionHandlers(
     val onMove: () -> Unit = {},
     /** Opens the colour flags sheet for the selection (#262). */
     val onColourFlags: () -> Unit = {},
+    /** Opens the sheet that blocks the selection's senders (#3025); null (nobody to block, or too many) hides it. */
+    val onBlockSender: (() -> Unit)? = null,
     /** A long-press that may become a drag to select (#554). */
     val onDragStart: (RowTarget) -> Unit = {},
     /** The drag to select is over this row. */
@@ -131,8 +133,9 @@ internal fun SelectionTopBar(
                     BulkItem(R.drawable.ic_mc_folder, R.string.message_move, handlers.onMove),
                     BulkItem(R.drawable.ic_mc_label, R.string.colour_flags_action, handlers.onColourFlags),
                 ) +
-                // Hidden once every loaded row is selected: it would do nothing (#1340).
                 listOfNotNull(
+                    handlers.onBlockSender?.let { BulkItem(R.drawable.ic_mc_shield, R.string.block_sender_action, it) },
+                    // Hidden once every loaded row is selected: it would do nothing (#1340).
                     BulkItem(R.drawable.ic_mc_select_all, R.string.bulk_select_all, handlers.onSelectAll).takeUnless {
                         state.allRowsSelected
                     },

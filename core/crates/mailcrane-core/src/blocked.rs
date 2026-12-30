@@ -15,8 +15,12 @@
 //! (`Store::take_new_mail`). With no Trash folder, the message is marked
 //! read and stays in the inbox.
 
-use crate::actions::{apply_undoable_action, Action, ActionError, Applied};
+use crate::actions::{
+    apply_undoable_action, apply_undoable_bulk_action, undo_bulk, Action, ActionError, Applied,
+    MAX_BULK,
+};
 use crate::events::EventListener;
+use crate::links::check::{imitates_latin, one_script_per_label};
 use mailcrane_store::TrustKind;
 use mailcrane_store::{
     AccountId, BlockInsert, FolderRole, MessageId, RuleCondition, Store, StoreError,
@@ -41,6 +45,10 @@ pub enum BlockError {
     /// The account already has [`MAX_BLOCKED_SENDERS`] entries.
     #[error("too many blocked senders")]
     TooMany,
+    /// The account has no Trash folder to move the chosen messages to
+    /// ([`block_many`] only; [`block`] marks them read).
+    #[error("the account has no Trash folder")]
+    NoTrash,
     /// A message to move doesn't belong to this account.
     #[error("a message of another account")]
     OtherAccount,
@@ -131,6 +139,11 @@ fn own_addresses(store: &Store) -> Result<(Vec<String>, Vec<String>), StoreError
     Ok((addresses, domains))
 }
 
+/// A free-mail domain or a public suffix: many people share it.
+fn is_shared_domain(domain: &str) -> bool {
+    crate::freemail::is_freemail(domain) || mailcrane_mime::auth::is_public_suffix(domain)
+}
+
 /// Why `value` (normalised) may not be blocked, if it may not.
 fn refusal(store: &Store, kind: BlockKind, value: &str) -> Result<Option<BlockError>, StoreError> {
     let (own, own_domains) = own_addresses(store)?;
@@ -141,8 +154,7 @@ fn refusal(store: &Store, kind: BlockKind, value: &str) -> Result<Option<BlockEr
                 .then_some(BlockError::OwnAddress)
         }
         BlockKind::Domain => {
-            if crate::freemail::is_freemail(value) || mailcrane_mime::auth::is_public_suffix(value)
-            {
+            if is_shared_domain(value) {
                 Some(BlockError::SharedDomain)
             } else if own.iter().any(|a| address_in_domain(a, value))
                 || own_domains
@@ -183,17 +195,7 @@ pub fn block(
     if let Some(e) = refusal(store, kind, &value)? {
         return Err(e);
     }
-    for id in messages {
-        let header = store
-            .get_message_header(*id)?
-            .ok_or(BlockError::Action(ActionError::UnknownMessage))?;
-        let folder = store
-            .get_folder(header.details.folder_id)?
-            .ok_or(BlockError::Action(ActionError::UnknownFolder))?;
-        if folder.details.account_id != account {
-            return Err(BlockError::OtherAccount);
-        }
-    }
+    check_account(store, account, messages)?;
     // Everything that can fail before the move is done before the entry is
     // stored, so a refusal leaves nothing behind.
     let action = match trash(store, account)? {
@@ -225,6 +227,276 @@ pub fn block(
             }
             Err(e.into())
         }
+    }
+}
+
+/// Refuses messages that are gone or belong to another account.
+fn check_account(
+    store: &Store,
+    account: AccountId,
+    messages: &[MessageId],
+) -> Result<(), BlockError> {
+    for id in messages {
+        let header = store
+            .get_message_header(*id)?
+            .ok_or(BlockError::Action(ActionError::UnknownMessage))?;
+        let folder = store
+            .get_folder(header.details.folder_id)?
+            .ok_or(BlockError::Action(ActionError::UnknownFolder))?;
+        if folder.details.account_id != account {
+            return Err(BlockError::OtherAccount);
+        }
+    }
+    Ok(())
+}
+
+/// The most different senders "Block sender" offers at once (#3025): with
+/// more in a selection the action isn't offered.
+pub const MAX_BLOCK_CANDIDATES: usize = 20;
+
+/// A sender the chosen messages offer to block (#3025).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCandidate {
+    pub account: AccountId,
+    /// The From address, normalised; never the display name.
+    pub address: String,
+    /// Its domain, unless blocking that would be refused: many people share
+    /// it, or it holds an own address.
+    pub domain: Option<String>,
+    /// The chosen messages from it.
+    pub messages: Vec<MessageId>,
+}
+
+/// The senders of `messages`, each once per account, in the order they first
+/// appear. A message that is gone, or whose From isn't an address that can be
+/// blocked, is left out. Empty when there are more than
+/// [`MAX_BLOCK_CANDIDATES`] senders or [`MAX_BULK`] messages: then nothing is
+/// offered. An own address is listed only on its own, where choosing it says
+/// why it is refused: among others it would refuse them too.
+pub fn candidates(
+    store: &Store,
+    messages: &[MessageId],
+) -> Result<Vec<BlockCandidate>, StoreError> {
+    if messages.len() > MAX_BULK {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<BlockCandidate> = Vec::new();
+    // Own addresses: offered only when nobody else is, and counted apart.
+    // One more than the limit is kept, to tell that there are too many.
+    let mut own: Vec<BlockCandidate> = Vec::new();
+    let mut accounts = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::with_capacity(messages.len());
+    for id in messages {
+        if !seen.insert(*id) {
+            continue;
+        }
+        let Some(header) = store.get_message_header(*id)? else {
+            continue;
+        };
+        let from = header.details.from_addr.as_deref().unwrap_or_default();
+        let Some(address) = normalize(BlockKind::Address, from) else {
+            continue;
+        };
+        let folder = header.details.folder_id;
+        let account = match accounts.get(&folder) {
+            Some(account) => *account,
+            None => {
+                let Some(row) = store.get_folder(folder)? else {
+                    continue;
+                };
+                accounts.insert(folder, row.details.account_id);
+                row.details.account_id
+            }
+        };
+        if let Some(known) = out
+            .iter_mut()
+            .chain(&mut own)
+            .find(|c| c.account == account && c.address == address)
+        {
+            known.messages.push(*id);
+            continue;
+        }
+        let refused = refusal(store, BlockKind::Address, &address)?.is_some();
+        if refused && own.len() > MAX_BLOCK_CANDIDATES {
+            continue;
+        }
+        if !refused && out.len() >= MAX_BLOCK_CANDIDATES {
+            return Ok(Vec::new());
+        }
+        let domain = match address_domain(&address) {
+            Some(d) if refusal(store, BlockKind::Domain, &d)?.is_none() => Some(d),
+            _ => None,
+        };
+        let list = if refused { &mut own } else { &mut out };
+        list.push(BlockCandidate {
+            account,
+            address,
+            domain,
+            messages: vec![*id],
+        });
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    if own.len() > MAX_BLOCK_CANDIDATES {
+        own.clear();
+    }
+    Ok(own)
+}
+
+/// An entry of an account's block list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockEntry {
+    pub account: AccountId,
+    pub kind: BlockKind,
+    /// Normalised in what the core returns, not necessarily in what it takes.
+    pub value: String,
+}
+
+/// One sender the user chose to block, with the messages to move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockChoice {
+    pub entry: BlockEntry,
+    pub messages: Vec<MessageId>,
+}
+
+/// What [`block_many`] did. Its Undo is [`undo_bulk`] of `messages`, then
+/// [`unblock`] of each entry in `added`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockedMany {
+    /// The entries that are new: one blocked before isn't in it, so Undo
+    /// leaves it blocked.
+    pub added: Vec<BlockEntry>,
+    /// Accounts with a move queued, whose queues to replay.
+    pub accounts: Vec<AccountId>,
+    /// The messages that moved.
+    pub messages: Vec<MessageId>,
+    /// Messages left where they are because a wake is moving them (#544).
+    pub skipped_waking: Vec<MessageId>,
+}
+
+/// Blocks every one of `choices` and moves their messages, from whichever
+/// folders, to their account's Trash, held for the Undo window until `due`
+/// (#3025). All or nothing: refused as [`block`] refuses, and with
+/// [`BlockError::NoTrash`] when an account has no Trash folder.
+pub fn block_many(
+    store: &Store,
+    choices: &[BlockChoice],
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<BlockedMany, BlockError> {
+    // Everything is checked before anything is written.
+    let mut entries = Vec::with_capacity(choices.len());
+    let mut moves: Vec<(AccountId, Action, Vec<MessageId>)> = Vec::new();
+    for choice in choices {
+        let BlockEntry {
+            account,
+            kind,
+            value,
+        } = &choice.entry;
+        let value = normalize(*kind, value).ok_or(BlockError::Invalid)?;
+        if let Some(e) = refusal(store, *kind, &value)? {
+            return Err(e);
+        }
+        check_account(store, *account, &choice.messages)?;
+        match moves.iter_mut().find(|(a, _, _)| a == account) {
+            Some((_, _, messages)) => messages.extend(&choice.messages),
+            None => {
+                let to = trash(store, *account)?.ok_or(BlockError::NoTrash)?;
+                moves.push((*account, Action::Move { to }, choice.messages.clone()));
+            }
+        }
+        entries.push(BlockEntry {
+            account: *account,
+            kind: *kind,
+            value,
+        });
+    }
+    let mut done = BlockedMany::default();
+    match write_many(store, entries, &moves, now, due, listener, &mut done) {
+        Ok(()) => {
+            for (account, _, _) in &moves {
+                if done.added.iter().any(|e| e.account == *account) {
+                    server_check_soon(store, *account);
+                }
+            }
+            Ok(done)
+        }
+        Err(e) => {
+            // Taken back; the first error is the answer either way.
+            if let Err(undo) = take_back(store, &done, listener) {
+                tracing::warn!(error = %undo, "a refused block was not taken back");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The writes of [`block_many`], noted in `done` as they are made.
+fn write_many(
+    store: &Store,
+    entries: Vec<BlockEntry>,
+    moves: &[(AccountId, Action, Vec<MessageId>)],
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+    done: &mut BlockedMany,
+) -> Result<(), BlockError> {
+    for entry in entries {
+        match store.block_sender(entry.account, entry.kind, &entry.value, now)? {
+            BlockInsert::Added => done.added.push(entry),
+            BlockInsert::AlreadyThere => {}
+            BlockInsert::Full => return Err(BlockError::TooMany),
+        }
+    }
+    for (_, action, messages) in moves {
+        let applied = apply_undoable_bulk_action(store, messages, *action, now, due, listener)?;
+        done.accounts.extend(applied.accounts);
+        done.messages.extend(applied.messages);
+        done.skipped_waking.extend(applied.skipped_waking);
+    }
+    Ok(())
+}
+
+/// Removes the entries `done` added and puts its messages back.
+fn take_back(
+    store: &Store,
+    done: &BlockedMany,
+    listener: &dyn EventListener,
+) -> Result<(), BlockError> {
+    // Each is tried even when another fails: as little as possible stays.
+    let mut result = undo_bulk(store, &done.messages, listener)
+        .map(|_| ())
+        .map_err(BlockError::from);
+    for e in &done.added {
+        let removed = store.unblock_sender(e.account, e.kind, &e.value);
+        result = result.and(removed.map(|_| ()).map_err(BlockError::from));
+    }
+    result
+}
+
+/// An entry as the user reads it: the domain in Unicode, but only when that
+/// normalises back to the same entry and can't pass for a Latin name, as for
+/// links ([`crate::links`]); else as stored (`xn--`). Bidi, control and
+/// invisible characters never normalise, so none is shown.
+pub fn display(kind: BlockKind, value: &str) -> String {
+    let (local, domain) = match value.rsplit_once('@') {
+        Some((local, domain)) => (Some(local), domain),
+        None => (None, value),
+    };
+    let host = url::quirks::domain_to_unicode(domain);
+    if !one_script_per_label(&host) || imitates_latin(&host) {
+        return value.to_owned();
+    }
+    let unicode = match local {
+        Some(local) => format!("{local}@{host}"),
+        None => host,
+    };
+    if normalize(kind, &unicode).as_deref() == Some(value) {
+        unicode
+    } else {
+        value.to_owned()
     }
 }
 

@@ -5,6 +5,9 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSyncFailure
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.BlockCandidate
+import app.mailcrane.core.BlockChoice
+import app.mailcrane.core.BlockFailure
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
@@ -34,8 +37,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -189,9 +194,11 @@ class MessageListViewModel
         // search, which takes the reader's offers the same way (#1369).
         private val offers =
             HandedUndoOffers(handOff, clock) { offer ->
-                when (offer) {
-                    is UndoOffer -> undo(offer.messageId)
-                    is BulkUndoOffer -> undoBulk(offer.messageIds)
+                val blocked = offer.blocked
+                when {
+                    blocked != null -> undoBlocked(core, blocked, notices)
+                    offer is UndoOffer -> undo(offer.messageId)
+                    offer is BulkUndoOffer -> undoBulk(offer.messageIds)
                 }
             }
 
@@ -240,6 +247,28 @@ class MessageListViewModel
          * Undo offer: it mustn't replace a live Undo, nor be replaced by a newer one (#679 review).
          */
         val deletedForGood = PendingEvents<Int>()
+
+        /** The senders last read, with the selection they were read for: another selection isn't offered them. */
+        private val blockRead = MutableStateFlow<Pair<BulkSelection, List<BlockCandidate>>?>(null)
+
+        /** Whom "Block sender" offers for the selection (#3025); empty hides it, also until a new one is read. */
+        val blockCandidates: StateFlow<List<BlockCandidate>> =
+            combine(_state, blockRead) { _, _ -> offeredToBlock() }
+                .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+        private val _blockSheet = MutableStateFlow<List<BlockCandidate>>(emptyList())
+
+        /**
+         * The open block sheet's senders (#3025); empty when it's closed. They stay as they were when it opened: a
+         * sync may read them again meanwhile, and the rows must not change under a finger, nor the sheet close.
+         */
+        val blockSheet: StateFlow<List<BlockCandidate>> = _blockSheet.asStateFlow()
+
+        /** Counts up when the selection's messages may have changed, so [blockCandidates] are read again. */
+        private val blockStale = MutableStateFlow(0)
+
+        /** A block is on its way to the core: a second tap does nothing. */
+        private var blocking = false
 
         /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
         private var anchor: RowTarget? = null
@@ -702,6 +731,72 @@ class MessageListViewModel
             }
         }
 
+        /**
+         * Keeps [blockCandidates] at the selection's senders while the list is on screen (#3025). One read at a time,
+         * and only the newest selection waits, so dragging over many rows doesn't queue a read for each. Read again
+         * when the folder changes and after a refusal: a selected conversation may have other messages by then.
+         */
+        suspend fun followBlockCandidates() {
+            val selections = _state.map { currentSelection() }.distinctUntilChanged()
+            combine(selections, blockStale) { selection, _ -> selection }.conflate().collect { selection ->
+                blockRead.value =
+                    selection?.let {
+                        try {
+                            it to core.blockCandidates(it)
+                        } catch (_: BlockFailure) {
+                            null
+                        }
+                    }
+            }
+        }
+
+        /** The senders read for what is selected now; none while its own read is still running. */
+        private fun offeredToBlock(): List<BlockCandidate> =
+            blockRead.value
+                ?.takeIf { (selection, _) -> selection == currentSelection() }
+                ?.second
+                .orEmpty()
+
+        /** Opens the sheet with the senders on offer now, if any. */
+        fun openBlockSheet() {
+            _blockSheet.value = offeredToBlock()
+        }
+
+        fun closeBlockSheet() {
+            _blockSheet.value = emptyList()
+        }
+
+        /**
+         * Blocks [choices] and moves their selected messages to Trash, with one Undo for both, then ends selection
+         * (#3025). When the core refuses, nothing changed: it says why and the selection stays. The same when a
+         * choice isn't on offer for the selection any more, as an open sheet keeps the senders it opened with.
+         */
+        fun block(choices: List<BlockChoice>) {
+            if (blocking || choices.isEmpty()) return
+            val candidates = offeredToBlock()
+            if (!choices.all { choice -> candidates.any { it.offers(choice) } }) {
+                notices.post(R.string.block_sender_messages_gone)
+                return
+            }
+            blocking = true
+            viewModelScope.launch {
+                try {
+                    // Before the call, as for bulk actions: the core's hold starts inside it.
+                    val offeredAt = clock.now()
+                    val applied = core.blockSenders(choices)
+                    clearSelection()
+                    val blocked = blockedUndo(applied, choices, candidates)
+                    offers.offer(BulkUndoOffer(applied.messageIds, BulkUndoKind.DELETED, offeredAt, blocked))
+                    if (applied.skippedWaking > 0u) notices.post(R.string.bulk_skipped_waking)
+                } catch (e: BlockFailure) {
+                    notices.post(blockRefusalText(e))
+                    blockStale.update { it + 1 }
+                } finally {
+                    blocking = false
+                }
+            }
+        }
+
         /** The bulk snackbar's Undo. */
         fun undoBulk(messageIds: List<Long>) {
             viewModelScope.launch {
@@ -818,7 +913,10 @@ class MessageListViewModel
             viewModelScope.launch {
                 core.events
                     .filter { it.isAbout(folderId) }
-                    .collect { reload() }
+                    .collect {
+                        blockStale.update { n -> n + 1 }
+                        reload()
+                    }
             }
             viewModelScope.launch {
                 core.events
@@ -1136,6 +1234,9 @@ enum class BulkUndoKind { ARCHIVED, DELETED, DELETED_FOR_GOOD, MOVED, COLOURED }
 /** An Undo the list offers, made at [offeredAt] on the ViewModel's [UndoClock] (#656). */
 sealed interface ListUndoOffer {
     val offeredAt: Long
+
+    /** Set when the action was "Block sender" (#3025): Undo then unblocks too, through [undoBlocked]. */
+    val blocked: BlockedUndo?
 }
 
 /**
@@ -1146,6 +1247,7 @@ data class BulkUndoOffer(
     val messageIds: List<Long>,
     val kind: BulkUndoKind,
     override val offeredAt: Long,
+    override val blocked: BlockedUndo? = null,
 ) : ListUndoOffer
 
 /** Undo is offered for [messageId] after [action] (archive or delete). */
@@ -1153,6 +1255,7 @@ data class UndoOffer(
     val messageId: Long,
     val action: SwipeAction,
     override val offeredAt: Long,
+    override val blocked: BlockedUndo? = null,
 ) : ListUndoOffer
 
 private fun CoreEvent.isAbout(folderId: Long): Boolean =
