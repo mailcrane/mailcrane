@@ -52,7 +52,9 @@ Checks everything and prints what it would start, without creating worktrees or 
 scripts/fleet/start-fleet.ps1 -RefreshTrusted
 Fetches main from the fixed GitHub URL (#2809, never from remote.origin.*), brings the trusted copy of scripts/fleet and the dev-mail source tree to origin/main (#2787) and
 prints the commit, with no seat started or closed: a merged fix to a trusted script reaches the running seats
-at their next call (a changed seat-permissions.json or guard still needs a restart: it warns). It refuses with -Restart, -Seats, -DryRun, -Unattended or -Confirm. A file held open in the
+at their next call. Running seats take a changed seat-permissions.json, heavy-guard.ps1 or close-guard.ps1 only from a
+restart, so when one of those differs between the copy's commit and origin/main it refuses, names the file and changes
+nothing (#3258). It refuses with -Restart, -Seats, -DryRun, -Unattended or -Confirm. A file held open in the
 old copy keeps the old copy whole and exits 1 (try again); the source tree's target folder is never touched. A running
 dev-mail holds the source tree: stop it first. It copies the commit of refs/remotes/origin/main (never a local branch
 of that name) and refuses when the checkout's scripts/fleet differs from it.
@@ -177,6 +179,11 @@ function Get-SeatModel([string] $Seat) {
 
 # The seats whose windows this run opened: a failure after the first one exits 4, not 1 (#1074).
 $script:startedSeats = @()
+
+# The last line of an unattended restart (#3258): such a seat runs without the development-channels flag.
+function Get-NoLiveChannelLine([string] $Seat) {
+    return "mailbot.$Seat has no live channel: dev_wake and pause/resume won't reach it; restart with -Confirm when the maintainer is back."
+}
 
 function Stop-Fleet([string] $Message) {
     Write-Host "start-fleet: $Message" -ForegroundColor Red
@@ -941,8 +948,29 @@ function Sync-FleetMain([string] $Repo) {
     return $sha
 }
 
+# The files running seats take only from a restart (#3258).
+$restartOnlyFiles = 'seat-permissions.json', 'heavy-guard.ps1', 'close-guard.ps1'
+# Which of them differ between the commit the trusted copy was built from (.trusted-copy) and $Want: the two commits are
+# compared, so a change that was reverted in between doesn't count. None without a usable .trusted-copy, or, with a
+# yellow note, when git can't compare with its commit (main was force-pushed): refusing then would refuse for good.
+function Get-RefreshBlockers([string] $Repo, [string] $TrustedRoot, [string] $Want) {
+    $marker = Join-Path $TrustedRoot 'scripts\fleet\.trusted-copy'
+    if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return }
+    $old = "$(Get-Content -Raw -LiteralPath $marker)".Trim()
+    if ($old -cnotmatch '^[0-9a-f]{40}$') { return }
+    $ErrorActionPreference = 'Continue'   # git's stderr is not an error here, its exit code is
+    # --no-renames: a renamed file is listed under its old name too.
+    $names = @(& git -C $Repo diff --name-only --no-renames $old $Want -- @($restartOnlyFiles | ForEach-Object { "scripts/fleet/$_" }) 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "start-fleet: git can't compare the trusted copy's commit $($old.Substring(0, 9)) with origin/main, so whether the guards or seat-permissions.json changed isn't known; refreshing anyway." -ForegroundColor Yellow
+        return
+    }
+    $names | Where-Object { $_ } | ForEach-Object { ($_ -split '/')[-1] }
+}
+
 # -RefreshTrusted (#2787): the trusted copy and the dev-mail source tree brought to $Ref, with no seat started or closed. Returns
-# the exit code: 0 when both are at the commit, 1 when the ref isn't origin/main, the fetch failed or a swap failed.
+# the exit code: 0 when both are at the commit, 1 when the ref isn't origin/main, the fetch failed, a watched file
+# changed or a swap failed.
 # A swap that fails leaves the old folder whole (Update-TrustedFleet and Update-TrustedSource rename it aside only
 # when the new one is complete, and put it back if the second rename fails), so a seat that is running a script from
 # it meanwhile never meets a half-made copy. If the old folder can't be moved because a file in it is open, that is
@@ -950,7 +978,8 @@ function Sync-FleetMain([string] $Repo) {
 # mutex doesn't block this. A running dev-mail is another matter: its server runs in the source tree, so that tree's
 # swap fails while it runs (the message says to stop it and start it again), and one swapped between runs makes the
 # keeper refuse its next run until dev-mail is started again. Running seats keep the settings, allow lines and guard hooks
-# they were started with, so a changed seat-permissions.json or guard needs a restart (a warning says so).
+# they were started with, so when seat-permissions.json or a guard changed since the copy's commit this refuses before
+# it copies anything (#3258): a restart or a fleet start refreshes the copy itself. Get-RefreshBlockers says which files.
 # The commit is resolved once from refs/remotes/origin/main and passed to both refreshes: a local branch named
 # origin/main would win a plain "origin/main" lookup (#2788 review).
 function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $Ref = 'origin/main', [bool] $Fetch = $true) {
@@ -968,9 +997,11 @@ function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $
     # (a changed path list, say), the new emu.ps1 would refuse a tree built with the old one.
     & git -C $Repo diff --quiet $want -- scripts/fleet
     if ($LASTEXITCODE -ne 0) { Write-Host "start-fleet: this checkout's scripts/fleet differs from origin/main ($($want.Substring(0, 9))): update the checkout first (git pull --ff-only), then run -RefreshTrusted again. Nothing was changed." -ForegroundColor Red; return 1 }
-    $watched = 'seat-permissions.json', 'heavy-guard.ps1', 'close-guard.ps1'
-    $before = @{}
-    foreach ($n in $watched) { $f = Join-Path $TrustedRoot "scripts\fleet\$n"; if (Test-Path -LiteralPath $f) { $before[$n] = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash } }
+    $blockers = @(Get-RefreshBlockers $Repo $TrustedRoot $want)
+    if ($blockers.Count -gt 0) {
+        Write-Host "start-fleet: $($blockers -join ', ') changed since the trusted copy was made, and running seats take that only from a restart. Restart the seats that need it with -Restart <seat> -Confirm, or start the fleet, which refreshes the copy itself. Nothing was changed." -ForegroundColor Red
+        return 1
+    }
     $code = 0
     $copyStale = $false; $srcStale = $false
     try {
@@ -995,10 +1026,6 @@ function Invoke-RefreshTrusted([string] $Repo, [string] $TrustedRoot, [string] $
     }
     if ($copyStale -and -not $srcStale) { Write-Host 'start-fleet: the copy of scripts/fleet is still at its old commit while the dev-mail source tree is at the new one; run -RefreshTrusted again to line them up.' -ForegroundColor Yellow }
     if ($srcStale -and -not $copyStale) { Write-Host 'start-fleet: the dev-mail source tree is still at its old commit while the copy of scripts/fleet is at the new one; run -RefreshTrusted again to line them up.' -ForegroundColor Yellow }
-    if (-not $copyStale) {
-        $changed = @(foreach ($n in $watched) { $f = Join-Path $TrustedRoot "scripts\fleet\$n"; if ((Test-Path -LiteralPath $f) -and $before[$n] -ne (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash) { $n } })
-        if ($changed.Count -gt 0) { Write-Host "start-fleet: $($changed -join ', ') changed. Running seats keep the settings, allow lines and guard hooks they started with, so each one needs a restart to take that change." -ForegroundColor Yellow }
-    }
     return $code
 }
 
@@ -2195,4 +2222,6 @@ foreach ($seat in $Seats) {
         default { Write-Host "  mailbot.${seat}: couldn't read the process list to check it. $next" -ForegroundColor Red; $bad++ }
     }
 }
+# Last, and with a bad result too: the window may exist.
+if ($isUnattended) { Write-Host (Get-NoLiveChannelLine $Restart) -ForegroundColor Yellow }
 if ($bad -gt 0) { exit 3 }

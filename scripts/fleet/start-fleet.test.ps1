@@ -2623,9 +2623,8 @@ Check ((Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\ready.ps1')).Trim() -
 Check (Test-Path -LiteralPath (Join-Path $rtDest '..\rt-trusted-src\tree\core\Cargo.toml')) 'the dev-mail source tree is refreshed in the same run'
 Check ((Get-Content -Raw (Join-Path $tmp 'rt-trusted-src\tree\.trusted-src')).Trim() -eq $sha1) 'the source tree is stamped with the commit, so emu.ps1''s check passes without a restart'
 Check (-not (Test-Path (Join-Path $rtClone '.worktrees')) -and -not (Test-Path (Join-Path $rtClone '.git\hooks\pre-push'))) '-RefreshTrusted creates no worktree and installs no hook'
-# A merge to origin/main with a new file, a changed file, a changed permission list and a deleted file.
+# A merge to origin/main with a new file, a changed file and a deleted file.
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\new-script.ps1'), "# new`n", $utf8)
-[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\seat-permissions.json'), "# seat-permissions.json v2`n", $utf8)
 Remove-Item -LiteralPath (Join-Path $rtSeed 'scripts\fleet\old-script.ps1')
 [IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\ready.ps1'), "# ready.ps1 v2`n", $utf8)
 & git -C $rtSeed add -A
@@ -2646,7 +2645,6 @@ Check ($r.Code -eq 1 -and $r.Out -match 'differs from origin/main' -and (Get-Tre
 $r = Invoke-Refresh
 & git -C $rtClone branch -D origin/main 2>$null | Out-Null
 Check ($r.Code -eq 0 -and $r.Out -match "trusted copy at $sha2" -and $r.Out -notmatch $sha1) "a planted local branch origin/main does not feed the copy: the remote ref's commit does (got $($r.Out))"
-Check ($r.Out -match 'seat-permissions\.json changed' -and $r.Out -match 'restart') 'a changed seat-permissions.json warns that running seats need a restart'
 # The oracle: git archive of origin/main extracted by the test itself, compared byte for byte.
 $oracle = Join-Path $tmp 'rt-oracle'
 New-Item -ItemType Directory -Force -Path $oracle | Out-Null
@@ -2709,6 +2707,64 @@ try { $r = Invoke-Refresh } finally { $heldSrc.Dispose() }
 Check ($r.Code -eq 1 -and $r.Out -match 'dev-mail stop') "a tree held open (dev-mail running) is reported with how to go on (got $($r.Code): $($r.Out))"
 $r = Invoke-Refresh
 Check ($r.Code -eq 0) 'with dev-mail stopped the next run refreshes the source tree'
+# --- #3258: a watched file that changed since the copy's commit is refused before anything is copied ---------------------
+function Push-RtSeed([string] $Message) {
+    & git -C $rtSeed add -A
+    & git -C $rtSeed @gitT commit -q -m $Message --no-verify
+    & git -C $rtSeed push -q origin main 2>$null
+    return "$(& git -C $rtSeed rev-parse HEAD)".Trim()
+}
+$rtMarker = Join-Path $rtDest 'scripts\fleet\.trusted-copy'
+$rtSrcMarker = Join-Path $tmp 'rt-trusted-src\tree\.trusted-src'
+foreach ($n in 'seat-permissions.json', 'heavy-guard.ps1', 'close-guard.ps1') {
+    $file = Join-Path $rtSeed "scripts\fleet\$n"
+    $text = [IO.File]::ReadAllText($file)
+    $old = (Get-Content -Raw -LiteralPath $rtMarker).Trim()
+    $fp = Get-TreeFingerprint $rtDest
+    [IO.File]::WriteAllText($file, "# $n changed`n", $utf8)
+    $null = Push-RtSeed "change $n"
+    $r = Invoke-Refresh
+    Check ($r.Code -eq 1 -and $r.Out.Contains("start-fleet: $n changed since the trusted copy was made") -and $r.Out -match '-Restart <seat> -Confirm') "a changed $n alone: refused with exit 1, and only it is named (got $($r.Code): $($r.Out))"
+    Check ((Get-TreeFingerprint $rtDest) -ceq $fp -and (Get-Content -Raw -LiteralPath $rtMarker).Trim() -ceq $old -and (Get-Content -Raw -LiteralPath $rtSrcMarker).Trim() -ceq $old) "a changed ${n}: the copy, its commit and the source tree are untouched"
+    # The next merge puts it back: the two commits are the same for it, so nothing is refused.
+    [IO.File]::WriteAllText($file, $text, $utf8)
+    $want = Push-RtSeed "put $n back"
+    $r = Invoke-Refresh
+    Check ($r.Code -eq 0 -and (Get-Content -Raw -LiteralPath $rtMarker).Trim() -ceq $want) "$n changed and put back since the copy: refreshed (got $($r.Code): $($r.Out))"
+}
+# A watched file renamed away is listed under its old name.
+Move-Item -LiteralPath (Join-Path $rtSeed 'scripts\fleet\close-guard.ps1') -Destination (Join-Path $rtSeed 'scripts\fleet\other-guard.ps1')
+$null = Push-RtSeed 'rename close-guard'
+$fp = Get-TreeFingerprint $rtDest
+$r = Invoke-Refresh
+Check ($r.Code -eq 1 -and $r.Out.Contains('close-guard.ps1 changed since') -and (Get-TreeFingerprint $rtDest) -ceq $fp) "a renamed watched file is refused (got $($r.Code): $($r.Out))"
+Move-Item -LiteralPath (Join-Path $rtSeed 'scripts\fleet\other-guard.ps1') -Destination (Join-Path $rtSeed 'scripts\fleet\close-guard.ps1')
+$null = Push-RtSeed 'put close-guard back'   # its own commit: a later test resets to HEAD~1, which must be a complete tree
+# From here main holds a changed guard, so each case below would be refused if the copy's commit were compared.
+[IO.File]::WriteAllText((Join-Path $rtSeed 'scripts\fleet\heavy-guard.ps1'), "# heavy-guard.ps1 v2`n", $utf8)
+$want = Push-RtSeed 'heavy-guard v2'
+$old = (Get-Content -Raw -LiteralPath $rtMarker).Trim()
+$r = Invoke-Refresh
+Check ($r.Code -eq 1) 'fixture: with the copy at its old commit this main is refused'
+foreach ($case in @(
+        @('no .trusted-copy', $null, $false),
+        @('a .trusted-copy that holds no hash', '--output=x', $false),
+        @('an old commit git does not know', ('0123456789' * 4), $true))) {
+    Set-ItemProperty -LiteralPath $rtMarker -Name IsReadOnly -Value $false   # the copy's files are read-only
+    if ($null -eq $case[1]) { Remove-Item -LiteralPath $rtMarker } else { [IO.File]::WriteAllText($rtMarker, "$($case[1])`n", $utf8) }
+    $r = Invoke-Refresh
+    Check ($r.Code -eq 0 -and (Get-Content -Raw -LiteralPath $rtMarker).Trim() -ceq $want) "$($case[0]): refreshed (got $($r.Code): $($r.Out))"
+    Check (($r.Out -match "git can't compare the trusted copy's commit") -eq $case[2]) "$($case[0]): the note about the unknown commit is $(if ($case[2]) { 'printed' } else { 'not printed' })"
+}
+# A start and -Restart refresh through Update-TrustedFleet, which refuses nothing.
+$null = Update-TrustedFleet $rtClone $rtDest $old 6>$null
+$got = Update-TrustedFleet $rtClone $rtDest $want 6>$null
+Check ("$got" -ceq $want -and (Get-Content -Raw (Join-Path $rtDest 'scripts\fleet\heavy-guard.ps1')).Trim() -eq '# heavy-guard.ps1 v2') 'the refresh of a start or a restart takes a changed guard'
+$srcSf3258 = (Get-Content -Raw -LiteralPath $rtScript) -replace "`r`n", "`n"
+Check (([regex]::Matches($srcSf3258, 'Get-RefreshBlockers \$')).Count -eq 1) 'only -RefreshTrusted asks for the blockers'
+# The unattended restart's last line: the literal text of the issue.
+Check ((Get-NoLiveChannelLine 'dev1') -ceq "mailbot.dev1 has no live channel: dev_wake and pause/resume won't reach it; restart with -Confirm when the maintainer is back.") 'the no-live-channel line is the issue''s text with the seat''s name'
+Check (([regex]::Matches($srcSf3258, '\(Get-NoLiveChannelLine ')).Count -eq 1 -and $srcSf3258.TrimEnd().EndsWith("if (`$isUnattended) { Write-Host (Get-NoLiveChannelLine `$Restart) -ForegroundColor Yellow }`nif (`$bad -gt 0) { exit 3 }")) 'the line is printed once, only unattended, last, and before the exit of a bad result'
 
 # --- #2774: on an unattended start no seat holds an ask entry; the shared asks are denies with a guard reason -----------
 $allSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'docs', 'spec', 'coach', 'windows', 'doctor') + @($roles.Keys) + @((Get-Content -Raw $listFile | ConvertFrom-Json).seats.PSObject.Properties.Name)
