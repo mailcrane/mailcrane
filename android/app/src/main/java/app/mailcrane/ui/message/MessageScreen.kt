@@ -421,20 +421,17 @@ fun MessageScreen(
             onDismiss = { colouring = false },
         )
     }
-    // "Block sender" (#3025), from the menu or the sender's details; gone with the message, as the colours above.
+    // "Block sender" (#3025), from the menu or the sender's details.
     val blockCandidates by viewModel.blockCandidates.collectAsStateWithLifecycle()
-    var blocking by rememberSaveable { mutableStateOf(false) }
+    val blocking by viewModel.blockSheetOpen.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel, ready?.message?.id) { ready?.message?.let { viewModel.readBlockCandidates(it) } }
-    LaunchedEffect(ready == null) { if (ready == null) blocking = false }
-    if (blocking && ready != null && blockCandidates.isNotEmpty()) {
+    // Stays while the message is read again, as after a rotation; the view model closes it when the message is gone.
+    if (blocking && state !is MessageState.Failed && blockCandidates.isNotEmpty()) {
         BlockSenderSheet(
             candidates = blockCandidates,
             accountNames = remember(accounts) { accountLabels(accounts) },
-            onBlock = {
-                blocking = false
-                viewModel.block(it)
-            },
-            onDismiss = { blocking = false },
+            onBlock = viewModel::block,
+            onDismiss = viewModel::closeBlockSheet,
         )
     }
     val askNotifications = rememberNotificationPermissionRequest()
@@ -519,7 +516,7 @@ fun MessageScreen(
                 onMove = viewModel::moveTo,
                 onSnooze = { snoozing = true },
                 onColourFlags = { colouring = true },
-                onBlockSender = { blocking = true }.takeIf { blockCandidates.isNotEmpty() },
+                onBlockSender = viewModel::openBlockSheet.takeIf { blockCandidates.isNotEmpty() },
                 // Share and Print need the body (#1407): hidden until it's downloaded.
                 onShare = viewModel::share.takeIf { downloaded },
                 onPrint =

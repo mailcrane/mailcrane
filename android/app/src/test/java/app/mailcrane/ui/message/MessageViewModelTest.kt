@@ -201,9 +201,11 @@ private class FakeMessageCore(
     var blockWaking = 0u
     val blockCalls = mutableListOf<List<BlockChoice>>()
     val candidateReads = mutableListOf<BulkSelection>()
+    var duringCandidateRead: () -> Unit = {}
 
     override suspend fun blockCandidates(selection: BulkSelection): List<BlockCandidate> {
         candidateReads += selection
+        duringCandidateRead()
         return listOf(SENDER)
     }
 
@@ -3190,6 +3192,93 @@ class MessageViewModelTest {
                 HandedUndo(UndoOffer(ID, SwipeAction.DELETE, 1_000L, blocked), 9L),
                 handOff.pending.value,
             )
+        }
+
+    /** #3025 QA: a rotation or dark-mode switch reads the message again, and the open sheet closed with it. */
+    @Test
+    fun theBlockSheetStaysOpenOverARotation() =
+        runTest {
+            val core = FakeMessageCore()
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(core, saved = saved)
+            vm.onShown()
+            vm.readBlockCandidates(ready(vm).message)
+            vm.openBlockSheet()
+            vm.onHidden(leftForGood = false)
+            vm.onShown()
+            assertTrue("open after it", vm.blockSheetOpen.value)
+            // The senders are read again too: never empty meanwhile, or the sheet would close and open again.
+            var meanwhile = emptyList<BlockCandidate>()
+            core.duringCandidateRead = { meanwhile = vm.blockCandidates.value }
+            vm.readBlockCandidates(ready(vm).message)
+            assertEquals(listOf(SENDER), meanwhile)
+            assertEquals(listOf(SENDER), vm.blockCandidates.value)
+            assertTrue("kept with the saved state", messageViewModel(core, saved = saved).blockSheetOpen.value)
+        }
+
+    @Test
+    fun theBlockSheetClosesWhenTheMessageIsLeftGoneOrBlocked() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            vm.openBlockSheet()
+            vm.onHidden(leftForGood = true)
+            assertFalse("left", vm.blockSheetOpen.value)
+
+            vm.openBlockSheet()
+            vm.block(listOf(BLOCK_SENDER))
+            assertFalse("blocked", vm.blockSheetOpen.value)
+
+            vm.openBlockSheet()
+            core.getFailure = SyncErrorKind.MESSAGE_GONE
+            vm.onShown()
+            assertTrue(vm.state.value is MessageState.Failed)
+            assertFalse("gone", vm.blockSheetOpen.value)
+        }
+
+    @Test
+    fun theBlockSheetClosesWhenItsSendersCannotBeReadAgain() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.readBlockCandidates(ready(vm).message)
+            vm.openBlockSheet()
+            core.duringCandidateRead = { throw BlockFailure.Storage() }
+            vm.readBlockCandidates(ready(vm).message)
+            assertTrue(vm.blockCandidates.value.isEmpty())
+            // Not left open unseen, to pop up at the next read.
+            assertFalse(vm.blockSheetOpen.value)
+        }
+
+    @Test
+    fun aFollowedMoveDropsTheOriginalsSenders() =
+        runTest {
+            val core = FakeMessageCore(downloaded = false)
+            val vm = messageViewModel(core)
+            vm.onShown()
+            vm.readBlockCandidates(ready(vm).message)
+            assertEquals(listOf(SENDER), vm.blockCandidates.value)
+            // Moved on the server, its body dropped meanwhile: read again, as after a rotation, it opens the copy.
+            core.downloaded = false
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 8
+            vm.onShown()
+            assertEquals(8L, vm.shownId.value)
+            assertTrue(vm.blockCandidates.value.isEmpty())
+        }
+
+    @Test
+    fun anotherMessagesSendersAreNotOfferedWhileItsOwnAreRead() =
+        runTest {
+            // A followed move shows the copy, another id.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.readBlockCandidates(detail(MessageBody.NotDownloaded))
+            var meanwhile = listOf(SENDER)
+            core.duringCandidateRead = { meanwhile = vm.blockCandidates.value }
+            vm.readBlockCandidates(detail(MessageBody.NotDownloaded).copy(id = 8))
+            assertTrue(meanwhile.isEmpty())
         }
 
     @Test

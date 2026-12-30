@@ -518,6 +518,7 @@ class MessageViewModel
         private val accountKey = "follow-$openedId-account"
         private val quoteKey = "quote-shown-$openedId"
         private val plainShownKey = "plain-shown-$openedId"
+        private val blockSheetKey = "block-sheet-$openedId"
 
         /** Forgets where it went: the message opened, or a follow said something new. */
         private fun forgetWhereItWent() {
@@ -764,6 +765,8 @@ class MessageViewModel
          */
         private fun showFailed(failed: MessageState.Failed) {
             _state.value = failed
+            // The message went: the sheet doesn't come back by itself with a retry (#3025).
+            closeBlockSheet()
             seenWhileLoading = false
             if (!markWhenShown) return
             seenEnough = false
@@ -852,6 +855,23 @@ class MessageViewModel
 
         /** Whom "Block sender" offers for the message shown (#3025); empty hides it. */
         val blockCandidates: StateFlow<List<BlockCandidate>> = _blockCandidates.asStateFlow()
+
+        /** The message [blockCandidates] were read for. */
+        private var candidatesFor: Long? = null
+
+        /**
+         * Whether the block sheet is open (#3025). Kept here, not by the screen: a rotation can move the message to
+         * the other pane, where the screen's own saved state isn't found, and the message is read again after it.
+         */
+        val blockSheetOpen: StateFlow<Boolean> = saved.getStateFlow(blockSheetKey, false)
+
+        fun openBlockSheet() {
+            saved[blockSheetKey] = true
+        }
+
+        fun closeBlockSheet() {
+            saved[blockSheetKey] = false
+        }
 
         // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
         // ticks run on IO threads and could otherwise reach the core in either order.
@@ -1017,6 +1037,8 @@ class MessageViewModel
                             val stillShown = followed.messageId == messageId
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
+                            // An open block sheet waits for the copy's own senders: a block names the message shown.
+                            if (!stillShown) _blockCandidates.value = emptyList()
                             saved[copyKey] = followed.messageId
                             // The follow's answer is the news, whatever was kept: where it went (#979), kept for the
                             // screen's return (#1120), or nothing found, or another failure, which forget it.
@@ -1422,16 +1444,20 @@ class MessageViewModel
 
         /**
          * Reads [blockCandidates] for [message] (#3025). The full reader's screen asks: a conversation's card offers
-         * no block, so it doesn't read them.
+         * no block, so it doesn't read them. Read again for the same message (a rotation), they stay meanwhile, so an
+         * open sheet doesn't close.
          */
         suspend fun readBlockCandidates(message: MessageDetail) {
-            _blockCandidates.value = emptyList()
+            if (candidatesFor != message.id) _blockCandidates.value = emptyList()
+            candidatesFor = message.id
             _blockCandidates.value =
                 try {
                     core.blockCandidates(oneMessage(message.id, message.folderId))
                 } catch (_: BlockFailure) {
                     emptyList()
                 }
+            // Nobody to offer hides the sheet: closed, so a later read doesn't open it again by itself.
+            if (_blockCandidates.value.isEmpty()) closeBlockSheet()
         }
 
         /**
@@ -1439,6 +1465,7 @@ class MessageViewModel
          * [actWithUndo] does (#3025). A refusal is said and nothing changed.
          */
         fun block(choices: List<BlockChoice>) {
+            closeBlockSheet()
             if (leaving || choices.isEmpty()) return
             leaving = true
             val id = messageId
@@ -2208,6 +2235,7 @@ class MessageViewModel
             linkTap = null
             if (leftForGood) {
                 effects.drop { it.onlyOnce }
+                closeBlockSheet()
                 // The dialog and a save under way go with the screen, as they did when they were its own
                 // state; a rotation keeps both (#1547 review).
                 openGeneration.incrementAndGet()
