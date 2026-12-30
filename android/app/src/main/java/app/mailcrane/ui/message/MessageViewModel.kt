@@ -1770,16 +1770,16 @@ class MessageViewModel
             attachment: AttachmentInfo,
             dir: java.io.File,
             target: SaveTarget,
-        ): Job = save(attachment, dir, target, afterUnlock = false)
+        ) = save(attachment, dir, target, afterUnlock = false)
 
         private fun save(
             attachment: AttachmentInfo,
             dir: java.io.File,
             target: SaveTarget,
             afterUnlock: Boolean,
-        ): Job {
+        ) {
             val generation = openGeneration.get()
-            return viewModelScope.launch {
+            viewModelScope.launch {
                 // The document is the prompt's once it's asked for: its answer removes it or saves again.
                 var kept = false
                 try {

@@ -18,7 +18,6 @@ import app.mailcrane.ui.message.SaveTarget
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.theme.MailcraneTheme
-import kotlinx.coroutines.Job
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -71,7 +70,6 @@ class ConversationCardBackTest {
                         LoadWhenVisible(shown, visible) {
                             registerCardSave(vm.cardSavers, message.id, null) { a, _ ->
                                 handed += message.id to a.partId
-                                Job().apply { complete() }
                             }
                             Box(Modifier.height(2000.dp).testTag("card-${message.id}"))
                         }
@@ -107,7 +105,7 @@ class ConversationCardBackTest {
     @Test
     fun aSaveNamesTheCopyItsCardFollowedTo() {
         val savers = CardSavers()
-        val save: CardSave = { _, _ -> Job().apply { complete() } }
+        val save: CardSave = { _, _ -> }
         var copy by mutableStateOf<Long?>(null)
         var composed by mutableStateOf(true)
         var named = 0L

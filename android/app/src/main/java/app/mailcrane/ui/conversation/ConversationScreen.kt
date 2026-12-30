@@ -322,8 +322,10 @@ class ConversationViewModel
         /** The message whose card a save-as result waits for (#2958), to scroll to if it's off screen; else null. */
         val cardToShow: StateFlow<Long?> = _cardToShow.asStateFlow()
 
-        // Held while a card is brought back for a save-as result, and until it has saved (#2958).
+        // Held while a card is brought back for a save-as result (#2958).
         private val bringingBack = Mutex()
+
+        private val cardSaves = CardSaves()
 
         /**
          * The conversation's save-as result (#1871 review): [attachment] of [messageId] goes into the picked
@@ -352,18 +354,18 @@ class ConversationViewModel
                     val card = cardSavers.now(id)
                     when {
                         card != null -> {
-                            card(attachment, target)
+                            cardSaves.hand(card, attachment, target)
                             kept = true
                         }
-                        // One at a time, until its card has saved: bringing the next card on screen could scroll this
-                        // one off, which drops its save.
+                        // One at a time, once no card is saving: bringing this card on screen could scroll that one
+                        // off, which drops its save.
                         protected ->
                             bringingBack.withLock {
+                                cardSaves.awaitNone(CARD_SAVE_WAIT_MS)
                                 val back = cardBack(id, waitMs)
                                 if (back != null) {
-                                    val saving = back(attachment, target)
+                                    cardSaves.hand(back, attachment, target)
                                     kept = true
-                                    saving.join()
                                 } else {
                                     notices.post(R.string.attachment_cant_save)
                                 }
@@ -395,6 +397,8 @@ class ConversationViewModel
                 val showing =
                     launch {
                         val row = _messages.mapNotNull { list -> list?.let { rowOf(id, it) } }.first()
+                        // Closed meanwhile: a later visit opens at its own place.
+                        if (visit != closes) return@launch
                         if (row !in _expanded.value) {
                             expandedHere = row
                             _expanded.update { it + row }
